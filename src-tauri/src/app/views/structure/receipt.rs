@@ -300,8 +300,9 @@ pub(crate) fn sql_highlight_runs(sql: &str, resolver: &dyn HighlightStyleResolve
             push_run(&mut runs, start..i, "string", resolver);
             continue;
         }
-        // 引号标识符：`...` 或 "..."
-        if b == b'`' || b == b'"' {
+        // 引号标识符（含 ASCII 0x60 反引号或双引号）
+        const BACKTICK_BYTE: u8 = 0x60;
+        if b == BACKTICK_BYTE || b == b'"' {
             let quote = b;
             let start = i;
             i += 1;
@@ -474,7 +475,6 @@ fn is_sql_keyword(word: &str) -> bool {
             | "AS"
             | "ASC"
             | "AT"
-            | "AUTO_INCREMENT"
             | "AUTOINCREMENT"
             | "BEFORE"
             | "BEGIN"

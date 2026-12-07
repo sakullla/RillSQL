@@ -44,7 +44,6 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
-    #[allow(dead_code)] // 由设置页主题卡片（T3）与色板测试消费。
     pub const ALL: [ThemePreset; 4] = [ThemePreset::Studio, ThemePreset::Linen, ThemePreset::Mist, ThemePreset::Pine];
 
     pub fn code(self) -> &'static str {
@@ -76,7 +75,6 @@ impl ThemePreset {
         }
     }
 
-    #[allow(dead_code)] // 由设置页主题卡片视图（T3）消费。
     pub fn description_key(self) -> &'static str {
         match self {
             Self::Studio => "shell.settings.themePresetStudioDesc",
@@ -143,10 +141,8 @@ pub struct Palette {
     #[allow(dead_code)] // 由 chip / type_badge 使用，页面在后续任务里接入。
     pub badge: Hsla,
     /// 模态弹窗与全屏浮层的统一遮罩底色。
-    #[allow(dead_code)] // 由 T3/T4/T5 模态与浮层统一接入。
     pub scrim: Hsla,
     /// 窄屏侧栏抽屉或次级弹层的轻柔遮罩底色。
-    #[allow(dead_code)] // 由 T3/T4/T5 浮层抽屉统一接入。
     pub scrim_soft: Hsla,
     pub dark: bool,
 }
@@ -1343,7 +1339,6 @@ pub fn env_tint(env: &str, p: &Palette) -> Option<(Hsla, Hsla)> {
 }
 
 /// 顶部 2px 环境安全细色带：用于工作区活动页签、连接卡片与查询目标胶囊；无环境标签时返回 `None`。
-#[allow(dead_code)] // 由页签、查询目标胶囊与连接卡片（T2/T3）消费。
 pub fn env_accent_bar(env: &str, p: &Palette) -> Option<AnyElement> {
     let (color, _) = env_tint(env, p)?;
     Some(
@@ -3574,24 +3569,25 @@ mod token_tests {
         // 2026-11-23（T8）kit::modal_surface / modal_card / segment_track / 下拉触发按钮收口后按当前计数下调：
         // 外壳 495 → 414、表数据 135 → 88、查询 155 → 36、Redis 169 → 165、结构 189 → 163、导出 44 → 39。
         // 2026-11-21（T8）按当前计数下调：改到的目录（外壳、对比、表数据、Mongo、查询、Redis、结构）都比建档时少。
-        ("app/shell", 414),
+        // 2026-12-07（UI/UX 重塑 T1–T6）全仓收口到设计令牌后按当前计数进一步下调（合计再降 226 处）：
+        // 外壳 414 → 337、对比 69 → 0、关系图 32 → 20、表数据 88 → 78、Mongo 41 → 26、查询 36 → 32、Redis 165 → 160、结构 163 → 129。
+        ("app/shell", 337),
         ("app/views", 0),
         ("app/views/admin", 35),
-        ("app/views/compare", 69),
+        ("app/views/compare", 0),
         ("app/views/connections", 0),
-        ("app/views/diagram", 32),
+        ("app/views/diagram", 20),
         ("app/views/export", 39),
-        ("app/views/grid", 88),
+        ("app/views/grid", 78),
         ("app/views/history", 0),
-        ("app/views/mongo", 41),
+        ("app/views/mongo", 26),
         // 2026-11-21（T1）对象编辑器只登记模块与草稿状态，还没有 GPUI 视图，裸 px 为 0。
         ("app/views/object_editor", 0),
         ("app/views/overview", 0),
-        ("app/views/query", 36),
-        // 2026-11-23（T7）Redis 顶栏、详情头与类型标签改用令牌，174 → 169；（T8）确认框改用 kit::modal_surface，→ 165。
-        ("app/views/redis", 165),
+        ("app/views/query", 32),
+        ("app/views/redis", 160),
         ("app/views/settings", 0),
-        ("app/views/structure", 163),
+        ("app/views/structure", 129),
         ("app/views/welcome", 0),
     ];
 
