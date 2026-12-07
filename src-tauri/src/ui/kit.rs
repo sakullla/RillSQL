@@ -29,6 +29,78 @@ pub(crate) fn stack_frame<T>(build: impl FnOnce() -> T) -> T {
     build()
 }
 
+/// 内置 4 套全局联动主题：同时驱动 UI 色板、编辑器画布/行号栏与 SQL 语法高亮。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThemePreset {
+    /// 极简工作室（默认）：中性微灰瓷白 + 午夜炭墨，现代靛蓝主色。
+    #[default]
+    Studio,
+    /// 暖纸炭墨：低蓝光暖米纸面 + 温润深炭墨，松石青主色。
+    Linen,
+    /// 冷雾石板：冷雾石板灰 + 深海石板黑，海洋青主色。
+    Mist,
+    /// 森墨青玉：柔玉白 + 深松炭黑，翡翠绿主色。
+    Pine,
+}
+
+impl ThemePreset {
+    #[allow(dead_code)] // 由设置页主题卡片（T3）与色板测试消费。
+    pub const ALL: [ThemePreset; 4] = [ThemePreset::Studio, ThemePreset::Linen, ThemePreset::Mist, ThemePreset::Pine];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Linen => "linen",
+            Self::Mist => "mist",
+            Self::Pine => "pine",
+        }
+    }
+
+    /// 归一化主题 preset 键；同时平滑迁移旧版 5 档 `editor_theme`（auto/contrast/warm/cool/mono）。
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "studio" | "auto" | "contrast" | "mono" => Self::Studio,
+            "linen" | "warm" => Self::Linen,
+            "mist" | "cool" => Self::Mist,
+            "pine" => Self::Pine,
+            _ => Self::Studio,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Studio => "shell.settings.themePresetStudio",
+            Self::Linen => "shell.settings.themePresetLinen",
+            Self::Mist => "shell.settings.themePresetMist",
+            Self::Pine => "shell.settings.themePresetPine",
+        }
+    }
+
+    #[allow(dead_code)] // 由设置页主题卡片视图（T3）消费。
+    pub fn description_key(self) -> &'static str {
+        match self {
+            Self::Studio => "shell.settings.themePresetStudioDesc",
+            Self::Linen => "shell.settings.themePresetLinenDesc",
+            Self::Mist => "shell.settings.themePresetMistDesc",
+            Self::Pine => "shell.settings.themePresetPineDesc",
+        }
+    }
+
+    /// 对应 preset 在浅/深模式下的 `(surface, text)` hex 值，确保编辑器画布与工作区浑然一体。
+    pub fn surface_and_text_hex(self, dark: bool) -> (u32, u32) {
+        match (self, dark) {
+            (Self::Studio, false) => (0xfcfcfd, 0x16171a),
+            (Self::Studio, true) => (0x111216, 0xf1f2f6),
+            (Self::Linen, false) => (0xfbf9f5, 0x1c1a17),
+            (Self::Linen, true) => (0x12110f, 0xf3f0ea),
+            (Self::Mist, false) => (0xf9fbfd, 0x121b22),
+            (Self::Mist, true) => (0x0e1419, 0xedf3f7),
+            (Self::Pine, false) => (0xfafcf9, 0x141d17),
+            (Self::Pine, true) => (0x0e1511, 0xedf5f0),
+        }
+    }
+}
+
 /// 一套色板。字段名按用途取，不按色相取。
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -70,6 +142,12 @@ pub struct Palette {
     /// 类型徽标与 chip 的低饱和底色：与正文色搭配，比 hover 更安静、比工作区更显。
     #[allow(dead_code)] // 由 chip / type_badge 使用，页面在后续任务里接入。
     pub badge: Hsla,
+    /// 模态弹窗与全屏浮层的统一遮罩底色。
+    #[allow(dead_code)] // 由 T3/T4/T5 模态与浮层统一接入。
+    pub scrim: Hsla,
+    /// 窄屏侧栏抽屉或次级弹层的轻柔遮罩底色。
+    #[allow(dead_code)] // 由 T3/T4/T5 浮层抽屉统一接入。
+    pub scrim_soft: Hsla,
     pub dark: bool,
 }
 
@@ -84,94 +162,303 @@ fn alpha(value: u32, a: f32) -> Hsla {
 }
 
 impl Palette {
+    #[allow(dead_code)] // 默认 Studio 浅色色板入口，供测试与外部调用方使用。
     pub fn light() -> Self {
-        Self {
-            // 澄澈瓷白与微蓝石板四级表面（呼应图标 #f0f4fd 亮白与 #2b54c6 皇家钴蓝）：sunken < chrome < surface < raised。
-            surface: hex(0xfafbfd),
-            chrome: hex(0xf1f3f7),
-            rail: hex(0xe9ecf2),
-            raised: hex(0xffffff),
-            sunken: hex(0xe6e9f0),
-            hover: hex(0xe3e7f0),
-            active: hex(0xd7dce8),
-            line: hex(0xdbe0ea),
-            line_soft: hex(0xe9edf5),
-            line_strong: hex(0xc1c8d8),
-            text: hex(0x141824),
-            // 次级文字与弱文拉开清晰阅读层级。
-            text_muted: hex(0x474f63),
-            // 弱文用于 11–12px 的提示与分区标题；在工作区、外壳与选中/悬停底上均满足 WCAG AA 4.5:1。
-            text_faint: hex(0x555e74),
-            // 直接取自 RillSQL 图标主色（#2b54c6 皇家钴蓝 / #2347b0 深钴蓝）：沉稳克制、零青色偏移；
-            // 实心主按钮白字 6.59:1、焦点环在各表面均过 3:1。
-            accent: hex(0x2b54c6),
-            accent_hover: hex(0x2347b0),
-            accent_active: hex(0x1c3a94),
-            accent_soft: hex(0xebf0fc),
-            accent_text: hex(0x2347b0),
-            on_accent: hex(0xffffff),
-            selection: alpha(0x2b54c6, 0.11),
-            zebra: hex(0xf5f7fb),
-            // 状态色与钴蓝石板底协调，同时作为小号文字在各自柔底与工作区均过 4.5:1。
-            ok: hex(0x147347),
-            warn: hex(0x9a5204),
-            danger: hex(0xc52b36),
-            info: hex(0x2557b8),
-            ok_soft: hex(0xe8f6ef),
-            warn_soft: hex(0xfef3e2),
-            danger_soft: hex(0xfdeced),
-            badge: hex(0xe9ecf3),
-            dark: false,
-        }
+        Self::for_preset(ThemePreset::Studio, false)
     }
 
+    #[allow(dead_code)] // 默认 Studio 深色色板入口，供测试与外部调用方使用。
     pub fn dark() -> Self {
-        Self {
-            // Linear / Zed 风格的午夜石板黑曜石四级表面：sunken < surface < chrome < raised，去纯黑刺眼与廉价青灰。
-            surface: hex(0x13151c),
-            chrome: hex(0x191c25),
-            rail: hex(0x101218),
-            raised: hex(0x212531),
-            sunken: hex(0x0d0f14),
-            // 深色单独校准（非浅色反色）：悬停、分隔线与工作区清晰拉开，长列表一眼可辨。
-            hover: hex(0x262b37),
-            active: hex(0x303646),
-            line: hex(0x2c3240),
-            line_soft: hex(0x202430),
-            line_strong: hex(0x444b60),
-            text: hex(0xf1f3f9),
-            text_muted: hex(0xb5bccb),
-            // 深色弱文在悬停与按下底上同样按 4.5:1 校准。
-            text_faint: hex(0xa4acc0),
-            // 图标皇家钴蓝的深色提亮版（#456fe2）配图标浅矢车菊蓝文字（#9eb8fc，呼应图标 #acc2fd 色带）：
-            // 主按钮白字过 4.5:1，焦点环在悬停底过 3:1。
-            accent: hex(0x456fe2),
-            accent_hover: hex(0x3861d6),
-            accent_active: hex(0x2c52c0),
-            accent_soft: hex(0x1b2644),
-            accent_text: hex(0x9eb8fc),
-            on_accent: hex(0xffffff),
-            // 深色选中底单独加浓，通透矢车菊蓝柔透。
-            selection: alpha(0x5b82f5, 0.22),
-            zebra: hex(0x171a22),
-            ok: hex(0x34d399),
-            warn: hex(0xf5b841),
-            danger: hex(0xf4717a),
-            info: hex(0x7ea6ff),
-            ok_soft: hex(0x132b24),
-            warn_soft: hex(0x312614),
-            danger_soft: hex(0x361b22),
-            badge: hex(0x222734),
-            dark: true,
+        Self::for_preset(ThemePreset::Studio, true)
+    }
+
+    pub fn for_preset(preset: ThemePreset, dark: bool) -> Self {
+        match (preset, dark) {
+            (ThemePreset::Studio, false) => Self {
+                // 极简工作室浅色：中性微灰瓷白四级阶梯 sunken < chrome < surface < raised + 现代靛蓝主色。
+                surface: hex(0xfcfcfd),
+                chrome: hex(0xf3f4f6),
+                rail: hex(0xedeff2),
+                raised: hex(0xffffff),
+                sunken: hex(0xeaecef),
+                hover: hex(0xe6e8ee),
+                active: hex(0xdce0e8),
+                line: hex(0xdce0e7),
+                line_soft: hex(0xeaebef),
+                line_strong: hex(0xc3c8d4),
+                text: hex(0x16171a),
+                text_muted: hex(0x4c515c),
+                text_faint: hex(0x565c68),
+                accent: hex(0x4651c8),
+                accent_hover: hex(0x3b45b8),
+                accent_active: hex(0x313aa2),
+                accent_soft: hex(0xededfb),
+                accent_text: hex(0x3943b5),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x4651c8, 0.11),
+                zebra: hex(0xf7f8fa),
+                ok: hex(0x137347),
+                warn: hex(0x965106),
+                danger: hex(0xc42b38),
+                info: hex(0x2856b8),
+                ok_soft: hex(0xe7f6ee),
+                warn_soft: hex(0xfef3e2),
+                danger_soft: hex(0xfdecef),
+                badge: hex(0xeaecef),
+                scrim: alpha(0x0b0d14, 0.36),
+                scrim_soft: alpha(0x0b0d14, 0.22),
+                dark: false,
+            },
+            (ThemePreset::Studio, true) => Self {
+                // 极简工作室深色：午夜炭墨四级阶梯 sunken < surface < chrome < raised + 亮靛蓝主色。
+                surface: hex(0x111216),
+                chrome: hex(0x17191f),
+                rail: hex(0x0e0f13),
+                raised: hex(0x1f222a),
+                sunken: hex(0x0b0c0f),
+                hover: hex(0x262a35),
+                active: hex(0x303543),
+                line: hex(0x2c303c),
+                line_soft: hex(0x1f222b),
+                line_strong: hex(0x454b5c),
+                text: hex(0xf1f2f6),
+                text_muted: hex(0xb5bac7),
+                text_faint: hex(0xa4aab8),
+                accent: hex(0x5d69dc),
+                accent_hover: hex(0x4f5bce),
+                accent_active: hex(0x424ebd),
+                accent_soft: hex(0x1c203b),
+                accent_text: hex(0xa8b2ff),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x6d79ec, 0.22),
+                zebra: hex(0x15171d),
+                ok: hex(0x34d399),
+                warn: hex(0xf5b841),
+                danger: hex(0xf4717a),
+                info: hex(0x89abff),
+                ok_soft: hex(0x132b24),
+                warn_soft: hex(0x312614),
+                danger_soft: hex(0x361b22),
+                badge: hex(0x21242e),
+                scrim: alpha(0x000000, 0.56),
+                scrim_soft: alpha(0x000000, 0.38),
+                dark: true,
+            },
+            (ThemePreset::Linen, false) => Self {
+                // 暖纸炭墨浅色：低蓝光暖米纸面 + 松石青主色。
+                surface: hex(0xfbf9f5),
+                chrome: hex(0xf2efe9),
+                rail: hex(0xebe7df),
+                raised: hex(0xfffefb),
+                sunken: hex(0xe8e4dc),
+                hover: hex(0xe6e1d7),
+                active: hex(0xdcd6ca),
+                line: hex(0xded9ce),
+                line_soft: hex(0xebe7de),
+                line_strong: hex(0xc4bdb0),
+                text: hex(0x1c1a17),
+                text_muted: hex(0x544f47),
+                text_faint: hex(0x5e584f),
+                accent: hex(0x1d6f63),
+                accent_hover: hex(0x175f54),
+                accent_active: hex(0x124e45),
+                accent_soft: hex(0xe4f2ef),
+                accent_text: hex(0x165c52),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x1d6f63, 0.12),
+                zebra: hex(0xf5f2ec),
+                ok: hex(0x157046),
+                warn: hex(0x965106),
+                danger: hex(0xbf2c37),
+                info: hex(0x1f5b8f),
+                ok_soft: hex(0xe6f4ec),
+                warn_soft: hex(0xfcf1df),
+                danger_soft: hex(0xfcebed),
+                badge: hex(0xe9e5dd),
+                scrim: alpha(0x12100d, 0.36),
+                scrim_soft: alpha(0x12100d, 0.22),
+                dark: false,
+            },
+            (ThemePreset::Linen, true) => Self {
+                // 暖纸炭墨深色：温润深炭墨 + 松石青主色。
+                surface: hex(0x12110f),
+                chrome: hex(0x191714),
+                rail: hex(0x0f0e0c),
+                raised: hex(0x22201c),
+                sunken: hex(0x0c0b09),
+                hover: hex(0x2a2722),
+                active: hex(0x34302a),
+                line: hex(0x312e28),
+                line_soft: hex(0x23201c),
+                line_strong: hex(0x4a453d),
+                text: hex(0xf3f0ea),
+                text_muted: hex(0xc0b9ad),
+                text_faint: hex(0xafa89c),
+                accent: hex(0x228275),
+                accent_hover: hex(0x1c7166),
+                accent_active: hex(0x176056),
+                accent_soft: hex(0x142c29),
+                accent_text: hex(0x78d9cb),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x2ba091, 0.23),
+                zebra: hex(0x161512),
+                ok: hex(0x3dd69a),
+                warn: hex(0xf3b948),
+                danger: hex(0xf4767b),
+                info: hex(0x7db3f5),
+                ok_soft: hex(0x152b22),
+                warn_soft: hex(0x322614),
+                danger_soft: hex(0x371c1f),
+                badge: hex(0x24211d),
+                scrim: alpha(0x000000, 0.56),
+                scrim_soft: alpha(0x000000, 0.38),
+                dark: true,
+            },
+            (ThemePreset::Mist, false) => Self {
+                // 冷雾石板浅色：冷雾石板灰 + 海洋青主色。
+                surface: hex(0xf9fbfd),
+                chrome: hex(0xf0f4f7),
+                rail: hex(0xe8eff4),
+                raised: hex(0xffffff),
+                sunken: hex(0xe4ebf0),
+                hover: hex(0xe1e9ef),
+                active: hex(0xd5e0e8),
+                line: hex(0xd6e0e7),
+                line_soft: hex(0xe7eef3),
+                line_strong: hex(0xbac8d3),
+                text: hex(0x121b22),
+                text_muted: hex(0x445460),
+                text_faint: hex(0x4e5f6d),
+                accent: hex(0x0f6d82),
+                accent_hover: hex(0x0c5e70),
+                accent_active: hex(0x094e5e),
+                accent_soft: hex(0xe4f3f7),
+                accent_text: hex(0x0b5a6c),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x0f6d82, 0.12),
+                zebra: hex(0xf3f7fa),
+                ok: hex(0x127147),
+                warn: hex(0x945005),
+                danger: hex(0xc22a38),
+                info: hex(0x155d96),
+                ok_soft: hex(0xe5f5ee),
+                warn_soft: hex(0xfdf2e0),
+                danger_soft: hex(0xfdebef),
+                badge: hex(0xe6edf2),
+                scrim: alpha(0x071017, 0.36),
+                scrim_soft: alpha(0x071017, 0.22),
+                dark: false,
+            },
+            (ThemePreset::Mist, true) => Self {
+                // 冷雾石板深色：深海石板黑 + 海洋青主色。
+                surface: hex(0x0e1419),
+                chrome: hex(0x141c23),
+                rail: hex(0x0b1015),
+                raised: hex(0x1b252f),
+                sunken: hex(0x090d11),
+                hover: hex(0x222f3b),
+                active: hex(0x2b3a49),
+                line: hex(0x293744),
+                line_soft: hex(0x1c2731),
+                line_strong: hex(0x405365),
+                text: hex(0xedf3f7),
+                text_muted: hex(0xb0c1cf),
+                text_faint: hex(0xa1b4c4),
+                accent: hex(0x1a8198),
+                accent_hover: hex(0x157186),
+                accent_active: hex(0x116073),
+                accent_soft: hex(0x122b36),
+                accent_text: hex(0x74d6ec),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x289db8, 0.23),
+                zebra: hex(0x121920),
+                ok: hex(0x34d399),
+                warn: hex(0xf5b841),
+                danger: hex(0xf4717a),
+                info: hex(0x79b8ff),
+                ok_soft: hex(0x112b24),
+                warn_soft: hex(0x302614),
+                danger_soft: hex(0x361b23),
+                badge: hex(0x1d2833),
+                scrim: alpha(0x000000, 0.56),
+                scrim_soft: alpha(0x000000, 0.38),
+                dark: true,
+            },
+            (ThemePreset::Pine, false) => Self {
+                // 森墨青玉浅色：柔玉白 + 翡翠绿主色。
+                surface: hex(0xfafcf9),
+                chrome: hex(0xf0f4f0),
+                rail: hex(0xe8efe9),
+                raised: hex(0xffffff),
+                sunken: hex(0xe4ebe5),
+                hover: hex(0xe1eae3),
+                active: hex(0xd5e1d8),
+                line: hex(0xd6e1d8),
+                line_soft: hex(0xe7efe8),
+                line_strong: hex(0xbac8bd),
+                text: hex(0x141d17),
+                text_muted: hex(0x46564b),
+                text_faint: hex(0x506156),
+                accent: hex(0x18744b),
+                accent_hover: hex(0x13633f),
+                accent_active: hex(0x0f5234),
+                accent_soft: hex(0xe5f5ec),
+                accent_text: hex(0x13603e),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x18744b, 0.12),
+                zebra: hex(0xf3f7f4),
+                ok: hex(0x147147),
+                warn: hex(0x955005),
+                danger: hex(0xc22a37),
+                info: hex(0x1d5d93),
+                ok_soft: hex(0xe6f5ed),
+                warn_soft: hex(0xfdf2e0),
+                danger_soft: hex(0xfdebef),
+                badge: hex(0xe6ede7),
+                scrim: alpha(0x08120c, 0.36),
+                scrim_soft: alpha(0x08120c, 0.22),
+                dark: false,
+            },
+            (ThemePreset::Pine, true) => Self {
+                // 森墨青玉深色：深松炭黑 + 翡翠绿主色。
+                surface: hex(0x0e1511),
+                chrome: hex(0x141d18),
+                rail: hex(0x0b110d),
+                raised: hex(0x1b2720),
+                sunken: hex(0x090e0b),
+                hover: hex(0x223128),
+                active: hex(0x2b3d32),
+                line: hex(0x28382e),
+                line_soft: hex(0x1c2821),
+                line_strong: hex(0x3f5447),
+                text: hex(0xedf5f0),
+                text_muted: hex(0xb1c3b7),
+                text_faint: hex(0xa3b7aa),
+                accent: hex(0x1d8759),
+                accent_hover: hex(0x18764d),
+                accent_active: hex(0x136441),
+                accent_soft: hex(0x122c20),
+                accent_text: hex(0x74e3b0),
+                on_accent: hex(0xffffff),
+                selection: alpha(0x2aa36e, 0.23),
+                zebra: hex(0x121a15),
+                ok: hex(0x3ee09c),
+                warn: hex(0xf5b841),
+                danger: hex(0xf4717a),
+                info: hex(0x78b8ff),
+                ok_soft: hex(0x122c21),
+                warn_soft: hex(0x312614),
+                danger_soft: hex(0x361b22),
+                badge: hex(0x1d2922),
+                scrim: alpha(0x000000, 0.56),
+                scrim_soft: alpha(0x000000, 0.38),
+                dark: true,
+            },
         }
     }
 
     pub fn of(cx: &App) -> Self {
-        if cx.theme().is_dark() {
-            Self::dark()
-        } else {
-            Self::light()
-        }
+        Self::for_preset(active_preset(cx), cx.theme().is_dark())
     }
 }
 
@@ -196,17 +483,28 @@ pub fn blend_opaque(base: Hsla, overlay: Hsla) -> Hsla {
     out
 }
 
-/// 切换明暗并把品牌色板写进组件库主题。
+/// 当前生效的全局联动主题预设。
+struct ActivePreset(ThemePreset);
+
+impl gpui_kit::Global for ActivePreset {}
+
+/// 读取当前全局联动主题预设（未初始化时默认 `ThemePreset::Studio`）。
+pub fn active_preset(cx: &App) -> ThemePreset {
+    cx.try_global::<ActivePreset>().map(|current| current.0).unwrap_or_default()
+}
+
+/// 切换明暗并把当前 `ThemePreset` 的品牌色板与 SQL 语法高亮原子写入组件库主题。
 pub fn apply_theme(dark: bool, cx: &mut App) {
+    let preset = active_preset(cx);
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-    let p = if dark { Palette::dark() } else { Palette::light() };
+    let p = Palette::for_preset(preset, dark);
     let white = hex(0xffffff);
     let clear = hsla(0., 0., 0., 0.);
     Theme::update(cx, |theme| {
         brand(theme, &p, white, clear);
         theme.cursor_blink = caret_blink();
+        apply_highlight_theme(theme, preset, &p);
     });
-    paint_editor_surface(dark, cx);
 }
 
 /// 光标静置多久后停止闪烁（保持可见）。闪烁每 500ms 通知一次编辑器，会连带整个工作台重新 prepaint/paint；
@@ -219,59 +517,54 @@ pub fn caret_blink() -> gpui_kit::component::input::CursorBlink {
     gpui_kit::component::input::CursorBlink::default().with_idle_timeout(std::time::Duration::from_secs(CARET_IDLE_SECS))
 }
 
-/// 当前编辑器配色（auto / contrast / warm / cool / mono）。主题切换时据此重设编辑器底色，
-/// 行号栏和正文才是同一块底，而不是组件库默认的近黑色竖条。
-struct EditorSurface(&'static str);
-
-impl gpui_kit::Global for EditorSurface {}
-
-/// 设置页改了编辑器配色：记住它，并把行号栏底色换成同一档背景。值没变时什么也不做。
-pub fn set_editor_surface(editor_theme: &str, cx: &mut App) {
-    let name = crate::app::views::settings::normalize_editor_theme(editor_theme);
-    if cx.try_global::<EditorSurface>().is_some_and(|current| current.0 == name) {
+/// 切换全局联动主题预设：原子刷写 `ActivePreset`、组件库 `brand()` 色板与编辑器 `highlight_theme`。
+pub fn set_theme_preset(preset: ThemePreset, cx: &mut App) {
+    let dark = cx.theme().is_dark();
+    let expected_name = sql_theme_name(preset, dark);
+    let preset_unchanged = cx.try_global::<ActivePreset>().is_some_and(|current| current.0 == preset);
+    if preset_unchanged && cx.theme().highlight_theme.name == expected_name {
         return;
     }
-    cx.set_global(EditorSurface(name));
-    paint_editor_surface(cx.theme().is_dark(), cx);
-}
-
-/// 组件库按高亮主题里的编辑器底色画行号栏（为了盖住横向滚动的文字，它必须不透明）。
-/// 编辑器正文用的是配色设置里的底色，两者不一致时行号栏会变成一条突兀的深色带。
-fn paint_editor_surface(dark: bool, cx: &mut App) {
-    let name = cx.try_global::<EditorSurface>().map(|current| current.0).unwrap_or("auto");
-    let (background, foreground) = crate::app::views::settings::editor_theme_colors(name, dark);
-    let background = hex(background);
-    let foreground = hex(foreground);
-    let p = if dark { Palette::dark() } else { Palette::light() };
-    let active_line = if dark { alpha(0x5b82f5, 0.08) } else { alpha(0x2b54c6, 0.06) };
-    let theme_name = sql_theme_name(name, dark);
-    let current = &cx.theme().highlight_theme;
-    if current.style.editor_background == Some(background)
-        && current.style.editor_foreground == Some(foreground)
-        && current.name == theme_name
-    {
-        return;
-    }
+    cx.set_global(ActivePreset(preset));
+    let p = Palette::for_preset(preset, dark);
+    let white = hex(0xffffff);
+    let clear = hsla(0., 0., 0., 0.);
     Theme::update(cx, |theme| {
-        let mut highlight = (*theme.highlight_theme).clone();
-        highlight.name = theme_name;
-        highlight.style.editor_background = Some(background);
-        highlight.style.editor_gutter_background = Some(background);
-        highlight.style.editor_foreground = Some(foreground);
-        highlight.style.editor_active_line = Some(active_line);
-        highlight.style.editor_line_number = Some(p.text_faint);
-        highlight.style.editor_active_line_number = Some(p.text);
-        apply_sql_syntax(&mut highlight.style.syntax, dark);
-        theme.highlight_theme = Arc::new(highlight);
+        brand(theme, &p, white, clear);
+        apply_highlight_theme(theme, preset, &p);
     });
 }
 
-fn sql_theme_name(editor_theme: &str, dark: bool) -> String {
-    format!("rillsql-sql-{editor_theme}-{}", if dark { "dark" } else { "light" })
+/// 设置页改了主题预设 / 编辑器配色：兼容旧入口，直接驱动 `set_theme_preset`。
+pub fn set_editor_surface(editor_theme: &str, cx: &mut App) {
+    set_theme_preset(ThemePreset::parse(editor_theme), cx);
+}
+
+/// 把当前 `ThemePreset` 的编辑器底色、行号栏、当前行高亮与联动 SQL 语法高亮写入 `theme.highlight_theme`。
+fn apply_highlight_theme(theme: &mut Theme, preset: ThemePreset, p: &Palette) {
+    let (bg_hex, fg_hex) = preset.surface_and_text_hex(p.dark);
+    let background = hex(bg_hex);
+    let foreground = hex(fg_hex);
+    let active_line = p.accent.opacity(if p.dark { 0.08 } else { 0.06 });
+    let theme_name = sql_theme_name(preset, p.dark);
+    let mut highlight = (*theme.highlight_theme).clone();
+    highlight.name = theme_name;
+    highlight.style.editor_background = Some(background);
+    highlight.style.editor_gutter_background = Some(background);
+    highlight.style.editor_foreground = Some(foreground);
+    highlight.style.editor_active_line = Some(active_line);
+    highlight.style.editor_line_number = Some(p.text_faint);
+    highlight.style.editor_active_line_number = Some(p.text);
+    apply_sql_syntax(&mut highlight.style.syntax, preset, p.dark);
+    theme.highlight_theme = Arc::new(highlight);
+}
+
+fn sql_theme_name(preset: ThemePreset, dark: bool) -> String {
+    format!("rillsql-sql-{}-{}", preset.code(), if dark { "dark" } else { "light" })
 }
 
 /// SQL 语法里要彼此区分的记号种类，以及它们在浅/深两套配色里的颜色。
-/// 颜色按 WCAG AA（正文 4.5:1）对每一档编辑器底色（auto/contrast/warm/cool/mono）校验，见单测。
+/// 4 套 `ThemePreset` 各自配备独立协调且通过 WCAG AA（≥ 4.5:1）与区分度（RGB ≥ 60）校验的语法色板。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqlTokenColor {
     /// 高亮主题里的记号名（tree-sitter 捕获名的前缀）。
@@ -282,29 +575,97 @@ pub struct SqlTokenColor {
     pub italic: bool,
 }
 
-/// RillSQL 自有 SQL 配色（浅色对标 JetBrains DataGrip Light / GitHub Light 高对比度方案，
-/// 所有记号 6:1–17:1 清晰锐利；深色对标 GitHub Dark / One Dark Pro 7:1–16:1）。
-/// 关键字加粗、注释斜体，色觉差异也能靠字形区分。
-pub const SQL_TOKEN_COLORS: &[SqlTokenColor] = &[
-    SqlTokenColor { scope: "keyword", light: 0x0033b3, dark: 0x7aa2ff, bold: true, italic: false },
+const SQL_TOKENS_STUDIO: &[SqlTokenColor] = &[
+    SqlTokenColor { scope: "keyword", light: 0x3943b5, dark: 0x8c98ff, bold: true, italic: false },
     SqlTokenColor { scope: "function", light: 0x6d28d9, dark: 0xd2a8ff, bold: false, italic: false },
     SqlTokenColor { scope: "type", light: 0x9a3412, dark: 0xffb86c, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x0b6623, dark: 0x7ee787, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb91c1c, dark: 0xff9b71, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb91c1c, dark: 0xff9b71, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x525c6e, dark: 0x9aa4ba, bold: false, italic: true },
-    SqlTokenColor { scope: "operator", light: 0x273042, dark: 0xc8d0e0, bold: false, italic: false },
-    SqlTokenColor { scope: "punctuation", light: 0x374151, dark: 0xb4bdd0, bold: false, italic: false },
-    SqlTokenColor { scope: "variable", light: 0x111827, dark: 0xf1f3f9, bold: false, italic: false },
-    SqlTokenColor { scope: "property", light: 0x111827, dark: 0xf1f3f9, bold: false, italic: false },
+    SqlTokenColor { scope: "string", light: 0x0f6b3a, dark: 0x6ee7b7, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xb91c1c, dark: 0xff8a7a, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb91c1c, dark: 0xff8a7a, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x565c68, dark: 0x9aa1b2, bold: false, italic: true },
+    SqlTokenColor { scope: "operator", light: 0x2e3440, dark: 0xc8cdd8, bold: false, italic: false },
+    SqlTokenColor { scope: "punctuation", light: 0x454c59, dark: 0xb0b7c6, bold: false, italic: false },
+    SqlTokenColor { scope: "variable", light: 0x16171a, dark: 0xf1f2f6, bold: false, italic: false },
+    SqlTokenColor { scope: "property", light: 0x16171a, dark: 0xf1f2f6, bold: false, italic: false },
     SqlTokenColor { scope: "attribute", light: 0x9a3412, dark: 0xffb86c, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0xa21caf, dark: 0xff85c0, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0xa21caf, dark: 0xf48fb1, bold: false, italic: false },
 ];
 
-/// 一种记号在当前明暗下的颜色。
+const SQL_TOKENS_LINEN: &[SqlTokenColor] = &[
+    SqlTokenColor { scope: "keyword", light: 0x165c52, dark: 0x63d6c5, bold: true, italic: false },
+    SqlTokenColor { scope: "function", light: 0x7c3aed, dark: 0xd6a4ff, bold: false, italic: false },
+    SqlTokenColor { scope: "type", light: 0x9a4a12, dark: 0xf4b668, bold: false, italic: false },
+    SqlTokenColor { scope: "string", light: 0x3f6212, dark: 0xa9db74, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xb42318, dark: 0xff8e72, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb42318, dark: 0xff8e72, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x5e584f, dark: 0xa69f93, bold: false, italic: true },
+    SqlTokenColor { scope: "operator", light: 0x3b352d, dark: 0xd4cdc1, bold: false, italic: false },
+    SqlTokenColor { scope: "punctuation", light: 0x524b41, dark: 0xbbb3a6, bold: false, italic: false },
+    SqlTokenColor { scope: "variable", light: 0x1c1a17, dark: 0xf3f0ea, bold: false, italic: false },
+    SqlTokenColor { scope: "property", light: 0x1c1a17, dark: 0xf3f0ea, bold: false, italic: false },
+    SqlTokenColor { scope: "attribute", light: 0x9a4a12, dark: 0xf4b668, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9d174d, dark: 0xf591b8, bold: false, italic: false },
+];
+
+const SQL_TOKENS_MIST: &[SqlTokenColor] = &[
+    SqlTokenColor { scope: "keyword", light: 0x0b5a6c, dark: 0x62d1eb, bold: true, italic: false },
+    SqlTokenColor { scope: "function", light: 0x5b3fd6, dark: 0xc4a7ff, bold: false, italic: false },
+    SqlTokenColor { scope: "type", light: 0x9a3d12, dark: 0xfab770, bold: false, italic: false },
+    SqlTokenColor { scope: "string", light: 0x226e1f, dark: 0x72e0a8, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xb91c3a, dark: 0xff8a8a, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb91c3a, dark: 0xff8a8a, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x4e5f6d, dark: 0x93a8b8, bold: false, italic: true },
+    SqlTokenColor { scope: "operator", light: 0x243644, dark: 0xc1d2df, bold: false, italic: false },
+    SqlTokenColor { scope: "punctuation", light: 0x3b4e5e, dark: 0xa6bac9, bold: false, italic: false },
+    SqlTokenColor { scope: "variable", light: 0x121b22, dark: 0xedf3f7, bold: false, italic: false },
+    SqlTokenColor { scope: "property", light: 0x121b22, dark: 0xedf3f7, bold: false, italic: false },
+    SqlTokenColor { scope: "attribute", light: 0x9a3d12, dark: 0xfab770, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9d1b8a, dark: 0xf28cd0, bold: false, italic: false },
+];
+
+const SQL_TOKENS_PINE: &[SqlTokenColor] = &[
+    SqlTokenColor { scope: "keyword", light: 0x13603e, dark: 0x6ae0a9, bold: true, italic: false },
+    SqlTokenColor { scope: "function", light: 0x6938c7, dark: 0xd2a8ff, bold: false, italic: false },
+    SqlTokenColor { scope: "type", light: 0x99420e, dark: 0xf6b96d, bold: false, italic: false },
+    SqlTokenColor { scope: "string", light: 0x0f5f7a, dark: 0x74c7f5, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xb81d2c, dark: 0xff8a7a, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb81d2c, dark: 0xff8a7a, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x506156, dark: 0x97ad9f, bold: false, italic: true },
+    SqlTokenColor { scope: "operator", light: 0x28382d, dark: 0xc5d7cb, bold: false, italic: false },
+    SqlTokenColor { scope: "punctuation", light: 0x3e5044, dark: 0xa9beb0, bold: false, italic: false },
+    SqlTokenColor { scope: "variable", light: 0x141d17, dark: 0xedf5f0, bold: false, italic: false },
+    SqlTokenColor { scope: "property", light: 0x141d17, dark: 0xedf5f0, bold: false, italic: false },
+    SqlTokenColor { scope: "attribute", light: 0x99420e, dark: 0xf6b96d, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9c1b7b, dark: 0xf48fb8, bold: false, italic: false },
+];
+
+/// 默认（Studio）SQL 语法色板；各预设的联动色板见 [`sql_token_colors`]。
+#[allow(dead_code)]
+pub const SQL_TOKEN_COLORS: &[SqlTokenColor] = SQL_TOKENS_STUDIO;
+
+/// 返回指定主题预设的 13 档联动 SQL 语法色板。
+pub fn sql_token_colors(preset: ThemePreset) -> &'static [SqlTokenColor] {
+    match preset {
+        ThemePreset::Studio => SQL_TOKENS_STUDIO,
+        ThemePreset::Linen => SQL_TOKENS_LINEN,
+        ThemePreset::Mist => SQL_TOKENS_MIST,
+        ThemePreset::Pine => SQL_TOKENS_PINE,
+    }
+}
+
+/// 一种记号在指定预设与明暗下的颜色。
+#[cfg(test)]
+pub fn sql_token_color_for(preset: ThemePreset, scope: &str, dark: bool) -> Option<u32> {
+    sql_token_colors(preset)
+        .iter()
+        .find(|token| token.scope == scope)
+        .map(|token| if dark { token.dark } else { token.light })
+}
+
+/// 一种记号在默认（Studio）主题与明暗下的颜色。
 #[cfg(test)]
 pub fn sql_token_color(scope: &str, dark: bool) -> Option<u32> {
-    SQL_TOKEN_COLORS.iter().find(|token| token.scope == scope).map(|token| if dark { token.dark } else { token.light })
+    sql_token_color_for(ThemePreset::Studio, scope, dark)
 }
 
 fn theme_style(color: u32, bold: bool, italic: bool) -> Option<gpui_kit::component::highlighter::ThemeStyle> {
@@ -318,9 +679,9 @@ fn theme_style(color: u32, bold: bool, italic: bool) -> Option<gpui_kit::compone
     serde_json::from_value(value).ok()
 }
 
-/// 把 RillSQL 的 SQL 配色写进高亮主题的语法颜色。
-fn apply_sql_syntax(syntax: &mut gpui_kit::component::highlighter::SyntaxColors, dark: bool) {
-    for token in SQL_TOKEN_COLORS {
+/// 把对应 `ThemePreset` 的 SQL 配色写进高亮主题的语法颜色。
+fn apply_sql_syntax(syntax: &mut gpui_kit::component::highlighter::SyntaxColors, preset: ThemePreset, dark: bool) {
+    for token in sql_token_colors(preset) {
         let style = theme_style(if dark { token.dark } else { token.light }, token.bold, token.italic);
         let slot = match token.scope {
             "keyword" => &mut syntax.keyword,
@@ -969,15 +1330,38 @@ pub fn engine_badge(engine: &str, size: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// 环境安全语义色带与柔和底色：仅在识别到环境语义（prod/test/dev/info）时返回 `Some((主色, 柔和底))`，
+/// 无环境标签或默认本地连接返回 `None`，避免渲染多余占位装饰。
+pub fn env_tint(env: &str, p: &Palette) -> Option<(Hsla, Hsla)> {
+    match env.trim().to_ascii_lowercase().as_str() {
+        "prod" | "production" => Some((p.danger, p.danger_soft)),
+        "test" | "staging" => Some((p.warn, p.warn_soft)),
+        "dev" | "development" => Some((p.ok, p.ok_soft)),
+        "info" => Some((p.info, p.info.opacity(0.14))),
+        _ => None,
+    }
+}
+
+/// 顶部 2px 环境安全细色带：用于工作区活动页签、连接卡片与查询目标胶囊；无环境标签时返回 `None`。
+#[allow(dead_code)] // 由页签、查询目标胶囊与连接卡片（T2/T3）消费。
+pub fn env_accent_bar(env: &str, p: &Palette) -> Option<AnyElement> {
+    let (color, _) = env_tint(env, p)?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left(px(Space::SM))
+            .right(px(Space::SM))
+            .h(px(2.))
+            .rounded(px(Radius::TAG))
+            .bg(color)
+            .into_any_element(),
+    )
+}
+
 /// 环境色：开发绿、测试黄、生产红、本地灰。
 pub fn env_colors(env: &str, p: &Palette) -> (Hsla, Hsla) {
-    match env {
-        "prod" | "production" => (p.danger, p.danger_soft),
-        "test" | "staging" => (p.warn, p.warn_soft),
-        "dev" | "development" => (p.ok, p.ok_soft),
-        "info" => (p.info, p.info.opacity(0.14)),
-        _ => (p.text_muted, p.hover),
-    }
+    env_tint(env, p).unwrap_or((p.text_muted, p.hover))
 }
 
 pub fn env_tag(env: &str, label: impl Into<SharedString>, p: &Palette) -> AnyElement {
@@ -1084,7 +1468,7 @@ pub fn page_header(title_text: impl Into<SharedString>, metrics: &[MetricCell], 
         .gap(px(layout.section_gap()))
         .border_b_1()
         .border_color(p.line_soft)
-        .bg(p.surface)
+        .bg(p.chrome)
         .child(title(title_text, TypeScale::LG, p));
     for cell in metrics {
         row = row.child(
@@ -2642,35 +3026,47 @@ mod palette_tests {
         (light + 0.05) / (dark + 0.05)
     }
 
-    /// 正文、提示与状态文字在选中/悬停底上也达到 WCAG AA 的 4.5:1。
+    fn all_palettes() -> Vec<(ThemePreset, Palette)> {
+        let mut out = Vec::with_capacity(ThemePreset::ALL.len() * 2);
+        for preset in ThemePreset::ALL {
+            out.push((preset, Palette::for_preset(preset, false)));
+            out.push((preset, Palette::for_preset(preset, true)));
+        }
+        out
+    }
+
+    /// 正文、提示与状态文字在选中/悬停底上也达到 WCAG AA 的 4.5:1（覆盖全部 4 套预设 × 浅/深）。
     #[test]
     fn every_theme_keeps_faint_text_readable_on_selected_backgrounds() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (preset, p) in all_palettes() {
             for background in [p.active, p.accent_soft, p.hover] {
                 assert!(
                     contrast(p.text_faint, background) >= 4.5,
-                    "faint on selected background: {:.2}",
+                    "{preset:?} dark={} faint on selected background: {:.2}",
+                    p.dark,
                     contrast(p.text_faint, background)
                 );
             }
             for (color, background) in [(p.ok, p.ok_soft), (p.warn, p.warn_soft), (p.danger, p.danger_soft), (p.info, p.accent_soft)] {
                 assert!(
                     contrast(color, background) >= 4.5,
-                    "status on soft background: {:.2}",
+                    "{preset:?} dark={} status on soft background: {:.2}",
+                    p.dark,
                     contrast(color, background)
                 );
             }
         }
     }
 
-    /// 正文、提示与状态文字在两种主题里都达到 WCAG AA 的 4.5:1。
+    /// 正文、提示与状态文字在全部 4 套主题 × 浅/深模式下都达到 WCAG AA 的 4.5:1，
+    /// 四级表面明度阶梯严格单调，且遮罩令牌与环境安全色带语义完备。
     #[test]
     fn every_theme_keeps_text_readable() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (preset, p) in all_palettes() {
             for (name, fg) in [("text", p.text), ("muted", p.text_muted), ("faint", p.text_faint)] {
                 for (surface_name, bg) in [("surface", p.surface), ("chrome", p.chrome), ("raised", p.raised), ("sunken", p.sunken)] {
                     let ratio = contrast(fg, bg);
-                    assert!(ratio >= 4.5, "{name} on {surface_name}: {ratio:.2} ({})", p.dark);
+                    assert!(ratio >= 4.5, "{preset:?} {name} on {surface_name}: {ratio:.2} (dark={})", p.dark);
                 }
             }
             for (name, fg, bg) in [
@@ -2680,49 +3076,55 @@ mod palette_tests {
                 ("accent", p.accent_text, p.accent_soft),
             ] {
                 let ratio = contrast(fg, bg);
-                assert!(ratio >= 4.5, "{name} on soft: {ratio:.2} ({})", p.dark);
+                assert!(ratio >= 4.5, "{preset:?} {name} on soft: {ratio:.2} (dark={})", p.dark);
             }
             for (name, color) in [("ok", p.ok), ("warn", p.warn), ("danger", p.danger), ("info", p.info)] {
                 let ratio = contrast(color, p.surface);
-                assert!(ratio >= 4.5, "{name} on surface: {ratio:.2} ({})", p.dark);
+                assert!(ratio >= 4.5, "{preset:?} {name} on surface: {ratio:.2} (dark={})", p.dark);
             }
-            assert_ne!(p.sunken, p.surface, "凹陷面和工作区不是同一色");
-            assert_ne!(p.sunken, p.chrome, "凹陷面和外壳不是同一色");
-            assert_ne!(p.sunken, p.raised, "凹陷面和浮层不是同一色");
-            assert!(luminance(p.sunken) < luminance(p.surface), "凹陷面比工作区更沉");
+            assert_ne!(p.sunken, p.surface, "{preset:?}: 凹陷面和工作区不是同一色");
+            assert_ne!(p.sunken, p.chrome, "{preset:?}: 凹陷面和外壳不是同一色");
+            assert_ne!(p.sunken, p.raised, "{preset:?}: 凹陷面和浮层不是同一色");
+            assert!(luminance(p.sunken) < luminance(p.surface), "{preset:?}: 凹陷面比工作区更沉");
             // 实心主按钮文字在强调底上满足 WCAG AA（≥ 4.5:1）。
             let on_accent_ratio = contrast(p.on_accent, p.accent);
-            assert!(on_accent_ratio >= 4.5, "on_accent on accent: {on_accent_ratio:.2} (dark={})", p.dark);
-            // Rill 皇家钴蓝品牌主色色相落在钴蓝区间（约 216°–234°，即 0.60..=0.65），与应用图标 #2b54c6 严格统一。
+            assert!(on_accent_ratio >= 4.5, "{preset:?} on_accent on accent: {on_accent_ratio:.2} (dark={})", p.dark);
+            // 遮罩令牌必须半透明且全屏遮罩深于轻柔抽屉遮罩。
+            assert!(p.scrim.a > p.scrim_soft.a && p.scrim_soft.a > 0.1 && p.scrim.a < 0.9, "{preset:?} dark={} scrim alpha", p.dark);
+            // 环境安全色带：prod/test/dev/info 有明确语义色，空字符串与本地默认不画装饰。
+            assert_eq!(env_tint("prod", &p), Some((p.danger, p.danger_soft)));
+            assert_eq!(env_tint("test", &p), Some((p.warn, p.warn_soft)));
+            assert_eq!(env_tint("dev", &p), Some((p.ok, p.ok_soft)));
+            assert!(env_tint("info", &p).is_some());
+            assert_eq!(env_tint("", &p), None);
+            assert_eq!(env_tint("local", &p), None);
+            assert!(env_accent_bar("prod", &p).is_some());
+            assert!(env_accent_bar("", &p).is_none());
+            assert!(env_accent_bar("local", &p).is_none());
+        }
+        // 全部 4 套预设的浅/深四级表面层级各自清晰严格单调。
+        for preset in ThemePreset::ALL {
+            let light = Palette::for_preset(preset, false);
             assert!(
-                (0.60..=0.65).contains(&p.accent.h),
-                "accent 应落在皇家钴蓝色相区间（实际 h={:.3}, dark={}）",
-                p.accent.h,
-                p.dark
+                luminance(light.sunken) < luminance(light.chrome)
+                    && luminance(light.chrome) < luminance(light.surface)
+                    && luminance(light.surface) < luminance(light.raised),
+                "{preset:?} 浅色四级表面明度应严格递增：sunken < chrome < surface < raised"
+            );
+            let dark = Palette::for_preset(preset, true);
+            assert!(
+                luminance(dark.sunken) < luminance(dark.surface)
+                    && luminance(dark.surface) < luminance(dark.chrome)
+                    && luminance(dark.chrome) < luminance(dark.raised),
+                "{preset:?} 深色四级表面明度应严格递增：sunken < surface < chrome < raised"
             );
         }
-        // 浅/深两套主题的四级表面层级各自清晰可分。
-        let light = Palette::light();
-        assert!(
-            luminance(light.sunken) < luminance(light.chrome)
-                && luminance(light.chrome) < luminance(light.surface)
-                && luminance(light.surface) < luminance(light.raised),
-            "浅色四级表面明度应严格递增：sunken < chrome < surface < raised"
-        );
-        let dark = Palette::dark();
-        assert!(
-            luminance(dark.sunken) < luminance(dark.surface)
-                && luminance(dark.surface) < luminance(dark.chrome)
-                && luminance(dark.chrome) < luminance(dark.raised),
-            "深色四级表面明度应严格递增：sunken < surface < chrome < raised"
-        );
     }
 
-    /// 关键图标、焦点环与状态标记在实际背景上至少 3:1（WCAG 非文本对比度，需求 R2）：
-    /// 页签图标、关闭动作、未保存标记与焦点环都不能靠低对比度凑出“安静”的观感。
+    /// 关键图标、焦点环与状态标记在实际背景上至少 3:1（WCAG 非文本对比度，覆盖全部 4 套预设 × 浅/深）。
     #[test]
     fn every_theme_keeps_icons_and_state_marks_above_three_to_one() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (preset, p) in all_palettes() {
             for (name, fg, bg) in [
                 ("idle icon on chrome", p.text_muted, p.chrome),
                 ("idle icon on surface", p.text_muted, p.surface),
@@ -2735,7 +3137,7 @@ mod palette_tests {
                 ("focus ring on chrome", p.accent, p.chrome),
             ] {
                 let ratio = contrast(fg, bg);
-                assert!(ratio >= 3., "{name}: {ratio:.2} ({})", p.dark);
+                assert!(ratio >= 3., "{preset:?} {name}: {ratio:.2} (dark={})", p.dark);
             }
         }
     }
@@ -2743,14 +3145,14 @@ mod palette_tests {
     /// chip 与类型徽标：每种色调的文字在自己的低饱和底上都过 4.5:1；徽标宽度固定、高度跟密度。
     #[test]
     fn chips_and_badges_are_low_saturation_and_readable() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (preset, p) in all_palettes() {
             for tone in ChipTone::ALL {
                 let (fg, bg) = tone.colors(&p);
-                assert!(contrast(fg, bg) >= 4.5, "{tone:?} on its chip: {:.2} (dark={})", contrast(fg, bg), p.dark);
-                assert!(bg.s <= 0.6 || bg.l <= 0.25 || bg.l >= 0.9, "{tone:?} 底色低饱和：{bg:?}");
+                assert!(contrast(fg, bg) >= 4.5, "{preset:?} {tone:?} on its chip: {:.2} (dark={})", contrast(fg, bg), p.dark);
+                assert!(bg.s <= 0.6 || bg.l <= 0.25 || bg.l >= 0.9, "{preset:?} {tone:?} 底色低饱和：{bg:?}");
             }
-            assert_ne!(p.badge, p.surface, "徽标底与工作区可区分");
-            assert!(contrast(p.text_faint, p.badge) >= 4.5, "徽标上的弱文字仍可读");
+            assert_ne!(p.badge, p.surface, "{preset:?} 徽标底与工作区可区分");
+            assert!(contrast(p.text_faint, p.badge) >= 4.5, "{preset:?} 徽标上的弱文字仍可读");
         }
         for m in [Metrics::compact(), Metrics::standard(), Metrics::relaxed()] {
             let p = Palette::light();
@@ -2778,10 +3180,10 @@ mod palette_tests {
     }
 
     /// 表格行三态：悬停、选中、焦点各不相同；只有一层分隔线。深色主题单独校准：
-    /// 悬停底、分隔线在工作区上看得见，选中底比悬停更显眼。
+    /// 悬停底、分隔线在工作区上看得见，选中底比悬停更显眼（覆盖全部 4 套预设）。
     #[test]
     fn table_row_states_are_distinct_and_dark_theme_is_tuned() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (_, p) in all_palettes() {
             let idle = row_style(RowState::Idle, &p);
             let hover = row_style(RowState::Hover, &p);
             let selected = row_style(RowState::Selected, &p);
@@ -2792,12 +3194,15 @@ mod palette_tests {
             assert!(focused.ring.is_some() && selected.ring.is_none());
             assert!([idle, hover, selected, focused].iter().all(|s| s.divider == p.line_soft), "只有一层分隔线");
         }
-        let dark = Palette::dark();
-        assert!(contrast(dark.hover, dark.surface) >= 1.25, "深色悬停底在工作区上可见：{:.2}", contrast(dark.hover, dark.surface));
-        assert!(contrast(dark.line, dark.surface) >= 1.25, "深色分隔线可见：{:.2}", contrast(dark.line, dark.surface));
-        assert!(contrast(dark.line_soft, dark.surface) >= 1.1, "深色行分隔线可见：{:.2}", contrast(dark.line_soft, dark.surface));
-        assert!(dark.selection.a > Palette::light().selection.a, "深色选中底单独加浓，不是浅色的反转");
-        assert_ne!(dark.badge, dark.hover, "徽标底与悬停底不同，悬停行里的徽标仍看得见");
+        for preset in ThemePreset::ALL {
+            let light = Palette::for_preset(preset, false);
+            let dark = Palette::for_preset(preset, true);
+            assert!(contrast(dark.hover, dark.surface) >= 1.25, "{preset:?} 深色悬停底在工作区上可见：{:.2}", contrast(dark.hover, dark.surface));
+            assert!(contrast(dark.line, dark.surface) >= 1.25, "{preset:?} 深色分隔线可见：{:.2}", contrast(dark.line, dark.surface));
+            assert!(contrast(dark.line_soft, dark.surface) >= 1.1, "{preset:?} 深色行分隔线可见：{:.2}", contrast(dark.line_soft, dark.surface));
+            assert!(dark.selection.a > light.selection.a, "{preset:?} 深色选中底单独加浓，不是浅色的反转");
+            assert_ne!(dark.badge, dark.hover, "{preset:?} 徽标底与悬停底不同，悬停行里的徽标仍看得见");
+        }
     }
 
     /// 三档密度必须真的拉开行高，否则切换只是文案变化。
@@ -2835,10 +3240,10 @@ mod palette_tests {
     }
 
     /// 自定义可点元素的四态：可用时有 hover/active 底色与 2px 焦点环，禁用时全部去掉且不可聚焦。
-    /// 焦点环在浅深色的工作区、外壳、浮层、悬停底上都达到非文字元素的 3:1。
+    /// 焦点环在全部 4 套预设 × 浅/深的工作区、外壳、浮层、悬停底上都达到非文字元素的 3:1。
     #[test]
     fn interactive_states_have_visible_focus_ring_in_both_themes() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (preset, p) in all_palettes() {
             let on = interaction_style(&p, false);
             assert_eq!(on.ring_width, 2., "焦点环 2px");
             assert!(on.focusable && on.opacity == 1.);
@@ -2847,7 +3252,7 @@ mod palette_tests {
             let ring = on.ring.expect("可用时有焦点环");
             for (name, bg) in [("surface", p.surface), ("chrome", p.chrome), ("raised", p.raised), ("rail", p.rail), ("hover", p.hover), ("sunken", p.sunken)] {
                 let ratio = contrast(ring, bg);
-                assert!(ratio >= 3., "focus ring on {name}: {ratio:.2} (dark={})", p.dark);
+                assert!(ratio >= 3., "{preset:?} focus ring on {name}: {ratio:.2} (dark={})", p.dark);
             }
             let off = interaction_style(&p, true);
             assert_eq!((off.hover_bg, off.active_bg, off.ring, off.focusable), (None, None, None, false), "禁用去掉反馈且不可聚焦");
@@ -2860,7 +3265,7 @@ mod palette_tests {
     /// 内侧阴影则挖掉 `bounds.dilate(-spread)` 的洞，只着色边缘。
     #[test]
     fn focus_ring_outlines_the_element_without_filling_it() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (_, p) in all_palettes() {
             let style = interaction_style(&p, false);
             let ring = focus_ring(style.ring.unwrap(), style.ring_width);
             assert!(ring.inset, "内侧环：不会在无背景元素上涂出整块强调色");
@@ -3771,76 +4176,91 @@ mod control_tests {
         })
     }
 
-    /// 行号栏和编辑器正文是同一块底：跟随主题时取 auto 档底色，换配色、切明暗后跟着变。
+    /// 行号栏、编辑器正文与全局 UI 色板原子联动：默认 Studio、切预设（含旧值 warm → linen 迁移）及切明暗后同步生效。
     #[gpui_kit::test]
     fn the_editor_gutter_matches_the_editor_surface(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             apply_theme(true, cx);
-            let auto_dark = hex(crate::app::views::settings::editor_theme_colors("auto", true).0);
-            assert_eq!(editor_gutter_background(cx), Some(auto_dark), "深色下不是组件库默认的近黑竖条");
+            let studio_dark = hex(ThemePreset::Studio.surface_and_text_hex(true).0);
+            assert_eq!(active_preset(cx), ThemePreset::Studio);
+            assert_eq!(editor_gutter_background(cx), Some(studio_dark), "深色下与 Studio 工作区一致");
+            assert_eq!(Palette::of(cx).accent, Palette::for_preset(ThemePreset::Studio, true).accent);
             set_editor_surface("warm", cx);
-            assert_eq!(editor_gutter_background(cx), Some(hex(crate::app::views::settings::editor_theme_colors("warm", true).0)));
+            assert_eq!(active_preset(cx), ThemePreset::Linen, "旧值 warm 平滑迁移到 Linen");
+            assert_eq!(editor_gutter_background(cx), Some(hex(ThemePreset::Linen.surface_and_text_hex(true).0)));
+            assert_eq!(Palette::of(cx).accent, Palette::for_preset(ThemePreset::Linen, true).accent);
+            assert_eq!(cx.theme().colors.primary, Palette::for_preset(ThemePreset::Linen, true).accent);
             apply_theme(false, cx);
-            assert_eq!(editor_gutter_background(cx), Some(hex(crate::app::views::settings::editor_theme_colors("warm", false).0)), "切明暗后沿用当前配色");
+            assert_eq!(active_preset(cx), ThemePreset::Linen, "切明暗后沿用当前主题预设");
+            assert_eq!(editor_gutter_background(cx), Some(hex(ThemePreset::Linen.surface_and_text_hex(false).0)));
+            assert_eq!(Palette::of(cx).accent, Palette::for_preset(ThemePreset::Linen, false).accent);
+            set_theme_preset(ThemePreset::Studio, cx);
         });
     }
 
-    /// 自有 SQL 配色：每种记号在每一档编辑器底色（浅/深）上都满足 WCAG AA 正文对比度 4.5:1。
+    /// 自有 SQL 配色：4 套 `ThemePreset` × 浅/深模式下的每种记号都在对应工作区底色上满足 WCAG AA 4.5:1。
     #[test]
     fn sql_token_colors_meet_wcag_aa_on_every_editor_background() {
         assert!((contrast_ratio(0x000000, 0xffffff) - 21.0).abs() < 1e-9);
         assert!((contrast_ratio(0x777777, 0x777777) - 1.0).abs() < 1e-9);
-        for editor_theme in ["auto", "contrast", "warm", "cool", "mono"] {
+        for preset in ThemePreset::ALL {
             for dark in [false, true] {
-                let (background, _) = crate::app::views::settings::editor_theme_colors(editor_theme, dark);
-                for token in SQL_TOKEN_COLORS {
+                let (background, _) = preset.surface_and_text_hex(dark);
+                for token in sql_token_colors(preset) {
                     let color = if dark { token.dark } else { token.light };
                     let ratio = contrast_ratio(color, background);
-                    assert!(ratio >= 4.5, "{} 在 {editor_theme}/{dark} 底色 #{background:06x} 上只有 {ratio:.2}:1", token.scope);
+                    assert!(ratio >= 4.5, "{preset:?} {} 在 dark={dark} 底色 #{background:06x} 上只有 {ratio:.2}:1", token.scope);
                 }
             }
         }
     }
 
-    /// 关键字、字符串、注释、标识符、函数、数字彼此可区分：颜色两两不同且色差足够大。
+    /// 关键字、字符串、注释、标识符、函数、数字在全部 4 套预设 × 浅/深模式下彼此可区分（RGB 欧氏距离 ≥ 60）。
     #[test]
     fn sql_token_kinds_are_distinguishable() {
         let kinds = ["keyword", "string", "comment", "variable", "function", "number"];
-        for dark in [false, true] {
-            let colors: Vec<(&str, u32)> = kinds.iter().map(|kind| (*kind, sql_token_color(kind, dark).expect(kind))).collect();
-            for (index, (left, a)) in colors.iter().enumerate() {
-                for (right, b) in colors.iter().skip(index + 1) {
-                    let distance = [16u32, 8, 0]
-                        .iter()
-                        .map(|shift| ((*a >> shift) & 0xff) as i32 - ((*b >> shift) & 0xff) as i32)
-                        .map(|delta| (delta * delta) as f64)
-                        .sum::<f64>()
-                        .sqrt();
-                    assert!(distance >= 60.0, "{left} 与 {right} 太接近（dark={dark}，距离 {distance:.0}）");
+        for preset in ThemePreset::ALL {
+            for dark in [false, true] {
+                let colors: Vec<(&str, u32)> = kinds.iter().map(|kind| (*kind, sql_token_color_for(preset, kind, dark).expect(kind))).collect();
+                for (index, (left, a)) in colors.iter().enumerate() {
+                    for (right, b) in colors.iter().skip(index + 1) {
+                        let distance = [16u32, 8, 0]
+                            .iter()
+                            .map(|shift| ((*a >> shift) & 0xff) as i32 - ((*b >> shift) & 0xff) as i32)
+                            .map(|delta| (delta * delta) as f64)
+                            .sum::<f64>()
+                            .sqrt();
+                        assert!(distance >= 60.0, "{preset:?} {left} 与 {right} 太接近（dark={dark}，距离 {distance:.0}）");
+                    }
                 }
             }
-        }
-        for token in SQL_TOKEN_COLORS {
-            assert!(theme_style(token.light, token.bold, token.italic).is_some(), "{} 的样式要能写进高亮主题", token.scope);
+            for token in sql_token_colors(preset) {
+                assert!(theme_style(token.light, token.bold, token.italic).is_some(), "{preset:?} {} 的样式要能写进高亮主题", token.scope);
+            }
         }
     }
 
-    /// 切换明暗与编辑器配色后，高亮主题里用的是 RillSQL 自己的语法颜色，子类记号回退到父类。
+    /// 切换明暗与 4 套主题预设后，高亮主题原子联动对应预设的 SQL 语法色板，子类记号回退到父类。
     #[gpui_kit::test]
     fn the_highlight_theme_uses_rillsql_sql_colors(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             for dark in [false, true] {
                 apply_theme(dark, cx);
-                for scope in ["keyword", "string", "comment", "variable", "function", "number"] {
-                    assert_eq!(syntax_color(cx, scope), sql_token_color(scope, dark).map(hex), "{scope} dark={dark}");
+                for preset in ThemePreset::ALL {
+                    set_theme_preset(preset, cx);
+                    for scope in ["keyword", "string", "comment", "variable", "function", "number"] {
+                        assert_eq!(syntax_color(cx, scope), sql_token_color_for(preset, scope, dark).map(hex), "{preset:?} {scope} dark={dark}");
+                    }
+                    assert_eq!(
+                        syntax_color(cx, "function.call"),
+                        sql_token_color_for(preset, "function", dark).map(hex),
+                        "{preset:?} function.call 回退到 function"
+                    );
+                    assert_eq!(syntax_color(cx, "keyword.operator"), sql_token_color_for(preset, "keyword", dark).map(hex));
                 }
-                assert_eq!(syntax_color(cx, "function.call"), sql_token_color("function", dark).map(hex), "function.call 回退到 function");
-                assert_eq!(syntax_color(cx, "keyword.operator"), sql_token_color("keyword", dark).map(hex));
-                set_editor_surface("warm", cx);
-                assert_eq!(syntax_color(cx, "keyword"), sql_token_color("keyword", dark).map(hex), "换配色不丢语法颜色");
-                set_editor_surface("auto", cx);
+                set_theme_preset(ThemePreset::Studio, cx);
             }
         });
     }

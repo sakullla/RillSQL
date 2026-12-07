@@ -52,6 +52,8 @@ pub struct TabSpec {
     pub dirty: bool,
     /// 是否关联生产环境连接：指示条与图标改用危险色，防止跨环境误操作。
     pub prod: bool,
+    /// 连接环境语义标识（如 `prod` / `test` / `dev` / `info`）：工作区页签顶部呈现 2px 安全细色带。
+    pub env: Option<SharedString>,
     /// 连接/库上下文说明（例如 `Atlas / orders · PROD`）：进入 tooltip，不占页签宽度。
     pub context: Option<SharedString>,
     /// 状态短标签（已翻译，例如“未保存”）：进入 tooltip，状态不只靠颜色表达。
@@ -77,6 +79,7 @@ impl TabSpec {
             running: false,
             dirty: false,
             prod: false,
+            env: None,
             context: None,
             status: None,
             preview: false,
@@ -128,6 +131,23 @@ impl TabSpec {
         self
     }
 
+    /// 绑定连接环境语义标识（`prod`/`test`/`dev`/`info`），工作区页签据此绘制顶部安全细色带。
+    #[allow(dead_code)] // 由 T3 顶栏工作区页签传入完整环境标签。
+    pub fn env(mut self, env: Option<SharedString>) -> Self {
+        self.env = env;
+        self
+    }
+
+    fn effective_env(&self) -> Option<&str> {
+        if let Some(env) = self.env.as_deref().filter(|value| !value.trim().is_empty()) {
+            Some(env)
+        } else if self.prod {
+            Some("prod")
+        } else {
+            None
+        }
+    }
+
     pub fn context(mut self, context: Option<SharedString>) -> Self {
         self.context = context;
         self
@@ -169,11 +189,12 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     // 显示用的标题在中间省略；完整标题仍在 tooltip 与无障碍名称上。
     let title = SharedString::from(middle_ellipsis(&spec.title, TAB_TITLE_UNITS));
     let hint = spec.hint();
+    let env_color = spec.effective_env().and_then(|env| kit::env_tint(env, p)).map(|(fg, _)| fg);
     let tone = if spec.active { p.text } else { p.text_muted };
-    let icon_tone = if spec.prod && spec.active {
-        p.danger
-    } else if spec.active {
-        p.accent_text
+    let icon_tone = if spec.active {
+        env_color.unwrap_or(p.accent_text)
+    } else if spec.prod {
+        p.danger.opacity(0.8)
     } else {
         p.text_muted
     };
@@ -199,8 +220,13 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         slot(kit::icon(spec.icon, IconSize::CONTROL, icon_tone).into_any_element())
     };
     let workspace = spec.style == TabStyle::Workspace;
-    let active_bg = if workspace { p.raised } else { p.surface };
-    let active_border = if spec.prod { p.danger.opacity(0.45) } else { p.line };
+    let active_bg = p.surface;
+    let active_border = if let Some(color) = env_color { color.opacity(0.28) } else { p.line_soft };
+    let show_mark = spec.active || env_color.is_some();
+    let mark_color = match env_color {
+        Some(color) => if spec.active { color } else { color.opacity(0.55) },
+        None => p.accent,
+    };
     kit::interactive_states(div().id(ElementId::Name(spec.id.clone())), p, false)
         .test_support()
         .role(gpui_kit::Role::Tab)
@@ -220,33 +246,28 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .gap(px(TAB_GAP))
         .rounded(px(Radius::CONTROL))
         .when(workspace && spec.active, |this| {
+            // 极简通透工作室工作区页签：去掉厚重阴影盒感，使用通透工作区底色 + 细线描边 + 顶部 2px 强调/环境色带。
             this.bg(active_bg)
                 .border_1()
                 .border_color(active_border)
                 .text_color(p.text)
-                .shadow_xs()
         })
         .when(!workspace && spec.active, |this| this.bg(active_bg).text_color(p.text))
         .when(!spec.active, |this| {
             this.text_color(p.text_muted)
-                .hover(|style| style.bg(p.hover).text_color(p.text))
+                .hover(|style| style.bg(p.hover.opacity(0.75)).text_color(p.text))
         })
-        .when(spec.active || spec.prod, |this| {
-            let mark_color = if spec.prod {
-                if spec.active { p.danger } else { p.danger.opacity(0.5) }
-            } else {
-                p.accent
-            };
-            this.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left(px(Space::MD))
-                    .right(px(Space::MD))
-                    .h(px(TAB_MARK_H))
-                    .rounded(px(Radius::TAG))
-                    .bg(mark_color),
-            )
+        .when(show_mark, |this| {
+            let mark = div()
+                .id(ElementId::Name(SharedString::from(format!("{}-mark", spec.id))))
+                .test_support()
+                .absolute()
+                .left(px(Space::MD))
+                .right(px(Space::MD))
+                .h(px(TAB_MARK_H))
+                .rounded(px(Radius::TAG))
+                .bg(mark_color);
+            this.child(if workspace { mark.top_0() } else { mark.bottom_0() })
         })
         .child(leading)
         .child(
@@ -1180,11 +1201,12 @@ mod tab_tests {
                 )
                 .expect("workspace strip window")
             });
-            let (chip, icon, title_idle, close, new_btn, pinned_exists) = cx
+            let (chip, mark, icon, title_idle, close, new_btn, pinned_exists) = cx
                 .update_window(window, |_, window, cx| {
                     window.render_frame(cx);
                     (
                         window.find("ws-tab-0").bounds(),
+                        window.find("ws-tab-0-mark").bounds(),
                         window.find("ws-tab-0-icon").bounds(),
                         window.find("ws-tab-0-title").bounds(),
                         window.find("ws-close-0").bounds(),
@@ -1194,6 +1216,12 @@ mod tab_tests {
                 })
                 .unwrap();
             assert!(pinned_exists, "固定图钉标记保留");
+            assert!(
+                (f32::from(mark.origin.y) - f32::from(chip.origin.y)).abs() <= 1.5,
+                "dark={dark}: 工作区页签指示细线位于页签顶部（mark.y={} vs chip.y={}）",
+                f32::from(mark.origin.y),
+                f32::from(chip.origin.y)
+            );
             let center = center_y(chip);
             for (name, b) in [("图标", icon), ("标题", title_idle), ("关闭", close), ("新建", new_btn)] {
                 assert!((center_y(b) - center).abs() < 0.5, "dark={dark}: {name} 与工作区页签垂直居中");

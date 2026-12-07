@@ -4,7 +4,7 @@ use crate::app::{Density, Locale, Shell, ThemePreference};
 use crate::ddl::naming::IndexNaming;
 use crate::state::ShellSettings;
 
-pub const EDITOR_THEMES: &[&str] = &["auto", "contrast", "warm", "cool", "mono"];
+pub const EDITOR_THEMES: &[&str] = &["studio", "linen", "mist", "pine"];
 pub const NULL_COPIES: &[&str] = &["NULL", "empty", "N"];
 pub const TIMEOUTS: &[i64] = &[0, 15, 60];
 pub const FONT_RANGE: (i64, i64) = (10, 24);
@@ -370,13 +370,7 @@ pub fn normalize_theme(value: &str) -> &'static str {
 }
 
 pub fn normalize_editor_theme(value: &str) -> &'static str {
-    match value {
-        "contrast" => "contrast",
-        "warm" => "warm",
-        "cool" => "cool",
-        "mono" => "mono",
-        _ => "auto",
-    }
+    crate::ui::kit::ThemePreset::parse(value).code()
 }
 
 pub fn normalize_locale(value: &str) -> &'static str {
@@ -400,30 +394,12 @@ pub fn density_label_key(density: &str) -> &'static str {
 }
 
 pub fn editor_theme_key(theme: &str) -> &'static str {
-    match theme {
-        "contrast" => "shell.settings.editorThemeContrast",
-        "warm" => "shell.settings.editorThemeWarm",
-        "cool" => "shell.settings.editorThemeCool",
-        "mono" => "shell.settings.editorThemeMono",
-        _ => "shell.settings.editorThemeAuto",
-    }
+    crate::ui::kit::ThemePreset::parse(theme).label_key()
 }
 
-/// 编辑器配色映射：背景与前景。auto 跟随工作区底色，其余档位是稳定可断言的
-/// 代码配色，深色主题下再取一组更暗的底和更亮的字。
+/// 主题预设映射：编辑器背景与前景直接取自对应 `ThemePreset` 的工作区色板，确保画布与行号栏浑然一体。
 pub fn editor_theme_colors(theme: &str, dark: bool) -> (u32, u32) {
-    match (normalize_editor_theme(theme), dark) {
-        ("contrast", false) => (0xffffff, 0x0b0e17),
-        ("contrast", true) => (0x0b0d12, 0xf8fafc),
-        ("warm", false) => (0xfbf7f0, 0x352f28),
-        ("warm", true) => (0x1c1a18, 0xeae4da),
-        ("cool", false) => (0xf1f5fb, 0x162234),
-        ("cool", true) => (0x111724, 0xdce6f5),
-        ("mono", false) => (0xf4f5f7, 0x1c1f26),
-        ("mono", true) => (0x18191e, 0xe6e8ee),
-        (_, false) => (0xfafbfd, 0x141824),
-        (_, true) => (0x13151c, 0xf1f3f9),
-    }
+    crate::ui::kit::ThemePreset::parse(theme).surface_and_text_hex(dark)
 }
 
 /// TSV 里数据库 NULL 的显示文本；SQL 字面量仍由 sql_values 固定写成 NULL。
@@ -443,10 +419,17 @@ mod tests {
     fn comfortable_density_and_unknown_values_normalize() {
         assert_eq!(normalize_density("comfortable"), "standard");
         assert_eq!(normalize_density("nope"), "compact");
-        assert_eq!(normalize_editor_theme("nope"), "auto");
+        assert_eq!(normalize_editor_theme("nope"), "studio");
+        assert_eq!(normalize_editor_theme("auto"), "studio");
+        assert_eq!(normalize_editor_theme("contrast"), "studio");
+        assert_eq!(normalize_editor_theme("mono"), "studio");
+        assert_eq!(normalize_editor_theme("warm"), "linen");
+        assert_eq!(normalize_editor_theme("cool"), "mist");
+        assert_eq!(normalize_editor_theme("pine"), "pine");
         assert_eq!(normalize_locale("fr"), "zh-CN");
         let mut form = SettingsForm::default();
         assert_eq!(form.density, "compact");
+        assert_eq!(form.editor_theme, "studio");
         form.cycle_density();
         assert_eq!(form.density, "standard");
         form.cycle_density();
@@ -464,7 +447,7 @@ mod tests {
         assert_eq!(shell.theme, ThemePreference::Dark);
         assert_eq!(shell.locale, Locale::En);
         let settings = form.to_settings();
-        assert_eq!(settings.editor_theme, "warm");
+        assert_eq!(settings.editor_theme, "linen");
         assert!(!serde_json::to_string(&settings).unwrap().contains("password"));
     }
 
@@ -554,7 +537,7 @@ mod tests {
         assert_eq!(form.theme, "system");
         assert_eq!(form.density, "compact");
         assert_eq!(form.editor_font, 24);
-        assert_eq!(form.editor_theme, "auto");
+        assert_eq!(form.editor_theme, "studio");
         assert_eq!(form.locale, "zh-CN");
         assert_eq!(form.page_size, 1);
         assert_eq!(form.preview_kb, 64);
@@ -579,9 +562,17 @@ mod tests {
         assert_eq!(form.null_copy, "empty");
 
         form.cycle_editor_theme_step(1);
-        assert_eq!(form.editor_theme, "contrast");
+        assert_eq!(form.editor_theme, "linen");
+        form.cycle_editor_theme_step(1);
+        assert_eq!(form.editor_theme, "mist");
+        form.cycle_editor_theme_step(1);
+        assert_eq!(form.editor_theme, "pine");
+        form.cycle_editor_theme_step(1);
+        assert_eq!(form.editor_theme, "studio");
         form.cycle_editor_theme_step(-1);
-        assert_eq!(form.editor_theme, "auto");
+        assert_eq!(form.editor_theme, "pine");
+        form.cycle_editor_theme_step(1);
+        assert_eq!(form.editor_theme, "studio");
 
         form.step_page_size(49);
         assert_eq!(form.page_size, 50);
@@ -612,7 +603,7 @@ mod tests {
         let normalized = form.to_settings();
         assert_eq!(normalized.theme, "system");
         assert_eq!(normalized.density, "compact");
-        assert_eq!(normalized.editor_theme, "auto");
+        assert_eq!(normalized.editor_theme, "studio");
         assert_eq!(normalized.locale, "zh-CN");
         assert_eq!(normalized.null_copy, "NULL");
         assert_eq!(normalized.page_size, 1);
@@ -625,11 +616,16 @@ mod tests {
         assert_eq!(null_display("empty"), "");
         assert_eq!(null_display("N"), "\\N");
         assert_eq!(null_display("bogus"), "NULL");
-        let auto = editor_theme_colors("auto", false);
-        assert_ne!(auto, editor_theme_colors("warm", false));
-        assert_ne!(auto, editor_theme_colors("contrast", true));
-        assert_eq!(editor_theme_colors("NEON", false), auto, "未知档位归一为 auto");
-        assert_ne!(editor_theme_colors("warm", false), editor_theme_colors("warm", true));
+        let studio = editor_theme_colors("studio", false);
+        assert_eq!(editor_theme_colors("auto", false), studio, "旧值 auto 平滑映射到 studio");
+        assert_eq!(editor_theme_colors("warm", false), editor_theme_colors("linen", false), "旧值 warm 平滑映射到 linen");
+        assert_eq!(editor_theme_colors("cool", false), editor_theme_colors("mist", false), "旧值 cool 平滑映射到 mist");
+        assert_ne!(studio, editor_theme_colors("linen", false));
+        assert_ne!(studio, editor_theme_colors("mist", false));
+        assert_ne!(studio, editor_theme_colors("pine", false));
+        assert_ne!(studio, editor_theme_colors("studio", true));
+        assert_eq!(editor_theme_colors("NEON", false), studio, "未知档位归一为 studio");
+        assert_ne!(editor_theme_colors("linen", false), editor_theme_colors("linen", true));
     }
 
     #[test]

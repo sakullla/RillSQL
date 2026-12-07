@@ -15,7 +15,7 @@ pub const APP_STATE_FILE: &str = "app-state.json";
 const TAB_KINDS: &[&str] = &["query", "table", "structure", "definition", "diagram", "keys", "docs", "database"];
 const CONNECTION_STATUSES: &[&str] = &["connected", "disconnected", "connecting", "error", "lost"];
 const DENSITIES: &[&str] = &["compact", "standard", "relaxed"];
-const EDITOR_THEMES: &[&str] = &["auto", "contrast", "warm", "cool", "mono"];
+const EDITOR_THEMES: &[&str] = &["studio", "linen", "mist", "pine"];
 const NULL_COPIES: &[&str] = &["NULL", "empty", "N"];
 const FORBIDDEN_KEYS: &[&str] = &[
     "password",
@@ -95,7 +95,7 @@ impl Default for ShellSettings {
             theme: "system".to_owned(),
             density: "compact".to_owned(),
             editor_font: 13,
-            editor_theme: "auto".to_owned(),
+            editor_theme: "studio".to_owned(),
             locale: "zh-CN".to_owned(),
             page_size: 100,
             preview_kb: 1,
@@ -213,6 +213,8 @@ pub fn parse_stored(bytes: &[u8]) -> Result<AppState, StateError> {
     let mut state: AppState = serde_json::from_value(value).map_err(|_| StateError::Malformed)?;
     // 版本 1 没有模板字段（按空模板读入），升到当前版本；下次写盘即为新版本。
     state.version = APP_STATE_VERSION;
+    // 旧版 editorTheme（auto/contrast/warm/cool/mono）与未知值平滑迁移到 4 套内置联动主题预设。
+    state.shell.editor_theme = normalize_editor_theme_str(&state.shell.editor_theme).to_owned();
     reject_forbidden(&state)?;
     Ok(state)
 }
@@ -417,10 +419,26 @@ fn normalize_density(value: &Value) -> String {
     }
 }
 
+fn normalize_editor_theme_str(value: &str) -> &'static str {
+    match value.trim() {
+        "studio" | "auto" | "contrast" | "mono" => "studio",
+        "linen" | "warm" => "linen",
+        "mist" | "cool" => "mist",
+        "pine" => "pine",
+        other if EDITOR_THEMES.contains(&other) => match other {
+            "linen" => "linen",
+            "mist" => "mist",
+            "pine" => "pine",
+            _ => "studio",
+        },
+        _ => "studio",
+    }
+}
+
 fn normalize_editor_theme(value: &Value) -> String {
     match value.as_str() {
-        Some(theme) if EDITOR_THEMES.contains(&theme) => theme.to_owned(),
-        _ => ShellSettings::default().editor_theme,
+        Some(theme) => normalize_editor_theme_str(theme).to_owned(),
+        None => ShellSettings::default().editor_theme,
     }
 }
 

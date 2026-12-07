@@ -137,7 +137,7 @@ async fn assert_imported(store: &StateStore) {
     assert_eq!(state.shell.theme, "dark");
     assert_eq!(state.shell.density, "relaxed");
     assert_eq!(state.shell.editor_font, 16);
-    assert_eq!(state.shell.editor_theme, "warm");
+    assert_eq!(state.shell.editor_theme, "linen");
     assert_eq!(state.shell.locale, "zh-CN");
     assert_eq!(state.shell.page_size, 50);
     assert_eq!(state.shell.preview_kb, 4);
@@ -305,8 +305,39 @@ fn session_work_item_spec_round_trips_and_old_state_without_it_still_parses() {
 fn comfortable_density_normalizes_and_unknown_shell_values_do_not_stick() {
     let shell = shell_from_legacy(&json!({"density": "comfortable", "editorTheme": "nope", "locale": "fr"})).unwrap();
     assert_eq!(shell.density, "standard");
-    assert_eq!(shell.editor_theme, "auto");
+    assert_eq!(shell.editor_theme, "studio");
     assert_eq!(shell.locale, "zh-CN");
+}
+
+#[test]
+fn legacy_editor_themes_migrate_smoothly_on_load_without_errors() {
+    let cases = [
+        ("auto", "studio"),
+        ("contrast", "studio"),
+        ("mono", "studio"),
+        ("warm", "linen"),
+        ("cool", "mist"),
+        ("studio", "studio"),
+        ("linen", "linen"),
+        ("mist", "mist"),
+        ("pine", "pine"),
+        ("unknown-preset", "studio"),
+    ];
+    for (stored_theme, expected) in cases {
+        let settings = ShellSettings { editor_theme: stored_theme.to_owned(), ..Default::default() };
+        let raw = json!({
+            "version": APP_STATE_VERSION,
+            "shell": serde_json::to_value(&settings).unwrap(),
+            "session": { "tabs": [], "activeId": null }
+        });
+        let parsed = parse_stored(&serde_json::to_vec(&raw).unwrap())
+            .unwrap_or_else(|err| panic!("stored {stored_theme} should load cleanly: {err}"));
+        assert_eq!(parsed.shell.editor_theme, expected, "parse_stored migration for {stored_theme}");
+
+        let legacy = shell_from_legacy(&json!({ "editorTheme": stored_theme }))
+            .unwrap_or_else(|err| panic!("legacy {stored_theme} should migrate cleanly: {err}"));
+        assert_eq!(legacy.editor_theme, expected, "shell_from_legacy migration for {stored_theme}");
+    }
 }
 
 #[tokio::test]

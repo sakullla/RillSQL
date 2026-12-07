@@ -203,6 +203,9 @@ impl ObjectTarget {
 pub const RAIL_TOP: [&str; 3] = ["activity-workspace", "activity-connections", "activity-history"];
 /// 全局设置入口（同样收敛在顶栏导航区）。
 pub const RAIL_BOTTOM: [&str; 1] = ["activity-settings"];
+/// 资源管理器底部固定全局导航入口（连接管理 / 历史与已保存 / 设置）。
+#[allow(dead_code)]
+pub const SIDEBAR_FOOTER_NAV: [&str; 3] = ["activity-connections", "activity-history", "activity-settings"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePrompt {
@@ -792,6 +795,13 @@ pub fn dictionary_keys() -> Vec<&'static str> {
         "shell.settings.densityCompact",
         "shell.settings.densityStandard",
         "shell.settings.densityRelaxed",
+        "shell.settings.themePreset",
+        "shell.settings.themePresetStudio",
+        "shell.settings.themePresetLinen",
+        "shell.settings.themePresetMist",
+        "shell.settings.themePresetPine",
+        "shell.nav.backToWorkspace",
+        "shell.nav.footerNav",
         "common.save",
         "common.cancel",
     ]);
