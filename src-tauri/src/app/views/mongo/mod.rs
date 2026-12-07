@@ -1321,19 +1321,22 @@ impl Render for MongoPane {
                     }
                 }
                 let close_crumb = entity.clone();
-                // 浮动面包屑弹层：不挤动筛选条与文档表格，点空白处即关闭。
+                // 浮动面包屑弹层：不挤动筛选条与文档表格，点空白处即关闭且不穿透到底层单元格/按钮。
                 div()
                     .id("mongo-crumb-layer")
                     .test_support()
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
                         close_crumb.update(cx, |pane, cx| {
                             pane.crumb_db = false;
                             pane.crumb_coll = false;
                             cx.notify();
                         });
                     })
+                    .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(div().absolute().top(px(Space::XS)).left(px(Space::MD)).child(menu))
                     .into_any_element()
             })

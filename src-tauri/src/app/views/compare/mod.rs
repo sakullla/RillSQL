@@ -2629,7 +2629,12 @@ impl ComparePane {
             }
         };
 
-        let footer_hint = self.text("compare.table.footerHint");
+        let footer_hint = format!(
+            "↑↓ {} · Enter/Tab {} · Esc {}",
+            self.text("shell.palette.hintMove"),
+            self.text("grid.expand.apply"),
+            self.text("shell.palette.hintClose"),
+        );
 
         div()
             .id(SharedString::from(format!("compare-table-ac:{which}")))
@@ -4368,7 +4373,12 @@ mod workbench {
             window.click("compare-place:structure", cx);
             window.render_frame(cx);
             view.update(cx, |view, cx| {
-                assert!(view.compare_text(cx).contains("不会执行"), "{}", view.compare_text(cx));
+                let text = view.compare_text(cx);
+                assert!(
+                    text.contains(&i18n::text(Locale::ZhCn, "compare.place.confirmTitle"))
+                        && text.contains(&i18n::text(Locale::ZhCn, "compare.table.footerHint")),
+                    "{text}"
+                );
             });
             window.click("compare-place-confirm", cx);
             window.render_frame(cx);
@@ -5015,7 +5025,7 @@ mod workbench {
             pane.structure = Some(Arc::new(report));
             pane.structure_status = Status::Ready;
             pane.sources_collapsed = true;
-            pane.picked = Some("changed:table:orders".into());
+            pane.picked = Some("c:0".into());
         };
 
         let (narrow_win, _) = cx.update(|cx| {

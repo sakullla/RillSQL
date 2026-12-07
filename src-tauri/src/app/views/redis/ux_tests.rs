@@ -1235,10 +1235,17 @@ fn narrow_top_tabs_scroll_and_new_key_dialog_uses_modal_surface(cx: &mut gpui_ki
         "页签条不能撑破顶栏：tabs={tabs_b:?}, bar={bar_b:?}"
     );
     assert!(max_x > 10., "520px 下 8 个英文 Redis 页签应横向可滚动，而非被裁切：max_x={max_x}, tabs={tabs_b:?}, bar={bar_b:?}");
-    cx.update(|cx| view.update(cx, |pane, cx| pane.command("redis-page:nodes", cx)));
+    // 直接切换活动页签（不触发后台 tokio 拓扑网络刷新），验证顶栏页签条自动把尾部页签滚入视野。
+    cx.update(|cx| {
+        view.update(cx, |pane, cx| {
+            pane.page = Page::Nodes;
+            cx.notify();
+        });
+    });
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.render_frame(cx);
+        assert!(window.try_find("redis-tabs-overflow-left").is_some(), "横滚到尾部后左侧出现溢出提示");
     })
     .unwrap();
     let offset_x = cx.update(|cx| f32::from(view.read(cx).tab_scroll.offset().x));
@@ -1250,6 +1257,8 @@ fn narrow_top_tabs_scroll_and_new_key_dialog_uses_modal_surface(cx: &mut gpui_ki
         assert!(window.try_find("redis-new-layer").is_some(), "新建键遮罩层存在");
         let dialog = window.find("redis-new-dialog");
         assert_eq!(dialog.role(), Some(gpui_kit::Role::Dialog), "新建键走统一 Dialog modal_surface");
+        assert!(window.try_find("redis-new-name").is_some(), "新建键表单输入框可见");
+        assert!(window.try_find("redis-create").is_some(), "新建键页脚提交按钮可见");
     })
     .unwrap();
     assert!(cx.update(|cx| view.read(cx).new_dialog_focus.is_some()), "新建键弹窗绑定了 focus_trap 句柄");
