@@ -7,7 +7,8 @@
 use super::*;
 use crate::ui::kit::{ChipTone, ControlSize, IconSize, ScrollAreaExt as _, Space};
 use crate::ui::read_table::ReadColumn;
-use gpui_kit::{hsla, relative};
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::relative;
 
 /// 值区里条目表的默认宽度占比、最窄宽度，以及右栏查看器至少留的宽度。
 const VALUE_SPLIT_RATIO: f32 = 0.42;
@@ -2993,10 +2994,12 @@ impl RedisPane {
             (IconName::ShieldCheck, p.accent_text, p.accent_soft)
         };
         let title = if destructive { self.text("redis.confirm.dangerTitle") } else { self.text("redis.confirm.title") };
+        let trap = self.confirm_dialog_focus.get_or_insert_with(|| cx.focus_handle()).clone();
         // 危险确认用 AlertDialog：读屏先读警示；卡片外壳与其它确认框一致。
         let card = kit::modal_surface("redis-confirm-dialog", SharedString::from(self.confirm_prompt.clone()), kit::ModalWidth::CONFIRM, p)
             .test_support()
             .role(gpui_kit::Role::AlertDialog)
+            .focus_trap("redis-confirm-dialog", &trap)
             .p(px(m.card_pad() + Space::XS))
             .gap(px(Space::LG))
             .child(
@@ -3052,11 +3055,11 @@ impl RedisPane {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(hsla(0., 0., 0., if p.dark { 0.45 } else { 0.28 }))
+            .bg(p.scrim)
             .flex()
             .items_center()
             .justify_center()
-            .p(px(24.))
+            .p(px(Space::XXL))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(card)
@@ -3123,58 +3126,64 @@ impl RedisPane {
         }
         form = form.child(kit::form_row(value_label.clone(), kit::text_input("redis-new-value", &value, value_label), p)).children(error);
 
-        let card = div()
-            .id("redis-new-dialog")
-            .test_support()
-            .role(gpui_kit::Role::Dialog)
-            .aria_label(SharedString::from(self.text("redis.action.newKey")))
-            .w(px(480.))
-            .max_w_full()
-            .flex()
-            .flex_col()
-            .rounded(px(Radius::PANEL))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.line)
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .px(px(m.card_pad() + 4.))
-                    .pt(px(m.card_pad()))
-                    .pb(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(p.line_soft)
-                    .child(kit::icon(IconName::KeyRound, 16., p.accent_text))
-                    .child(div().flex_1().child(kit::title(SharedString::from(self.text("redis.action.newKey")), TypeScale::LG, p)))
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(p.text_faint)
-                            .child(SharedString::from(format!("{} · db{}", self.connection_name, self.database))),
-                    )
-                    .child(icon_btn("redis-new-close", IconName::X, &self.text("common.cancel"), entity)),
-            )
-            .child(div().px(px(m.card_pad() + 4.)).py(px(m.card_pad())).child(form))
-            .child(
-                div()
-                    .px(px(m.card_pad() + 4.))
-                    .py(px(10.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(p.line_soft)
-                    .bg(p.chrome)
-                    .rounded_b(px(Radius::PANEL))
-                    .child(action("redis-new-close", None, &self.text("common.cancel"), Kind::Secondary, entity).small())
-                    .when(exists, |this| this.child(action("redis-overwrite", Some(IconName::TriangleAlert), &self.text("redis.new.overwrite"), Kind::DangerSoft, entity).small()))
-                    .child(action("redis-create", Some(IconName::Plus), &self.text("redis.new.create"), Kind::Primary, entity).small()),
-            );
+        let trap = self.new_dialog_focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        let card = kit::modal_surface(
+            "redis-new-dialog",
+            SharedString::from(self.text("redis.action.newKey")),
+            kit::ModalWidth::CONFIRM + Space::XXL + Space::XL,
+            p,
+        )
+        .test_support()
+        .focus_trap("redis-new-dialog", &trap)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .px(px(m.card_pad() + Space::XS))
+                .pt(px(m.card_pad()))
+                .pb(px(Space::MD))
+                .flex()
+                .items_center()
+                .gap(px(Space::MD))
+                .border_b_1()
+                .border_color(p.line_soft)
+                .child(kit::icon(IconName::KeyRound, IconSize::CONTROL, p.accent_text))
+                .child(div().flex_1().min_w(px(0.)).child(kit::title(SharedString::from(self.text("redis.action.newKey")), TypeScale::LG, p)))
+                .child(
+                    div()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(p.text_faint)
+                        .child(SharedString::from(format!("{} · db{}", self.connection_name, self.database))),
+                )
+                .child(icon_btn("redis-new-close", IconName::X, &self.text("common.cancel"), entity)),
+        )
+        .child(
+            div()
+                .id("redis-new-form-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .scroll_area_y()
+                .px(px(m.card_pad() + Space::XS))
+                .py(px(m.card_pad()))
+                .child(form),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(m.card_pad() + Space::XS))
+                .py(px(Space::MD))
+                .border_t_1()
+                .border_color(p.line_soft)
+                .bg(p.chrome)
+                .child(
+                    kit::modal_actions()
+                        .child(action("redis-new-close", None, &self.text("common.cancel"), Kind::Secondary, entity).small())
+                        .when(exists, |this| {
+                            this.child(action("redis-overwrite", Some(IconName::TriangleAlert), &self.text("redis.new.overwrite"), Kind::DangerSoft, entity).small())
+                        })
+                        .child(action("redis-create", Some(IconName::Plus), &self.text("redis.new.create"), Kind::Primary, entity).small()),
+                ),
+        );
 
         let close_entity = entity.clone();
         div()
@@ -3183,12 +3192,11 @@ impl RedisPane {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(hsla(0., 0., 0., if p.dark { 0.4 } else { 0.22 }))
+            .bg(p.scrim)
             .flex()
-            .items_start()
+            .items_center()
             .justify_center()
-            .px(px(24.))
-            .pt(px(64.))
+            .p(px(Space::XXL))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 close_entity.update(cx, |pane, cx| pane.command("redis-new-close", cx));

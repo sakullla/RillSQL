@@ -517,10 +517,8 @@ impl DiagramPane {
                 // 错误必须带目标，否则用户无法判断是哪张库/模式读取失败。
                 self.error = if self.label.is_empty() {
                     reason
-                } else if self.locale == Locale::En {
-                    format!("{}: {reason}", self.label)
                 } else {
-                    format!("{}：{reason}", self.label)
+                    format!("{} · {reason}", self.label)
                 };
             }
             TaskOutcome::Stale { .. } | TaskOutcome::Cancelled { .. } => {}
@@ -1569,6 +1567,55 @@ mod tests {
         assert!(max_x + CARD_W >= max_y * 0.8, "整体接近横向比例：宽 {max_x} 高 {max_y}");
     }
 
+    /// 低缩放（0.4x–0.7x）保底可读表头/行高、收紧卡片并隐藏类型副标，且在全部 4 套浅/深主题下渲染稳定。
+    #[gpui_kit::test]
+    fn low_zoom_keeps_cards_legible_and_non_overlapping_across_all_themes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for zoom in [0.4f32, 0.55, 0.65, 0.7] {
+            let zm = zoom_card_metrics(zoom);
+            assert!(zm.compact, "zoom={zoom} 应进入低缩放紧凑模式");
+            assert!(zm.head_h >= COMPACT_HEAD_MIN_H, "zoom={zoom} 表头高度应 >= {COMPACT_HEAD_MIN_H}: {}", zm.head_h);
+            assert!(zm.row_h >= COMPACT_ROW_MIN_H, "zoom={zoom} 行高应 >= {COMPACT_ROW_MIN_H}: {}", zm.row_h);
+            assert!(!zm.show_types, "zoom={zoom} 隐藏列类型防止挤压列名");
+        }
+        let normal = zoom_card_metrics(1.0);
+        assert!(!normal.compact && normal.show_types && normal.show_col_badge);
+
+        let (window, pane) = open_diagram_window(cx, 1000.);
+        cx.update(|cx| fill_state(&pane, "cards", cx));
+        for preset in kit::ThemePreset::ALL {
+            for dark in [false, true] {
+                cx.update(|cx| {
+                    kit::set_theme_preset(preset, cx);
+                    kit::apply_theme(dark, cx);
+                });
+                for zoom in [0.45f32, 0.65] {
+                    cx.update(|cx| {
+                        pane.update(cx, |pane, cx| {
+                            pane.zoom = zoom;
+                            cx.notify();
+                        });
+                    });
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        let head = window.find("diagram-card-head:orders").bounds();
+                        assert!(
+                            f32::from(head.size.height) >= COMPACT_HEAD_MIN_H - 0.5,
+                            "{preset:?}/dark={dark}/zoom={zoom} 低缩放卡片头高度不足：{head:?}"
+                        );
+                        let c1 = window.find("diagram-card:customers").bounds();
+                        let c2 = window.find("diagram-card:orders").bounds();
+                        assert!(
+                            f32::from(c1.right()) <= f32::from(c2.origin.x) + 0.5,
+                            "{preset:?}/dark={dark}/zoom={zoom} 相邻列卡片不应横向重叠：{c1:?} vs {c2:?}"
+                        );
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+
     fn pump(
         cx: &mut TestAppContext,
         window: gpui_kit::AnyWindowHandle,
@@ -1600,12 +1647,96 @@ const GAP_Y: f32 = 24.;
 const GRID_GAP: f32 = 28.;
 const HEAD_H: f32 = 34.;
 const ROW_H: f32 = 22.;
+/// 低缩放紧凑阈值（0.4x–0.7x）：收紧内边距、切换 XS 字号、隐藏列类型并保底行高以防文字裁切。
+const COMPACT_ZOOM: f32 = 0.75;
+/// 极低缩放总览阈值（0.4x–0.55x）：仅保留表头与放得下的主键/外键列，避免卡片溢出重叠。
+const OVERVIEW_ZOOM: f32 = 0.55;
+const COMPACT_HEAD_MIN_H: f32 = 22.;
+const COMPACT_ROW_MIN_H: f32 = 16.;
 /// 超过这么多列的表默认折叠；折叠后至少显示这么多行（键列一定在内）。
 const COLLAPSE_AT: usize = 16;
 const SHOW_ROWS: usize = 12;
 /// 有关系的一层表堆到这么高就换列。
 const MAX_STACK_H: f32 = 1400.;
 const PAD: f32 = 32.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardZoomMetrics {
+    compact: bool,
+    overview: bool,
+    card_w: f32,
+    head_h: f32,
+    row_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    show_types: bool,
+    show_col_badge: bool,
+}
+
+fn zoom_card_metrics(zoom: f32) -> CardZoomMetrics {
+    let compact = zoom < COMPACT_ZOOM;
+    let overview = zoom <= OVERVIEW_ZOOM;
+    CardZoomMetrics {
+        compact,
+        overview,
+        card_w: CARD_W * zoom,
+        head_h: if compact { (HEAD_H * zoom).max(COMPACT_HEAD_MIN_H) } else { HEAD_H * zoom },
+        row_h: if compact { (ROW_H * zoom).max(COMPACT_ROW_MIN_H) } else { ROW_H * zoom },
+        pad_x: if compact { Space::SM } else { Space::LG },
+        pad_y: if compact { Space::XXS } else { Space::XS * zoom.max(1.) },
+        show_types: !compact,
+        show_col_badge: !overview,
+    }
+}
+
+/// 在当前缩放比例下决定卡片实际渲染哪些列，保证每行有可读行高且不超出卡片缩放后的高度槽位。
+fn zoom_rendered_columns(
+    table: &DiagramTable,
+    base_rows: &[usize],
+    foreign: &std::collections::HashSet<(&str, &str)>,
+    slot_h: f32,
+    zm: CardZoomMetrics,
+) -> (Vec<usize>, usize) {
+    if !zm.compact {
+        return (base_rows.to_vec(), 0);
+    }
+    let avail = slot_h - zm.head_h - zm.pad_y * 2.;
+    if avail < zm.row_h {
+        return (Vec::new(), base_rows.len());
+    }
+    let budget = (avail / zm.row_h).floor().max(0.) as usize;
+    let keys: Vec<usize> = base_rows
+        .iter()
+        .copied()
+        .filter(|&index| {
+            let column = &table.columns[index];
+            column.primary || foreign.contains(&(table.name.as_str(), column.name.as_str()))
+        })
+        .collect();
+    let pool: Vec<usize> = if zm.overview {
+        if keys.is_empty() {
+            base_rows.iter().copied().take(budget).collect()
+        } else {
+            keys.into_iter().take(budget).collect()
+        }
+    } else if base_rows.len() <= budget {
+        base_rows.to_vec()
+    } else {
+        let mut picked: Vec<usize> = keys.into_iter().take(budget).collect();
+        for &index in base_rows {
+            if picked.len() >= budget {
+                break;
+            }
+            if !picked.contains(&index) {
+                picked.push(index);
+            }
+        }
+        picked.sort_unstable();
+        picked
+    };
+    let hidden = base_rows.len().saturating_sub(pool.len());
+    (pool, hidden)
+}
 
 fn paint_arrow(end: gpui_kit::Point<gpui_kit::Pixels>, toward: gpui_kit::Point<gpui_kit::Pixels>, color: gpui_kit::Hsla, window: &mut Window) {
     let dx = (end.x - toward.x).as_f32();
@@ -1804,9 +1935,9 @@ impl Render for DiagramPane {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .bg(p.surface)
+                    .bg(p.chrome)
                     .border_b_1()
-                    .border_color(p.line)
+                    .border_color(p.line_soft)
                     .child(div().id("diagram-title").tooltip_text(t("diagram.readonly")).child(kit::page_header(title, &[], &pad_metrics, &p).children(stats_el)))
                     .child(
                         div()
@@ -1866,7 +1997,7 @@ impl Render for DiagramPane {
             &p,
         )
         .into_any_element();
-        let mut body = div().id("diagram-scroll").relative().flex_1().min_h(px(0.)).overflow_hidden().bg(p.chrome).flex().flex_col();
+        let mut body = div().id("diagram-scroll").relative().flex_1().min_h(px(0.)).overflow_hidden().bg(p.sunken).flex().flex_col();
         if matches!(pane_state, PaneState::Loading) {
             body = body.child(
                 div()
@@ -1999,9 +2130,18 @@ impl Render for DiagramPane {
                     (name.clone(), (pan_x + x * zoom, pan_y + y * zoom, h * zoom))
                 })
                 .collect();
-            let card_w = CARD_W * zoom;
-            let head_h = HEAD_H * zoom;
-            let row_h = ROW_H * zoom;
+            let zm = zoom_card_metrics(zoom);
+            let card_w = zm.card_w;
+            let head_h = zm.head_h;
+            let row_h = zm.row_h;
+            // 按当前缩放比例算出每张卡片实际渲染的行，连线锚点与卡片正文共享同一份列表。
+            let mut rendered: std::collections::HashMap<String, (Vec<usize>, usize)> = std::collections::HashMap::new();
+            for table in &diagram.tables {
+                let (base_rows, base_hidden) = shown.get(&table.name).cloned().unwrap_or_default();
+                let slot_h = heights.get(&table.name).copied().unwrap_or(HEAD_H) * zoom;
+                let (rows_shown, zoom_hidden) = zoom_rendered_columns(table, &base_rows, &foreign, slot_h, zm);
+                rendered.insert(table.name.clone(), (rows_shown, base_hidden + zoom_hidden));
+            }
             // 悬停优先，其次是选中的卡片：关联表与连线高亮，其余变淡。
             let focus = hovered.clone().or(selected.clone());
             let matches: std::collections::HashSet<String> = if searching { self.matches.iter().cloned().collect() } else { Default::default() };
@@ -2094,15 +2234,15 @@ impl Render for DiagramPane {
                 let row_center = |table: &str, column: Option<&String>| -> Option<f32> {
                     let source = diagram.tables.iter().find(|item| item.name == table)?;
                     let index = column_index(source, column?)?;
-                    let (rows, _) = shown.get(table)?;
+                    let (rows, _) = rendered.get(table)?;
                     let visible = rows.iter().position(|row| *row == index)?;
-                    Some(HEAD_H + 5. + ROW_H * visible as f32 + ROW_H / 2.)
+                    Some(head_h + zm.pad_y + row_h * visible as f32 + row_h / 2.)
                 };
                 let mut wires: Vec<(gpui_kit::Point<gpui_kit::Pixels>, gpui_kit::Point<gpui_kit::Pixels>, bool)> = Vec::new();
                 for edge in &diagram.edges {
                     let (Some(from), Some(to)) = (places.get(&edge.from_table), places.get(&edge.to_table)) else { continue };
-                    let start_y = from.1 + row_center(&edge.from_table, edge.from_columns.first()).unwrap_or(HEAD_H / 2.) * zoom;
-                    let end_y = to.1 + row_center(&edge.to_table, edge.to_columns.first()).map(|y| y * zoom).unwrap_or(head_h / 2.);
+                    let start_y = from.1 + row_center(&edge.from_table, edge.from_columns.first()).unwrap_or(head_h / 2.);
+                    let end_y = to.1 + row_center(&edge.to_table, edge.to_columns.first()).unwrap_or(head_h / 2.);
                     let (start_x, end_x) = if from.0 > to.0 + card_w {
                         (from.0, to.0 + card_w)
                     } else if from.0 + card_w < to.0 {
@@ -2160,8 +2300,8 @@ impl Render for DiagramPane {
             });
             canvas_box = canvas_box.child(wires_layer);
             for table in &diagram.tables {
-                let Some((x, y, _)) = places.get(&table.name).copied() else { continue };
-                let (rows_shown, hidden) = shown.get(&table.name).cloned().unwrap_or_default();
+                let Some((x, y, slot_h)) = places.get(&table.name).copied() else { continue };
+                let (rows_shown, hidden) = rendered.get(&table.name).cloned().unwrap_or_default();
                 let expanded = self.expanded.contains(&table.name);
                 let card = stack_frame(|| {
                     let name = table.name.clone();
@@ -2174,16 +2314,19 @@ impl Render for DiagramPane {
                     let card_entity = entity.clone();
                     let is_selected = selected.as_deref() == Some(name.as_str());
                     let is_hit = highlight.as_deref() == Some(table.name.as_str());
+                    let card_bg = if p.dark { p.surface } else { p.raised };
                     let (mut border, head_bg, opacity) = match mark {
                         "hot" => (p.accent, p.accent_soft, 1.),
-                        "linked" => (p.accent, p.surface, 1.),
-                        "dim" => (p.line, p.surface, 0.4),
-                        _ => (p.line_strong, p.raised, 1.),
+                        "linked" => (p.accent, p.chrome, 1.),
+                        "dim" => (p.line_soft, p.surface, 0.45),
+                        _ => (p.line, p.chrome, 1.),
                     };
                     if is_hit || is_selected {
                         border = p.accent;
                     }
-                    let mut rows = div().flex().flex_col().py(px(5. * zoom));
+                    let has_body = !rows_shown.is_empty() || (!zm.compact && (table.columns.is_empty() || hidden > 0 || (expanded && table.columns.len() > COLLAPSE_AT) || !table.outside.is_empty()));
+                    let mut rows = div().flex().flex_col().py(px(zm.pad_y));
+                    let row_gap = if zm.compact { Space::XS } else { Space::SM };
                     for index in &rows_shown {
                         let column = &table.columns[*index];
                         let fk = foreign.contains(&(table.name.as_str(), column.name.as_str()));
@@ -2204,14 +2347,17 @@ impl Render for DiagramPane {
                         rows = rows.child(
                             div()
                                 .h(px(row_h))
-                                .px(px(12. * zoom.min(1.)))
+                                .px(px(zm.pad_x))
                                 .flex()
                                 .items_center()
-                                .gap(px(Space::SM))
-                                .text_size(px(TypeScale::SM))
-                                .child(kit::icon(icon, 11., icon_color))
+                                .gap(px(row_gap))
+                                .when(zm.compact, |this| this.text_size(px(TypeScale::XS)))
+                                .when(!zm.compact, |this| this.text_size(px(TypeScale::SM)))
+                                .text_color(p.text)
+                                .child(kit::icon(icon, kit::IconSize::INLINE, icon_color))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .font_family(mono.clone())
@@ -2219,7 +2365,7 @@ impl Render for DiagramPane {
                                         .when(fk, |this| this.text_color(p.accent_text))
                                         .child(SharedString::from(column.name.clone())),
                                 )
-                                .when(!column.type_name.is_empty(), |this| {
+                                .when(zm.show_types && !column.type_name.is_empty(), |this| {
                                     this.child(
                                         div()
                                             .ml_auto()
@@ -2233,11 +2379,11 @@ impl Render for DiagramPane {
                                 }),
                         );
                     }
-                    if table.columns.is_empty() {
-                        rows = rows.child(div().h(px(row_h)).px(px(Space::LG)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child("—"));
+                    if !zm.compact && table.columns.is_empty() {
+                        rows = rows.child(div().h(px(row_h)).px(px(zm.pad_x)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child("—"));
                     }
-                    // 折叠的长表：一行“+N 列”，点一下展开；展开后可以收起。
-                    if hidden > 0 || (expanded && table.columns.len() > COLLAPSE_AT) {
+                    // 折叠的长表：正常缩放下显示“+N 列”展开/收起按钮；低缩放时留给放大后展开，避免裁切。
+                    if !zm.compact && (hidden > 0 || (expanded && table.columns.len() > COLLAPSE_AT)) {
                         let toggle_entity = entity.clone();
                         let toggle_name = name.clone();
                         let text = if hidden > 0 {
@@ -2249,7 +2395,7 @@ impl Render for DiagramPane {
                             div()
                                 .id(SharedString::from(format!("diagram-expand:{name}")))
                                 .h(px(row_h))
-                                .px(px(Space::LG))
+                                .px(px(zm.pad_x))
                                 .flex()
                                 .items_center()
                                 .gap(px(Space::SM))
@@ -2257,7 +2403,7 @@ impl Render for DiagramPane {
                                 .text_size(px(TypeScale::XS))
                                 .text_color(p.accent_text)
                                 .hover(|this| this.bg(p.hover))
-                                .child(kit::icon(if hidden > 0 { IconName::ChevronDown } else { IconName::ChevronUp }, 11., p.accent_text))
+                                .child(kit::icon(if hidden > 0 { IconName::ChevronDown } else { IconName::ChevronUp }, kit::IconSize::INLINE, p.accent_text))
                                 .child(SharedString::from(text))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, _, cx| {
@@ -2266,20 +2412,24 @@ impl Render for DiagramPane {
                                 }),
                         );
                     }
-                    for note in &table.outside {
-                        rows = rows.child(
-                            div()
-                                .h(px(row_h))
-                                .px(px(Space::LG))
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::SM))
-                                .text_size(px(TypeScale::XS))
-                                .text_color(p.warn)
-                                .child(kit::icon(IconName::ExternalLink, 11., p.warn))
-                                .child(div().truncate().child(SharedString::from(note.clone()))),
-                        );
+                    if !zm.compact {
+                        for note in &table.outside {
+                            rows = rows.child(
+                                div()
+                                    .h(px(row_h))
+                                    .px(px(zm.pad_x))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(Space::SM))
+                                    .text_size(px(TypeScale::XS))
+                                    .text_color(p.warn)
+                                    .child(kit::icon(IconName::ExternalLink, kit::IconSize::INLINE, p.warn))
+                                    .child(div().truncate().child(SharedString::from(note.clone()))),
+                            );
+                        }
                     }
+                    let head_gap = if zm.compact { Space::XS } else { Space::MD };
+                    let head_icon = if zm.compact { kit::IconSize::INLINE } else { kit::IconSize::CONTROL };
                     let card = div()
                         .id(SharedString::from(format!("diagram-card:{name}")))
                         .test_support()
@@ -2289,47 +2439,52 @@ impl Render for DiagramPane {
                         .left(px(x))
                         .top(px(y))
                         .w(px(card_w))
+                        .when(zm.compact, |this| this.max_h(px(slot_h.max(head_h))))
                         .rounded(px(Radius::PANEL))
                         .when(is_selected || is_hit, |this| this.border_2())
                         .when(!(is_selected || is_hit), |this| this.border_1())
                         .border_color(border)
-                        .bg(p.surface)
+                        .bg(card_bg)
                         .when(is_selected, |this| this.shadow_md())
                         .when(!is_selected, |this| this.shadow_sm())
                         .overflow_hidden()
                         .child(
                             div()
                                 .id(SharedString::from(format!("diagram-card-head:{name}")))
+                                .test_support()
                                 .h(px(head_h))
-                                .px(px(12. * zoom.min(1.)))
+                                .px(px(zm.pad_x))
                                 .flex()
                                 .items_center()
-                                .gap(px(Space::MD))
+                                .gap(px(head_gap))
                                 .bg(head_bg)
-                                .border_b_1()
-                                .border_color(p.line)
+                                .when(has_body, |this| this.border_b_1().border_color(p.line_soft))
                                 .cursor_grab()
                                 .tooltip_text(SharedString::from(table.name.clone()))
-                                .child(kit::icon(IconName::Table, 13., p.accent))
+                                .child(kit::icon(IconName::Table, head_icon, p.accent))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(TypeScale::MD))
+                                        .when(zm.compact, |this| this.text_size(px(TypeScale::XS)))
+                                        .when(!zm.compact, |this| this.text_size(px(TypeScale::MD)))
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
                                         .child(SharedString::from(table.name.clone())),
                                 )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(TypeScale::XS))
-                                        .font_features(kit::tabular_figures())
-                                        .text_color(p.text_faint)
-                                        .child(SharedString::from(table.columns.len().to_string())),
-                                ),
+                                .when(zm.show_col_badge, |this| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(TypeScale::XS))
+                                            .font_features(kit::tabular_figures())
+                                            .text_color(p.text_faint)
+                                            .child(SharedString::from(table.columns.len().to_string())),
+                                    )
+                                }),
                         )
-                        .child(rows)
+                        .when(has_body, |this| this.child(rows))
                         .on_mouse_down(MouseButton::Left, {
                             let name = name.clone();
                             let card_entity = card_entity.clone();
@@ -2409,7 +2564,7 @@ impl Render for DiagramPane {
                         .left(px(Space::LG))
                         .bottom(px(Space::MD))
                         .px(px(Space::MD))
-                        .py(px(3.))
+                        .py(px(Space::XS))
                         .rounded(px(Radius::CONTROL))
                         .bg(p.surface)
                         .border_1()

@@ -1214,3 +1214,44 @@ fn continuing_the_scan_keeps_the_key_list_view(cx: &mut gpui_kit::TestAppContext
     assert_eq!(selected, "user:0002", "选中键不变");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 窄屏顶栏页签横向滚动不裁切，且新建键模态框走统一 modal_surface + focus_trap + scrim。
+#[gpui_kit::test]
+fn narrow_top_tabs_scroll_and_new_key_dialog_uses_modal_surface(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = open(cx, 520., |pane| {
+        pane.set_locale(Locale::En);
+        pane.topology.cluster = true;
+    });
+    let (bar_b, tabs_b) = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            (window.find("redis-top-bar").bounds(), window.find("redis-page-tabs").bounds())
+        })
+        .unwrap();
+    let max_x = cx.update(|cx| f32::from(view.read(cx).tab_scroll.max_offset().x));
+    assert!(
+        f32::from(tabs_b.right()) <= f32::from(bar_b.right()) + 0.5,
+        "页签条不能撑破顶栏：tabs={tabs_b:?}, bar={bar_b:?}"
+    );
+    assert!(max_x > 10., "520px 下 8 个英文 Redis 页签应横向可滚动，而非被裁切：max_x={max_x}, tabs={tabs_b:?}, bar={bar_b:?}");
+    cx.update(|cx| view.update(cx, |pane, cx| pane.command("redis-page:nodes", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let offset_x = cx.update(|cx| f32::from(view.read(cx).tab_scroll.offset().x));
+    assert!(offset_x < -0.5, "切到尾部页签时自动横滚入视野：offset_x={offset_x}");
+
+    cx.update(|cx| view.update(cx, |pane, cx| pane.command("redis-new-key", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("redis-new-layer").is_some(), "新建键遮罩层存在");
+        let dialog = window.find("redis-new-dialog");
+        assert_eq!(dialog.role(), Some(gpui_kit::Role::Dialog), "新建键走统一 Dialog modal_surface");
+    })
+    .unwrap();
+    assert!(cx.update(|cx| view.read(cx).new_dialog_focus.is_some()), "新建键弹窗绑定了 focus_trap 句柄");
+    let _ = std::fs::remove_dir_all(dir);
+}

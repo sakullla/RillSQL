@@ -1547,11 +1547,7 @@ impl ComparePane {
         }
         self.pending_item_sql = None;
         let lines = script.lines().count();
-        self.place_prompt = if self.locale == Locale::En {
-            format!("Put a {lines}-line write script into the query editor? It is not executed.")
-        } else {
-            format!("将把 {lines} 行写操作脚本放入查询编辑器，不会执行。确认放入？")
-        };
+        self.place_prompt = format!("{} ({lines}) · {}", self.text("compare.place.confirmTitle"), self.text("compare.table.footerHint"));
         self.pending_place = Some(kind);
     }
 
@@ -1984,7 +1980,7 @@ impl Render for ComparePane {
                 .gap(px(Space::MD))
                 .border_b_1()
                 .border_color(p.line_soft)
-                .bg(p.surface)
+                .bg(p.chrome)
                 .child(
                     div()
                         .flex()
@@ -2024,7 +2020,7 @@ impl Render for ComparePane {
                         .child(div().flex_1().flex_basis(px(ZERO_PX)).min_w_0().child(target_card))
                 }
             });
-            let collapse_label = if self.locale == Locale::En { "Collapse" } else { "收起配置" };
+            let collapse_label = self.text("compare.action.collapseConfig");
             let show_top_bar = !self.context_note.is_empty() || table_mode || has_report;
             let mut card = kit::card(&p)
                 .id("compare-sources")
@@ -2139,7 +2135,7 @@ impl Render for ComparePane {
                         .child(kit::primary_button(
                             "compare-place-confirm",
                             Some(IconName::Check),
-                            SharedString::from(if self.locale == Locale::En { "Confirm" } else { "确认放入" }),
+                            t(self, "compare.action.confirmPlace"),
                             compare_act("compare-place-confirm", &entity),
                         )),
                 );
@@ -2184,7 +2180,7 @@ impl Render for ComparePane {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .bg(p.chrome)
+                .bg(p.surface)
                 .child(header)
                 .child(
                     div()
@@ -2214,7 +2210,7 @@ impl ComparePane {
         let target_label = self.text("compare.dialog.target");
         let base_path = self.side_summary_label(true);
         let target_path = self.side_summary_label(false);
-        let expand_label = if self.locale == Locale::En { "Configure" } else { "展开配置" };
+        let expand_label = self.text("compare.action.expandConfig");
         let swap_label = SharedString::from(self.text("compare.action.swap"));
         kit::card(p)
             .id("compare-sources-collapsed")
@@ -2264,7 +2260,7 @@ impl ComparePane {
             .id(SharedString::from(format!("compare-side:{which}")))
             .test_support()
             .rounded(px(Radius::CONTROL))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_1()
             .border_color(p.line_soft)
             .p(px(Space::MD))
@@ -2414,7 +2410,7 @@ impl ComparePane {
             .id("compare-table-pair")
             .test_support()
             .rounded(px(Radius::CONTROL))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_1()
             .border_color(p.line_soft)
             .p(px(Space::MD))
@@ -2458,7 +2454,7 @@ impl ComparePane {
                         div()
                             .text_size(px(TypeScale::XS))
                             .text_color(p.text_faint)
-                            .child(SharedString::from(if self.locale == Locale::En { "Type or pick from catalog" } else { "输入或从库中选择" })),
+                            .child(SharedString::from(self.text("compare.table.typeOrPick"))),
                     ),
             )
             .child(
@@ -2547,18 +2543,18 @@ impl ComparePane {
                 .py(px(Space::MD))
                 .text_size(px(TypeScale::XS))
                 .text_color(p.text_muted)
-                .child(SharedString::from(if self.locale == Locale::En {
-                    "Select a connection and database to browse tables."
-                } else {
-                    "请先选择连接与数据库以加载表名，也可直接手动输入。"
-                }))
+                .child(SharedString::from(format!(
+                    "{} · {}",
+                    self.text("compare.dialog.chooseDatabase"),
+                    self.text("compare.table.manualFallback")
+                )))
                 .into_any_element(),
             Some(TableListState::Loading) => div()
                 .flex_none()
                 .px(px(Space::MD))
                 .py(px(Space::SM))
                 .child(kit::inline_loading(
-                    SharedString::from(if self.locale == Locale::En { "Loading tables…" } else { "正在读取表列表…" }),
+                    SharedString::from(self.text("compare.table.loading")),
                     m,
                     p,
                 ))
@@ -2575,7 +2571,7 @@ impl ComparePane {
                     div()
                         .text_size(px(TypeScale::XS))
                         .text_color(p.text_faint)
-                        .child(SharedString::from(if self.locale == Locale::En { "Manual entry is still supported." } else { "仍可直接手动输入表名。" })),
+                        .child(SharedString::from(self.text("compare.table.manualFallback"))),
                 )
                 .into_any_element(),
             Some(TableListState::Ready(_)) if candidates.is_empty() => div()
@@ -2584,11 +2580,7 @@ impl ComparePane {
                 .py(px(Space::MD))
                 .text_size(px(TypeScale::XS))
                 .text_color(p.text_muted)
-                .child(SharedString::from(if self.locale == Locale::En {
-                    "No matching tables — manual entry is supported."
-                } else {
-                    "没有匹配的表，可直接手动输入。"
-                }))
+                .child(SharedString::from(self.text("compare.table.noTables")))
                 .into_any_element(),
             Some(TableListState::Ready(_)) => {
                 let mut list = div()
@@ -2637,11 +2629,7 @@ impl ComparePane {
             }
         };
 
-        let footer_hint = if self.locale == Locale::En {
-            "↑↓ Navigate · Enter/Tab Accept · Esc Close"
-        } else {
-            "↑↓ 选择 · Enter/Tab 确认 · Esc 关闭"
-        };
+        let footer_hint = self.text("compare.table.footerHint");
 
         div()
             .id(SharedString::from(format!("compare-table-ac:{which}")))
@@ -2981,11 +2969,7 @@ impl ComparePane {
             return;
         }
         let lines = sql.lines().count();
-        self.place_prompt = if self.locale == Locale::En {
-            format!("Put a {lines}-line write script into the query editor? It is not executed.")
-        } else {
-            format!("将把 {lines} 行写操作脚本放入查询编辑器，不会执行。确认放入？")
-        };
+        self.place_prompt = format!("{} ({lines}) · {}", self.text("compare.place.confirmTitle"), self.text("compare.table.footerHint"));
         self.pending_item_sql = Some(sql);
         self.pending_place = Some(RunKind::Structure);
     }
@@ -3107,17 +3091,14 @@ impl ComparePane {
                 if changed > 0 {
                     parts.push(format!("~{changed}"));
                 }
-                kinds = kinds.child(kit::pill(SharedString::from(format!("{kind} {}", parts.join(" "))), p.text_muted, p.surface));
+                kinds = kinds.child(kit::pill(SharedString::from(format!("{kind} {}", parts.join(" "))), p.text_muted, p.badge));
             }
             summary_left = summary_left.child(kit::vline(&p)).child(kinds);
         }
         card = card.child(
             div()
-                .px(px(Space::MD))
-                .py(px(Space::SM))
-                .rounded(px(Radius::CONTROL))
-                .bg(p.chrome)
-                .border_1()
+                .pb(px(Space::MD))
+                .border_b_1()
                 .border_color(p.line_soft)
                 .flex()
                 .flex_wrap()
@@ -3130,9 +3111,9 @@ impl ComparePane {
                 }),
         );
         card = card.child(self.diff_toolbar(report, entity, &p, &m, window, cx));
-        // 宽敞的双栏差异工作区：左侧差异树 + 右侧并排 DDL 与单对象同步 SQL。
+        // 宽敞的双栏差异工作区：左侧差异树 + 右侧并排 DDL（窄屏改为上下堆叠）与单对象同步 SQL。
         let tree = self.diff_tree(report, entity, &p, &m);
-        let detail = self.diff_detail(entity, &p, &m, window, cx);
+        let detail = self.diff_detail(entity, stacked, &p, &m, window, cx);
         let split = if stacked {
             div().flex().flex_col().gap(px(Space::MD)).child(tree).child(detail)
         } else {
@@ -3279,14 +3260,15 @@ impl ComparePane {
         tree.into_any_element()
     }
 
-    fn diff_detail(&mut self, entity: &Entity<Self>, p: &Palette, _m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn diff_detail(&mut self, entity: &Entity<Self>, stacked: bool, p: &Palette, _m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.picked_item().cloned() else {
             return kit::sunken(p).p(px(Space::LG)).child(kit::muted(SharedString::from(self.text("compare.detail.pick")), p)).into_any_element();
         };
         let mono = gpui_kit::component::ActiveTheme::theme(&**cx).mono_font_family.clone();
-        let side = |label: String, tone: gpui_kit::Hsla, soft: gpui_kit::Hsla, mine: &str, other: &str, missing: String| {
+        let side = |key: &'static str, label: String, tone: gpui_kit::Hsla, soft: gpui_kit::Hsla, mine: &str, other: &str, missing: String| {
             let mut block = kit::sunken(p)
-                .id(SharedString::from(format!("compare-def:{label}")))
+                .id(SharedString::from(format!("compare-def:{key}")))
+                .test_support()
                 .p(px(Space::SM))
                 .pr(px(kit::SCROLLBAR_GUTTER))
                 .flex()
@@ -3310,12 +3292,22 @@ impl ComparePane {
                     );
                 }
             }
-            div().flex_1().flex_basis(px(ZERO_PX)).min_w_0().flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(SharedString::from(label), p)).child(block)
+            let column = if stacked {
+                div().w_full().min_w_0()
+            } else {
+                div().flex_1().flex_basis(px(ZERO_PX)).min_w_0()
+            };
+            column.flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(SharedString::from(label), p)).child(block)
         };
         let missing = self.text("compare.detail.missing");
-        let baseline = side(self.text("compare.dialog.baseline"), p.ok, p.ok_soft, &item.baseline_definition, &item.target_definition, missing.clone());
-        let target = side(self.text("compare.dialog.target"), p.danger, p.danger_soft, &item.target_definition, &item.baseline_definition, missing);
+        let baseline = side("baseline", self.text("compare.dialog.baseline"), p.ok, p.ok_soft, &item.baseline_definition, &item.target_definition, missing.clone());
+        let target = side("target", self.text("compare.dialog.target"), p.danger, p.danger_soft, &item.target_definition, &item.baseline_definition, missing);
         let title = if item.owner.is_empty() || item.owner == item.name { format!("{} {}", item.kind, item.name) } else { format!("{} {} · {}", item.kind, item.name, item.owner) };
+        let ddl_split = if stacked {
+            div().id("compare-ddl-split").test_support().flex().flex_col().gap(px(Space::MD)).child(baseline).child(target)
+        } else {
+            div().id("compare-ddl-split").test_support().flex().gap(px(Space::MD)).child(baseline).child(target)
+        };
         let mut detail = div()
             .id("compare-diff-detail")
             .flex()
@@ -3329,7 +3321,7 @@ impl ComparePane {
                     .child(div().text_size(px(TypeScale::MD)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(SharedString::from(title)))
                     .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(format!("{} · {}", item.detail, self.text("compare.detail.legend"))))),
             )
-            .child(div().flex().gap(px(Space::MD)).child(baseline).child(target));
+            .child(ddl_split);
         let can_place = self.structure_status != Status::Cancelled && !item.sql.trim().is_empty();
         detail = detail.child(
             div()
@@ -3735,7 +3727,12 @@ mod tests {
         pane.ask_place(RunKind::Structure);
         assert!(pane.pending_place.is_some(), "写脚本必须先确认");
         assert!(pane.placed.is_none(), "确认前不能放入查询");
-        assert!(pane.place_prompt.contains("不会执行"), "{}", pane.place_prompt);
+        assert!(
+            pane.place_prompt.contains(&i18n::text(Locale::ZhCn, "compare.place.confirmTitle"))
+                && pane.place_prompt.contains(&i18n::text(Locale::ZhCn, "compare.table.footerHint")),
+            "{}",
+            pane.place_prompt
+        );
         pane.invalidate_results();
         assert!(pane.pending_place.is_none());
         assert!(pane.placed.is_none());
@@ -4991,6 +4988,96 @@ mod workbench {
             }
         })
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 窄视口（640px）下 DDL 差异上下堆叠，宽视口（1360px）并排对照；提示文案双语走 i18n。
+    #[gpui_kit::test]
+    fn ddl_diff_stacks_on_narrow_and_splits_side_by_side_on_wide(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("rillsql-compare-ddl-stack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
+        cx.update(gpui_kit::init);
+
+        let setup_pane = |pane: &mut ComparePane| {
+            let mut report = empty_structure(None);
+            report.changed.push(crate::compare::DiffItem {
+                kind: "table".into(),
+                name: "orders".into(),
+                owner: "orders".into(),
+                detail: "column total differs".into(),
+                baseline_definition: "CREATE TABLE orders (id INT PRIMARY KEY, total DECIMAL(10,2));".into(),
+                target_definition: "CREATE TABLE orders (id INT PRIMARY KEY, total INT);".into(),
+                sql: "ALTER TABLE orders MODIFY COLUMN total DECIMAL(10,2);".into(),
+            });
+            report.script = "ALTER TABLE orders MODIFY COLUMN total DECIMAL(10,2);".into();
+            pane.structure = Some(Arc::new(report));
+            pane.structure_status = Status::Ready;
+            pane.sources_collapsed = true;
+            pane.picked = Some("changed:table:orders".into());
+        };
+
+        let (narrow_win, _) = cx.update(|cx| {
+            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(640.), px(900.)) };
+            gpui_kit::open_window(
+                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                cx,
+                |_, cx| {
+                    cx.new(|_| {
+                        let mut pane = ComparePane::new(Arc::clone(&services));
+                        setup_pane(&mut pane);
+                        pane
+                    })
+                },
+            )
+            .expect("narrow compare")
+        });
+        cx.update_window(narrow_win, |_, window, cx| {
+            window.render_frame(cx);
+            let base = window.find("compare-def:baseline").bounds();
+            let target = window.find("compare-def:target").bounds();
+            assert!(
+                f32::from(target.origin.y) >= f32::from(base.bottom()) - 0.5,
+                "640px 窄屏下 DDL 差异应上下堆叠：base={base:?}, target={target:?}"
+            );
+        })
+        .unwrap();
+
+        let (wide_win, wide_pane) = cx.update(|cx| {
+            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1360.), px(900.)) };
+            gpui_kit::open_window(
+                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                cx,
+                |_, cx| {
+                    cx.new(|_| {
+                        let mut pane = ComparePane::new(Arc::clone(&services));
+                        setup_pane(&mut pane);
+                        pane
+                    })
+                },
+            )
+            .expect("wide compare")
+        });
+        cx.update_window(wide_win, |_, window, cx| {
+            window.render_frame(cx);
+            let base = window.find("compare-def:baseline").bounds();
+            let target = window.find("compare-def:target").bounds();
+            assert!(
+                f32::from(target.origin.x) >= f32::from(base.right()) - 0.5,
+                "1360px 宽屏下 DDL 差异应左右并排：base={base:?}, target={target:?}"
+            );
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            wide_pane.update(cx, |pane, _| {
+                pane.set_locale(Locale::En);
+                pane.ask_place(RunKind::Structure);
+                assert!(pane.place_prompt.contains(&i18n::text(Locale::En, "compare.place.confirmTitle")));
+                assert!(pane.place_prompt.contains(&i18n::text(Locale::En, "compare.table.footerHint")));
+            });
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

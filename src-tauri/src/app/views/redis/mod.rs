@@ -458,6 +458,14 @@ pub struct RedisPane {
     focus_request: Option<Field>,
     /// 键列表（虚拟列表）的滚动句柄：叠在列表右侧的可见滚动条与它同步。
     key_scroll: gpui_kit::UniformListScrollHandle,
+    /// 顶栏页签条横向滚动句柄：窄窗口下 7–8 个页签可横滑而不裁切。
+    tab_scroll: gpui_kit::ScrollHandle,
+    /// 上次已滚入视野的顶栏页签，切页时把当前页签滚进视口。
+    last_scrolled_page: Page,
+    /// 新建键模态框的焦点陷阱句柄。
+    new_dialog_focus: Option<gpui_kit::FocusHandle>,
+    /// 写删确认模态框的焦点陷阱句柄。
+    confirm_dialog_focus: Option<gpui_kit::FocusHandle>,
     /// 键列表的焦点（回车在新标签中打开选中的键）。
     key_focus: Option<gpui_kit::FocusHandle>,
     /// 正在读取选中的键（与写入的 busy 分开：读取中仍可切换到别的键）。
@@ -610,6 +618,10 @@ impl RedisPane {
             entry_viewer_sub: None,
             focus_request: None,
             key_scroll: gpui_kit::UniformListScrollHandle::new(),
+            tab_scroll: gpui_kit::ScrollHandle::new(),
+            last_scrolled_page: Page::Keys,
+            new_dialog_focus: None,
+            confirm_dialog_focus: None,
             key_focus: None,
             reading: false,
             read_generation: 0,

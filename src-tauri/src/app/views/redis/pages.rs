@@ -8,7 +8,7 @@ use super::*;
 impl RedisPane {
     // ------------------------------------------------------------------ 顶栏
 
-    pub(super) fn render_top_bar(&self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>) -> AnyElement {
+    pub(super) fn render_top_bar(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>) -> AnyElement {
         // 左侧一个区块：引擎徽标 + 连接名（+ 生产标记）与逻辑库 / 集群范围合在一起，读作“在哪个库上工作”。
         let scope = if self.topology.cluster {
             let masters = self.topology.masters().len();
@@ -43,7 +43,7 @@ impl RedisPane {
             .gap(px(Space::SM))
             .rounded(px(Radius::CONTROL))
             .border_1()
-            .border_color(p.line)
+            .border_color(p.line_soft)
             .bg(if p.dark { p.raised } else { p.surface })
             .child(kit::engine_badge(crate::adapters::workbench_badge_id(crate::adapters::Workbench::Redis), IconSize::RAIL))
             .child(
@@ -61,13 +61,47 @@ impl RedisPane {
             .when(self.prod_target, |this| this.child(kit::pill(SharedString::from(self.text("redis.prod.badge")), p.danger, p.danger_soft)))
             .child(div().flex_none().w(px(1.)).h(px(IconSize::CONTROL)).bg(p.line_soft))
             .child(scope);
-        let mut tabs = div().id("redis-page-tabs").role(gpui_kit::Role::TabList).flex_1().min_w(px(0.)).h_full().flex().items_end().gap(px(Space::XXS)).overflow_hidden();
+        let tab_scroll = self.tab_scroll.clone();
+        let mut tabs = div()
+            .id("redis-page-tabs")
+            .test_support()
+            .role(gpui_kit::Role::TabList)
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_end()
+            .gap(px(Space::XXS))
+            // 滚动条例外：页签条高度只够一行页签，不画横向滚动条；溢出靠滚轮/触控板横滑与当前页签自动滚入视野。
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            .on_scroll(move |event: &gpui_kit::ScrollEvent, _, _| {
+                let (dx, dy) = match event.delta {
+                    gpui_kit::ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+                    gpui_kit::ScrollDelta::Lines(pt) => (pt.x * 32., pt.y * 32.),
+                };
+                // 桌面鼠标只有纵向滚轮时也映射为页签条横向滚动，避免窄屏页签难以横移。
+                if dx.abs() < 0.01 && dy.abs() >= 0.01 {
+                    let max_x = f32::from(tab_scroll.max_offset().x);
+                    if max_x > 0.5 {
+                        let offset = tab_scroll.offset();
+                        let next_x = (f32::from(offset.x) + dy).clamp(-max_x, 0.);
+                        tab_scroll.set_offset(gpui_kit::point(px(next_x), offset.y));
+                    }
+                }
+            });
+        let mut active_index = None;
+        let mut rendered_index = 0usize;
         for page in Page::ALL {
             if page == Page::Nodes && !self.topology.cluster {
                 continue;
             }
             let id = format!("redis-page:{}", page.id());
             let active = self.page == page;
+            if active {
+                active_index = Some(rendered_index);
+            }
+            rendered_index += 1;
             let live_dot = match page {
                 Page::PubSub if self.diag.sub_running => Some(if self.diag.sub_ready { p.ok } else { p.warn }),
                 Page::BigKeys if self.diag.big_running => Some(p.warn),
@@ -94,6 +128,52 @@ impl RedisPane {
                     .on_click(cmd_click(entity, id)),
             );
         }
+        if self.last_scrolled_page != self.page {
+            if let Some(index) = active_index {
+                self.tab_scroll.scroll_to_item(index);
+            }
+            self.last_scrolled_page = self.page;
+        }
+        let (overflow_left, overflow_right) = crate::ui::tabs::tab_overflow(&self.tab_scroll);
+        let tabs_wrap = div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .items_end()
+            .child(tabs)
+            .when(overflow_left, |this| {
+                this.child(
+                    div()
+                        .id("redis-tabs-overflow-left")
+                        .test_support()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(Space::LG))
+                        .bg(p.chrome.opacity(0.85))
+                        .border_l_2()
+                        .border_color(p.accent.opacity(0.75)),
+                )
+            })
+            .when(overflow_right, |this| {
+                this.child(
+                    div()
+                        .id("redis-tabs-overflow-right")
+                        .test_support()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(Space::LG))
+                        .bg(p.chrome.opacity(0.85))
+                        .border_r_2()
+                        .border_color(p.accent.opacity(0.75)),
+                )
+            });
         div()
             .id("redis-top-bar")
             .test_support()
@@ -104,13 +184,13 @@ impl RedisPane {
             .items_center()
             .gap(px(Space::MD))
             .border_b_1()
-            .border_color(p.line)
+            .border_color(p.line_soft)
             .bg(p.chrome)
             .child(identity)
             .when(self.topology.fallback.is_some(), |this| {
                 this.child(div().id("redis-cluster-fallback").test_support().child(kit::pill(SharedString::from(self.text("redis.cluster.fallbackChip")), p.warn, p.warn_soft)))
             })
-            .child(tabs)
+            .child(tabs_wrap)
             .child(self.render_status(p))
             .into_any_element()
     }
