@@ -23,6 +23,8 @@ use super::view::Workbench;
 /// 宽度够时才在右侧放详情栏；更窄时操作跟着选中行走。
 const DETAIL_MIN_WIDTH: f32 = 860.;
 const DETAIL_W: f32 = 320.;
+const DETAIL_W_WIDE: f32 = 340.;
+const TAG_MODAL_W: f32 = 440.;
 /// 标签可选的色调：与 `parse_tone` 一一对应。
 pub(super) const TONES: [&str; 5] = ["dev", "test", "prod", "info", "local"];
 
@@ -87,10 +89,10 @@ impl Workbench {
         };
         let layout_toggle = div()
             .flex_none()
-            .p(px(2.))
+            .p(px(Space::XXS))
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(px(Space::XXS))
             .rounded(px(Radius::CONTROL))
             .bg(p.sunken)
             .border_1()
@@ -101,21 +103,21 @@ impl Workbench {
                     .role(gpui_kit::Role::Button)
                     .aria_label(self.t("conn.page.layoutBoard"))
                     .aria_selected(board_mode)
-                    .h(px(m.control_h - 6.))
-                    .px(px(8.))
+                    .h(px(m.control_h - Space::SM))
+                    .px(px(Space::MD))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(Space::XS))
                     .rounded(px(Radius::CONTROL))
                     .text_size(px(TypeScale::XS))
                     .when(board_mode, |this| {
-                        this.bg(if p.dark { p.raised } else { p.surface })
+                        this.bg(p.raised)
                             .text_color(p.text)
                             .font_weight(FontWeight::MEDIUM)
-                            .shadow_sm()
+                            .shadow_xs()
                     })
                     .when(!board_mode, |this| this.text_color(p.text_muted).hover(|s| s.text_color(p.text)))
-                    .child(kit::icon(IconName::LayoutDashboard, 12., if board_mode { p.accent_text } else { p.text_muted }))
+                    .child(kit::icon(IconName::LayoutDashboard, kit::IconSize::INLINE, if board_mode { p.accent_text } else { p.text_muted }))
                     .child(self.t("conn.page.layoutBoard"))
                     .on_click(act("conn-layout-board", cx)),
             )
@@ -125,21 +127,21 @@ impl Workbench {
                     .role(gpui_kit::Role::Button)
                     .aria_label(self.t("conn.page.layoutList"))
                     .aria_selected(!board_mode)
-                    .h(px(m.control_h - 6.))
-                    .px(px(8.))
+                    .h(px(m.control_h - Space::SM))
+                    .px(px(Space::MD))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(Space::XS))
                     .rounded(px(Radius::CONTROL))
                     .text_size(px(TypeScale::XS))
                     .when(!board_mode, |this| {
-                        this.bg(if p.dark { p.raised } else { p.surface })
+                        this.bg(p.raised)
                             .text_color(p.text)
                             .font_weight(FontWeight::MEDIUM)
-                            .shadow_sm()
+                            .shadow_xs()
                     })
                     .when(board_mode, |this| this.text_color(p.text_muted).hover(|s| s.text_color(p.text)))
-                    .child(kit::icon(IconName::List, 12., if !board_mode { p.accent_text } else { p.text_muted }))
+                    .child(kit::icon(IconName::List, kit::IconSize::INLINE, if !board_mode { p.accent_text } else { p.text_muted }))
                     .child(self.t("conn.page.layoutList"))
                     .on_click(act("conn-layout-list", cx)),
             );
@@ -212,6 +214,7 @@ impl Workbench {
                         )
                     })
                     .child(div().flex_1())
+                    .when(total > 0 && self.model.viewport_width >= 680, |this| this.child(layout_toggle))
                     .children(secondary)
                     .child(self.launcher_action("conn-new", IconName::Plus, self.t("common.newConnection"), Some(&focus), "conn-new-launcher", true, &p, cx)),
             )
@@ -233,9 +236,7 @@ impl Workbench {
                         .when(filtering, |this| {
                             this.child(kit::tool_button("conn-filter-clear", Some(IconName::X), self.t("connections.filter.clear"), act("conn-filter-clear", cx)).small())
                         })
-                        .child(self.tag_chips(&p, cx))
-                        .child(div().flex_1())
-                        .when(self.model.viewport_width >= 680, |this| this.child(layout_toggle)),
+                        .child(self.tag_chips(&p, cx)),
                 )
             })
             .into_any_element()
@@ -742,6 +743,7 @@ impl Workbench {
                     ),
             );
 
+        let env_ribbon = kit::env_accent_bar(super::chrome::env_tone(&row.saved.env, &self.model.env_tags), p);
         kit::row_states(div().id(SharedString::from(row_id)), p)
             .test_support()
             .group(group)
@@ -750,21 +752,24 @@ impl Workbench {
             .aria_selected(selected)
             .aria_description(SharedString::from(aware.clone()))
             .when(self.model.menu.is_none(), |this| this.tooltip_text(SharedString::from(aware)))
+            .relative()
+            .overflow_hidden()
             .flex_1()
             .min_w(px(250.))
             .max_w(px(380.))
-            .p(px(12.))
+            .p(px(Space::LG))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(Space::MD))
             .rounded(px(Radius::PANEL))
             .border_1()
-            .when(selected, |this| this.border_color(p.accent.opacity(0.6)).bg(if p.dark { p.raised } else { p.surface }).shadow_sm())
+            .when(selected, |this| this.border_color(p.accent).bg(p.raised).shadow_sm())
             .when(!selected, |this| {
                 this.border_color(p.line_soft)
-                    .bg(if p.dark { p.raised } else { p.chrome })
+                    .bg(if p.dark { p.surface } else { p.chrome })
                     .hover(|style| style.border_color(p.line).bg(p.hover))
             })
+            .children(env_ribbon)
             .child(
                 div()
                     .flex()
@@ -976,10 +981,10 @@ impl Workbench {
 
     /// 详情栏：所选连接的身份、状态（含失败原因与一键重试）、常用操作、分组切换与配置摘要。
     fn connection_detail_panel(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let detail_w = if self.model.viewport_width >= 1080 { 340. } else { DETAIL_W };
+        let detail_w = if self.model.viewport_width >= 1080 { DETAIL_W_WIDE } else { DETAIL_W };
         let mut panel = div().id("conn-detail").test_support().flex_none().w(px(detail_w)).h_full().border_l_1().border_color(p.line_soft).bg(p.chrome).scroll_area_y();
         let Some(row) = self.model.connections.selected.as_ref().and_then(|id| self.model.connections.rows.iter().find(|row| &row.saved.id == id)).cloned() else {
-            return panel.child(div().p(px(20.)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t("conn.page.pickHint"))).into_any_element();
+            return panel.child(div().p(px(Space::XL)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t("conn.page.pickHint"))).into_any_element();
         };
         let id = row.saved.id.clone();
         let saved = &row.saved;
@@ -1276,23 +1281,26 @@ impl Workbench {
                 .child(kit::tool_button("conn-detail-tags", None, self.t("conn.page.manageTags"), act("tags-manage", cx)).xsmall()),
         );
 
+        let detail_env_ribbon = kit::env_accent_bar(super::chrome::env_tone(&saved.env, &self.model.env_tags), p);
         panel = panel.child(
             div()
-                .p(px(16.))
+                .relative()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
+                .children(detail_env_ribbon)
                 .child(
-                    kit::card(p)
-                        .p(px(14.))
+                    div()
+                        .p(px(Space::XL))
                         .flex()
                         .flex_col()
-                        .gap(px(11.))
+                        .gap(px(Space::LG))
+                        .border_b_1()
+                        .border_color(p.line_soft)
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(12.))
+                                .gap(px(Space::LG))
                                 .child(kit::engine_badge(saved.engine.as_str(), 36.))
                                 .child(
                                     div()
@@ -1300,7 +1308,7 @@ impl Workbench {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.))
+                                        .gap(px(Space::XS))
                                         .child(div().flex().font_weight(FontWeight::SEMIBOLD).text_size(px(TypeScale::LG)).child(kit::copyable(
                                             "conn-detail-name",
                                             saved.name.clone(),
@@ -1314,7 +1322,7 @@ impl Workbench {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.))
+                                                .gap(px(Space::SM))
                                                 .text_size(px(TypeScale::XS))
                                                 .text_color(if failed { p.danger } else { p.text_muted })
                                                 .child(kit::status_dot(dot))
@@ -1324,10 +1332,20 @@ impl Workbench {
                         )
                         .children(failure_callout)
                         .child(actions)
-                        .child(div().pt(px(4.)).border_t_1().border_color(p.line_soft).child(tools)),
+                        .child(div().pt(px(Space::XS)).border_t_1().border_color(p.line_soft).child(tools)),
                 )
-                .child(kit::card(p).p(px(14.)).child(table))
-                .when(!connected, |this| this.child(div().px(px(4.)).text_size(px(TypeScale::XS)).text_color(p.text_faint).child(self.t("conn.page.openHint")))),
+                .child(
+                    div()
+                        .p(px(Space::XL))
+                        .flex()
+                        .flex_col()
+                        .gap(px(Space::MD))
+                        .child(kit::eyebrow(self.t("ui.conn.section.connection"), p))
+                        .child(table)
+                        .when(!connected, |this| {
+                            this.child(div().pt(px(Space::XS)).text_size(px(TypeScale::XS)).text_color(p.text_faint).child(self.t("conn.page.openHint")))
+                        }),
+                ),
         );
         panel.into_any_element()
     }
@@ -1503,29 +1521,15 @@ impl Workbench {
         if self.model.env_tags.is_empty() && editor.is_none() {
             list = list.child(div().py(px(8.)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t("tags.empty")));
         }
-        let card = div()
-            .id("tag-manager")
+        let card = kit::modal_surface("tag-manager", self.t("tags.title"), TAG_MODAL_W, &p)
             .test_support()
-            .role(gpui_kit::Role::Dialog)
-            .aria_label(self.t("tags.title"))
-            .occlude()
-            .w(px(440.))
-            .max_w_full()
-            .p(px(18.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.line)
-            .rounded(px(Radius::PANEL))
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .p(px(Space::XL))
+            .gap(px(Space::LG))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(Space::XS))
                     .child(kit::title(self.t("tags.title"), TypeScale::LG, &p))
                     .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("tags.body"))),
             )
@@ -1535,17 +1539,17 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(Space::SM))
                     .when(editing.is_none(), |this| this.child(kit::secondary_button("tag-new", Some(IconName::Plus), self.t("tags.new"), act("tag-new", cx)).small()))
                     .child(div().flex_1())
                     .child(kit::primary_button("tags-close", None, self.t("tags.done"), act("tags-close", cx)).small()),
             );
         Some(
-            super::chrome::backdrop("tags-backdrop", 0.32, cx)
+            super::chrome::backdrop("tags-backdrop", p.scrim, cx)
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(16.))
+                .p(px(Space::XL))
                 .child(card)
                 .into_any_element(),
         )

@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::app::views::connections::{blank_draft, draft_fingerprint, draft_is_untouched, ConnectionPage, Secrets};
 use crate::app::views::history::{HistoryPage, HistorySection, LoadPlan};
 use crate::app::views::settings::{SaveState, SettingsForm, SettingsSection};
-use crate::app::views::welcome::WelcomePage;
+use crate::app::views::welcome::{WelcomePage, WelcomeWorkTab};
 use crate::app::model::ObjectTarget;
 use crate::app::{AppPage, CommandSpec, Density, Effect, FocusTarget, Locale, Shell, ThemePreference, COMMANDS};
 use crate::application::tasks::TaskToken;
@@ -923,7 +923,7 @@ impl WorkbenchModel {
             active_tab: None,
             connections: ConnectionPage::default(),
             history: HistoryPage::default(),
-            welcome: WelcomePage { has_connections: false },
+            welcome: WelcomePage::default(),
             menu: None,
             menu_return: FocusTarget::Editor,
             close_prompt: None,
@@ -1948,6 +1948,12 @@ impl WorkbenchModel {
             "welcome-history" => {
                 let _ = self.shell.dispatch("history");
                 self.refresh_history_on_entry();
+            }
+            "welcome-tab-recent" => {
+                self.welcome.work_tab = WelcomeWorkTab::Recent;
+            }
+            "welcome-tab-saved" => {
+                self.welcome.work_tab = WelcomeWorkTab::Saved;
             }
             _ => return false,
         }

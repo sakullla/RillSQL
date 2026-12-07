@@ -14,7 +14,7 @@ use crate::app::views::connections::LinkStatus;
 use crate::app::views::overview::{columns, format_size, OverviewColumn, OverviewLoad, OverviewState, OverviewTarget, MISSING};
 use crate::catalog::hierarchy::NavKind;
 use crate::catalog::{StatRow, StatsLevel};
-use crate::ui::kit::{self, Palette, TypeScale};
+use crate::ui::kit::{self, Palette, Space, TypeScale};
 use crate::ui::read_table::RowPick;
 
 use super::conn_modal::{ConnectAction, ConnectIntent};
@@ -475,14 +475,19 @@ impl Workbench {
         } else {
             String::new()
         };
+        let narrow_header = self.model.viewport_width < 820;
+        let filter_w = if narrow_header { 160. } else { 220. };
         let filter = self.input_for(DraftField::OverviewFilter, &self.model.text("catalog.overview.filter"), false, window, cx);
         let header = div()
+            .id("overview-header")
+            .test_support()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(Space::MD))
             .px(px(m.pane_pad()))
-            .py(px(8.))
+            .py(px(Space::MD))
+            .bg(p.chrome)
             .border_b_1()
             .border_color(p.line_soft)
             .child(kit::engine_badge(target.engine.as_str(), 18.))
@@ -508,10 +513,11 @@ impl Workbench {
                             .test_support()
                             .text_size(px(TypeScale::XS))
                             .text_color(p.text_muted)
+                            .truncate()
                             .child(SharedString::from(format!("{} · {count_text}{size_text}{cached_text}", self.model.text(heading_key)))),
                     ),
             )
-            .child(div().w(px(220.)).flex_none().child(filter))
+            .child(div().w(px(filter_w)).flex_none().child(filter))
             .child(
                 kit::icon_button("overview-refresh", IconName::RefreshCw, self.t("catalog.overview.refresh"), act("overview-refresh", cx))
                     .xsmall()
@@ -545,12 +551,12 @@ impl Workbench {
                     .aria_label(self.t(column.label_key()))
                     .flex_none()
                     .w(relative(column.width() / total_width))
-                    .min_w_0()
+                    .min_w(px(column.min_width()))
                     .h_full()
-                    .px(px(6.))
+                    .px(px(Space::SM))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(Space::XS))
                     .when(column.numeric(), |this| this.justify_end())
                     .text_size(px(TypeScale::XS))
                     .font_weight(FontWeight::MEDIUM)
@@ -696,11 +702,11 @@ impl Workbench {
                 }))
                 .flex_none()
                 .w(relative(column.width() / total_width))
-                .min_w_0()
-                .px(px(6.))
+                .min_w(px(column.min_width()))
+                .px(px(Space::SM))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(Space::SM))
                 .text_color(if faint { p.text_faint } else if *column == OverviewColumn::Name { p.text } else { p.text_muted })
                 .when(column.numeric(), |this| this.justify_end().font_features(kit::tabular_figures()));
             if *column == OverviewColumn::Name {

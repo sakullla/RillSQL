@@ -104,4 +104,9 @@ fn sizes_and_counts_format_for_humans_and_unknowns_show_a_dash() {
     assert_eq!(format_count(None), MISSING);
     assert_eq!(columns(crate::catalog::StatsLevel::Databases), &[OverviewColumn::Name, OverviewColumn::Tables, OverviewColumn::Size]);
     assert!(columns(crate::catalog::StatsLevel::Objects).contains(&OverviewColumn::Updated));
+    for level in [crate::catalog::StatsLevel::Databases, crate::catalog::StatsLevel::Schemas, crate::catalog::StatsLevel::Objects] {
+        for column in columns(level) {
+            assert!(column.min_width() >= 68., "{column:?} 应有最小宽度保护");
+        }
+    }
 }

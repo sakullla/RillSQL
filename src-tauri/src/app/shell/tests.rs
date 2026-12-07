@@ -1154,7 +1154,7 @@ async fn seven_engines_history(services: &Arc<AppServices>, model: &mut Workbenc
     assert_eq!(restored.shell.theme, ThemePreference::Dark);
     assert_eq!(restored.shell.locale, Locale::En);
     assert_eq!(restored.settings.editor_font, 18);
-    assert_eq!(restored.settings.editor_theme, "warm");
+    assert_eq!(restored.settings.editor_theme, "linen");
     assert!(restored.tabs.iter().all(|tab| !tab.uncommitted_cells));
 
     let stale = model.connections.begin(&services.tasks);
@@ -3691,7 +3691,7 @@ async fn every_public_setting_moves_both_ways_applies_immediately_and_persists()
     assert_eq!(model.settings.theme, "system");
     assert_eq!(model.settings.density, "compact");
     assert_eq!(model.settings.editor_font, 24);
-    assert_eq!(model.settings.editor_theme, "auto");
+    assert_eq!(model.settings.editor_theme, "studio");
     assert_eq!(model.settings.locale, "zh-CN");
     assert_eq!(model.settings.page_size, 1);
     assert_eq!(model.settings.preview_kb, 64);
@@ -3724,17 +3724,19 @@ async fn every_public_setting_moves_both_ways_applies_immediately_and_persists()
     let _ = model.dispatch("font-up");
     assert_eq!(model.settings.editor_font, 11);
 
-    model.settings.editor_theme = "auto".into();
+    model.settings.editor_theme = "studio".into();
     let _ = model.dispatch("editor-theme-prev");
-    assert_eq!(model.settings.editor_theme, "mono");
+    assert_eq!(model.settings.editor_theme, "pine");
     let _ = model.dispatch("editor-theme-next");
-    assert_eq!(model.settings.editor_theme, "auto");
-    // 设置页直接摆出全部配色：点哪个就是哪个，未知值回落到跟随主题。
+    assert_eq!(model.settings.editor_theme, "studio");
+    // 设置页 4 套联动主题卡片：直接选中对应预设，旧键（warm）平滑迁移到 linen，未知值回落到 studio。
     let _ = model.dispatch("editor-theme-set-warm");
-    assert_eq!(model.settings.editor_theme, "warm");
-    assert!(crate::app::views::settings::is_settings_command("editor-theme-set-warm"), "选配色要写盘");
+    assert_eq!(model.settings.editor_theme, "linen");
+    assert!(crate::app::views::settings::is_settings_command("editor-theme-set-linen"), "选配色要写盘");
+    let _ = model.dispatch("editor-theme-set-mist");
+    assert_eq!(model.settings.editor_theme, "mist");
     let _ = model.dispatch("editor-theme-set-neon");
-    assert_eq!(model.settings.editor_theme, "auto");
+    assert_eq!(model.settings.editor_theme, "studio");
 
     model.settings.set_page_size(1);
     let _ = model.dispatch("page-size-down");
@@ -3796,7 +3798,7 @@ async fn every_public_setting_moves_both_ways_applies_immediately_and_persists()
     assert_eq!(normalized.settings.theme, "system");
     assert_eq!(normalized.settings.density, "compact");
     assert_eq!(normalized.settings.editor_font, 24);
-    assert_eq!(normalized.settings.editor_theme, "auto");
+    assert_eq!(normalized.settings.editor_theme, "studio");
     assert_eq!(normalized.settings.locale, "zh-CN");
     assert_eq!(normalized.settings.page_size, 1);
     assert_eq!(normalized.settings.preview_kb, 64);
@@ -3807,7 +3809,7 @@ async fn every_public_setting_moves_both_ways_applies_immediately_and_persists()
         theme: "system".into(),
         density: "compact".into(),
         editor_font: 24,
-        editor_theme: "auto".into(),
+        editor_theme: "studio".into(),
         locale: "zh-CN".into(),
         page_size: 1,
         preview_kb: 64,
@@ -4600,7 +4602,8 @@ fn public_settings_reach_the_query_pane_without_a_restart(cx: &mut gpui_kit::Tes
     cx.update(|cx| {
         let query = view.read(cx).query.read(cx);
         assert_eq!(query.editor_font(), 14, "font-up 应下发到 QueryPane");
-        assert_eq!(query.editor_theme(), "contrast");
+        assert_eq!(query.editor_theme(), "linen");
+        assert_eq!(crate::ui::kit::active_preset(cx), crate::ui::kit::ThemePreset::Linen);
         assert_eq!(query.page_size(), 150);
         assert_eq!(query.preview_kb(), 2);
         assert_eq!(query.object_page(), 550);
@@ -4992,7 +4995,7 @@ fn narrow_window_keeps_the_four_entry_rail_and_low_frequency_commands(cx: &mut g
     });
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("activity").is_none(), "常驻左侧活动栏已移除");
-        assert!(window.try_find("topbar-nav").is_some(), "全局导航轻入口已并入融合顶栏");
+        assert!(window.try_find("topbar-nav-compact").is_some(), "侧栏收起时紧凑全局导航在融合顶栏可达");
         let expected: Vec<String> = crate::app::model::RAIL_TOP
             .iter()
             .chain(crate::app::model::RAIL_BOTTOM.iter())
@@ -6219,7 +6222,8 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
             };
 
             assert!(window.try_find("activity").is_none(), "{width}: 常驻活动栏已移除");
-            for id in ["toolbar", "topbar-nav", "tabs", "tab-new", "workbench-content", "status"] {
+            let nav_id = if view.read(cx).model.shell.sidebar_open { "sidebar-footer-nav" } else { "topbar-nav-compact" };
+            for id in ["toolbar", nav_id, "tabs", "tab-new", "workbench-content", "status"] {
                 inside(id, rect(id));
             }
             let toolbar = rect("toolbar");
@@ -6285,15 +6289,8 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
                 apart("连接选择/结果表格", picker, grid);
                 apart("消息页签/结果表格", log, grid);
                 apart("消息页签/执行", log, run);
-                if narrow {
-                    assert!(window.try_find("query-side-panel").is_none(), "{width}: 窄窗口里右侧面板默认收起");
-                } else {
-                    let side = check(window, "query-side-panel");
-                    apart("右侧面板/编辑器", side, editor);
-                    apart("右侧面板/结果表格", side, grid);
-                    apart("右侧面板/连接选择", side, picker);
-                    assert!(f32::from(side.origin.x) + 0.5 >= f32::from(editor.origin.x + editor.size.width), "{width}: 右侧面板在编辑器右边");
-                }
+                // T2 之后右侧大纲/对象面板在所有宽度下均默认收起，把 100% 宽度还给编辑器与结果区。
+                assert!(window.try_find("query-side-panel").is_none(), "{width}: 右侧面板默认收起");
                 // 消息页签在任何宽度都能点开。
                 window.click("query-log-tab", cx);
                 window.render_frame(cx);
@@ -6304,25 +6301,31 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
                 (editor, check(window, "query-grid"))
             })
             .unwrap();
-        if narrow {
-            cx.update_window(window, |_, window, cx| {
-                window.click("query-side-toggle", cx);
-                window.render_frame(cx);
-                let side = check(window, "query-side-panel");
-                // 打开时是浮层：编辑器与结果区不被挤开，执行与连接选择仍可见。
+        cx.update_window(window, |_, window, cx| {
+            window.click("query-side-toggle", cx);
+            window.render_frame(cx);
+            let side = check(window, "query-side-panel");
+            let grid = check(window, "query-grid");
+            let picker = check(window, "query-connection");
+            let run = check(window, "query-act-execute-query");
+            apart("右侧面板/结果表格", side, grid);
+            apart("右侧面板/执行", side, run);
+            apart("右侧面板/连接选择", side, picker);
+            if narrow {
+                // 窄屏打开时是浮层：编辑器与结果区不被挤开。
                 assert_eq!(check(window, "query-editor"), editor_before, "{width}: 打开浮层不改变编辑器布局");
-                let grid = check(window, "query-grid");
-                apart("右侧浮层/结果表格", side, grid);
-                apart("右侧浮层/执行", side, check(window, "query-act-execute-query"));
-                apart("右侧浮层/连接选择", side, check(window, "query-connection"));
-                window.click("query-side-close", cx);
-                window.render_frame(cx);
-                assert!(window.try_find("query-side-panel").is_none(), "{width}: 关上后收起");
-                assert_eq!(check(window, "query-editor"), editor_before, "{width}: 关上后编辑器回到原布局");
-                assert_eq!(check(window, "query-grid"), grid_before, "{width}: 关上后结果表格回到原布局");
-            })
-            .unwrap();
-        }
+            } else {
+                let editor = check(window, "query-editor");
+                apart("右侧面板/编辑器", side, editor);
+                assert!(f32::from(side.origin.x) + 0.5 >= f32::from(editor.origin.x + editor.size.width), "{width}: 右侧面板在编辑器右边");
+            }
+            window.click("query-side-close", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("query-side-panel").is_none(), "{width}: 关上后收起");
+            assert_eq!(check(window, "query-editor"), editor_before, "{width}: 关上后编辑器回到原布局");
+            assert_eq!(check(window, "query-grid"), grid_before, "{width}: 关上后结果表格回到原布局");
+        })
+        .unwrap();
 
         // “返回”与浮层关闭按钮同样在各宽度可达。
         cx.update(|cx| view.update(cx, |view, cx| view.perform("compare", cx)));
@@ -6545,6 +6548,10 @@ fn query_log_side_panel_and_record_view_follow_locale_theme_and_density(cx: &mut
     let seen = |cx: &mut gpui_kit::TestAppContext| -> Seen {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            if window.try_find("query-side-panel").is_none() {
+                window.click("query-side-toggle", cx);
+                window.render_frame(cx);
+            }
             window.click("query-log-tab", cx);
             window.render_frame(cx);
             let label = |window: &mut gpui_kit::Window, id: &str| {
@@ -6672,6 +6679,8 @@ fn query_workspace_scenario(cx: &mut gpui_kit::TestAppContext) -> [bool; 6] {
             query.update(cx, |pane, cx| {
                 let _ = pane.grid_command("grid-record-toggle", cx);
             });
+            window.render_frame(cx);
+            window.click("query-side-toggle", cx);
             window.render_frame(cx);
             let toolbar = window.find("query-act-execute-query").visible() && window.find("query-connection").visible();
             let outline = window.find("query-outline").visible();
@@ -13404,10 +13413,11 @@ fn every_surface_offers_exactly_one_open_file_entry(cx: &mut gpui_kit::TestAppCo
     assert_eq!(crate::app::Shell::command("open-file").and_then(|command| command.chord()), Some("Mod+O"));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("top-open-file").visible(), "顶栏有打开文件");
+        assert!(window.try_find("top-open-file").is_none(), "减负顶栏不再堆叠打开文件按钮");
         for gone in ["top-sqlite", "top-open-sql", "welcome-card-sqlite", "welcome-card-open-sql"] {
             assert!(window.try_find(gone).is_none(), "{gone} 已合并");
         }
+        assert!(window.find("explorer-open-file").visible(), "资源管理器空态保留打开文件入口");
         assert!(window.find("welcome-card-open-file").visible(), "欢迎页只有一张打开文件卡片");
         view.update(cx, |view, cx| view.perform("activity-connections", cx));
         window.render_frame(cx);
@@ -15297,8 +15307,10 @@ fn zero_rail_overlay_sidebar_and_integrated_topbar_tabs(cx: &mut gpui_kit::TestA
         assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y) - 0.5);
         assert!(f32::from(tabs.origin.y + tabs.size.height) <= f32::from(toolbar.origin.y + toolbar.size.height) + 0.5);
         assert!(f32::from(tabs_empty.size.width) >= 24., "融合顶栏右侧留白（tabs-empty）保持可拖拽宽度，实际 {}", f32::from(tabs_empty.size.width));
-        for id in ["top-sidebar", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings", "top-search", "top-open-file", "top-theme"] {
-            assert!(window.find(id).visible(), "融合顶栏控件 {id} 在 640px 下仍可见");
+        assert!(window.try_find("top-open-file").is_none(), "减负顶栏不再重复放置打开文件按钮");
+        assert!(window.find("sidebar-footer-nav").visible(), "展开的覆盖式侧栏底部提供固定全局导航");
+        for id in ["top-sidebar", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings", "top-search", "top-theme"] {
+            assert!(window.find(id).visible(), "融合顶栏与侧栏底部导航控件 {id} 在 640px 下仍可见");
         }
     })
     .unwrap();
@@ -16120,5 +16132,271 @@ async fn importing_a_file_restores_groups_and_order_through_import_rows() {
     assert_eq!(layout.groups[0].1, [ids[2].clone(), ids[0].clone()], "组内顺序保留");
     assert_eq!(layout.ungrouped, [ids[1].clone()]);
     drop((source, target));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------- T3 全局外壳、欢迎页、连接、设置与概览重塑
+
+#[gpui_kit::test]
+fn t3_decluttered_topbar_explorer_footer_nav_and_compare_active_state(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-t3-topbar-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1280., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.shell.sidebar_open = true;
+            view.perform("new-query", cx);
+        });
+    });
+    // 1. 停靠侧栏展开时：顶栏去重（无 #topbar-nav-compact / #top-open-file / #top-new-query），
+    //    全局导航固定在侧栏底部 #sidebar-footer-nav，且贴在 #explorer-list 下方不重叠。
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("topbar-nav-compact").is_none(), "侧栏展开时顶栏不重复显示导航集群");
+        assert!(window.try_find("top-open-file").is_none(), "顶栏不再堆叠打开文件按钮");
+        assert!(window.try_find("top-new-query").is_none(), "工作区态顶栏不重复放置新建查询按钮");
+        let list_b = window.find("explorer-list").bounds();
+        let footer_b = window.find("sidebar-footer-nav").bounds();
+        assert!(
+            f32::from(footer_b.origin.y) >= f32::from(list_b.origin.y + list_b.size.height) - 0.5,
+            "底部固定导航应贴在对象树列表下方，不压住列表项"
+        );
+        for id in ["cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
+            assert!(window.find(id).visible(), "侧栏底部导航应展示 {id}");
+        }
+        // 侧栏拉窄到 < 220px 时自动切纯图标模式，仍可见且不越界。
+        view.update(cx, |view, cx| {
+            view.model.set_sidebar_width(200.);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("sidebar-footer-nav").visible(), "窄侧栏下底部导航仍可见");
+        for id in ["cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
+            assert!(window.find(id).visible(), "窄侧栏底部导航图标 {id} 仍可点击");
+        }
+    })
+    .unwrap();
+
+    // 2. 收起侧栏后：顶栏自动出现紧凑导航 #topbar-nav-compact，切到 AppPage::Compare 时工作台导航项保持激活。
+    cx.update_window(window, |_, window, cx| {
+        window.click("top-sidebar", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-footer-nav").is_none());
+        assert!(window.find("topbar-nav-compact").visible(), "侧栏收起时顶栏呈现紧凑导航");
+        view.update(cx, |view, cx| {
+            view.model.shell.page = AppPage::Compare;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("cmd-activity-workspace").selected(),
+            Some(true),
+            "AppPage::Compare 下工作台导航项必须保持选中态"
+        );
+        // 切到连接管理页时，顶栏展示面包屑与返回工作台按钮。
+        window.click("cmd-activity-connections", cx);
+        window.render_frame(cx);
+        assert!(window.find("topbar-back-workspace").visible(), "非工作区页顶栏应提供返回工作台轻按钮");
+        window.click("topbar-back-workspace", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.shell.page), AppPage::Workspace);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn t3_status_bar_shows_live_caret_and_selection_stats(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-t3-status-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1200., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("new-query", cx);
+            view.plant_query_result(
+                vec!["id".to_owned(), "amount".to_owned()],
+                vec![
+                    vec!["1".to_owned(), "10".to_owned()],
+                    vec!["2".to_owned(), "20".to_owned()],
+                    vec!["3".to_owned(), "30".to_owned()],
+                ],
+                cx,
+            );
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 编辑器实时光标出现在状态栏（替代旧的嵌入式 22px 光标条）。
+        let caret = window.find("status-caret");
+        assert!(caret.visible(), "查询工作台状态栏应显示实时光标位置");
+        let caret_label = caret.label().unwrap_or_default().to_owned();
+        assert!(caret_label.contains('1'), "光标初始应在 1 行 1 列，实际：{caret_label}");
+        assert!(window.try_find("status-selection").is_none(), "单格选区不显示多格统计");
+
+        // 全选结果网格 3×2 数值区域，状态栏应立即呈现选区统计且不与提示重叠。
+        view.update(cx, |view, cx| {
+            view.query.update(cx, |pane, cx| {
+                let _ = pane.grid_command("select-all-cells", cx);
+            });
+        });
+        window.render_frame(cx);
+        let stats_el = window.find("status-selection");
+        assert!(stats_el.visible(), "多格选区应显示在状态栏");
+        let stats_label = stats_el.label().unwrap_or_default().to_owned();
+        assert!(stats_label.contains('6'), "应显示选中格数 6，实际：{stats_label}");
+        let notice_b = window.find("status-notice").bounds();
+        let stats_b = stats_el.bounds();
+        let caret_b = window.find("status-caret").bounds();
+        assert!(
+            f32::from(notice_b.origin.x + notice_b.size.width) <= f32::from(stats_b.origin.x) + 0.5,
+            "状态提示不应与选区统计重叠"
+        );
+        assert!(
+            f32::from(stats_b.origin.x + stats_b.size.width) <= f32::from(caret_b.origin.x) + 0.5,
+            "选区统计不应与光标位置重叠"
+        );
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn t3_welcome_quick_cards_no_orphan_wrap_and_recent_saved_switcher(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-t3-welcome-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 1. 720px / 800px 视口（侧栏收起时内容宽 720/800）：3 枚快速开始卡始终等宽排在一行，绝不折成 2+1 孤儿行。
+    for width in [720., 800., 960.] {
+        let (window, view) = open_workbench_sized(cx, services_at(&dir), false, width, 760.);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.model.shell.sidebar_open = false;
+                view.model.connections.rows = vec![record_for("pg", "Atlas", Engine::Postgres)];
+                view.model.history.runs = vec![history_run("r1", "SELECT 1", "pg", "ok")];
+                view.model.history.saved = vec![crate::query::SavedQuery {
+                    id: "s1".into(),
+                    name: "每日汇总".into(),
+                    sql: "SELECT COUNT(*) FROM orders".into(),
+                    connection_id: "pg".into(),
+                    connection_name: "Atlas".into(),
+                    database_name: "shop".into(),
+                    engine: "postgres".into(),
+                    updated_at: "2026-12-07T00:00:00Z".into(),
+                }];
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let c1 = window.find("welcome-card-new-conn").bounds();
+            let c2 = window.find("welcome-card-open-file").bounds();
+            let c3 = window.find("welcome-card-query").bounds();
+            assert!(
+                (f32::from(c1.origin.y) - f32::from(c2.origin.y)).abs() <= 1.0
+                    && (f32::from(c2.origin.y) - f32::from(c3.origin.y)).abs() <= 1.0,
+                "{width}px 下 3 枚快速开始卡应同排无 2+1 孤儿折行: y=({}, {}, {})",
+                f32::from(c1.origin.y),
+                f32::from(c2.origin.y),
+                f32::from(c3.origin.y)
+            );
+            // 默认显示最近查询分页，不与已保存查询混排。
+            assert!(window.try_find("welcome-run-r1").is_some(), "最近查询分页应显示最近记录");
+            assert!(window.try_find("welcome-saved-s1").is_none(), "最近查询分页不应混入已保存查询");
+            // 切换到已保存分页。
+            window.click("welcome-tab-saved", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-saved-s1").is_some(), "已保存分页应显示保存的查询");
+            assert!(window.try_find("welcome-run-r1").is_none(), "已保存分页不应混入最近执行记录");
+        })
+        .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn t3_settings_theme_preset_cards_sync_and_live_sql_preview(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-t3-settings-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1200., 840.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("settings", cx));
+        window.render_frame(cx);
+        assert!(window.find("settings-theme-presets").visible(), "设置外观分区应呈现主题预设卡片网格");
+        for id in [
+            "editor-theme-set-studio",
+            "editor-theme-set-linen",
+            "editor-theme-set-mist",
+            "editor-theme-set-pine",
+        ] {
+            assert!(window.find(id).visible(), "4 套联动主题卡片 {id} 应全部可见");
+        }
+        assert_eq!(window.find("editor-theme-set-studio").selected(), Some(true));
+        let preview_before_h = f32::from(window.find("settings-editor-preview-code").bounds().size.height);
+
+        // 点击森墨青玉主题卡片：全局 ThemePreset 立即联动生效。
+        window.click("editor-theme-set-pine", cx);
+        window.render_frame(cx);
+        assert_eq!(crate::ui::kit::active_preset(cx), crate::ui::kit::ThemePreset::Pine);
+        assert_eq!(window.find("editor-theme-set-pine").selected(), Some(true));
+
+        // 增大编辑器字号：实时 SQL 预览区真实随字号缩放。
+        for _ in 0..4 {
+            window.click("font-up", cx);
+        }
+        window.render_frame(cx);
+        let preview_after_h = f32::from(window.find("settings-editor-preview-code").bounds().size.height);
+        assert!(
+            preview_after_h > preview_before_h,
+            "增大 editor_font 后 SQL 预览高度应随真实字号增大 ({preview_before_h} -> {preview_after_h})"
+        );
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn t3_connection_modal_uses_modal_surface_and_overview_uses_chrome_header(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-t3-modal-overview-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1080., 760.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.perform("theme-dark", cx);
+            view.perform("connections", cx);
+            view.model.connections.rows = vec![
+                record_for("pg-1", "ProdPG", Engine::Postgres),
+                record_for("my-1", "DevMySQL", Engine::Mysql),
+            ];
+            view.model.connections.rows[0].saved.env = "prod".into();
+            view.model.connections.selected = Some("pg-1".into());
+            view.model.conn_board_cards = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("conn-row-pg-1").visible());
+        assert!(window.find("conn-row-my-1").visible());
+        assert!(window.find("conn-detail").visible());
+
+        // 打开连接弹窗：验证使用 kit::modal_surface（Role::Dialog）。
+        window.click("conn-new", cx);
+        window.render_frame(cx);
+        let modal = window.find("conn-modal");
+        assert!(modal.visible(), "连接弹窗应可见");
+        assert_eq!(modal.role(), Some(gpui_kit::Role::Dialog), "连接弹窗应接入 kit::modal_surface (Role::Dialog)");
+        view.update(cx, |view, cx| view.perform("conn-cancel", cx));
+        window.render_frame(cx);
+
+        // 打开数据库概览：验证统一页头存在且比例列具最小宽保护。
+        view.update(cx, |view, cx| {
+            view.model.connections.status.insert("pg-1".into(), LinkStatus::Connected);
+            view.model.overview_click_connection("pg-1", false);
+            view.model.shell.page = AppPage::Workspace;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("overview-header").visible(), "概览页应渲染统一 p.chrome 页头");
+        let name_col = window.find("overview-sort-name").bounds();
+        assert!(f32::from(name_col.size.width) >= 119., "概览名称列应受最小宽保护，实际 {}", f32::from(name_col.size.width));
+    })
+    .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }

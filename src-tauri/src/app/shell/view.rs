@@ -430,6 +430,7 @@ impl Workbench {
         let weak_self = cx.entity().downgrade();
         let mut model = WorkbenchModel::new(Shell::default());
         let _ = model.shell.set_prefers_dark(matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
+        crate::ui::kit::set_theme_preset(crate::ui::kit::ThemePreset::parse(&model.settings.editor_theme), cx);
         crate::ui::kit::apply_theme(matches!(model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark), cx);
         Self {
             model,
@@ -1182,14 +1183,12 @@ impl Workbench {
 
     /// 密度发布成全局尺寸：网格、记录视图、结构/Mongo/Redis/对比等子视图都从 `Metrics::of` 取行高与控件高。
     /// 变了就通知全部子视图重绘，切换密度立即生效。
-    fn sync_density(&mut self, cx: &mut Context<Self>) {
-        if !self.model.shell.density.metrics().publish(cx) {
-            return;
-        }
+    fn notify_all_panes(&mut self, cx: &mut Context<Self>) {
         self.query.update(cx, |_, cx| cx.notify());
         self.table.update(cx, |_, cx| cx.notify());
         self.structure.update(cx, |_, cx| cx.notify());
         self.admin.update(cx, |_, cx| cx.notify());
+        self.object_editor.update(cx, |_, cx| cx.notify());
         self.exchange.update(cx, |_, cx| cx.notify());
         self.compare.update(cx, |_, cx| cx.notify());
         self.diagram.update(cx, |_, cx| cx.notify());
@@ -1197,9 +1196,22 @@ impl Workbench {
         self.mongo.update(cx, |_, cx| cx.notify());
     }
 
+    fn sync_density(&mut self, cx: &mut Context<Self>) {
+        if !self.model.shell.density.metrics().publish(cx) {
+            return;
+        }
+        self.notify_all_panes(cx);
+    }
+
     /// 公开设置只在这里下发；每个工作项打开或新建时沿用当前值，不需要重启。
     fn sync_view_settings(&mut self, cx: &mut Context<Self>) {
         let settings = self.model.settings.to_settings();
+        let preset = crate::ui::kit::ThemePreset::parse(&settings.editor_theme);
+        let preset_changed = crate::ui::kit::active_preset(cx) != preset;
+        crate::ui::kit::set_theme_preset(preset, cx);
+        if preset_changed {
+            self.notify_all_panes(cx);
+        }
         // 对象提示是全局的：所有 SQL 编辑器的补全与悬停提供者下一次请求时读取。
         crate::ui::SqlEditor::publish_object_hints(crate::app::views::settings::ObjectHints::parse(&settings.object_hints), cx);
         self.query.update(cx, |pane, cx| pane.apply_public_settings(&settings, cx));
@@ -1696,6 +1708,7 @@ impl Workbench {
     fn adopt_shell(&mut self, effect: Effect, cx: &mut Context<Self>) {
         match effect {
             Effect::ApplyTheme => {
+                crate::ui::kit::set_theme_preset(crate::ui::kit::ThemePreset::parse(&self.model.settings.editor_theme), cx);
                 let dark = matches!(self.model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark);
                 crate::ui::kit::apply_theme(dark, cx);
             }
@@ -1706,6 +1719,7 @@ impl Workbench {
 
     pub(crate) fn apply_effect(&mut self, effect: Effect, cx: &mut Context<Self>) {
         self.adopt_shell(effect, cx);
+        crate::ui::kit::set_theme_preset(crate::ui::kit::ThemePreset::parse(&self.model.settings.editor_theme), cx);
         let dark = matches!(self.model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark);
         crate::ui::kit::apply_theme(dark, cx);
     }

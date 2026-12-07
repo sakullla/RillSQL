@@ -178,6 +178,16 @@ impl OverviewColumn {
         }
     }
 
+    /// 窄屏最小列宽保护：防止比例列在紧凑视口下被挤碎或文字叠压。
+    pub fn min_width(self) -> f32 {
+        match self {
+            Self::Name => 120.,
+            Self::Comment => 96.,
+            Self::Updated => 96.,
+            Self::Tables | Self::Rows | Self::Size => 68.,
+        }
+    }
+
     pub fn text(self, row: &StatRow) -> String {
         match self {
             Self::Name => row.name.clone(),
