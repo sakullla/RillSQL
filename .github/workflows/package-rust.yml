@@ -37,7 +37,20 @@ jobs:
       - name: Build the release binary
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --bin rillsql
       - name: Package with cargo-packager 0.11.8
-        run: cargo run --release --manifest-path src-tauri/Cargo.toml --bin rillsql-package --features packager --locked -- --formats ${{ matrix.formats }} --out src-tauri/target/packager
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            appimage_cache="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+            mkdir -p "$appimage_cache"
+            if [[ ! -s "$appimage_cache/AppRun-x86_64" ]]; then
+              curl -fsSL --retry 3 --retry-all-errors \
+                -o "$appimage_cache/AppRun-x86_64" \
+                "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64"
+            fi
+            chmod 0755 "$appimage_cache/AppRun-x86_64"
+          fi
+          cargo run --release --manifest-path src-tauri/Cargo.toml --bin rillsql-package --features packager --locked -- --formats ${{ matrix.formats }} --out src-tauri/target/packager
       - uses: actions/upload-artifact@v7
         with:
           name: packager-${{ matrix.platform }}

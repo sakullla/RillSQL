@@ -176,6 +176,18 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            # cargo-packager 0.11.8 downloads AppRun with mode 0764 (0744 after cp/umask),
+            # which newer appimagetool rejects unless AppRun is at least 0755.
+            appimage_cache="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+            mkdir -p "$appimage_cache"
+            if [[ ! -s "$appimage_cache/AppRun-x86_64" ]]; then
+              curl -fsSL --retry 3 --retry-all-errors \
+                -o "$appimage_cache/AppRun-x86_64" \
+                "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64"
+            fi
+            chmod 0755 "$appimage_cache/AppRun-x86_64"
+          fi
           cargo run --release --manifest-path src-tauri/Cargo.toml --bin rillsql-package --features packager --locked --target ${{ matrix.target }} -- --formats "${{ matrix.bundles }}" --out src-tauri/target/packager
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
           case "$RUNNER_OS" in
