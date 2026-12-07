@@ -30,7 +30,7 @@ use crate::i18n::{self, Locale};
 use crate::query::assist::{CompletionScope, EntryInfo};
 use crate::query::complete::{self, Resolved};
 use crate::query::functions;
-use crate::ui::kit::{Palette, Radius, TypeScale};
+use crate::ui::kit::{Palette, Radius, ScrollAreaExt as _, Space, Tip as _, TypeScale};
 
 /// Ctrl/⌘+点击跳转定义用的自定义 URI 方案：`rillsql-object://<连接>/<库>/<模式>/<对象>?kind=<种类>`。
 pub const OBJECT_SCHEME: &str = "rillsql-object";
@@ -394,22 +394,20 @@ pub struct SqlEditor {
     tracked: Option<TrackKey>,
     /// 底部状态行：光标行列与选区大小，随 track 一起更新。
     caret: Caret,
+    /// 是否显示编辑器内置 22px 光标状态栏：独立原型模式默认开启，嵌入查询窗口时关闭（光标信息并入全局状态栏）。
+    show_status_bar: bool,
     statement_marks: RangeDecorationCollection,
+    /// 当前语句行号侧细竖条，配合低饱和底色清晰标识执行范围。
+    statement_gutter: GutterDecorationCollection,
     error_marks: RangeDecorationCollection,
     /// 出错语句的整段底色（比错误位置本身浅一档）。
     error_statements: RangeDecorationCollection,
     error_gutter: GutterDecorationCollection,
     /// 当前错误标记的范围；下一次编辑或重新执行时清除。
     errors: Vec<Range<usize>>,
-    /// 当前执行错误（行尾标记与错误弹层读取）；与 errors 同时清除。
+    /// 当前执行错误（行尾标记与非遮挡错误详情条读取）；与 errors 同时清除。
     exec_errors: Vec<ExecError>,
-    /// 展开着第几个行尾错误标记的错误弹层。
-    lens_open: Option<usize>,
-    /// 鼠标正停在第几个标记 / 第几个弹层上。标记和弹层之间隔着出错语句，
-    /// 离开其中一个时延迟收起，移到另一个上就保持展开。
-    lens_chip_hover: Option<usize>,
-    lens_card_hover: Option<usize>,
-    /// 点击标记后固定展开（再点一次、Esc、点击弹层外或开始编辑时收起），不依赖鼠标停留。
+    /// 点击行尾错误 chip 后展开的非遮挡错误详情条索引（再点一次、Esc 或关闭按钮收起）。
     lens_pinned: Option<usize>,
     /// 标记错误时的草稿全文；下一次编辑与它比较，只清除被改动语句的标记。
     marked_text: Option<String>,
@@ -640,9 +638,10 @@ impl SqlEditor {
             state
         });
         // 装饰集合一开始就建好：槽位常驻，出现错误标记时文本不会横移。
-        let (statement_marks, error_statements, error_marks, error_gutter) = state.update(cx, |state, cx| {
+        let (statement_marks, statement_gutter, error_statements, error_marks, error_gutter) = state.update(cx, |state, cx| {
             (
                 state.create_range_decorations_collection(Vec::new(), cx),
+                state.create_gutter_decorations_collection(Vec::new(), cx),
                 state.create_range_decorations_collection(Vec::new(), cx),
                 state.create_range_decorations_collection(Vec::new(), cx),
                 state.create_gutter_decorations_collection(Vec::new(), cx),
@@ -734,15 +733,14 @@ impl SqlEditor {
             current_statement: None,
             tracked: None,
             caret: Caret::default(),
+            show_status_bar: true,
             statement_marks,
+            statement_gutter,
             error_marks,
             error_statements,
             error_gutter,
             errors: Vec::new(),
             exec_errors: Vec::new(),
-            lens_open: None,
-            lens_chip_hover: None,
-            lens_card_hover: None,
             lens_pinned: None,
             marked_text: None,
             facts,
@@ -811,12 +809,20 @@ impl SqlEditor {
         let current = statement_at(&engine, &value, cursor);
         if current != self.current_statement || previous.is_some_and(|(_, _, _, _, was)| was != dark) {
             self.current_statement = current.clone();
-            let mut color = Palette::of(cx).accent;
-            color.a = if dark { 0.10 } else { 0.06 };
+            let accent = Palette::of(cx).accent;
+            let mut color = accent;
+            color.a = if dark { 0.09 } else { 0.05 };
+            let mut gutter_color = accent;
+            gutter_color.a = if dark { 0.55 } else { 0.45 };
             let marks = current
+                .clone()
                 .map(|range| vec![RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color)])
                 .unwrap_or_default();
+            let gutter = current
+                .map(|range| vec![GutterDecoration::new(range).with_color(gutter_color)])
+                .unwrap_or_default();
             self.statement_marks.set(marks, cx);
+            self.statement_gutter.set(gutter, cx);
         }
         let mut hint = signature_at(&engine, &value, cursor);
         match (&hint, self.dismissed) {
@@ -834,6 +840,15 @@ impl SqlEditor {
     /// 底部状态行读到的光标与选区（测试和查询页读取）。
     pub fn caret(&self) -> Caret {
         self.caret
+    }
+
+    /// 控制是否显示编辑器自带的底部 22px 光标栏（查询页嵌入时关闭，把空间还给 SQL 编辑区）。
+    pub fn set_show_status_bar(&mut self, show: bool) {
+        self.show_status_bar = show;
+    }
+
+    pub fn show_status_bar(&self) -> bool {
+        self.show_status_bar
     }
 
     /// Esc：关掉这对括号的签名提示，直到光标离开或进入另一个调用。
@@ -914,16 +929,30 @@ impl SqlEditor {
         }
     }
 
-    /// 收起错误卡片（Esc、点击外部）；标记本身保留。
+    /// 收起错误详情条（Esc、关闭按钮）；错误标记本身保留。
     pub fn dismiss_error_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.error_popover_open().is_none() {
+        if self.lens_pinned.is_none() {
             return false;
         }
-        self.lens_open = None;
         self.lens_pinned = None;
-        self.lens_card_hover = None;
         cx.notify();
         true
+    }
+
+    /// 展开指定索引对应的非遮挡错误详情条（与结果区错误定位/查看联动）。
+    pub fn open_error_detail(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.exec_errors.len() {
+            return;
+        }
+        let anchor = self
+            .error_lines(cx)
+            .into_iter()
+            .find(|(_, members)| members.contains(&index))
+            .map(|(_, members)| members[0])
+            .unwrap_or(index);
+        self.lens_pinned = Some(anchor);
+        self.state.update(cx, |state, cx| state.clear_diagnostic_popover(cx));
+        cx.notify();
     }
 
     /// 行尾标记的分组：每个出错行一个标记，值是这一行的全部错误序号（按出现顺序）。
@@ -1379,7 +1408,8 @@ impl Render for SqlEditor {
         let focused = self.is_focused(window, cx);
         let popup = self.signature.clone().filter(|_| focused).map(|hint| self.signature_popup(&hint, cx));
         let lenses = self.error_lenses(cx);
-        let status = self.caret_status(cx);
+        let error_bar = self.error_detail_bar(cx);
+        let status = self.show_status_bar.then(|| self.caret_status(cx));
         div()
             .id("sql-editor")
             .relative()
@@ -1399,7 +1429,8 @@ impl Render for SqlEditor {
                         .text_color(rgb(foreground)),
                 ),
             )
-            .child(status)
+            .children(error_bar)
+            .children(status)
             .children(lenses)
             .children(popup)
     }
@@ -1561,26 +1592,9 @@ fn inside_input(state: &EditorState, top: Pixels, height: Pixels) -> bool {
     top >= input.origin.y && top + height <= input.origin.y + input.size.height
 }
 
-/// 离开错误标记或弹层后，等这么久再收起（够鼠标从标记移到隔着语句的弹层上）。
-const LENS_CLOSE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
-
-/// 错误弹层的顶边：出错语句（从首个显示行顶边到最后一个显示行底边）下方在编辑器里放得下就放下方，
-/// 否则上方放得下放上方；都放不下时仍放在语句下方，越过编辑器下缘压在结果区上，而不压在语句上。
-/// 语句的下缘已经滚到可见区以下时贴着编辑器下缘之外。
-fn popover_top(statement: (Pixels, Pixels), height: Pixels, input: (Pixels, Pixels)) -> Pixels {
-    let gap = px(4.);
-    let (first, last) = statement;
-    let (input_top, input_bottom) = input;
-    let below = last + gap;
-    if below + height <= input_bottom {
-        return below;
-    }
-    let above = first - gap - height;
-    if above >= input_top {
-        return above;
-    }
-    below.min(input_bottom)
-}
+/// 非遮挡错误详情条的最大高度：多条同错行可在条内滚动，不挤占过多代码视野。
+const ERROR_DETAIL_BAR_MAX_H: f32 = 132.;
+const ERROR_ACCENT_BAR_W: f32 = 3.;
 
 fn kit_icon_alert(color: gpui_kit::Hsla) -> AnyElement {
     crate::ui::kit::icon(gpui_kit::assets::IconName::TriangleAlert, 11., color).into_any_element()
@@ -1656,84 +1670,50 @@ impl SqlEditor {
 
 impl SqlEditor {
     fn reset_lens(&mut self) {
-        self.lens_open = None;
-        self.lens_chip_hover = None;
-        self.lens_card_hover = None;
         self.lens_pinned = None;
     }
 
-    /// 第几个错误弹层正在显示（测试读取）。
+    /// 当前展开的非遮挡错误详情条对应的错误序号（测试与联动读取）。
     pub fn error_popover_open(&self) -> Option<usize> {
-        self.lens_open.or(self.lens_pinned)
+        self.lens_pinned
     }
 
-    /// 标记或弹层的悬停变化。移上去立即展开；移开后延迟一小段再看两者是否都已离开，
-    /// 鼠标从标记移到弹层（中间隔着出错语句）不会让弹层先消失。
-    fn lens_hover(&mut self, index: usize, card: bool, hovered: bool, cx: &mut Context<Self>) {
-        let slot = if card { &mut self.lens_card_hover } else { &mut self.lens_chip_hover };
-        if hovered {
-            *slot = Some(index);
-            if self.lens_open != Some(index) {
-                self.lens_open = Some(index);
-                cx.notify();
-            }
-            // 标记与弹层遮住了编辑器的鼠标移动：鼠标从波浪线移到这里时，编辑器自己的诊断弹层收不到
-            // “离开”，会和错误弹层同时挂在屏上（原生截图里两个弹层并存）。同一时刻只留一个。
-            self.state.update(cx, |state, cx| state.clear_diagnostic_popover(cx));
-            return;
-        }
-        if *slot == Some(index) {
-            *slot = None;
-        }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LENS_CLOSE_DELAY).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.lens_open == Some(index) && this.lens_chip_hover != Some(index) && this.lens_card_hover != Some(index) {
-                    this.lens_open = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 行尾错误标记：出错行右侧一个简短标记（错误码 + 原文首行）。鼠标移上去或点击展开错误弹层：
-    /// 错误码、完整信息和复制按钮。弹层放在出错语句整段的下方（放不下时放在上方，都放不下时放到
-    /// 编辑器下缘之外），贴着编辑器右缘，不压住出错语句的任何一行。
+    /// 紧凑行尾错误标记：只呈现 18px 错误 chip，悬停不自动弹出覆盖代码的浮层卡片；
+    /// 点击 chip 切换底部停靠的非遮挡错误详情条（`#sql-error-detail-bar`）。
     fn error_lenses(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.exec_errors.is_empty() {
             return Vec::new();
         }
         let p = Palette::of(cx);
         let locale = self.locale.get();
-        let shown = self.error_popover_open();
+        let shown = self.lens_pinned;
+        let toggle_tip = SharedString::from(i18n::text(locale, "query.error.toggleDetail"));
         let mut out = Vec::new();
         for (_, members) in self.error_lines(cx) {
             let index = members[0];
             let error = &self.exec_errors[index];
             let label = lens_label(error, members.len(), locale);
+            let active = shown == Some(index);
             let chip = div()
                 .id(("sql-error-lens-chip", index))
                 .test_support()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .px(px(6.))
+                .gap(px(Space::XS))
+                .px(px(Space::SM))
                 .h(px(18.))
                 .rounded(px(Radius::CONTROL))
                 .bg(p.danger_soft)
+                .when(active, |this| this.border_1().border_color(p.danger))
                 .text_color(p.danger)
                 .text_size(px(TypeScale::XS))
                 .cursor_pointer()
                 .occlude()
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.lens_hover(index, false, *hovered, cx)))
+                .tooltip_text(toggle_tip.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.lens_pinned = if this.lens_pinned == Some(index) { None } else { Some(index) };
                     if this.lens_pinned.is_some() {
                         this.state.update(cx, |state, cx| state.clear_diagnostic_popover(cx));
-                    }
-                    if this.lens_pinned.is_none() && this.lens_open == Some(index) && this.lens_chip_hover != Some(index) {
-                        this.lens_open = None;
                     }
                     cx.notify();
                 }))
@@ -1753,95 +1733,143 @@ impl SqlEditor {
                 Some(point(x, chip_top))
             });
             out.push(deferred(floating).with_priority(1).into_any_element());
-            if shown == Some(index) {
-                let line_errors: Vec<ExecError> = members.iter().map(|at| self.exec_errors[*at].clone()).collect();
-                let card = self.error_popover(index, &line_errors, locale, cx);
-                let statement = error.statement.clone().unwrap_or_else(|| error.range.clone());
-                let floating = Floating::new(("sql-error-popover-anchor", index), self.state.clone(), card, move |state, size| {
-                    let geometry = state.prepaint_caret_geometry()?;
-                    let input = geometry.input_bounds();
-                    // 错误标记本身已经滚出可见区时不弹（与标记同进同出）。
-                    let (top, line_height) = row_top(state, offset)?;
-                    let chip_top = top + (line_height - px(18.)).max(px(0.)) / 2.;
-                    if !inside_input(state, chip_top, px(18.)) {
-                        return None;
-                    }
-                    let (first, _) = row_top(state, statement.start).unwrap_or((top, line_height));
-                    let (last, last_height) = row_top(state, statement.end).unwrap_or((top, line_height));
-                    let span = (first, last + last_height);
-                    let y = popover_top(span, size.height, (input.origin.y, input.origin.y + input.size.height));
-                    let x = (input.origin.x + input.size.width - size.width - px(14.)).max(input.origin.x);
-                    Some(point(x, y))
-                });
-                out.push(deferred(floating).with_priority(2).into_any_element());
-            }
         }
         out
     }
 
-    fn error_popover(&self, index: usize, errors: &[ExecError], locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+    /// 非遮挡错误详情条：作为编辑器容器的底部 `flex_none` 兄弟节点停靠，绝不覆盖正在编辑的代码行。
+    fn error_detail_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let index = self.lens_pinned?;
+        if index >= self.exec_errors.len() {
+            return None;
+        }
+        let members = self
+            .error_lines(cx)
+            .into_iter()
+            .find(|(_, members)| members.contains(&index))
+            .map(|(_, members)| members)
+            .unwrap_or_else(|| vec![index]);
+        let errors: Vec<ExecError> = members.iter().filter_map(|at| self.exec_errors.get(*at).cloned()).collect();
+        if errors.is_empty() {
+            return None;
+        }
         let p = Palette::of(cx);
+        let locale = self.locale.get();
         let copy_text = errors.iter().map(ExecError::copy_text).collect::<Vec<_>>().join("\n");
+        let locate_range = errors[0].range.clone();
         let title_of = |error: &ExecError| match error.code.as_deref() {
             Some(code) => i18n::fill(&i18n::text(locale, "query.errors.codeTitle"), &[("code", code)]),
             None => i18n::text(locale, "query.log.error"),
         };
-        let mut entries = div().flex().flex_col().gap(px(6.));
-        for (at, error) in errors.iter().enumerate() {
-            let slot = error_slot(index, at);
-            entries = entries
-                .child(div().id(("sql-error-popover-title", slot)).font_weight(FontWeight::SEMIBOLD).text_color(p.danger).child(SharedString::from(title_of(error))))
-                // 原文可以用鼠标选中复制。
-                .child(
-                    div()
-                        .id(("sql-error-popover-message", slot))
-                        .test_support()
-                        .child(crate::ui::kit::selectable_text(("sql-error-popover-text", slot), error.message.clone())),
-                );
-        }
-        div()
-            .id(("sql-error-popover", index))
-            .test_support()
-            .occlude()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.lens_hover(index, true, *hovered, cx)))
-            // 点击卡片和行尾标记以外的地方收起；点在标记上交给标记自己的切换。
-            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                if this.lens_chip_hover != Some(index) {
-                    this.dismiss_error_popover(cx);
-                }
-            }))
+        let mut entries = div()
+            .id("sql-error-detail-list")
+            .flex_1()
+            .min_w_0()
+            .max_h(px(ERROR_DETAIL_BAR_MAX_H))
+            .scroll_area_y()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .max_w(px(460.))
-            .p(px(8.))
-            .rounded(px(Radius::PANEL))
-            .border_1()
-            .border_color(p.danger)
-            .bg(p.raised)
-            .shadow_md()
-            .text_size(px(TypeScale::SM))
-            .text_color(p.text)
-            .child(entries)
-            .child(
+            .gap(px(Space::XS));
+        for (at, error) in errors.iter().enumerate() {
+            let slot = error_slot(index, at);
+            entries = entries.child(
                 div()
                     .flex()
-                    .justify_end()
-                    .gap(px(6.))
-                    .child(crate::ui::kit::secondary_button(
-                        ("sql-error-popover-clear", index),
-                        Some(gpui_kit::assets::IconName::Close),
-                        i18n::text(locale, "query.errors.clearMarks"),
-                        cx.listener(|this, _, _, cx| this.clear_errors(cx)),
-                    ))
-                    .child(crate::ui::kit::secondary_button(
-                        ("sql-error-popover-copy", index),
-                        Some(gpui_kit::assets::IconName::Copy),
-                        i18n::text(locale, "query.errors.copy"),
-                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())),
-                    )),
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .child(
+                        div()
+                            .id(("sql-error-detail-title", slot))
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::XS))
+                            .text_size(px(TypeScale::XS))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.danger)
+                            .child(kit_icon_alert(p.danger))
+                            .child(SharedString::from(title_of(error))),
+                    )
+                    .child(
+                        div()
+                            .id(("sql-error-detail-message", slot))
+                            .test_support()
+                            .text_size(px(TypeScale::SM))
+                            .text_color(p.text)
+                            .child(crate::ui::kit::selectable_text(("sql-error-detail-text", slot), error.message.clone())),
+                    ),
+            );
+        }
+        let actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(Space::XS))
+            .child(
+                crate::ui::kit::tool_button(
+                    ("sql-error-detail-locate", index),
+                    Some(gpui_kit::assets::IconName::Crosshair),
+                    SharedString::from(i18n::text(locale, "query.error.locate")),
+                    cx.listener(move |this, _, window, cx| {
+                        this.select_range(locate_range.clone(), cx);
+                        this.focus(window, cx);
+                    }),
+                )
+                .xsmall(),
             )
-            .into_any_element()
+            .child(
+                crate::ui::kit::tool_button(
+                    ("sql-error-detail-copy", index),
+                    Some(gpui_kit::assets::IconName::Copy),
+                    SharedString::from(i18n::text(locale, "query.error.copy")),
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())),
+                )
+                .xsmall(),
+            )
+            .child(
+                crate::ui::kit::icon_button(
+                    ("sql-error-detail-clear", index),
+                    gpui_kit::assets::IconName::Eraser,
+                    SharedString::from(i18n::text(locale, "query.errors.clearMarks")),
+                    cx.listener(|this, _, _, cx| this.clear_errors(cx)),
+                )
+                .xsmall(),
+            )
+            .child(
+                crate::ui::kit::icon_button(
+                    ("sql-error-detail-dismiss", index),
+                    gpui_kit::assets::IconName::X,
+                    SharedString::from(i18n::text(locale, "query.error.dismiss")),
+                    cx.listener(|this, _, _, cx| {
+                        this.dismiss_error_popover(cx);
+                    }),
+                )
+                .xsmall(),
+            );
+        Some(
+            div()
+                .id("sql-error-detail-bar")
+                .test_support()
+                .flex_none()
+                .flex()
+                .items_start()
+                .bg(p.raised)
+                .border_t_1()
+                .border_color(p.line_soft)
+                .child(div().flex_none().w(px(ERROR_ACCENT_BAR_W)).self_stretch().bg(p.danger))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(Space::MD))
+                        .py(px(Space::SM))
+                        .flex()
+                        .items_start()
+                        .gap(px(Space::MD))
+                        .child(entries)
+                        .child(actions),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 签名提示浮层：贴在光标上方，不压住下方的补全弹层；还没有光标几何时不显示。
@@ -2751,7 +2779,7 @@ mod tests {
         .unwrap();
         cx.update(|cx| {
             assert_eq!(editor.read(cx).font_size(), 20, "渲染帧后字号仍是设置值");
-            assert_eq!(editor.read(cx).theme(), "warm");
+            assert_eq!(editor.read(cx).theme(), "linen", "旧版 warm 平滑迁移至 linen 联动预设");
             assert_ne!(editor.read(cx).theme_colors(false), settings::editor_theme_colors("auto", false));
             editor.update(cx, |editor, _| editor.set_font_size(999));
             assert_eq!(editor.read(cx).font_size(), 24, "字号按设置范围归一");
@@ -3100,23 +3128,25 @@ select 1;";
         .unwrap();
     }
 
-    /// 错误弹层的位置：语句下方放得下放下方，否则上方，都放不下越过编辑器下缘；任何情况都不与语句重叠。
-    #[test]
-    fn the_error_popover_is_placed_clear_of_the_failing_statement() {
-        let input = (px(0.), px(400.));
-        // 下方放得下。
-        assert_eq!(popover_top((px(40.), px(100.)), px(120.), input), px(104.));
-        // 下方放不下、上方放得下。
-        assert_eq!(popover_top((px(200.), px(380.)), px(120.), input), px(76.));
-        // 上下都放不下：放在语句下方，越过编辑器下缘。
-        assert_eq!(popover_top((px(60.), px(330.)), px(120.), input), px(334.));
-        // 语句下缘已经滚出可见区：贴着编辑器下缘之外。
-        assert_eq!(popover_top((px(20.), px(900.)), px(120.), input), px(400.));
-        for (statement, height) in [((px(40.), px(100.)), px(120.)), ((px(200.), px(380.)), px(120.)), ((px(60.), px(330.)), px(120.)), ((px(20.), px(900.)), px(120.))] {
-            let top = popover_top(statement, height, input);
-            let visible = (statement.0.max(input.0), statement.1.min(input.1));
-            assert!(top + height <= visible.0 || top >= visible.1, "弹层压住了可见的语句行：{statement:?} -> {top:?}");
-        }
+    /// 嵌入模式关闭内部 22px 光标状态栏，但实时光标位置与选区统计继续更新。
+    #[gpui_kit::test]
+    fn embedded_mode_hides_status_bar_while_keeping_live_caret(cx: &mut TestAppContext) {
+        let (window, editor) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_sql("select 1;\nselect 2;", window, cx);
+                editor.set_show_status_bar(false);
+                editor.select_range(10..16, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("sql-editor-caret").is_none(), "嵌入模式不画独立 22px 状态栏");
+            let caret = editor.read(cx).caret();
+            assert_eq!(caret.line, 2);
+            assert_eq!(caret.col, 7);
+            assert_eq!(caret.chars, 6);
+        })
+        .unwrap();
     }
 
     /// 外壳有浮层（快捷键面板、模态……）时，行尾错误标记不画：它是 deferred 绘制，
@@ -3176,8 +3206,8 @@ select 1;";
         .unwrap();
     }
 
-    /// R9：悬停或点击行尾标记展开错误弹层；弹层不压住多行出错语句的任何一行；
-    /// 鼠标从标记移到弹层（中间隔着语句）时弹层不消失，离开两者后才收起；点击标记后固定展开。
+    /// 非遮挡错误反馈：悬停行尾标记不自动弹出大块卡片遮挡代码；点击标记展开底部非遮挡详情条，
+    /// 详情条位于代码区之外，支持一键定位出错位置、复制错误原文和再次点击/关闭按钮收起。
     #[gpui_kit::test]
     fn the_error_popover_stays_clear_of_the_statement_and_survives_moving_onto_it(cx: &mut TestAppContext) {
         let (window, editor) = open(cx);
@@ -3193,74 +3223,38 @@ select 1;";
             window.render_frame(cx);
             editor.update(cx, |editor, cx| editor.mark_exec_errors(vec![error.clone()], cx));
             window.render_frame(cx);
-            // 鼠标先停在波浪线上：编辑器自己的诊断弹层出现。
+            // 悬停行尾错误 chip 不自动弹出遮挡代码的浮层卡片。
+            window.hover(("sql-error-lens-chip", 0usize), cx);
+            window.render_frame(cx);
+            assert_eq!(editor.read(cx).error_popover_open(), None, "悬停标记不自动弹出卡片遮挡代码");
+            assert!(window.try_find("sql-error-detail-bar").is_none());
+            // 鼠标先停在波浪线上：编辑器自己的诊断弹层出现；点击标记展开详情条时收起诊断弹层避免重叠。
             let squiggle = gpui_kit::base::input::DiagnosticEntry {
                 range: start..end,
                 diagnostic: Diagnostic::new(offset_to_position(&editor.read(cx).state.read(cx).text().clone(), start)..offset_to_position(&editor.read(cx).state.read(cx).text().clone(), end), "duplicate key"),
             };
             editor.update(cx, |editor, cx| editor.state.update(cx, |state, cx| state.present_diagnostic(squiggle, cx)));
             assert!(editor.read(cx).state.read(cx).diagnostic_popover().is_some());
-            window.hover(("sql-error-lens-chip", 0usize), cx);
+            window.click(("sql-error-lens-chip", 0usize), cx);
             window.render_frame(cx);
-            assert_eq!(editor.read(cx).error_popover_open(), Some(0), "悬停标记展开弹层");
-            // 标记遮住了编辑器的鼠标移动：诊断弹层收不到“离开”，由错误弹层收起它，屏上只留一个。
-            assert!(editor.read(cx).state.read(cx).diagnostic_popover().is_none(), "两个弹层不能同时挂着");
-            window.render_frame(cx);
-            let card = window.find(("sql-error-popover", 0usize)).bounds();
+            assert_eq!(editor.read(cx).error_popover_open(), Some(0), "点击标记展开非遮挡错误详情条");
+            assert!(editor.read(cx).state.read(cx).diagnostic_popover().is_none(), "展开详情条时收起诊断弹层");
+            let bar = window.find("sql-error-detail-bar").bounds();
             let state = editor.read(cx).state.read(cx);
-            let (first, _) = row_top(state, start).expect("语句首行几何");
-            let (last, height) = row_top(state, end).expect("语句末行几何");
-            let card_top = card.origin.y;
-            let card_bottom = card.origin.y + card.size.height;
-            assert!(card_top >= last + height || card_bottom <= first, "弹层压住了出错语句：card {card:?}, statement {first:?}..{:?}", last + height);
-        })
-        .unwrap();
-        // 从标记移到弹层：标记先离开，延迟到了之后弹层仍在（鼠标在弹层上）。
-        cx.update_window(window, |_, window, cx| {
-            window.hover(("sql-error-popover", 0usize), cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        cx.executor().advance_clock(LENS_CLOSE_DELAY * 2);
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(editor.read(cx).error_popover_open(), Some(0), "鼠标在弹层上时不收起");
-            window.click(("sql-error-popover-copy", 0usize), cx);
+            let input_bottom = state.prepaint_caret_geometry().expect("光标几何").input_bounds().bottom();
+            assert!(bar.origin.y + px(0.5) >= input_bottom, "错误详情条必须停靠在代码视口外、绝不遮挡代码：bar {bar:?}, input_bottom {input_bottom:?}");
+            // 复制错误与定位错误。
+            window.click(("sql-error-detail-copy", 0usize), cx);
             assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(error.copy_text()), "复制按钮复制错误码与原文");
-            // 两者都离开：延迟后收起。
-            window.hover("sql-editor-caret", cx);
+            editor.update(cx, |editor, cx| editor.select_range(0..0, cx));
+            window.click(("sql-error-detail-locate", 0usize), cx);
             window.render_frame(cx);
-        })
-        .unwrap();
-        cx.executor().advance_clock(LENS_CLOSE_DELAY * 2);
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(editor.read(cx).error_popover_open(), None, "离开标记和弹层后收起");
-            assert!(window.try_find(("sql-error-popover", 0usize)).is_none());
-            // 点击标记固定展开，鼠标离开也不收起；再点一次收起。
+            assert_eq!(editor.read(cx).selected_range(cx), start..end, "定位按钮跳转到错误范围");
+            // 再次点击标记收起详情条。
             window.click(("sql-error-lens-chip", 0usize), cx);
-            window.hover("sql-editor-caret", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        cx.executor().advance_clock(LENS_CLOSE_DELAY * 2);
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(editor.read(cx).error_popover_open(), Some(0), "点击后固定展开");
-            assert!(window.find(("sql-error-popover", 0usize)).visible());
-            window.click(("sql-error-lens-chip", 0usize), cx);
-            window.hover("sql-editor-caret", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        cx.executor().advance_clock(LENS_CLOSE_DELAY * 2);
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(editor.read(cx).error_popover_open(), None, "再点一次收起");
+            assert!(window.try_find("sql-error-detail-bar").is_none());
         })
         .unwrap();
     }
@@ -3326,24 +3320,24 @@ select 1;";
             assert_eq!(lens_label(&errors[0], 1, Locale::ZhCn), "1054 · Unknown column 'bad1'");
             assert!(window.try_find(("sql-error-lens-chip", 1usize)).is_none(), "同一行不重复画标记");
             assert!(window.try_find(("sql-error-lens-chip", 2usize)).is_some());
-            // 点击固定展开：卡片逐条列出两条错误，原文是可选择文本。
+            // 点击展开非遮挡错误详情条：逐条列出两条错误，原文是可选择文本。
             window.click(("sql-error-lens-chip", 0usize), cx);
             window.render_frame(cx);
             assert_eq!(editor.read(cx).error_popover_open(), Some(0));
-            assert!(window.try_find(("sql-error-popover-message", 0usize)).is_some());
-            assert!(window.try_find(("sql-error-popover-message", 1usize)).is_some());
+            assert!(window.try_find(("sql-error-detail-message", 0usize)).is_some());
+            assert!(window.try_find(("sql-error-detail-message", 1usize)).is_some());
             // Esc 收起，标记保留。
             window.press("escape", cx);
             window.render_frame(cx);
-            assert_eq!(editor.read(cx).error_popover_open(), None, "Esc 关闭错误卡片");
-            assert_eq!(editor.read(cx).exec_errors().len(), 3, "关闭卡片不清除标记");
-            // 再次固定展开，点击卡片外部收起。
+            assert_eq!(editor.read(cx).error_popover_open(), None, "Esc 关闭错误详情条");
+            assert_eq!(editor.read(cx).exec_errors().len(), 3, "关闭详情条不清除标记");
+            // 再次展开，点击关闭按钮收起。
             window.click(("sql-error-lens-chip", 2usize), cx);
             window.render_frame(cx);
             assert_eq!(editor.read(cx).error_popover_open(), Some(2));
-            window.click("sql-editor-caret", cx);
+            window.click(("sql-error-detail-dismiss", 2usize), cx);
             window.render_frame(cx);
-            assert_eq!(editor.read(cx).error_popover_open(), None, "点击外部关闭错误卡片");
+            assert_eq!(editor.read(cx).error_popover_open(), None, "关闭按钮收起错误详情条");
             // 修改第三条语句：只清除它的标记，第一条的两个错误保留。
             let bad3 = range("bad3");
             editor.update(cx, |editor, cx| {
@@ -3361,7 +3355,7 @@ select 1;";
             // 清除错误标记按钮清掉其余标记。
             window.click(("sql-error-lens-chip", 0usize), cx);
             window.render_frame(cx);
-            window.click(("sql-error-popover-clear", 0usize), cx);
+            window.click(("sql-error-detail-clear", 0usize), cx);
             window.render_frame(cx);
             assert!(editor.read(cx).exec_errors().is_empty());
         })

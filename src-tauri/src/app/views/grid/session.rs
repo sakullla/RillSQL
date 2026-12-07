@@ -14,9 +14,12 @@ use crate::state::ColumnLayout;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SelectionStats {
     pub cells: usize,
+    pub non_null_count: usize,
     pub numeric_count: usize,
     pub sum: f64,
     pub avg: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +218,16 @@ impl CopyFormat {
             CopyFormat::Json => "grid.copyAs.json",
             CopyFormat::Markdown => "grid.copyAs.markdown",
             CopyFormat::Insert => "grid.copyAs.insert",
+        }
+    }
+
+    pub fn menu_label_key(self) -> &'static str {
+        match self {
+            CopyFormat::TsvHeader => "grid.copy.tsvHeader",
+            CopyFormat::Csv => "grid.copy.csv",
+            CopyFormat::Json => "grid.copy.json",
+            CopyFormat::Markdown => "grid.copy.markdown",
+            CopyFormat::Insert => "grid.copy.sqlInsert",
         }
     }
 
@@ -2387,8 +2400,8 @@ impl SharedGrid {
         selected_cell_count(&self.regions, &self.minus, self.rows.len(), self.columns.len())
     }
 
-    /// 多格选区的即时统计（选中格数；存在 2 个及以上数值格时给出求和与均值）。
-    /// 单格选择不出现统计胶囊；超大选区对数值统计设上限以免每帧扫描全表。
+    /// 多格选区的即时统计（选中格数、非空数；存在数值格时给出求和、均值、最小值与最大值）。
+    /// 单格选择不出现统计胶囊；超大选区对逐格扫描设上限以免每帧阻塞主线程。
     pub fn selection_stats(&self) -> Option<SelectionStats> {
         let (r0, c0, r1, c1) = self.selection_bounds()?;
         if r0 == r1 && c0 == c1 && self.regions.len() <= 1 {
@@ -2398,17 +2411,25 @@ impl SharedGrid {
         if count < 2 {
             return None;
         }
+        let mut non_null_count = 0usize;
         let mut numeric_count = 0usize;
         let mut sum = 0.0f64;
+        let mut min: Option<f64> = None;
+        let mut max: Option<f64> = None;
         if count <= 4_096 {
             for (row, column) in self.selection() {
                 if row < self.rows.len() && column < self.columns.len() {
                     let shown = self.show_cell(row, column, false);
+                    if !matches!(shown.kind, CellKind::Null | CellKind::Unset | CellKind::Default | CellKind::Auto) {
+                        non_null_count += 1;
+                    }
                     if shown.kind == CellKind::Text {
                         if let Ok(value) = shown.label.trim().parse::<f64>() {
                             if value.is_finite() {
                                 numeric_count += 1;
                                 sum += value;
+                                min = Some(min.map_or(value, |cur| cur.min(value)));
+                                max = Some(max.map_or(value, |cur| cur.max(value)));
                             }
                         }
                     }
@@ -2416,7 +2437,7 @@ impl SharedGrid {
             }
         }
         let avg = if numeric_count > 0 { sum / numeric_count as f64 } else { 0.0 };
-        Some(SelectionStats { cells: count, numeric_count, sum, avg })
+        Some(SelectionStats { cells: count, non_null_count, numeric_count, sum, avg, min, max })
     }
 
     pub fn selection_within_loaded(&self) -> bool {
@@ -5788,6 +5809,27 @@ pub struct ColumnHeader {
     pub foreign: bool,
     /// 数字列：值右对齐，位数一眼可比。
     pub numeric: bool,
+    /// JSON / JSONB 列：单元格显示紧凑 `{ }` 标识以便快捷在记录抽屉检视。
+    pub json: bool,
+}
+
+pub fn json_type(type_name: &str) -> bool {
+    type_name.to_ascii_lowercase().contains("json")
+}
+
+/// 判断单元格内容是否应显示紧凑 JSON `{ }` 标识：
+/// - JSON/JSONB 列中以 `{` 或 `[` 开头的非空文本（含长值截断预览）直接识别；
+/// - 普通文本列中完整合法的 JSON 对象或数组（`{...}` / `[...]`）同样识别，避免 `[info]` 之类普通日志误判。
+pub fn is_json_value(json_column: bool, text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if json_column {
+        return trimmed.starts_with('{') || trimmed.starts_with('[');
+    }
+    let shaped = (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    shaped && trimmed.len() <= 16_384 && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
 }
 
 impl SharedGrid {
@@ -5804,6 +5846,7 @@ impl SharedGrid {
             } else {
                 self.values_look_numeric(column)
             },
+            json: known_type && json_type(&item.type_name),
         })
     }
 

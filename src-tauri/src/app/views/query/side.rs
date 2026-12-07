@@ -32,7 +32,7 @@ pub enum SideMode {
     Object,
 }
 
-/// 每个查询标签自己的右侧面板状态。open 为 None 表示用户还没动过，按宽窄取默认值。
+/// 每个查询标签自己的右侧面板状态。open 为 None 表示用户还没动过，默认收起以把水平空间还给 SQL 与结果区。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SideState {
     pub open: Option<bool>,
@@ -40,8 +40,8 @@ pub struct SideState {
 }
 
 impl SideState {
-    pub fn is_open(&self, narrow: bool) -> bool {
-        self.open.unwrap_or(!narrow)
+    pub fn is_open(&self, _narrow: bool) -> bool {
+        self.open.unwrap_or(false)
     }
 }
 
@@ -158,7 +158,7 @@ impl SidePanel<'_> {
                         .test_support()
                         .flex_1()
                         .h_full()
-                        .bg(p.sunken.opacity(if p.dark { 0.55 } else { 0.45 }))
+                        .bg(p.scrim_soft)
                         .occlude()
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();

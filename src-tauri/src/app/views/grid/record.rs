@@ -12,7 +12,7 @@ use crate::ui::kit::{self, Metrics, Palette, Radius, Space, Tip as _, TypeScale}
 use crate::ui::kit::ScrollAreaExt as _;
 use crate::ui::FormatViewer;
 
-use super::session::{type_abbr, CellKind, SharedGrid};
+use super::session::{is_json_value, json_type, type_abbr, CellKind, SharedGrid};
 use super::GridPane;
 
 /// 记录面板只读字段值的最大预览高度：避免单条长/多行文本把其余字段挤出可视区。
@@ -46,6 +46,8 @@ pub struct RecordField {
     pub type_name: String,
     pub label: String,
     pub null: bool,
+    /// JSON 列或合法 JSON 对象/数组值，展示紧凑 `{ }` 标识并可一键在检视器展开。
+    pub json: bool,
     /// 这一格显示的只是预览片段；完整值要从查看器读取。
     pub preview: bool,
     /// 这一列在网格里被隐藏了；记录视图仍列出它，只是标出来。
@@ -81,12 +83,16 @@ pub fn record_view(grid: &SharedGrid) -> Option<RecordView> {
         .enumerate()
         .map(|(column, name)| {
             let shown = grid.show_cell(row, column, false);
+            let type_name = grid.column_type(column).unwrap_or("").to_owned();
+            let label = grid.cell_label(row, column);
+            let json = matches!(shown.kind, CellKind::Text | CellKind::Large) && is_json_value(json_type(&type_name), &label);
             RecordField {
                 column,
                 name,
-                type_name: grid.column_type(column).unwrap_or("").to_owned(),
-                label: grid.cell_label(row, column),
+                type_name,
+                label,
                 null: shown.kind == CellKind::Null,
+                json,
                 preview: shown.preview,
                 hidden: grid.column_hidden(column),
             }
@@ -295,13 +301,37 @@ pub fn render_record(
                                     .min_w_0()
                                     .max_h(px(RECORD_VALUE_MAX_H))
                                     .overflow_hidden()
+                                    .px(px(Space::XS))
+                                    .py(px(Space::XXS))
+                                    .rounded(px(Radius::TAG))
                                     .flex()
                                     .items_center()
+                                    .gap(px(Space::XS))
                                     .font_family(mono.clone())
                                     .text_size(px(TypeScale::SM))
                                     .cursor_pointer()
-                                    .tooltip_text(if edit.writable { t("grid.record.editValue") } else { t("grid.status.readonly") })
+                                    .hover(|style| style.bg(p.surface))
+                                    .tooltip_text(if field.json {
+                                        t("grid.cell.jsonHint")
+                                    } else if edit.writable {
+                                        t("grid.record.editValue")
+                                    } else {
+                                        t("grid.status.readonly")
+                                    })
                                     .when(!field.null, |this| this.text_color(p.text))
+                                    .when(field.json, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(Space::XXS))
+                                                .rounded(px(Radius::TAG))
+                                                .bg(p.accent_soft)
+                                                .text_size(px(TypeScale::XS))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.accent_text)
+                                                .child(SharedString::from("{ }")),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .min_w_0()

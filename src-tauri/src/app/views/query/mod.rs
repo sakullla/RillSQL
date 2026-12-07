@@ -18,17 +18,17 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{resizable_panel, v_resizable, ActiveTheme as _, Sizable as _, Size};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    relative, AnyElement, App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 use crate::ui::kit::{self, Metrics, Palette, Space, Tip as _, Radius, TypeScale};
 use crate::ui::tabs::{self, Reveal, TabSpec};
 
-use crate::app::views::grid::{GridPane, GridTarget, QuerySheet};
+use crate::app::views::grid::{GridPane, GridTarget, QuerySheet, SelectionStats};
 use crate::app::model::ObjectTarget;
 use crate::app::Density;
 use crate::application::AppServices;
@@ -41,6 +41,15 @@ use crate::query::exec::AutoRewrite;
 pub use side::{SideMode, SideState};
 use batch::BatchControl;
 use crate::ui::{ObjectHandler, ObjectLink, SqlEditor};
+
+/// 活动 SQL 编辑器的实时光标与选区摘要（行列从 1 开始，供外壳状态栏消费）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caret {
+    pub line: usize,
+    pub col: usize,
+    pub chars: usize,
+    pub lines: usize,
+}
 
 #[derive(Clone)]
 pub struct TabSnap {
@@ -78,6 +87,31 @@ pub struct SyncEffect {
     pub opens: Vec<OpenRequest>,
     pub targets: Vec<TargetRequest>,
     pub selected_object: Option<String>,
+}
+
+/// 编辑器与结果区的分栏方向（按标签独立记忆；视口窄于 800px 时自动回退为上下分栏）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitAxis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+const DEFAULT_SPLIT_RATIO: f32 = 0.5;
+const SPLIT_MIN_RATIO: f32 = 0.15;
+const SPLIT_MAX_RATIO: f32 = 0.85;
+const SPLIT_MIN_EDITOR_H: f32 = 120.;
+const SPLIT_MIN_RESULTS_H: f32 = 90.;
+const SPLIT_MIN_HORIZONTAL_W: f32 = 240.;
+const SPLIT_LINE_REST_PX: f32 = 1.;
+const SPLIT_LINE_ACTIVE_PX: f32 = 2.;
+
+struct SplitGhost;
+
+impl Render for SplitGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.))
+    }
 }
 
 /// 一个查询标签的结果区布局。只存在内存里，按标签区分，不写入会话。
@@ -192,8 +226,12 @@ pub struct QueryPane {
     results_menu_requested: bool,
     /// 每个查询标签自己的结果区布局（普通 / 全屏 / 收起）。
     result_layout: HashMap<String, ResultLayout>,
-    /// 每个查询标签自己的编辑器 / 结果分割比例。
-    splits: HashMap<String, Entity<gpui_kit::component::ResizableState>>,
+    /// 每个查询标签自己的编辑器 / 结果分栏方向与分割比例（默认上下 50/50）。
+    split_axis: HashMap<String, SplitAxis>,
+    split_ratios: HashMap<String, f32>,
+    split_dragging: bool,
+    /// 观察结果网格的选区统计变化，驱动外壳状态栏实时更新。
+    _grid_watch: gpui_kit::Subscription,
     /// 公开设置：编辑器字号/配色、查询读取行数、预览上限、对象上限、空值文本。
     editor_font: i64,
     editor_theme: String,
@@ -659,6 +697,13 @@ impl QueryPane {
                 }
             }
         });
+        let last_stats = std::cell::Cell::new(None::<SelectionStats>);
+        let grid_watch = cx.observe(&grid, move |_, grid, cx| {
+            let stats = grid.read(cx).selection_stats();
+            if last_stats.replace(stats) != stats {
+                cx.notify();
+            }
+        });
         Self {
             desk: Desk::new(),
             metadata_seen: HashSet::new(),
@@ -721,7 +766,10 @@ impl QueryPane {
             grid_menu_requested: false,
             results_menu_requested: false,
             result_layout: HashMap::new(),
-            splits: HashMap::new(),
+            split_axis: HashMap::new(),
+            split_ratios: HashMap::new(),
+            split_dragging: false,
+            _grid_watch: grid_watch,
             editor_font: 13,
             editor_theme: "auto".to_owned(),
             page_size: 100,
@@ -814,6 +862,72 @@ impl QueryPane {
         self.viewport_width = width;
         self.narrow = width < side::NARROW_WIDTH;
         true
+    }
+
+    /// 活动查询标签编辑器的实时光标位置与选区字符数（供外壳状态栏读取）。
+    pub fn active_caret(&self, cx: &App) -> Option<Caret> {
+        let id = self.desk.active_id()?;
+        let editor = self.editors.get(id)?;
+        let caret = editor.read(cx).caret();
+        Some(Caret { line: caret.line, col: caret.col, chars: caret.chars, lines: caret.lines })
+    }
+
+    /// 活动查询标签结果网格的实时多格选区统计（供外壳状态栏读取；收起或非表格结果时返回 None）。
+    pub fn active_selection_stats(&self, cx: &App) -> Option<SelectionStats> {
+        if self.result_layout() == ResultLayout::Collapsed || self.desk.result_view() == ResultView::Messages {
+            return None;
+        }
+        if !self.desk.shown_result().is_some_and(|result| !result.columns.is_empty()) {
+            return None;
+        }
+        self.grid.read(cx).selection_stats()
+    }
+
+    /// 活动标签保存的分栏方向偏好（默认上下分栏）。
+    pub fn split_axis(&self) -> SplitAxis {
+        self.desk.active_id().and_then(|id| self.split_axis.get(id)).copied().unwrap_or_default()
+    }
+
+    /// 当前实际生效的分栏方向：视口窄于 800px 时自动回退为上下分栏，避免左右两栏挤压。
+    pub fn effective_split_axis(&self) -> SplitAxis {
+        if self.narrow { SplitAxis::Vertical } else { self.split_axis() }
+    }
+
+    /// 活动标签当前的分割比例（0.15..=0.85，默认 0.5）。
+    pub fn split_ratio(&self) -> f32 {
+        self.desk.active_id().and_then(|id| self.split_ratios.get(id)).copied().unwrap_or(DEFAULT_SPLIT_RATIO)
+    }
+
+    /// 切换活动标签的上下 / 左右分栏；若当前结果区全屏或收起，自动回到普通分栏态。
+    pub fn toggle_split_axis(&mut self, cx: &mut Context<Self>) {
+        if self.narrow {
+            return;
+        }
+        let Some(id) = self.desk.active_id().map(str::to_owned) else {
+            return;
+        };
+        let next = match self.split_axis() {
+            SplitAxis::Vertical => SplitAxis::Horizontal,
+            SplitAxis::Horizontal => SplitAxis::Vertical,
+        };
+        if next == SplitAxis::Vertical {
+            self.split_axis.remove(&id);
+        } else {
+            self.split_axis.insert(id, next);
+        }
+        if self.result_layout() != ResultLayout::Normal {
+            self.set_result_layout(ResultLayout::Normal);
+        }
+        cx.notify();
+    }
+
+    /// 双击分隔条复位活动标签的分割比例为 50/50。
+    pub fn reset_split_ratio(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.desk.active_id().map(str::to_owned) {
+            self.split_ratios.remove(&id);
+        }
+        self.split_dragging = false;
+        cx.notify();
     }
 
     /// 活动查询标签的右侧面板状态。
@@ -1296,6 +1410,14 @@ impl QueryPane {
             cx.notify();
             return;
         }
+        if id == "toggle-split-axis" {
+            self.toggle_split_axis(cx);
+            return;
+        }
+        if id == "reset-split-ratio" {
+            self.reset_split_ratio(cx);
+            return;
+        }
         if id == "copy-error" {
             // 错误原文常要贴给同事或搜索：复制服务器给的完整消息，不带界面上的状态前缀。
             let text = self.failure_view().map(|view| failure_summary(self.locale, view));
@@ -1584,7 +1706,8 @@ impl QueryPane {
         self.side.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.file_paths.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.result_layout.retain(|id, _| ids.iter().any(|keep| keep == id));
-        self.splits.retain(|id, _| ids.iter().any(|keep| keep == id));
+        self.split_axis.retain(|id, _| ids.iter().any(|keep| keep == id));
+        self.split_ratios.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.desk.refresh_outline();
         self.note_lint();
         let mut drafts = Vec::new();
@@ -1630,6 +1753,8 @@ impl QueryPane {
             let editor = cx.new(|cx| SqlEditor::new(window, cx));
             let pane = cx.weak_entity();
             editor.update(cx, |editor, cx| {
+                // 嵌入查询工作台时隐藏 22px 独立光标条，光标行列并入全局状态栏以释放编辑高度。
+                editor.set_show_status_bar(false);
                 editor.set_font_size(font);
                 editor.set_theme(&theme);
                 editor.set_sql(&sql, window, cx);
@@ -1644,15 +1769,19 @@ impl QueryPane {
                     });
                 }));
             });
-            // 选区出现或消失时重绘工具条；光标在选区内外移动不打扰查询页。
-            // 文本改了也通知一次：外壳不再每帧轮询编辑器全文，靠这次通知把草稿收回标签。
-            let selected = std::cell::Cell::new(false);
+            // 光标位置、选区字符数或文本版本任一变化时通知查询页，驱动工具条与外壳状态栏实时更新。
+            let read_caret = |editor: &SqlEditor| {
+                let c = editor.caret();
+                Caret { line: c.line, col: c.col, chars: c.chars, lines: c.lines }
+            };
+            let last_caret = std::cell::Cell::new(read_caret(editor.read(cx)));
             let version = std::cell::Cell::new(editor.read(cx).version());
             let watch = cx.observe(&editor, move |_, editor, cx| {
                 let editor = editor.read(cx);
-                let has = editor.caret().chars > 0;
+                let caret = read_caret(editor);
+                let caret_changed = last_caret.replace(caret) != caret;
                 let changed = version.replace(editor.version()) != editor.version();
-                if selected.replace(has) != has || changed {
+                if caret_changed || changed {
                     cx.notify();
                 }
             });
@@ -1880,7 +2009,14 @@ impl QueryPane {
         let Some(range) = error_ranges(&text, std::slice::from_ref(view)).into_iter().next() else {
             return false;
         };
-        editor.update(cx, |editor, cx| editor.select_range(range, cx));
+        editor.update(cx, |editor, cx| {
+            editor.select_range(range.clone(), cx);
+            if let Some(error_ix) = editor.exec_errors().iter().position(|e| e.range == range) {
+                editor.open_error_detail(error_ix, cx);
+            } else if !editor.exec_errors().is_empty() {
+                editor.open_error_detail(0, cx);
+            }
+        });
         self.focus_editor = true;
         true
     }
@@ -1922,7 +2058,14 @@ impl QueryPane {
         let Some((editor, range)) = jump else {
             return false;
         };
-        editor.update(cx, |editor, cx| editor.select_range(range, cx));
+        editor.update(cx, |editor, cx| {
+            editor.select_range(range.clone(), cx);
+            if let Some(error_ix) = editor.exec_errors().iter().position(|e| e.range == range) {
+                editor.open_error_detail(error_ix, cx);
+            } else if !editor.exec_errors().is_empty() {
+                editor.open_error_detail(0, cx);
+            }
+        });
         self.focus_editor = true;
         true
     }
@@ -3474,14 +3617,7 @@ impl Render for QueryPane {
             ResultLayout::Normal => {
                 let editor_row = self.render_editor_row(&p, metrics, &mono, &entity, cx);
                 let results_panel = self.render_results(running, &p, metrics, &mono, &entity, window, cx);
-                let mut split = v_resizable("query-split");
-                if let Some(state) = self.active_split(cx) {
-                    split = split.with_state(&state);
-                }
-                split
-                    .child(resizable_panel().size_range(px(120.)..px(4000.)).child(editor_row))
-                    .child(resizable_panel().size(px(300.)).size_range(px(90.)..px(4000.)).child(results_panel))
-                    .into_any_element()
+                self.render_split_normal(editor_row, results_panel, &p, &entity, cx)
             }
         };
 
@@ -3591,8 +3727,9 @@ impl QueryPane {
         };
         div()
             .id("query-toolbar")
+            .test_support()
             .flex_none()
-            .h(px(metrics.toolbar_h()))
+            .h(px(metrics.tabs_h))
             .px(px(Space::LG))
             .flex()
             .items_center()
@@ -3797,6 +3934,126 @@ impl QueryPane {
         items
     }
 
+    /// 普通分栏容器：支持上下（Vertical）与宽屏左右（Horizontal）切换、拖拽调比与双击复位。
+    #[inline(never)]
+    fn render_split_normal(
+        &self,
+        editor_row: AnyElement,
+        results_panel: AnyElement,
+        p: &Palette,
+        entity: &Entity<QueryPane>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let horizontal = self.effective_split_axis() == SplitAxis::Horizontal;
+        let ratio = self.split_ratio().clamp(SPLIT_MIN_RATIO, SPLIT_MAX_RATIO);
+        let dragging = self.split_dragging;
+        let accent = p.accent;
+        let line = if dragging { p.accent } else { p.line_soft };
+        let reset = entity.clone();
+        let reset_tip = SharedString::from(i18n::text(self.locale, "query.split.resetHint"));
+        let divider_group = SharedString::from("query-split-divider");
+        let divider = div()
+            .group(divider_group.clone())
+            .id("query-split-divider")
+            .test_support()
+            .role(gpui_kit::Role::Button)
+            .aria_label(reset_tip.clone())
+            .tooltip_text(reset_tip)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(horizontal, |this| {
+                this.w(px(kit::RESIZE_HANDLE_W))
+                    .h_full()
+                    .cursor_col_resize()
+                    .child(
+                        div()
+                            .w(px(if dragging { SPLIT_LINE_ACTIVE_PX } else { SPLIT_LINE_REST_PX }))
+                            .h_full()
+                            .bg(line)
+                            .group_hover(divider_group.clone(), move |style| style.w(px(SPLIT_LINE_ACTIVE_PX)).bg(accent)),
+                    )
+            })
+            .when(!horizontal, |this| {
+                this.h(px(kit::RESIZE_HANDLE_W))
+                    .w_full()
+                    .cursor_row_resize()
+                    .child(
+                        div()
+                            .h(px(if dragging { SPLIT_LINE_ACTIVE_PX } else { SPLIT_LINE_REST_PX }))
+                            .w_full()
+                            .bg(line)
+                            .group_hover(divider_group, move |style| style.h(px(SPLIT_LINE_ACTIVE_PX)).bg(accent)),
+                    )
+            })
+            .on_drag(kit::ResizeDrag { key: SharedString::from("query-split-resize") }, |_, _, _, cx| cx.new(|_| SplitGhost))
+            .on_click(move |event, _, cx| {
+                if event.click_count() >= 2 {
+                    reset.update(cx, |pane, cx| pane.reset_split_ratio(cx));
+                }
+            });
+        let editor_pane = if horizontal {
+            div().w(relative(ratio)).min_w(px(SPLIT_MIN_HORIZONTAL_W)).h_full().overflow_hidden().child(editor_row)
+        } else {
+            div().h(relative(ratio)).min_h(px(SPLIT_MIN_EDITOR_H)).w_full().overflow_hidden().child(editor_row)
+        };
+        let results_pane = if horizontal {
+            div().flex_1().min_w(px(SPLIT_MIN_HORIZONTAL_W)).h_full().overflow_hidden().child(results_panel)
+        } else {
+            div().flex_1().min_h(px(SPLIT_MIN_RESULTS_H)).w_full().overflow_hidden().child(results_panel)
+        };
+        div()
+            .id("query-split")
+            .test_support()
+            .size_full()
+            .flex()
+            .when(horizontal, |this| this.flex_row())
+            .when(!horizontal, |this| this.flex_col())
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<kit::ResizeDrag>, _, cx| {
+                if event.drag(cx).key.as_ref() != "query-split-resize" {
+                    return;
+                }
+                let Some(id) = this.desk.active_id().map(str::to_owned) else {
+                    return;
+                };
+                let horizontal = this.effective_split_axis() == SplitAxis::Horizontal;
+                let (span, pos, min_a, min_b) = if horizontal {
+                    (
+                        f32::from(event.bounds.size.width),
+                        f32::from(event.event.position.x - event.bounds.origin.x),
+                        SPLIT_MIN_HORIZONTAL_W,
+                        SPLIT_MIN_HORIZONTAL_W,
+                    )
+                } else {
+                    (
+                        f32::from(event.bounds.size.height),
+                        f32::from(event.event.position.y - event.bounds.origin.y),
+                        SPLIT_MIN_EDITOR_H,
+                        SPLIT_MIN_RESULTS_H,
+                    )
+                };
+                if span > 1. {
+                    let lo = (min_a / span).clamp(SPLIT_MIN_RATIO, 0.45);
+                    let hi = (1. - min_b / span).clamp(0.55, SPLIT_MAX_RATIO);
+                    let next = (pos / span).clamp(lo, hi);
+                    this.split_ratios.insert(id, next);
+                    this.split_dragging = true;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.split_dragging {
+                    this.split_dragging = false;
+                    cx.notify();
+                }
+            }))
+            .child(editor_pane)
+            .child(divider)
+            .child(results_pane)
+            .into_any_element()
+    }
+
     /// 编辑器与右侧面板（大纲 / 对象）。
     #[inline(never)]
     fn render_editor_row(&mut self, p: &Palette, metrics: Metrics, mono: &SharedString, entity: &Entity<QueryPane>, cx: &mut Context<Self>) -> AnyElement {
@@ -3932,8 +4189,9 @@ impl QueryPane {
     #[inline(never)]
     fn render_results_head(&mut self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
         let tabs = self.render_result_tabs(p, metrics, entity);
-        let [log_tab, pin, maximize, collapse] = self.render_head_actions(p, metrics, entity);
-        let view_actions = [pin, maximize, collapse];
+        let [log_tab, split_axis, pin, maximize, collapse] = self.render_head_actions(p, metrics, entity);
+        let view_actions = [split_axis, pin, maximize, collapse];
+        let horizontal = self.result_layout() == ResultLayout::Normal && self.effective_split_axis() == SplitAxis::Horizontal;
         div()
             .id("query-results-head")
             .test_support()
@@ -3945,7 +4203,7 @@ impl QueryPane {
             // 右端的耗时、行数和运行态不贴着窗口边缘。
             .pr(px(Space::SM))
             .bg(p.chrome)
-            .border_t_1()
+            .when(!horizontal, |this| this.border_t_1())
             .border_b_1()
             .border_color(p.line_soft)
             // 页签条按内容取宽、空间不够时再收缩并横向滚动：消息页签紧跟在结果页签之后，
@@ -4093,7 +4351,7 @@ impl QueryPane {
     }
 
     #[inline(never)]
-    fn render_head_actions(&self, p: &Palette, _metrics: Metrics, entity: &Entity<QueryPane>) -> [AnyElement; 4] {
+    fn render_head_actions(&self, p: &Palette, _metrics: Metrics, entity: &Entity<QueryPane>) -> [AnyElement; 5] {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let log = self.desk.log();
@@ -4114,6 +4372,21 @@ impl QueryPane {
         let log_tab = log_tab
             .on_click(move |_, _, cx| log_entity.update(cx, |pane, cx| pane.command("query-view:messages", cx)))
             .into_any_element();
+        let horizontal = self.effective_split_axis() == SplitAxis::Horizontal;
+        let split_entity = entity.clone();
+        let (split_icon, split_label) = if horizontal {
+            (IconName::Rows3, t("query.split.vertical"))
+        } else {
+            (IconName::Columns3, t("query.split.horizontal"))
+        };
+        let split_axis = kit::icon_button("query-act-split-axis", split_icon, split_label, move |_, _, cx| {
+            split_entity.update(cx, |pane, cx| pane.command("toggle-split-axis", cx));
+        })
+        .xsmall()
+        .tooltip(t("query.split.toggleHint"))
+        .selected(horizontal)
+        .disabled(self.narrow)
+        .into_any_element();
         let pin_entity = entity.clone();
         // 固定当前结果：行内命中档，没有可固定的结果时禁用（不挂点击、不进 Tab 序列）。
         let pin = kit::icon_button("query-act-pin", IconName::Bookmark, t("query.results.pin"), move |_, _, cx| {
@@ -4139,7 +4412,7 @@ impl QueryPane {
         })
         .xsmall()
         .into_any_element();
-        [log_tab, pin, maximize, collapse]
+        [log_tab, split_axis, pin, maximize, collapse]
     }
 
     /// 页签头右侧：弹性留白、耗时/运行态、说明、行数摘要、加载更多。
@@ -4585,7 +4858,7 @@ impl QueryPane {
             self.plan_len = plan.lines().len();
             self.plan_selected = self.plan_selected.min(self.plan_len.saturating_sub(1));
             let mode = self.plan_mode_now();
-            let layout = (mode == plan_view::PlanMode::Canvas).then(|| plan_canvas::layout(&plan));
+            let layout = (mode == plan_view::PlanMode::Canvas).then(|| plan_canvas::layout_for(&plan, locale));
             if let Some(layout) = &layout {
                 self.plan_canvas.sync(layout.width, layout.height);
             }
@@ -4782,6 +5055,14 @@ fn failure_status(result: &desk::StatementView, with_jump: bool, locale: Locale,
     ];
     if with_jump {
         items.push(error_jump_button("query-error-jump", locale, p, metrics, &jump));
+        let copy = entity.clone();
+        items.push(
+            kit::icon_button("query-error-head-copy", IconName::Copy, SharedString::from(i18n::text(locale, "query.error.copy")), move |_, _, cx| {
+                copy.update(cx, |pane, cx| pane.command("copy-error", cx));
+            })
+            .xsmall()
+            .into_any_element(),
+        );
     }
     items
 }
@@ -5269,12 +5550,6 @@ impl QueryPane {
         self.set_result_layout(ResultLayout::Normal);
         cx.notify();
         true
-    }
-
-    /// 活动标签自己的分割状态：每个标签各记各的比例，切换标签互不影响。
-    fn active_split(&mut self, cx: &mut Context<Self>) -> Option<Entity<gpui_kit::component::ResizableState>> {
-        let id = self.desk.active_id()?.to_owned();
-        Some(self.splits.entry(id).or_insert_with(|| cx.new(|_| gpui_kit::component::ResizableState::default())).clone())
     }
 }
 
@@ -6465,7 +6740,7 @@ mod tests {
         cx.update(|cx| {
             let pane = pane.read(cx);
             assert_eq!(pane.editor_font(), 18);
-            assert_eq!(pane.editor_theme(), "warm");
+            assert_eq!(pane.editor_theme(), "linen");
             assert_eq!(pane.page_size(), 250);
             assert_eq!(pane.desk.page_size(), 250, "查询读取行数必须来自 page_size");
             assert_eq!(pane.preview_kb(), 4);
@@ -6473,7 +6748,7 @@ mod tests {
             assert_eq!(pane.null_copy(), "N");
             let editor = pane.editors.get("query-1").expect("已建编辑器").read(cx);
             assert_eq!(editor.font_size(), 18, "已有编辑器立即改字号");
-            assert_eq!(editor.theme(), "warm", "已有编辑器立即改配色");
+            assert_eq!(editor.theme(), "linen", "已有编辑器立即改配色（旧版 warm 平滑迁移至 linen）");
         });
     }
 
@@ -6682,7 +6957,9 @@ mod tests {
             assert_eq!(editor.read(cx).selected_text(cx).trim_end_matches(';'), "select 3 from item");
             pane.update(cx, |pane, cx| pane.command("outline:9", cx));
             assert_eq!(editor.read(cx).selected_text(cx).trim_end_matches(';'), "select 3 from item", "不存在的大纲项什么也不做");
-            // 大纲行本身可以点击。
+            // 大纲行本身可以点击（右侧大纲面板默认收起，先展开）。
+            window.click("query-side-toggle", cx);
+            window.render_frame(cx);
             window.click("query-outline-2", cx);
             window.render_frame(cx);
             assert_eq!(editor.read(cx).selected_text(cx).trim_end_matches(';'), "select 2");
@@ -6698,6 +6975,8 @@ mod tests {
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
             });
+            window.render_frame(cx);
+            window.click("query-side-toggle", cx);
             window.render_frame(cx);
             assert!(window.try_find("query-outline-run-2").is_some(), "每条大纲都有运行图标");
             pane.update(cx, |pane, cx| pane.command("outline-run:2", cx));
@@ -7394,7 +7673,10 @@ mod tests {
                 let _ = pane.sync(&[a.clone(), b.clone()], Some("a"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            // 宽窗口里默认在编辑器旁边打开，先是大纲。
+            // 宽窗口下右侧面板默认收起，将水平空间留给 SQL 编辑器；点击工具条开关按需展开。
+            assert!(window.try_find("query-side-panel").is_none(), "右侧面板默认收起");
+            window.click("query-side-toggle", cx);
+            window.render_frame(cx);
             let panel = window.find("query-side-panel").bounds();
             let editor = window.find("query-editor").bounds();
             assert!(f32::from(editor.origin.x + editor.size.width) <= f32::from(panel.origin.x) + 0.5, "右侧面板在编辑器旁边，不盖住编辑器");
@@ -7423,12 +7705,15 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("query-side-object-none").is_some());
 
-            // 另一个标签有自己的状态：在 b 里收起，回到 a 仍是打开的对象页。
+            // 另一个标签有自己的状态：b 保持默认收起；在 b 展开后关闭，回到 a 仍是打开的对象页。
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(&[a.clone(), b.clone()], Some("b"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            assert!(window.try_find("query-outline").is_some(), "b 还是默认的大纲页");
+            assert!(window.try_find("query-side-panel").is_none(), "b 保持默认收起");
+            window.click("query-side-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("query-outline").is_some(), "b 展开后是默认的大纲页");
             // 收起按钮和工具条开关也是共享的纯图标动作：角色、无障碍名称、命中档一致。
             let close = window.find("query-side-close");
             assert_eq!(close.role(), Some(gpui_kit::Role::Button), "收起是纯图标按钮");
@@ -7903,14 +8188,20 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(pane.read(cx).result_layout(), ResultLayout::Normal);
 
-            // 分割比例按标签各自保存。
-            let split_q = pane.read(cx).splits.get("q").map(|state| state.entity_id());
+            // 分割比例与方向按标签各自保存。
+            pane.update(cx, |pane, cx| {
+                pane.split_ratios.insert("q".to_owned(), 0.35);
+                pane.toggle_split_axis(cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).split_axis(), SplitAxis::Horizontal);
+            assert!((pane.read(cx).split_ratio() - 0.35).abs() < 0.001);
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(&tabs, Some("r"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            let split_r = pane.read(cx).splits.get("r").map(|state| state.entity_id());
-            assert!(split_q.is_some() && split_r.is_some() && split_q != split_r, "每个标签一份分割状态");
+            assert_eq!(pane.read(cx).split_axis(), SplitAxis::Vertical, "每个标签一份分栏方向");
+            assert!((pane.read(cx).split_ratio() - DEFAULT_SPLIT_RATIO).abs() < 0.001, "每个标签一份分割比例");
         })
         .unwrap();
     }
@@ -9206,5 +9497,90 @@ mod tests {
 
         services.connections.disconnect("prod-long");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T2：查询工作台垂直减层、嵌入式编辑器隐藏独立光标条并透传实时光标、默认收起侧栏、
+    /// 上下/左右分栏切换与窄屏自动回退、双击复位比例及选区统计透传。
+    #[gpui_kit::test]
+    fn t2_query_ergonomics_split_axis_caret_and_selection_stats(cx: &mut TestAppContext) {
+        let (window, pane) = open_sized(cx, 1100., 760.);
+        let tab = bound("q", "SELECT id, amount\nFROM orders;");
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.set_density(Density::Standard);
+                let _ = pane.sync(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, window, cx);
+                pane.show_sheet(
+                    vec!["id".into(), "amount".into()],
+                    vec![vec!["1".into(), "10".into()], vec!["2".into(), "30".into()]],
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            // 1. 嵌入式编辑器隐藏 22px 独立状态栏，但 active_caret 实时上报。
+            assert!(window.try_find("sql-editor-caret").is_none(), "嵌入式编辑器不渲染独立光标栏");
+            let editor = pane.read(cx).editors.get("q").cloned().expect("活动编辑器");
+            editor.update(cx, |editor, cx| editor.select_range(18..29, cx));
+            window.render_frame(cx);
+            let caret = pane.read(cx).active_caret(cx).expect("实时光标");
+            assert_eq!(caret.line, 2);
+            assert_eq!(caret.col, 12);
+            assert_eq!(caret.chars, 11);
+
+            // 2. 标准密度工具栏压缩为 tabs_h (36px)，右侧面板默认收起。
+            assert!(!pane.read(cx).side_open(), "宽屏右侧面板默认收起");
+            assert!(window.try_find("query-side-panel").is_none());
+            let toolbar_h = f32::from(window.find("query-toolbar").bounds().size.height);
+            assert!((toolbar_h - Density::Standard.metrics().tabs_h).abs() < 1.0, "工具栏高度应压缩为 tabs_h，实得 {toolbar_h}");
+
+            // 3. 宽屏切换左右分栏：编辑器在左、结果区在右；支持自定义比例与复位。
+            assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Vertical);
+            window.click("query-act-split-axis", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).split_axis(), SplitAxis::Horizontal);
+            assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Horizontal);
+            let ed_bounds = window.find("query-editor").bounds();
+            let res_bounds = window.find("query-results").bounds();
+            assert!(f32::from(ed_bounds.right()) <= f32::from(res_bounds.left()) + 2.0, "左右分栏时编辑器在左、结果在右");
+            pane.update(cx, |pane, cx| {
+                pane.split_ratios.insert("q".to_owned(), 0.35);
+                cx.notify();
+            });
+            assert!((pane.read(cx).split_ratio() - 0.35).abs() < 0.001);
+            pane.update(cx, |pane, cx| pane.command("reset-split-ratio", cx));
+            assert!((pane.read(cx).split_ratio() - DEFAULT_SPLIT_RATIO).abs() < 0.001, "双击/复位恢复 50/50");
+
+            // 4. 视口缩窄到 < 800px 自动回退为上下分栏；加宽后恢复左右分栏偏好。
+            pane.update(cx, |pane, cx| {
+                pane.set_content_width(720.);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Vertical, "窄于 800px 自动回退上下分栏");
+            assert_eq!(pane.read(cx).split_axis(), SplitAxis::Horizontal, "保存的偏好不丢失");
+            assert_eq!(window.find("query-act-split-axis").disabled(), Some(true));
+            pane.update(cx, |pane, cx| {
+                pane.set_content_width(1100.);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Horizontal);
+
+            // 5. 网格多格选区统计实时透传给 QueryPane::active_selection_stats。
+            let grid = pane.read(cx).grid.clone();
+            grid.update(cx, |grid, cx| {
+                grid.select_cell(0, 1, false);
+                grid.select_cell(1, 1, true);
+                cx.notify();
+            });
+            let stats = pane.read(cx).active_selection_stats(cx).expect("透传选区统计");
+            assert_eq!(stats.cells, 2);
+            assert_eq!(stats.non_null_count, 2);
+            assert_eq!(stats.numeric_count, 2);
+            assert!((stats.sum - 40.0).abs() < 1e-6);
+            assert!((stats.avg - 20.0).abs() < 1e-6);
+            assert_eq!(stats.min, Some(10.0));
+            assert_eq!(stats.max, Some(30.0));
+        })
+        .unwrap();
     }
 }

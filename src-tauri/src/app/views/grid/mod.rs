@@ -10,13 +10,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub use session::{display_banner, operation_banner, prove_single_table, GridMode, GridTarget, QuerySheet, SharedGrid};
+pub use session::{display_banner, operation_banner, prove_single_table, GridMode, GridTarget, QuerySheet, SelectionStats, SharedGrid};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, InputEvent, InputState, Rope};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
     relative, DragMoveEvent,
@@ -27,6 +27,10 @@ use crate::ui::kit::{self, ControlSize, Palette, Tip as _, Radius, Space, TypeSc
 
 /// 工具栏角标圆点/计数徽章尺寸。
 const TOOLBAR_BADGE_SIZE: f32 = 14.;
+/// 状态胶囊高度（选区统计 / 只读锁徽标）。
+const STATUS_PILL_H: f32 = 20.;
+/// 暂存变更条左侧语义强调色带宽度。
+const STAGED_ACCENT_W: f32 = 3.;
 /// 工具栏单行提示消息最大宽度（超出截断并在悬停提示展示全文）。
 const NOTICE_MAX_W: f32 = 360.;
 /// SQL WHERE 筛选输入框的补全弹层最大宽度。
@@ -2284,6 +2288,21 @@ impl GridPane {
             return;
         };
         self.session.select(row, column, false);
+        let _ = self.command("grid-value-open", cx);
+    }
+
+    /// 供外壳状态栏与查询面板读取当前选区的实时统计（单格选择返回 None）。
+    pub fn selection_stats(&self) -> Option<SelectionStats> {
+        self.session.selection_stats()
+    }
+
+    /// 点击 JSON 单元格 `{ }` 标识：选中该格、展开右侧记录抽屉并立即在 FormatViewer 中美化检视。
+    pub fn inspect_cell_in_record(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+        if row >= self.session.loaded_len() {
+            return;
+        }
+        self.session.select(row, column, false);
+        self.record_open = true;
         let _ = self.command("grid-value-open", cx);
     }
 
@@ -4998,8 +5017,8 @@ impl GridPane {
         let tools = div()
             .id("grid-tools")
             .flex_none()
-            .min_h(px(m.tools_h()))
-            .py(px(Space::XS))
+            .min_h(px(if table_mode { m.tools_h() } else { m.bar_h() }))
+            .py(px(if table_mode { Space::XS } else { Space::XXS }))
             .px(px(Space::MD))
             .flex()
             .flex_wrap()
@@ -5175,33 +5194,46 @@ impl GridPane {
         }
         if let Some(stats) = self.session.selection_stats() {
             let cells_txt = i18n::fill(&i18n::text(locale, "grid.selection.summary"), &[("count", &stats.cells.to_string())]);
+            let non_null_txt = i18n::fill(&i18n::text(locale, "grid.selection.nonNull"), &[("count", &stats.non_null_count.to_string())]);
             let summary_txt = if stats.numeric_count >= 2 {
                 let nums = i18n::fill(
                     &i18n::text(locale, "grid.selection.stats"),
                     &[("sum", &format_stat_num(stats.sum)), ("avg", &format_stat_num(stats.avg))],
                 );
-                format!("{cells_txt} · {nums}")
+                format!("{cells_txt} · {non_null_txt} · {nums}")
             } else {
-                cells_txt
+                format!("{cells_txt} · {non_null_txt}")
+            };
+            let stats_tip = match (stats.min, stats.max) {
+                (Some(min), Some(max)) if stats.numeric_count >= 2 => {
+                    let range = i18n::fill(
+                        &i18n::text(locale, "grid.selection.minMax"),
+                        &[("min", &format_stat_num(min)), ("max", &format_stat_num(max))],
+                    );
+                    Some(SharedString::from(format!("{summary_txt} · {range}")))
+                }
+                _ => None,
             };
             status = status.child(
                 div()
                     .id("grid-selection-stats")
                     .test_support()
                     .flex_none()
-                    .px(px(6.))
-                    .h(px(20.))
+                    .px(px(Space::SM))
+                    .h(px(STATUS_PILL_H))
                     .flex()
                     .items_center()
                     .rounded(px(Radius::TAG))
                     .bg(p.accent_soft)
                     .text_size(px(TypeScale::XS))
+                    .font_features(kit::tabular_figures())
                     .text_color(p.accent_text)
+                    .when_some(stats_tip, |this, tip| this.tooltip_text(tip))
                     .child(SharedString::from(summary_txt)),
             );
         }
         // 查询结果（R17）：结构上是单表 SELECT 的给一个可点的“解锁编辑”，代替只读标签；
-        // 正在读主键时说“正在确认…”；其余（联接、聚合、无主键…）保持只读，并把具体原因写在标签旁。
+        // 其余（联接、聚合、无主键…）统一收敛为紧凑只读锁徽标 + 悬停完整原因提示，不再占用大段工具栏宽度。
         if self.session.unlockable() {
             return status
                 .child(
@@ -5211,47 +5243,75 @@ impl GridPane {
                 )
                 .into_any_element();
         }
-        if !self.session.writable() && self.session.mode == GridMode::Query && !self.session.readonly_reason().is_empty() {
-            let key = self.session.readonly_reason().to_owned();
-            let text = if key == "grid.readonly.locatePending" { t("grid.unlock.checking") } else { t(&key) };
-            status = status.child(
-                div()
-                    .id("grid-readonly-detail")
-                    .debug_selector(|| "grid-readonly-detail".to_owned())
-                    .test_support()
-                    .min_w(px(0.))
-                    .max_w(px(420.))
-                    .truncate()
-                    .text_size(px(TypeScale::XS))
-                    .text_color(p.text_muted)
-                    .tooltip_text(text.clone())
-                    .child(text),
-            );
-        }
-        // 可编辑是默认状态，不挂标签；只读时给一个带锁的小标签，原因放在悬停提示里。
+        // 可编辑是默认状态，不挂标签；只读时给一个带锁的紧凑徽标，完整原因放在悬停提示里。
         if !self.session.writable() {
-            let reason = self.session.readonly_reason().to_owned();
-            let reason = if reason.is_empty() { t("grid.status.readonly") } else { t(&reason) };
+            let key = self.session.readonly_reason().to_owned();
+            let checking = key == "grid.readonly.locatePending";
+            let label = if checking { t("grid.unlock.checking") } else { t("grid.status.readonly") };
+            let reason = if key.is_empty() {
+                t("grid.status.readonly")
+            } else if checking {
+                t("grid.unlock.checking")
+            } else {
+                t(&key)
+            };
             status = status.child(
                 div()
                     .id("grid-readonly-reason")
                     .debug_selector(|| "grid-readonly-reason".to_owned())
                     .test_support()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(Space::XS))
                     .px(px(Space::SM))
-                    .h(px(20.))
+                    .h(px(STATUS_PILL_H))
                     .rounded(px(Radius::TAG))
                     .bg(p.badge)
                     .text_size(px(TypeScale::XS))
                     .text_color(p.text_muted)
                     .tooltip_text(reason)
                     .child(kit::icon(IconName::Lock, 11., p.text_muted))
-                    .child(t("grid.status.readonly")),
+                    .child(label),
             );
         }
         status.into_any_element()
+    }
+
+    /// 工具栏多格式复制下拉菜单（TSV 含表头 / CSV / JSON / SQL INSERT / Markdown），直接复用既有 CopyFormat 实现。
+    #[inline(never)]
+    fn render_copy_menu(&self, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let owner = entity.clone();
+        let empty = self.session.loaded_len() == 0;
+        kit::menu_button("grid-copy-menu")
+            .icon(IconName::Copy)
+            .tooltip(t("grid.copy.menuHint"))
+            .accessibility_label(t("grid.copy.menu"))
+            .disabled(empty)
+            .dropdown_menu(move |menu, _, _| {
+                let item = |format: session::CopyFormat, icon_name: IconName| {
+                    let entity = owner.clone();
+                    let label = SharedString::from(i18n::text(locale, format.menu_label_key()));
+                    let cmd = format.command();
+                    PopupMenuItem::element(move |_, cx| {
+                        let p = Palette::of(cx);
+                        kit::popup_menu_row(Some(icon_name), label.clone(), None, false, &p)
+                    })
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |pane, cx| {
+                            let _ = pane.command(cmd, cx);
+                        });
+                    })
+                };
+                menu.item(item(session::CopyFormat::TsvHeader, IconName::Table))
+                    .item(item(session::CopyFormat::Csv, IconName::FileText))
+                    .item(item(session::CopyFormat::Json, IconName::Braces))
+                    .item(item(session::CopyFormat::Insert, IconName::Code))
+                    .item(item(session::CopyFormat::Markdown, IconName::FileCode))
+            })
+            .into_any_element()
     }
 
     /// 右侧：行范围与翻页（表数据）、新增/删除行、刷新、记录视图。每个按钮都带文字或说得清的图标。
@@ -5317,6 +5377,7 @@ impl GridPane {
                         )
                         .child(next_btn),
                 );
+            actions = actions.child(kit::vline(p));
             if writable {
                 actions = actions.child(kit::tool_button("grid-insert", Some(IconName::Plus), t("grid.action.insertShort"), pane_click(entity, "grid-insert")));
                 if self.session.has_selection() {
@@ -5324,14 +5385,17 @@ impl GridPane {
                 }
             }
             actions = actions.child(grid_icon("grid-refresh", IconName::RefreshCw, t("grid.menu.refresh"), entity.clone()));
+            actions = actions.child(kit::vline(p)).child(self.render_copy_menu(entity));
             if let Some(sink) = self.structure_sink.clone() {
-                actions = actions.child(kit::vline(p)).child(kit::tool_button(
+                actions = actions.child(kit::tool_button(
                     "grid-open-structure",
                     Some(IconName::Columns3),
                     t("ui.table.switchStructure"),
                     move |_, _, cx| sink(cx),
                 ));
             }
+        } else {
+            actions = actions.child(self.render_copy_menu(entity));
         }
         let record = grid_icon("grid-record-toggle", IconName::PanelRight, t("grid.record.open"), entity.clone());
         actions.child(if self.record_open { record.selected(true) } else { record }).into_any_element()
@@ -5383,48 +5447,56 @@ impl GridPane {
                 Some((self.session.can_revert_cell(row_id, column), self.session.can_revert_row(row_id)))
             })
             .unwrap_or((false, false));
+        let bar_accent = if summary.failed > 0 || summary.invalid > 0 { p.danger } else { p.warn };
         Some(
             div()
                 .id("grid-staged-summary")
                 .debug_selector(|| "grid-staged-summary".to_owned())
                 .flex_none()
-                .min_h(px(m.strip_h() + Space::MD))
-                .px(px(Space::MD))
-                .py(px(Space::XS))
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(Space::SM))
+                .items_stretch()
                 .bg(p.warn_soft)
-                .border_l_2()
                 .border_b_1()
                 .border_color(p.line_soft)
-                .child(kit::icon(IconName::CircleDot, 13., p.warn))
-                .child(div().text_size(px(TypeScale::SM)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(p.text).child(count("grid.changes.total", total)))
-                .when(summary.inserts > 0, |this| this.child(kit::pill(count("grid.write.stagedInserts", summary.inserts), p.ok, p.ok_soft)))
-                .when(summary.updates > 0, |this| this.child(kit::pill(count("grid.write.stagedUpdates", summary.updates), p.warn, p.raised)))
-                .when(summary.deletes > 0, |this| this.child(kit::pill(count("grid.write.stagedDeletes", summary.deletes), p.danger, p.danger_soft)))
-                .when(summary.failed > 0, |this| this.child(kit::pill(count("grid.changes.failed", summary.failed), p.danger, p.danger_soft)))
-                .when(summary.invalid > 0, |this| {
-                    this.child(
-                        div()
-                            .id("grid-problems")
-                            .debug_selector(|| "grid-problems".to_owned())
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .gap(px(Space::XS))
-                            .child(kit::pill(count("grid.check.count", summary.invalid), p.danger, p.danger_soft))
-                            .child(kit::tool_button("grid-jump-problem", Some(IconName::CircleAlert), t("grid.check.locate"), pane_click(entity, "grid-jump-problem")).xsmall()),
-                    )
-                })
-                .child(div().flex_1())
-                .child(kit::tool_button("grid-jump-staged", Some(IconName::LocateFixed), t("grid.changes.locate"), pane_click(entity, "grid-jump-staged")))
-                .child(kit::icon_button("grid-undo-cell", IconName::Undo2, t("grid.write.undoCell"), pane_click(entity, "grid-undo-cell")).disabled(!can_undo_cell))
-                .child(kit::icon_button("grid-undo-row", IconName::RotateCcw, t("grid.write.undoRow"), pane_click(entity, "grid-undo-row")).disabled(!can_undo_row))
-                .child(kit::tool_button("grid-discard", Some(IconName::X), t("grid.changes.discard"), pane_click(entity, "grid-discard")))
-                .child(apply)
-                .children(commit)
+                .child(div().flex_none().w(px(STAGED_ACCENT_W)).bg(bar_accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(m.strip_h() + Space::MD))
+                        .px(px(Space::MD))
+                        .py(px(Space::XS))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(Space::SM))
+                        .child(kit::icon(IconName::CircleDot, 13., bar_accent))
+                        .child(div().text_size(px(TypeScale::SM)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(p.text).child(count("grid.changes.total", total)))
+                        .when(summary.inserts > 0, |this| this.child(kit::pill(count("grid.write.stagedInserts", summary.inserts), p.ok, p.ok_soft)))
+                        .when(summary.updates > 0, |this| this.child(kit::pill(count("grid.write.stagedUpdates", summary.updates), p.warn, p.raised)))
+                        .when(summary.deletes > 0, |this| this.child(kit::pill(count("grid.write.stagedDeletes", summary.deletes), p.danger, p.danger_soft)))
+                        .when(summary.failed > 0, |this| this.child(kit::pill(count("grid.changes.failed", summary.failed), p.danger, p.danger_soft)))
+                        .when(summary.invalid > 0, |this| {
+                            this.child(
+                                div()
+                                    .id("grid-problems")
+                                    .debug_selector(|| "grid-problems".to_owned())
+                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(Space::XS))
+                                    .child(kit::pill(count("grid.check.count", summary.invalid), p.danger, p.danger_soft))
+                                    .child(kit::tool_button("grid-jump-problem", Some(IconName::CircleAlert), t("grid.check.locate"), pane_click(entity, "grid-jump-problem")).xsmall()),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(kit::tool_button("grid-jump-staged", Some(IconName::LocateFixed), t("grid.changes.locate"), pane_click(entity, "grid-jump-staged")))
+                        .child(kit::icon_button("grid-undo-cell", IconName::Undo2, t("grid.write.undoCell"), pane_click(entity, "grid-undo-cell")).disabled(!can_undo_cell))
+                        .child(kit::icon_button("grid-undo-row", IconName::RotateCcw, t("grid.write.undoRow"), pane_click(entity, "grid-undo-row")).disabled(!can_undo_row))
+                        .child(kit::tool_button("grid-discard", Some(IconName::X), t("grid.changes.discard"), pane_click(entity, "grid-discard")))
+                        .child(apply)
+                        .children(commit),
+                )
                 .into_any_element(),
         )
     }
@@ -7328,6 +7400,34 @@ impl TableDelegate for SheetDelegate {
         // 查找命中：软高亮；当前命中再加一圈描边，被选中时也看得出是哪一处。
         let find_current = logical.is_some() && self.find_current == Some((row_ix, column));
         let find_hit = logical.is_some() && (find_current || self.find_hits.contains(&(row_ix, column)));
+        let json_col = logical.and_then(|col| self.headers.get(col)).is_some_and(|header| header.json);
+        let is_json = !row_number && matches!(kind, session::CellKind::Text | session::CellKind::Large) && session::is_json_value(json_col, &text);
+        let json_badge = is_json.then(|| {
+            let inspect = self.owner.clone();
+            let tip = SharedString::from(i18n::text(self.locale, "grid.cell.jsonHint"));
+            div()
+                .id(("grid-cell-json", (row_key << 16) | (col_ix as u64 & 0xffff)))
+                .debug_selector(move || format!("grid-cell-json-{row_ix}-{col_ix}"))
+                .test_support()
+                .flex_none()
+                .mr(px(Space::XS))
+                .px(px(Space::XXS))
+                .rounded(px(Radius::TAG))
+                .bg(p.accent_soft)
+                .text_size(px(TypeScale::XS))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(p.accent_text)
+                .cursor_pointer()
+                .tooltip_text(tip)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(pane) = inspect.as_ref().and_then(|owner| owner.upgrade()) {
+                        pane.update(cx, |pane, cx| pane.inspect_cell_in_record(row_ix, column, cx));
+                    }
+                })
+                .child(SharedString::from("{ }"))
+        });
         div()
             .id(cell_id)
             // 测试按住真实坐标点击/拖拽时用它找到格子；只在测试/debug+test-support 记录。
@@ -7360,6 +7460,7 @@ impl TableDelegate for SheetDelegate {
             .when(find_hit && !selected, |this| this.bg(if find_current { p.warn.opacity(0.35) } else { p.warn_soft }))
             .when(selected, |this| this.bg(p.selection))
             .when(find_current, |this| this.border_2().border_color(p.warn))
+            .children(json_badge)
             .child(
                 div()
                     .min_w(px(0.))
@@ -7808,6 +7909,10 @@ impl GridPane {
     /// 测试用：焦点移到某一格，不改锚点以外的状态。
     pub fn choose_cell(&mut self, row: usize, column: usize) {
         self.session.select(row, column, false);
+    }
+
+    pub fn select_cell(&mut self, row: usize, column: usize, extend: bool) {
+        self.session.select(row, column, extend);
     }
 
     /// 测试用：在某一格暂存一个修改。
@@ -8422,7 +8527,8 @@ mod pane_tests {
             });
             window.render_frame(cx);
             assert!(window.try_find("grid-unlock").is_none());
-            assert!(window.find("grid-readonly-detail").visible(), "原因写在标签旁");
+            assert!(window.try_find("grid-readonly-detail").is_none(), "冗长只读说明已收敛到悬停提示");
+            assert!(window.find("grid-readonly-reason").visible(), "紧凑只读锁徽标可见");
             assert_eq!(pane.read(cx).session.readonly_reason(), "grid.readonly.join");
         })
         .unwrap();
@@ -13827,6 +13933,86 @@ mod edit_flow_tests {
             let panel = window.find("grid-edit-panel");
             assert!(f32::from(panel.bounds().bottom()) <= geometry.cell_top + 1., "面板不遮挡被编辑的格子：{geometry:?} {:?}", panel.bounds());
             assert!(f32::from(panel.bounds().top()) >= 0., "面板完整可见");
+        })
+        .unwrap();
+    }
+
+    /// T2：JSON 单元格 `{ }` 标识与点击直达记录抽屉、增强 SelectionStats（非空/最值/非数值不显示求和）及多格式复制菜单。
+    #[gpui_kit::test]
+    fn t2_json_indicator_enhanced_selection_stats_and_copy_menu(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx, 540.);
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.plant_writable(
+                    target(),
+                    vec![("id", "integer"), ("amount", "integer"), ("meta", "jsonb"), ("note", "text")],
+                    vec![
+                        vec![Some("1"), Some("10"), Some(r#"{"tier":"pro"}"#), Some("")],
+                        vec![Some("2"), Some("30"), Some(r#"[1,2,3]"#), None],
+                        vec![Some("3"), None, Some("plain"), Some(r#"{"inline":true}"#)],
+                    ],
+                    "id",
+                    cx,
+                );
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // 1. 多格式复制菜单在表工具栏可见。
+            assert!(window.find("grid-copy-menu").visible(), "表工具栏应显示多格式复制菜单");
+
+            // 2. 数值 + NULL 选区：cells=3, non_null=2, numeric=2, sum=40, avg=20, min=10, max=30。
+            pane.update(cx, |pane, cx| {
+                pane.session.select(0, 1, false);
+                pane.session.select(2, 1, true);
+                cx.notify();
+            });
+            let stats = pane.read(cx).selection_stats().expect("多格统计");
+            assert_eq!(stats.cells, 3);
+            assert_eq!(stats.non_null_count, 2);
+            assert_eq!(stats.numeric_count, 2);
+            assert!((stats.sum - 40.0).abs() < 1e-6);
+            assert!((stats.avg - 20.0).abs() < 1e-6);
+            assert_eq!(stats.min, Some(10.0));
+            assert_eq!(stats.max, Some(30.0));
+
+            // 3. 非数值选区（空串 + NULL + JSON 文本）：non_null=2, numeric=0, min/max=None。
+            pane.update(cx, |pane, cx| {
+                pane.session.select(0, 3, false);
+                pane.session.select(2, 3, true);
+                cx.notify();
+            });
+            let non_num = pane.read(cx).selection_stats().expect("非数值多格统计");
+            assert_eq!(non_num.cells, 3);
+            assert_eq!(non_num.non_null_count, 2);
+            assert_eq!(non_num.numeric_count, 0);
+            assert_eq!(non_num.min, None);
+            assert_eq!(non_num.max, None);
+
+            // 4. JSON 单元格识别与点击展开记录抽屉 + 值查看器。
+            assert!(session::is_json_value(true, r#"{"tier":"pro"}"#));
+            assert!(session::is_json_value(false, r#"{"inline":true}"#));
+            assert!(!session::is_json_value(false, "[info] not json"));
+            assert!(!pane.read(cx).record_open);
+            pane.update(cx, |pane, cx| pane.inspect_cell_in_record(0, 2, cx));
+            window.render_frame(cx);
+            assert!(pane.read(cx).record_open, "点击 JSON 标识应展开记录抽屉");
+            assert!(pane.read(cx).session.viewer().is_some(), "同时打开值查看器美化展示 JSON");
+
+            // 5. 嵌入式查询网格模式：工具栏同样有 #grid-copy-menu 且不渲染冗长 #grid-readonly-detail。
+            pane.update(cx, |pane, cx| {
+                let sheet = QuerySheet {
+                    sql: "SELECT 1 AS a".into(),
+                    columns: vec!["a".into()],
+                    rows: vec![vec![Some("1".into())]],
+                    truncated: false,
+                    full_count: Some(1),
+                };
+                pane.show_query(target(), sheet, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.find("grid-copy-menu").visible(), "查询结果网格应显示多格式复制菜单");
+            assert!(window.try_find("grid-readonly-detail").is_none());
         })
         .unwrap();
     }

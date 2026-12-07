@@ -115,7 +115,16 @@ impl Layout {
     }
 }
 
-/// 卡片尺寸：JOIN 是紧凑胶囊（按标题和行数加宽，最宽不超过槽位），其余占满槽位。
+/// 卡片尺寸：JOIN 是紧凑胶囊（按标题和本地化行数文本加宽，最宽不超过槽位），其余占满槽位。
+pub fn card_size_for(node: &PlanNode, locale: Locale) -> (f32, f32) {
+    match node.node_kind() {
+        NodeKind::Join => (pill_width_for(node, locale), PILL_H),
+        _ => (NODE_W, NODE_H),
+    }
+}
+
+/// 卡片尺寸（语言无关安全上限，供单测验证）。
+#[cfg(test)]
 pub fn card_size(node: &PlanNode) -> (f32, f32) {
     match node.node_kind() {
         NodeKind::Join => (pill_width(node), PILL_H),
@@ -128,21 +137,40 @@ fn text_width(text: &str, size: f32) -> f32 {
     text.chars().map(|ch| if (ch as u32) >= 0x2E80 { size } else { size * 0.62 }).sum()
 }
 
-/// JOIN 胶囊宽度（修订 6）：有空间时放下完整标题和行数，不早早截成“Nested loo…”；
-/// 至少 `PILL_W`，最多一个槽位宽（`NODE_W`），更长的标题才截断。行数按中文模板估（较宽的一种）。
-pub fn pill_width(node: &PlanNode) -> f32 {
+/// 按目标语言的 i18n 行数模板计算 JOIN 胶囊宽度：避免写死中文模板导致英文下截断或过宽。
+pub fn pill_width_for(node: &PlanNode, locale: Locale) -> f32 {
     let title = text_width(&node.title(), TypeScale::SM);
     let rows = node
         .actual_rows
         .or(node.rows)
-        .map(|rows| text_width(&format!("预估 {} 行", plan_view::rows_text(rows)), TypeScale::XS) + Space::XS)
+        .map(|rows| {
+            let label = i18n::fill(&i18n::text(locale, "query.plan.estRows"), &[("rows", &plan_view::rows_text(rows))]);
+            text_width(&label, TypeScale::XS) + Space::XS
+        })
         .unwrap_or(0.);
     let chrome = CARD_PAD * 1.5 * 2. + 14. + Space::XS + 4.;
     (chrome + title + rows).ceil().clamp(PILL_W, NODE_W)
 }
 
-/// 确定性整齐树布局：同一份计划总得到同一组坐标。
+/// JOIN 胶囊宽度（跨中英文取安全上限）：有空间时放下完整标题和行数，不早早截断；
+/// 至少 `PILL_W`，最多一个槽位宽（`NODE_W`）。
+#[cfg(test)]
+pub fn pill_width(node: &PlanNode) -> f32 {
+    pill_width_for(node, Locale::ZhCn).max(pill_width_for(node, Locale::En))
+}
+
+/// 确定性整齐树布局（使用语言无关安全上限，供单测调用）。
+#[cfg(test)]
 pub fn layout(plan: &Plan) -> Layout {
+    layout_with(plan, card_size)
+}
+
+/// 确定性整齐树布局（按当前界面语言精确度量 JOIN 胶囊宽度）。
+pub fn layout_for(plan: &Plan, locale: Locale) -> Layout {
+    layout_with(plan, |node| card_size_for(node, locale))
+}
+
+fn layout_with(plan: &Plan, size_of: impl Fn(&PlanNode) -> (f32, f32) + Copy) -> Layout {
     // 先按前序算每个节点的子树宽度（自底向上），再自顶向下放置。
     fn widths(node: &PlanNode, out: &mut Vec<f32>) -> f32 {
         let at = out.len();
@@ -173,12 +201,12 @@ pub fn layout(plan: &Plan) -> Layout {
         max_depth: usize,
     }
     /// 放置一棵子树，返回根卡片的槽位左边。
-    fn place(node: &PlanNode, index: usize, left: f32, depth: usize, parent: Option<usize>, ctx: &mut Ctx<'_>) -> f32 {
+    fn place(node: &PlanNode, index: usize, left: f32, depth: usize, parent: Option<usize>, ctx: &mut Ctx<'_>, size_of: impl Fn(&PlanNode) -> (f32, f32) + Copy) -> f32 {
         let width = ctx.widths[index];
         let top = MARGIN + ctx.band + depth as f32 * (NODE_H + GAP_Y);
         ctx.max_depth = ctx.max_depth.max(depth);
         let slot = ctx.out.nodes.len();
-        ctx.out.nodes.push(card(index, depth, top, left + (width - NODE_W) / 2., card_size(node)));
+        ctx.out.nodes.push(card(index, depth, top, left + (width - NODE_W) / 2., size_of(node)));
         if let Some(parent) = parent {
             ctx.out.edges.push(Edge { parent, child: index });
         }
@@ -189,7 +217,7 @@ pub fn layout(plan: &Plan) -> Layout {
         let mut cursor = left + (width - kids) / 2.;
         let mut span: Option<(f32, f32)> = None;
         for (child, start) in node.children.iter().zip(child_starts(node, index)) {
-            let child_slot = place(child, start, cursor, depth + 1, Some(index), ctx);
+            let child_slot = place(child, start, cursor, depth + 1, Some(index), ctx, size_of);
             span = Some(span.map_or((child_slot, child_slot), |(first, _)| (first, child_slot)));
             cursor += ctx.widths[start] + GAP_X;
         }
@@ -197,7 +225,7 @@ pub fn layout(plan: &Plan) -> Layout {
         let mut slot_x = left + (width - NODE_W) / 2.;
         if let Some((first, last)) = span {
             slot_x = (first + last) / 2.;
-            ctx.out.nodes[slot] = card(index, depth, top, slot_x, card_size(node));
+            ctx.out.nodes[slot] = card(index, depth, top, slot_x, size_of(node));
         }
         slot_x
     }
@@ -233,7 +261,7 @@ pub fn layout(plan: &Plan) -> Layout {
         if n > 0 {
             cursor += GAP_X;
         }
-        root_slots.push(place(root, index, cursor, 0, multi.then_some(VIRTUAL_ROOT), &mut ctx));
+        root_slots.push(place(root, index, cursor, 0, multi.then_some(VIRTUAL_ROOT), &mut ctx, size_of));
         cursor += all_widths[index];
         index += subtree_len(root);
     }
@@ -1231,6 +1259,16 @@ mod tests {
         assert_eq!(pill_width(&long), NODE_W, "超长标题最多一个槽位宽，再截断");
         let (w, h) = card_size(&nested);
         assert_eq!((w, h), (width, PILL_H));
+        // 中英文各自按实际本地化行数模板度量，均满足不截断且不超过槽位上限。
+        for locale in [Locale::ZhCn, Locale::En] {
+            let w_loc = pill_width_for(&nested, locale);
+            assert!((PILL_W..=NODE_W).contains(&w_loc), "{locale:?}: {w_loc}");
+            assert!(width >= w_loc, "无语言兜底宽度应覆盖 {locale:?}：{width} < {w_loc}");
+        }
+        let plan = Plan { engine: "postgres".into(), roots: vec![nested] };
+        let laid_en = layout_for(&plan, Locale::En);
+        assert_eq!(laid_en.nodes.len(), 1);
+        assert_eq!(laid_en.nodes[0].w, pill_width_for(&plan.roots[0], Locale::En));
     }
 
     /// 修订 6：结果区很小时自动适配不低于可读下限，放不下的部分从左上角开始，平移查看。

@@ -138,7 +138,18 @@ pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: 
     let has_target = !connection_id.is_empty();
     let connected = choices.iter().any(|choice| choice.id == connection_id && choice.connected);
     let missing = target_missing(known, choices, connection_id);
-    let prod = has_target && !missing && env.eq_ignore_ascii_case("prod");
+    let env_tint = (has_target && !missing).then(|| kit::env_tint(env, p)).flatten();
+    let env_bar = (has_target && !missing).then(|| kit::env_accent_bar(env, p)).flatten();
+    let env_badge = (has_target && !missing && env_tint.is_some()).then(|| {
+        let key = match env.trim().to_ascii_lowercase().as_str() {
+            "prod" | "production" => Some("ui.conn.env.prod"),
+            "test" | "staging" => Some("ui.conn.env.test"),
+            "dev" | "development" => Some("ui.conn.env.dev"),
+            _ => None,
+        };
+        let label = key.map(t).unwrap_or_else(|| SharedString::from(env.trim().to_owned()));
+        kit::env_tag(env, label, p)
+    });
     let owner = entity.clone();
     let tooltip = if missing {
         Some(t("ui.query.targetMissing"))
@@ -165,20 +176,21 @@ pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: 
             p.accent
         } else if missing {
             p.warn
-        } else if prod {
-            p.danger.opacity(0.45)
+        } else if let Some((fg, _)) = env_tint {
+            fg.opacity(0.45)
         } else {
             p.line_soft
         })
         .bg(if open {
             p.accent_soft
-        } else if prod {
-            p.danger_soft
+        } else if let Some((_, soft)) = env_tint {
+            soft
         } else {
             p.chrome
         })
-        .hover(|style| style.border_color(if prod { p.danger.opacity(0.65) } else { p.line }).bg(p.hover))
+        .hover(move |style| style.border_color(if let Some((fg, _)) = env_tint { fg.opacity(0.65) } else { p.line }).bg(p.hover))
         .text_size(px(TypeScale::SM))
+        .children(env_bar)
         .when(has_target, |this| {
             this.child(div().flex_none().child(kit::engine_badge(engine, 16.)))
                 .child(
@@ -206,8 +218,8 @@ pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: 
                         .child(div().flex_none().child(kit::icon(IconName::Database, 12., p.text_muted)))
                         .child(div().min_w_0().flex_shrink(1.).max_w(px(140.)).truncate().text_color(if database.is_empty() { p.text_faint } else { p.text }).child(if database.is_empty() { t("ui.query.chooseDatabase") } else { SharedString::from(database.to_owned()) })),
                 )
-                .when(prod, |this| {
-                    this.child(div().flex_none().child(kit::env_tag("prod", t("connections.env.prod"), p)))
+                .when_some(env_badge, |this, tag| {
+                    this.child(div().flex_none().child(tag))
                 })
         })
         .when(!has_target, |this| {
