@@ -364,8 +364,8 @@ fn follow_uri(sink: &ObjectSink, uri: &str, cx: &mut App) -> bool {
     true
 }
 
-/// track 的去重键：(文本版本, 光标, 选区起止, 文本长度, 深色)。
-type TrackKey = (u64, usize, (usize, usize), usize, bool);
+/// track 的去重键：(文本版本, 光标, 选区起止, 文本长度, 深色, 联动主题预设)。
+type TrackKey = (u64, usize, (usize, usize), usize, bool, crate::ui::kit::ThemePreset);
 
 pub struct SqlEditor {
     state: Entity<EditorState>,
@@ -794,7 +794,8 @@ impl SqlEditor {
             (state.text().clone(), state.cursor(), state.selected_range())
         };
         let dark = cx.theme().is_dark();
-        let key = (self.version.get(), cursor, (selection.start, selection.end), text.len(), dark);
+        let preset = crate::ui::kit::active_preset(cx);
+        let key = (self.version.get(), cursor, (selection.start, selection.end), text.len(), dark, preset);
         let previous = self.tracked;
         if previous == Some(key) {
             return false;
@@ -807,7 +808,8 @@ impl SqlEditor {
         self.caret = caret;
         let engine = self.engine();
         let current = statement_at(&engine, &value, cursor);
-        if current != self.current_statement || previous.is_some_and(|(_, _, _, _, was)| was != dark) {
+        let theme_changed = previous.is_some_and(|(_, _, _, _, was_dark, was_preset)| was_dark != dark || was_preset != preset);
+        if current != self.current_statement || theme_changed {
             self.current_statement = current.clone();
             let accent = Palette::of(cx).accent;
             let mut color = accent;

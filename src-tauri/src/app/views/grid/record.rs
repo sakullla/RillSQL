@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::{div, px, AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window};
+use gpui_kit::{div, px, AnyElement, App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window};
 
 use crate::i18n::{self, Locale};
 use crate::ui::kit::{self, Metrics, Palette, Radius, Space, Tip as _, TypeScale};
@@ -288,10 +288,18 @@ pub fn render_record(
                             }
                             _ => {
                                 // 可写时点值就开始暂存；只读时同一处给出原因并打开完整值。
+                                // JSON `{ }` 徽标单独响应点击以直接打开 FormatViewer，正文保持编辑/只读语义提示。
                                 let press = {
                                     let entity = entity.clone();
                                     move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
                                         entity.update(cx, |pane, cx| pane.record_field_press(column, cx));
+                                    }
+                                };
+                                let inspect_json = {
+                                    let entity = entity.clone();
+                                    move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                                        cx.stop_propagation();
+                                        entity.update(cx, |pane, cx| pane.open_record_value(column, cx));
                                     }
                                 };
                                 div()
@@ -311,17 +319,12 @@ pub fn render_record(
                                     .text_size(px(TypeScale::SM))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(p.surface))
-                                    .tooltip_text(if field.json {
-                                        t("grid.cell.jsonHint")
-                                    } else if edit.writable {
-                                        t("grid.record.editValue")
-                                    } else {
-                                        t("grid.status.readonly")
-                                    })
+                                    .tooltip_text(if edit.writable { t("grid.record.editValue") } else { t("grid.status.readonly") })
                                     .when(!field.null, |this| this.text_color(p.text))
                                     .when(field.json, |this| {
                                         this.child(
                                             div()
+                                                .id(("grid-record-json", column))
                                                 .flex_none()
                                                 .px(px(Space::XXS))
                                                 .rounded(px(Radius::TAG))
@@ -329,6 +332,10 @@ pub fn render_record(
                                                 .text_size(px(TypeScale::XS))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(p.accent_text)
+                                                .cursor_pointer()
+                                                .tooltip_text(t("grid.record.openValue"))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(inspect_json)
                                                 .child(SharedString::from("{ }")),
                                         )
                                     })

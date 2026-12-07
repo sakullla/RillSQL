@@ -2296,11 +2296,16 @@ impl GridPane {
         self.session.selection_stats()
     }
 
-    /// 点击 JSON 单元格 `{ }` 标识：选中该格、展开右侧记录抽屉并立即在 FormatViewer 中美化检视。
+    /// 点击 JSON 单元格 `{ }` 标识：先落定当前活跃编辑，再选中该格、展开右侧记录抽屉并立即在 FormatViewer 中美化检视。
     pub fn inspect_cell_in_record(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
         if row >= self.session.loaded_len() {
             return;
         }
+        if self.edit_target.is_some() && !self.settle_edit(cx) {
+            cx.notify();
+            return;
+        }
+        self.record_row_changed();
         self.session.select(row, column, false);
         self.record_open = true;
         let _ = self.command("grid-value-open", cx);
@@ -5194,16 +5199,17 @@ impl GridPane {
         }
         if let Some(stats) = self.session.selection_stats() {
             let cells_txt = i18n::fill(&i18n::text(locale, "grid.selection.summary"), &[("count", &stats.cells.to_string())]);
-            let non_null_txt = i18n::fill(&i18n::text(locale, "grid.selection.nonNull"), &[("count", &stats.non_null_count.to_string())]);
-            let summary_txt = if stats.numeric_count >= 2 {
-                let nums = i18n::fill(
+            let mut parts = vec![cells_txt];
+            if let Some(non_null) = stats.non_null_count {
+                parts.push(i18n::fill(&i18n::text(locale, "grid.selection.nonNull"), &[("count", &non_null.to_string())]));
+            }
+            if stats.numeric_count >= 2 {
+                parts.push(i18n::fill(
                     &i18n::text(locale, "grid.selection.stats"),
                     &[("sum", &format_stat_num(stats.sum)), ("avg", &format_stat_num(stats.avg))],
-                );
-                format!("{cells_txt} · {non_null_txt} · {nums}")
-            } else {
-                format!("{cells_txt} · {non_null_txt}")
-            };
+                ));
+            }
+            let summary_txt = parts.join(" · ");
             let stats_tip = match (stats.min, stats.max) {
                 (Some(min), Some(max)) if stats.numeric_count >= 2 => {
                     let range = i18n::fill(
@@ -5218,6 +5224,7 @@ impl GridPane {
                 div()
                     .id("grid-selection-stats")
                     .test_support()
+                    .aria_label(SharedString::from(summary_txt.clone()))
                     .flex_none()
                     .px(px(Space::SM))
                     .h(px(STATUS_PILL_H))
@@ -13969,14 +13976,14 @@ mod edit_flow_tests {
             });
             let stats = pane.read(cx).selection_stats().expect("多格统计");
             assert_eq!(stats.cells, 3);
-            assert_eq!(stats.non_null_count, 2);
+            assert_eq!(stats.non_null_count, Some(2));
             assert_eq!(stats.numeric_count, 2);
             assert!((stats.sum - 40.0).abs() < 1e-6);
             assert!((stats.avg - 20.0).abs() < 1e-6);
             assert_eq!(stats.min, Some(10.0));
             assert_eq!(stats.max, Some(30.0));
 
-            // 3. 非数值选区（空串 + NULL + JSON 文本）：non_null=2, numeric=0, min/max=None。
+            // 3. 非数值选区（空串 + NULL + JSON 文本）：non_null=Some(2), numeric=0, min/max=None。
             pane.update(cx, |pane, cx| {
                 pane.session.select(0, 3, false);
                 pane.session.select(2, 3, true);
@@ -13984,7 +13991,7 @@ mod edit_flow_tests {
             });
             let non_num = pane.read(cx).selection_stats().expect("非数值多格统计");
             assert_eq!(non_num.cells, 3);
-            assert_eq!(non_num.non_null_count, 2);
+            assert_eq!(non_num.non_null_count, Some(2));
             assert_eq!(non_num.numeric_count, 0);
             assert_eq!(non_num.min, None);
             assert_eq!(non_num.max, None);
@@ -14013,6 +14020,106 @@ mod edit_flow_tests {
             window.render_frame(cx);
             assert!(window.find("grid-copy-menu").visible(), "查询结果网格应显示多格式复制菜单");
             assert!(window.try_find("grid-readonly-detail").is_none());
+        })
+        .unwrap();
+    }
+
+    /// T2-A2 回归：超过 4,096 格的超大选区跳过逐格扫描时 non_null_count 必须为 None，
+    /// 不得误报“非空 0”。
+    #[gpui_kit::test]
+    fn t2_large_selection_over_cap_omits_non_null_count(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx, 540.);
+        let cols: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+        let rows: Vec<Vec<Option<String>>> = (0..500)
+            .map(|r| (0..10).map(|c| Some(format!("{}", r * 10 + c))).collect())
+            .collect();
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                let sheet = QuerySheet {
+                    sql: "SELECT * FROM big".into(),
+                    columns: cols,
+                    rows,
+                    truncated: false,
+                    full_count: Some(500),
+                };
+                pane.show_query(target(), sheet, cx);
+                pane.session.select(0, 0, false);
+                pane.session.select(499, 9, true);
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let stats = pane.read(cx).selection_stats().expect("超大选区统计");
+            assert_eq!(stats.cells, 5_000);
+            assert_eq!(stats.non_null_count, None, "超限时不得误报 Some(0)");
+            assert_eq!(stats.numeric_count, 0);
+            let label = window.find("grid-selection-stats").label().unwrap_or_default().to_owned();
+            assert!(!label.contains("非空") && !label.contains("non-null"), "超限选区胶囊不得显示虚假非空计数：{label}");
+        })
+        .unwrap();
+    }
+
+    /// T2-A2 回归：点击 JSON `{ }` 标识前必须先落定当前行内编辑并清理记录面板编辑态：
+    /// 非法值拦截跳转并保留编辑框报错；合法值先暂存再切换选区并打开记录抽屉与值查看器。
+    #[gpui_kit::test]
+    fn t2_inspect_json_cell_settles_active_edit_before_switching(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx, 540.);
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.plant_writable(
+                    target(),
+                    vec![("id", "integer"), ("amount", "integer"), ("meta", "jsonb")],
+                    vec![
+                        vec![Some("1"), Some("10"), Some(r#"{"ok":true}"#)],
+                        vec![Some("2"), Some("20"), Some(r#"{"step":2}"#)],
+                    ],
+                    "id",
+                    cx,
+                );
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            // 1. 正在编辑第 0 行整数列，先渲染一帧进入真实原位编辑态，再输入非法文本 -> 点第 1 行 JSON 标识应被校验拦截。
+            pane.update(cx, |pane, cx| {
+                pane.session.select(0, 1, false);
+                let _ = pane.command("edit-cell", cx);
+            });
+            window.render_frame(cx);
+            assert!(pane.read(cx).editing(), "渲染帧后应已进入原位编辑态");
+            pane.update(cx, |pane, cx| {
+                pane.edit_input.update(cx, |input, cx| input.set_value("not_an_int", window, cx));
+                pane.inspect_cell_in_record(1, 2, cx);
+            });
+            window.render_frame(cx);
+            assert!(pane.read(cx).editing(), "非法编辑未通过校验时保持原位编辑");
+            assert!(!pane.read(cx).record_open, "校验失败时不应打开记录抽屉");
+            assert_eq!(pane.read(cx).session.focus_cell(), Some((0, 1)), "焦点仍停在报错格子");
+
+            // 2. 改为合法整数 -> 点第 1 行 JSON 标识：先暂存 99，关闭编辑框，再选中 (1, 2) 并打开记录抽屉与查看器。
+            pane.update(cx, |pane, cx| {
+                pane.edit_input.update(cx, |input, cx| input.set_value("99", window, cx));
+                pane.inspect_cell_in_record(1, 2, cx);
+            });
+            window.render_frame(cx);
+            assert!(!pane.read(cx).editing(), "合法编辑已落定，编辑框关闭");
+            assert_eq!(pane.read(cx).session.cell_label(0, 1), "99", "原格合法改动已暂存");
+            assert!(pane.read(cx).record_open, "记录抽屉已展开");
+            assert_eq!(pane.read(cx).session.focus_cell(), Some((1, 2)));
+            assert!(pane.read(cx).session.viewer().is_some(), "值查看器已打开");
+
+            // 3. 记录面板自身处于就地编辑态时，点击其他格 JSON 标识会清理旧 record_edit。
+            pane.update(cx, |pane, cx| {
+                pane.record_field_press(1, cx);
+            });
+            window.render_frame(cx);
+            assert!(pane.read(cx).record_edit.is_some());
+            pane.update(cx, |pane, cx| {
+                pane.inspect_cell_in_record(0, 2, cx);
+            });
+            window.render_frame(cx);
+            assert!(pane.read(cx).record_edit.is_none(), "切换检视目标后记录面板旧就地编辑态应清除");
+            assert_eq!(pane.read(cx).session.focus_cell(), Some((0, 2)));
         })
         .unwrap();
     }

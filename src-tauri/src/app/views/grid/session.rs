@@ -14,7 +14,8 @@ use crate::state::ColumnLayout;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SelectionStats {
     pub cells: usize,
-    pub non_null_count: usize,
+    /// 非空单元格计数；当选区超过 4,096 格跳过逐格扫描时为 `None`，与全 NULL 的 `Some(0)` 明确区分。
+    pub non_null_count: Option<usize>,
     pub numeric_count: usize,
     pub sum: f64,
     pub avg: f64,
@@ -2411,17 +2412,18 @@ impl SharedGrid {
         if count < 2 {
             return None;
         }
-        let mut non_null_count = 0usize;
+        let mut non_null_count = None;
         let mut numeric_count = 0usize;
         let mut sum = 0.0f64;
         let mut min: Option<f64> = None;
         let mut max: Option<f64> = None;
         if count <= 4_096 {
+            let mut non_null = 0usize;
             for (row, column) in self.selection() {
                 if row < self.rows.len() && column < self.columns.len() {
                     let shown = self.show_cell(row, column, false);
                     if !matches!(shown.kind, CellKind::Null | CellKind::Unset | CellKind::Default | CellKind::Auto) {
-                        non_null_count += 1;
+                        non_null += 1;
                     }
                     if shown.kind == CellKind::Text {
                         if let Ok(value) = shown.label.trim().parse::<f64>() {
@@ -2435,6 +2437,7 @@ impl SharedGrid {
                     }
                 }
             }
+            non_null_count = Some(non_null);
         }
         let avg = if numeric_count > 0 { sum / numeric_count as f64 } else { 0.0 };
         Some(SelectionStats { cells: count, non_null_count, numeric_count, sum, avg, min, max })

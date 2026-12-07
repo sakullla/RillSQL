@@ -9574,7 +9574,7 @@ mod tests {
             });
             let stats = pane.read(cx).active_selection_stats(cx).expect("透传选区统计");
             assert_eq!(stats.cells, 2);
-            assert_eq!(stats.non_null_count, 2);
+            assert_eq!(stats.non_null_count, Some(2));
             assert_eq!(stats.numeric_count, 2);
             assert!((stats.sum - 40.0).abs() < 1e-6);
             assert!((stats.avg - 20.0).abs() < 1e-6);
