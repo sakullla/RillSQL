@@ -132,20 +132,20 @@ impl TabSpec {
     }
 
     /// 绑定连接环境语义标识（`prod`/`test`/`dev`/`info`），工作区页签据此绘制顶部安全细色带。
-    #[allow(dead_code)] // 由 T3 顶栏工作区页签传入完整环境标签。
     pub fn env(mut self, env: Option<SharedString>) -> Self {
         self.env = env;
         self
     }
 
-    fn effective_env(&self) -> Option<&str> {
-        if let Some(env) = self.env.as_deref().filter(|value| !value.trim().is_empty()) {
-            Some(env)
-        } else if self.prod {
-            Some("prod")
-        } else {
-            None
+    /// 解析页签环境色与是否按生产态着色：仅识别 `kit::env_tint` 支持的色阶；未识别时按 `self.prod` 回退。
+    fn resolve_env_tint(&self, p: &Palette) -> Option<(gpui_kit::Hsla, bool)> {
+        if let Some(env) = self.env.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+            if let Some((fg, _)) = kit::env_tint(env, p) {
+                let is_prod = env.eq_ignore_ascii_case("prod") || env.eq_ignore_ascii_case("production");
+                return Some((fg, is_prod));
+            }
         }
+        self.prod.then_some((p.danger, true))
     }
 
     pub fn context(mut self, context: Option<SharedString>) -> Self {
@@ -189,11 +189,13 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     // 显示用的标题在中间省略；完整标题仍在 tooltip 与无障碍名称上。
     let title = SharedString::from(middle_ellipsis(&spec.title, TAB_TITLE_UNITS));
     let hint = spec.hint();
-    let env_color = spec.effective_env().and_then(|env| kit::env_tint(env, p)).map(|(fg, _)| fg);
+    let resolved_env = spec.resolve_env_tint(p);
+    let env_color = resolved_env.map(|(fg, _)| fg);
+    let is_prod = resolved_env.is_some_and(|(_, prod)| prod);
     let tone = if spec.active { p.text } else { p.text_muted };
     let icon_tone = if spec.active {
         env_color.unwrap_or(p.accent_text)
-    } else if spec.prod {
+    } else if is_prod {
         p.danger.opacity(0.8)
     } else {
         p.text_muted
@@ -1244,5 +1246,28 @@ mod tab_tests {
                 "dark={dark}: 运行态切换 spinner 时标题不左右跳动"
             );
         }
+    }
+
+    #[test]
+    fn unrecognized_env_with_prod_flag_falls_back_to_prod_tint() {
+        let p = Palette::light();
+        let spec = TabSpec::new("t1", IconName::Code, "prod-query")
+            .active(true)
+            .prod(true)
+            .env(Some(SharedString::from("t7-live")));
+        assert_eq!(spec.resolve_env_tint(&p), Some((p.danger, true)));
+
+        let dev_spec = TabSpec::new("t2", IconName::Code, "dev-query")
+            .active(false)
+            .prod(false)
+            .env(Some(SharedString::from("dev")));
+        let expected_dev = kit::env_tint("dev", &p).map(|(fg, _)| (fg, false));
+        assert_eq!(dev_spec.resolve_env_tint(&p), expected_dev);
+
+        let none_spec = TabSpec::new("t3", IconName::Code, "plain-query")
+            .active(false)
+            .prod(false)
+            .env(Some(SharedString::from("unrecognized")));
+        assert_eq!(none_spec.resolve_env_tint(&p), None);
     }
 }

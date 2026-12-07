@@ -939,6 +939,8 @@ pub struct StructurePane {
     pending_focus_pane: bool,
     /// 由外壳 Workbench 托管全窗口遮罩与浮层（独立渲染测试时保持 false）。
     shell_overlay_host: bool,
+    /// 外壳同步的环境标签目录，用于解析表结构页顶头的自定义环境色调与本地化名称。
+    env_tags: Vec<crate::connections::model::EnvTag>,
 }
 
 impl StructurePane {
@@ -1000,6 +1002,7 @@ impl StructurePane {
             preview_focused: false,
             pending_focus_pane: false,
             shell_overlay_host: false,
+            env_tags: Vec::new(),
         }
     }
 
@@ -1222,6 +1225,19 @@ impl StructurePane {
 
     pub fn set_locale(&mut self, locale: Locale) {
         self.session.locale = locale;
+    }
+
+    pub fn remember_env_tags(&mut self, tags: Vec<crate::connections::model::EnvTag>) -> bool {
+        if self.env_tags == tags {
+            return false;
+        }
+        self.env_tags = tags;
+        true
+    }
+
+    /// 按外壳一致的 `EnvTag` 规则将连接环境 ID 解析为 `(tone, label)`；空、`none` 或未定制的 `local` 返回 `None`。
+    fn resolve_env_display(&self, env: &str) -> Option<(String, String)> {
+        resolve_env_display_for(env, &self.env_tags, self.session.locale)
     }
 
     pub fn load_error_text(&self) -> String {
@@ -5481,9 +5497,8 @@ impl StructurePane {
         let show_meta_pills = existing && (self.content_width == 0. || self.content_width >= 680.);
         let meta_pills: Vec<AnyElement> = if show_meta_pills {
             let mut pills = Vec::new();
-            let env = self.session.target.environment.trim();
-            if !env.is_empty() && env != "none" && env != "local" {
-                pills.push(kit::env_tag(env, SharedString::from(env.to_uppercase()), &p));
+            if let Some((tone, label)) = self.resolve_env_display(&self.session.target.environment) {
+                pills.push(kit::env_tag(&tone, SharedString::from(label), &p));
             }
             if let Some(snap) = &self.snapshot {
                 if snap.kind == "view" {
@@ -6179,6 +6194,46 @@ impl StructurePane {
     }
 }
 
+fn resolve_env_display_for(
+    env: &str,
+    env_tags: &[crate::connections::model::EnvTag],
+    locale: Locale,
+) -> Option<(String, String)> {
+    let trimmed = env.trim();
+    if trimmed.is_empty() || trimmed == crate::connections::model::ENV_NONE {
+        return None;
+    }
+    let matched = env_tags.iter().find(|tag| tag.id == trimmed);
+    if matched.is_none() && trimmed.eq_ignore_ascii_case("local") {
+        return None;
+    }
+    let tone = matched
+        .map(|tag| tag.tone.trim())
+        .filter(|tone| !tone.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned();
+    let label = matched
+        .map(|tag| tag.label.trim())
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let builtin = match trimmed.to_ascii_lowercase().as_str() {
+                "prod" | "production" => Some("ui.conn.env.prod"),
+                "test" | "staging" => Some("ui.conn.env.test"),
+                "dev" | "development" => Some("ui.conn.env.dev"),
+                _ => None,
+            };
+            if let Some(key) = builtin {
+                i18n::text(locale, key)
+            } else {
+                let key = format!("ui.conn.env.{trimmed}");
+                let value = i18n::text(locale, &key);
+                if value == key { trimmed.to_owned() } else { value }
+            }
+        });
+    Some((tone, label))
+}
+
 mod browse;
 mod create;
 mod primary_key;
@@ -6218,5 +6273,30 @@ mod transaction_note_tests {
         assert_eq!(execution_note(&executed(false, true, false)), Note::Key("structure.execute.committed"));
         assert_eq!(execution_note(&executed(false, false, true)), Note::Key("structure.execute.implicitCommit"));
         assert_eq!(execution_note(&executed(false, false, false)), Note::Key("structure.preview.done"));
+    }
+
+    #[test]
+    fn structure_header_env_display_uses_localized_builtin_and_custom_env_tags() {
+        assert_eq!(
+            resolve_env_display_for("dev", &[], Locale::ZhCn),
+            Some(("dev".to_owned(), i18n::text(Locale::ZhCn, "ui.conn.env.dev")))
+        );
+        assert_eq!(
+            resolve_env_display_for("prod", &[], Locale::ZhCn),
+            Some(("prod".to_owned(), i18n::text(Locale::ZhCn, "ui.conn.env.prod")))
+        );
+        assert_eq!(resolve_env_display_for("local", &[], Locale::ZhCn), None);
+        assert_eq!(resolve_env_display_for(crate::connections::model::ENV_NONE, &[], Locale::ZhCn), None);
+        assert_eq!(
+            resolve_env_display_for("dev", &[], Locale::En),
+            Some(("dev".to_owned(), i18n::text(Locale::En, "ui.conn.env.dev")))
+        );
+
+        let tags = vec![
+            crate::connections::model::EnvTag { id: "t7-live".into(), label: "线上主库".into(), tone: "prod".into(), position: 1 },
+            crate::connections::model::EnvTag { id: "staging".into(), label: "预发".into(), tone: "info".into(), position: 2 },
+        ];
+        assert_eq!(resolve_env_display_for("t7-live", &tags, Locale::ZhCn), Some(("prod".to_owned(), "线上主库".to_owned())));
+        assert_eq!(resolve_env_display_for("staging", &tags, Locale::ZhCn), Some(("info".to_owned(), "预发".to_owned())));
     }
 }

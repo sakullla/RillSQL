@@ -2778,8 +2778,11 @@ impl Workbench {
         // （视口减停靠侧栏），不能由面板拿视口宽冒充：900 开着侧栏只剩 666。
         if page == AppPage::Structure {
             let content_width = self.model.layout().content_width as f32;
+            let env_tags = self.model.env_tags.clone();
             self.structure.update(cx, |pane, cx| {
-                if pane.set_content_width(content_width) {
+                let width_changed = pane.set_content_width(content_width);
+                let tags_changed = pane.remember_env_tags(env_tags);
+                if width_changed || tags_changed {
                     cx.notify();
                 }
             });

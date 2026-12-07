@@ -404,7 +404,7 @@ pub fn render(
         .absolute()
         .inset_0()
         .occlude()
-        .bg(gpui_kit::hsla(0., 0., 0., if p.dark { 0.45 } else { 0.25 }))
+        .bg(p.scrim)
         .flex()
         .items_center()
         .justify_center()

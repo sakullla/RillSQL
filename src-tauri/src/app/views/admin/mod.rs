@@ -1137,7 +1137,7 @@ impl Render for AdminPane {
             // 危险操作醒目化：计划里有 danger 级风险时，提示条与确认按钮都换成危险色；
             // 没有 danger 级风险的管理操作也给一句"确认后立即执行、数据库不提供撤销"。
             let dangerous = self.session.preview_dangerous();
-            div().absolute().inset_0().bg(gpui_kit::hsla(0., 0., 0., 0.25)).flex().items_center().justify_center().child(
+            div().absolute().inset_0().bg(p.scrim).flex().items_center().justify_center().child(
                     div()
                         .id("admin-preview-dialog")
                         .role(gpui_kit::Role::Dialog)

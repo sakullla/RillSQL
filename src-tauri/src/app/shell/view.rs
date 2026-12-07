@@ -2492,13 +2492,18 @@ impl Workbench {
             });
         }
         let structure = self.structure.read(cx).session.target.clone();
-        if !structure.connection_id.is_empty() {
-            let prod = self.prod_for(&structure);
-            self.structure.update(cx, |pane, cx| {
+        let prod = (!structure.connection_id.is_empty()).then(|| self.prod_for(&structure));
+        let env_tags = self.model.env_tags.clone();
+        self.structure.update(cx, |pane, cx| {
+            let mut changed = pane.remember_env_tags(env_tags);
+            if let Some(prod) = prod {
                 pane.set_prod_target(prod);
+                changed = true;
+            }
+            if changed {
                 cx.notify();
-            });
-        }
+            }
+        });
     }
 
     /// 标签管理的读写：保存或删除后重读标签列表，结果交回模型。
