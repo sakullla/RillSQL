@@ -1262,8 +1262,10 @@ impl Workbench {
         let context = self.active_query_context();
         // 密度和语言一样每帧下发：消息页、右侧面板的行高与控件高度立即跟着变。
         let density = self.model.shell.density;
+        let env_tags = self.model.env_tags.clone();
         let effect = self.query.update(cx, |pane, cx| {
             pane.remember_environments(environments);
+            pane.remember_env_tags(env_tags);
             pane.set_query_timeout_sec(timeout);
             if pane.set_density(density) {
                 cx.notify();

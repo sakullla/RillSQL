@@ -16400,3 +16400,70 @@ fn t3_connection_modal_uses_modal_surface_and_overview_uses_chrome_header(cx: &m
     .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[gpui_kit::test]
+fn query_target_button_resolves_custom_prod_and_info_env_tags(cx: &mut gpui_kit::TestAppContext) {
+    use crate::connections::model::EnvTag;
+
+    let dir = std::env::temp_dir().join(format!("rillsql-custom-env-tags-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1280., 800.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.env_tags = vec![
+                EnvTag { id: "t7-live".into(), label: "线上主库".into(), tone: "prod".into(), position: 1 },
+                EnvTag { id: "staging".into(), label: "预发".into(), tone: "info".into(), position: 2 },
+            ];
+            let mut live_conn = record_for("live-1", "demo-live", Engine::Sqlite);
+            live_conn.saved.env = "t7-live".into();
+            let mut stg_conn = record_for("stg-1", "demo-stg", Engine::Sqlite);
+            stg_conn.saved.env = "staging".into();
+            let mut none_conn = record_for("none-1", "demo-plain", Engine::Sqlite);
+            none_conn.saved.env = crate::connections::model::ENV_NONE.into();
+            view.model.connections.rows = vec![live_conn, stg_conn, none_conn];
+            view.model.connections.status.insert("live-1".into(), LinkStatus::Connected);
+            view.model.connections.status.insert("stg-1".into(), LinkStatus::Connected);
+            view.model.connections.status.insert("none-1".into(), LinkStatus::Connected);
+
+            view.perform("new-query", cx);
+            if let Some(tab) = view.model.tabs.last_mut() {
+                tab.connection_id = Some("live-1".into());
+                tab.connection_name = Some("demo-live".into());
+                tab.database = Some("main".into());
+                tab.engine = Some("sqlite".into());
+            }
+            view.settle(cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let live_badge = window.find("query-connection-env");
+        assert!(live_badge.visible(), "自定义 prod 标签应在查询目标胶囊上显示安全徽标");
+        assert_eq!(live_badge.label(), Some("prod:线上主库"), "自定义 prod 标签应按 EnvTag.tone 与 label 解析");
+
+        view.update(cx, |view, cx| {
+            if let Some(tab) = view.model.tabs.last_mut() {
+                tab.connection_id = Some("stg-1".into());
+                tab.connection_name = Some("demo-stg".into());
+            }
+            view.settle(cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let stg_badge = window.find("query-connection-env");
+        assert!(stg_badge.visible(), "自定义 staging(tone=info) 标签应在查询目标胶囊上显示");
+        assert_eq!(stg_badge.label(), Some("info:预发"), "id=staging 且 tone=info 的自定义标签不应被误判为 amber test");
+
+        view.update(cx, |view, cx| {
+            if let Some(tab) = view.model.tabs.last_mut() {
+                tab.connection_id = Some("none-1".into());
+                tab.connection_name = Some("demo-plain".into());
+            }
+            view.settle(cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("query-connection-env").is_none(), "无环境标签的连接不应渲染多余徽标");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

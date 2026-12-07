@@ -131,24 +131,22 @@ pub fn target_missing(known: bool, choices: &[TargetChoice], connection_id: &str
     known && !connection_id.is_empty() && !choices.iter().any(|choice| choice.id == connection_id)
 }
 
-/// 目标按钮：引擎徽标 + 连接名 › 库名 + 可选生产徽标 + 下拉箭头。没有目标时提示选择。
+/// 目标按钮：引擎徽标 + 连接名 › 库名 + 可选环境徽标 + 下拉箭头。没有目标时提示选择。
 #[allow(clippy::too_many_arguments)]
-pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: &str, connection_name: &str, database: &str, engine: &str, env: &str, max_width: f32, bounds: &ButtonBounds, locale: Locale, metrics: Metrics, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
+pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: &str, connection_name: &str, database: &str, engine: &str, env_tone: &str, env_label: &str, max_width: f32, bounds: &ButtonBounds, locale: Locale, metrics: Metrics, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
     let t = |key: &str| SharedString::from(i18n::text(locale, key));
     let has_target = !connection_id.is_empty();
     let connected = choices.iter().any(|choice| choice.id == connection_id && choice.connected);
     let missing = target_missing(known, choices, connection_id);
-    let env_tint = (has_target && !missing).then(|| kit::env_tint(env, p)).flatten();
-    let env_bar = (has_target && !missing).then(|| kit::env_accent_bar(env, p)).flatten();
-    let env_badge = (has_target && !missing && env_tint.is_some()).then(|| {
-        let key = match env.trim().to_ascii_lowercase().as_str() {
-            "prod" | "production" => Some("ui.conn.env.prod"),
-            "test" | "staging" => Some("ui.conn.env.test"),
-            "dev" | "development" => Some("ui.conn.env.dev"),
-            _ => None,
-        };
-        let label = key.map(t).unwrap_or_else(|| SharedString::from(env.trim().to_owned()));
-        kit::env_tag(env, label, p)
+    let env_tint = (has_target && !missing && !env_tone.is_empty()).then(|| kit::env_tint(env_tone, p)).flatten();
+    let env_bar = (has_target && !missing && !env_tone.is_empty()).then(|| kit::env_accent_bar(env_tone, p)).flatten();
+    let env_badge = (has_target && !missing && !env_label.is_empty()).then(|| {
+        div()
+            .id("query-connection-env")
+            .test_support()
+            .aria_label(SharedString::from(format!("{env_tone}:{env_label}")))
+            .flex_none()
+            .child(kit::env_tag(env_tone, SharedString::from(env_label.to_owned()), p))
     });
     let owner = entity.clone();
     let tooltip = if missing {
@@ -219,7 +217,7 @@ pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: 
                         .child(div().min_w_0().flex_shrink(1.).max_w(px(140.)).truncate().text_color(if database.is_empty() { p.text_faint } else { p.text }).child(if database.is_empty() { t("ui.query.chooseDatabase") } else { SharedString::from(database.to_owned()) })),
                 )
                 .when_some(env_badge, |this, tag| {
-                    this.child(div().flex_none().child(tag))
+                    this.child(tag)
                 })
         })
         .when(!has_target, |this| {

@@ -232,6 +232,8 @@ pub struct QueryPane {
     split_dragging: bool,
     /// 观察结果网格的选区统计变化，驱动外壳状态栏实时更新。
     _grid_watch: gpui_kit::Subscription,
+    /// 外壳同步过来的环境标签目录，用于将连接环境 ID 解析为语义色调与展示标签。
+    env_tags: Vec<crate::connections::model::EnvTag>,
     /// 公开设置：编辑器字号/配色、查询读取行数、预览上限、对象上限、空值文本。
     editor_font: i64,
     editor_theme: String,
@@ -770,6 +772,7 @@ impl QueryPane {
             split_ratios: HashMap::new(),
             split_dragging: false,
             _grid_watch: grid_watch,
+            env_tags: Vec::new(),
             editor_font: 13,
             editor_theme: "auto".to_owned(),
             page_size: 100,
@@ -841,6 +844,44 @@ impl QueryPane {
 
     pub fn remember_environments(&mut self, pairs: Vec<(String, String)>) {
         self.desk.remember_environments(pairs);
+    }
+
+    pub fn remember_env_tags(&mut self, tags: Vec<crate::connections::model::EnvTag>) {
+        self.env_tags = tags;
+    }
+
+    /// 按外壳一致的 `EnvTag` 规则将连接环境 ID 解析为 `(tone, label)`；无标签或 `none` 返回 `None`。
+    fn resolve_env_display(&self, env: &str) -> Option<(String, String)> {
+        let trimmed = env.trim();
+        if trimmed.is_empty() || trimmed == crate::connections::model::ENV_NONE {
+            return None;
+        }
+        let matched = self.env_tags.iter().find(|tag| tag.id == trimmed);
+        let tone = matched
+            .map(|tag| tag.tone.trim())
+            .filter(|tone| !tone.is_empty())
+            .unwrap_or(trimmed)
+            .to_owned();
+        let label = matched
+            .map(|tag| tag.label.trim())
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let builtin = match trimmed.to_ascii_lowercase().as_str() {
+                    "prod" | "production" => Some("ui.conn.env.prod"),
+                    "test" | "staging" => Some("ui.conn.env.test"),
+                    "dev" | "development" => Some("ui.conn.env.dev"),
+                    _ => None,
+                };
+                if let Some(key) = builtin {
+                    i18n::text(self.locale, key)
+                } else {
+                    let key = format!("ui.conn.env.{trimmed}");
+                    let value = i18n::text(self.locale, &key);
+                    if value == key { trimmed.to_owned() } else { value }
+                }
+            });
+        Some((tone, label))
     }
 
     /// 外壳密度下发到查询页；变了返回 true，调用方据此重绘。
@@ -3915,7 +3956,8 @@ impl QueryPane {
             .map(|target| (target.connection_id.clone(), target.connection_name.clone(), target.database.clone(), target.engine.clone()))
             .unwrap_or_default();
         let env = self.desk.environment_of(&connection_id);
-        let mut items = vec![target::button(self.target_picker.anchor.is_some(), &self.target_choices, self.targets_known, &connection_id, &connection_name, &database, &engine, &env, max_width, &self.target_button, self.locale, metrics, p, entity)];
+        let (env_tone, env_label) = self.resolve_env_display(&env).unwrap_or_default();
+        let mut items = vec![target::button(self.target_picker.anchor.is_some(), &self.target_choices, self.targets_known, &connection_id, &connection_name, &database, &engine, &env_tone, &env_label, max_width, &self.target_button, self.locale, metrics, p, entity)];
         let filter = self.target_filter(cx);
         if let Some(popover) = target::popover(
             &self.target_picker,
