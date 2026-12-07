@@ -4,10 +4,14 @@
 //! 只有被拦下为空、至少一条语句、且每一条都 Ok 才算完成；其余结局一律逐条展示，
 //! 调用方不再无条件写“完成”，也不再自己拼一套失败判定。
 
+use std::ops::Range;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::HighlightStyleResolver;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, TestSupportExt as _, div,
-    px,
+    AnyElement, App, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, StyledText,
+    TestSupportExt as _, Window, div, px,
 };
 
 use crate::ddl::english::localize;
@@ -128,7 +132,8 @@ pub(crate) fn panel(id_prefix: &str, receipt: &Receipt, p: &Palette, locale: Loc
 }
 
 /// 已经取好原因与逐步行时的同一套渲染：危险操作层从自己的回执读出这些行再交给它，
-/// 渲染代码仍然只有这一份。
+/// 渲染代码仍然只有这一份。通过 `RenderOnce` 在渲染时读取当前主题的等宽字体与 SQL 语法配色，
+/// 不必破坏既有调用方签名。
 pub(crate) fn panel_rows(
     id_prefix: &str,
     blocked: &[String],
@@ -136,74 +141,466 @@ pub(crate) fn panel_rows(
     p: &Palette,
     locale: Locale,
 ) -> AnyElement {
-    let mut panel = div()
-        .id(SharedString::from(format!("{id_prefix}-receipt")))
-        .test_support()
-        .flex()
-        .flex_col()
-        .gap(px(Space::XS));
-    if !blocked.is_empty() {
-        let blocked: Vec<String> = blocked.iter().map(|text| localize(text, locale)).collect();
-        panel = panel.child(
-            div()
-                .id(SharedString::from(format!("{id_prefix}-receipt-blocked")))
-                .test_support()
-                .p(px(Space::SM))
-                .rounded(px(Radius::PANEL))
-                .bg(p.danger_soft)
-                .text_color(p.danger)
-                .text_size(px(TypeScale::SM))
-                .child(SharedString::from(blocked.join(" "))),
-        );
+    ReceiptPanel {
+        id_prefix: id_prefix.to_owned(),
+        blocked: blocked.to_vec(),
+        rows: rows.to_vec(),
+        p: *p,
+        locale,
     }
-    for row in rows {
-        let ok = row.status == StepStatus::Ok;
-        let (fg, bg, dot) = if ok {
-            (p.text_muted, p.sunken, p.ok)
-        } else {
-            (p.danger, p.danger_soft, p.danger)
-        };
-        let head = format!("{} · {}", localize(&row.label, locale), step_text(row.status, locale));
-        panel = panel.child(
-            div()
-                .id(SharedString::from(format!("{id_prefix}-step-{}", row.label)))
-                .test_support()
-                .flex()
-                .flex_col()
-                .gap(px(Space::XXS))
-                .px(px(Space::SM))
-                .py(px(Space::XS))
-                .rounded(px(Radius::PANEL))
-                .bg(bg)
-                .when(ok, |this| this.border_1().border_color(p.line_soft))
-                .text_color(fg)
-                .text_size(px(TypeScale::SM))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::XS))
-                        .child(kit::status_dot(dot))
-                        .child(SharedString::from(head)),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-step-{}-sql", row.label)))
-                        .max_h(px(Space::XXL * 6.))
-                        .scroll_area_y()
-                        .font_family(SharedString::from("monospace"))
-                        .text_size(px(TypeScale::XS))
-                        .text_color(p.text_faint)
-                        .child(SharedString::from(row.sql.clone())),
-                )
-                .when(!row.message.is_empty(), |this| {
-                    this.child(
+    .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct ReceiptPanel {
+    id_prefix: String,
+    blocked: Vec<String>,
+    rows: Vec<ReceiptRow>,
+    p: Palette,
+    locale: Locale,
+}
+
+impl RenderOnce for ReceiptPanel {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = &self.p;
+        let locale = self.locale;
+        let id_prefix = &self.id_prefix;
+        let mono = cx.theme().mono_font_family.clone();
+        let mut panel = div()
+            .id(SharedString::from(format!("{id_prefix}-receipt")))
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(px(Space::XS));
+        if !self.blocked.is_empty() {
+            let blocked: Vec<String> = self.blocked.iter().map(|text| localize(text, locale)).collect();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-receipt-blocked")))
+                    .test_support()
+                    .p(px(Space::SM))
+                    .rounded(px(Radius::PANEL))
+                    .bg(p.danger_soft)
+                    .text_color(p.danger)
+                    .text_size(px(TypeScale::SM))
+                    .child(SharedString::from(blocked.join(" "))),
+            );
+        }
+        for row in &self.rows {
+            let ok = row.status == StepStatus::Ok;
+            let (fg, bg, dot) = if ok {
+                (p.text_muted, p.sunken, p.ok)
+            } else {
+                (p.danger, p.danger_soft, p.danger)
+            };
+            let head = format!("{} · {}", localize(&row.label, locale), step_text(row.status, locale));
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-step-{}", row.label)))
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .px(px(Space::SM))
+                    .py(px(Space::XS))
+                    .rounded(px(Radius::PANEL))
+                    .bg(bg)
+                    .when(ok, |this| this.border_1().border_color(p.line_soft))
+                    .text_color(fg)
+                    .text_size(px(TypeScale::SM))
+                    .child(
                         div()
-                            .id(SharedString::from(format!("{id_prefix}-step-{}-message", row.label)))
-                            .child(SharedString::from(localize(&row.message, locale))),
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::XS))
+                            .child(kit::status_dot(dot))
+                            .child(SharedString::from(head)),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-step-{}-sql", row.label)))
+                            .max_h(px(Space::XXL * 6.))
+                            .scroll_area_y()
+                            .font_family(mono.clone())
+                            .text_size(px(TypeScale::XS))
+                            .text_color(if ok { p.text } else { fg })
+                            .child(highlighted_sql(&row.sql, cx)),
+                    )
+                    .when(!row.message.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-step-{}-message", row.label)))
+                                .child(SharedString::from(localize(&row.message, locale))),
+                        )
+                    }),
+            );
+        }
+        panel
     }
-    panel.into_any_element()
+}
+
+/// 用当前主题预设的 `highlight_theme` 为只读 DDL / SQL 预览文本着色。
+/// 结构页（建表实时预览、DDL 预览弹窗、触发器定义）、对象编辑器预览与回执共用。
+pub(crate) fn highlighted_sql(sql: &str, cx: &App) -> StyledText {
+    let runs = sql_highlight_runs(sql, cx.theme().highlight_theme.as_ref());
+    StyledText::new(SharedString::from(sql.to_owned())).with_highlights(runs)
+}
+
+/// 轻量只读 SQL 词法着色：范围按 UTF-8 字节对齐且严格升序不重叠，直接查当前主题的语法色板。
+pub(crate) fn sql_highlight_runs(sql: &str, resolver: &dyn HighlightStyleResolver) -> Vec<(Range<usize>, HighlightStyle)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut runs = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // 行注释：-- ... 或 # ...
+        if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-') || b == b'#' {
+            let start = i;
+            i += if b == b'-' { 2 } else { 1 };
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_run(&mut runs, start..i, "comment", resolver);
+            continue;
+        }
+        // 块注释：/* ... */
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            push_run(&mut runs, start..i, "comment", resolver);
+            continue;
+        }
+        // 单引号字符串：支持 '' 与 \' 转义
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            push_run(&mut runs, start..i, "string", resolver);
+            continue;
+        }
+        // 引号标识符：`...` 或 "..."
+        if b == b'`' || b == b'"' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    i += 1;
+                    if i < len && bytes[i] == quote {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            push_run(&mut runs, start..i, "variable", resolver);
+            continue;
+        }
+        // 数值字面量
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            if b == b'0' && i < len && matches!(bytes[i], b'x' | b'X') {
+                i += 1;
+                while i < len && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            push_run(&mut runs, start..i, "number", resolver);
+            continue;
+        }
+        // ASCII 关键字 / 类型 / 函数 / 标识符
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            let next_non_ws = bytes[i..].iter().find(|c| !c.is_ascii_whitespace()).copied();
+            let scope = if is_sql_boolean(word) {
+                "boolean"
+            } else if is_sql_type(word) {
+                "type"
+            } else if is_sql_keyword(word) {
+                "keyword"
+            } else if next_non_ws == Some(b'(') {
+                "function"
+            } else {
+                "variable"
+            };
+            push_run(&mut runs, start..i, scope, resolver);
+            continue;
+        }
+        // 标点符号
+        if matches!(b, b'(' | b')' | b',' | b';' | b'.' | b'[' | b']') {
+            let start = i;
+            i += 1;
+            push_run(&mut runs, start..i, "punctuation", resolver);
+            continue;
+        }
+        // 运算符
+        if matches!(b, b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'^' | b'~' | b':') {
+            let start = i;
+            i += 1;
+            while i < len && matches!(bytes[i], b'=' | b'<' | b'>' | b'|' | b'&' | b':') {
+                i += 1;
+            }
+            push_run(&mut runs, start..i, "operator", resolver);
+            continue;
+        }
+        // 其他（含多字节 UTF-8 字符）：按完整字符步进，保证 UTF-8 字节边界有效。
+        if let Some(ch) = sql[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    runs
+}
+
+fn push_run(runs: &mut Vec<(Range<usize>, HighlightStyle)>, range: Range<usize>, scope: &str, resolver: &dyn HighlightStyleResolver) {
+    if range.start < range.end {
+        if let Some(style) = resolver.style(scope) {
+            runs.push((range, style));
+        }
+    }
+}
+
+fn is_sql_boolean(word: &str) -> bool {
+    word.eq_ignore_ascii_case("TRUE") || word.eq_ignore_ascii_case("FALSE")
+}
+
+fn is_sql_type(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "INT"
+            | "INTEGER"
+            | "BIGINT"
+            | "SMALLINT"
+            | "TINYINT"
+            | "MEDIUMINT"
+            | "VARCHAR"
+            | "CHAR"
+            | "NVARCHAR"
+            | "NCHAR"
+            | "TEXT"
+            | "TINYTEXT"
+            | "MEDIUMTEXT"
+            | "LONGTEXT"
+            | "BLOB"
+            | "TINYBLOB"
+            | "MEDIUMBLOB"
+            | "LONGBLOB"
+            | "BINARY"
+            | "VARBINARY"
+            | "DECIMAL"
+            | "NUMERIC"
+            | "FLOAT"
+            | "DOUBLE"
+            | "REAL"
+            | "BIT"
+            | "BOOL"
+            | "BOOLEAN"
+            | "DATE"
+            | "TIME"
+            | "DATETIME"
+            | "TIMESTAMP"
+            | "TIMESTAMPTZ"
+            | "YEAR"
+            | "JSON"
+            | "JSONB"
+            | "UUID"
+            | "ENUM"
+            | "SERIAL"
+            | "BIGSERIAL"
+            | "SMALLSERIAL"
+            | "BYTEA"
+            | "CLOB"
+            | "INTERVAL"
+            | "MONEY"
+            | "INET"
+            | "CIDR"
+            | "GEOMETRY"
+            | "POINT"
+            | "POLYGON"
+    )
+}
+
+fn is_sql_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "ACTION"
+            | "ADD"
+            | "AFTER"
+            | "ALL"
+            | "ALTER"
+            | "ALWAYS"
+            | "AND"
+            | "AS"
+            | "ASC"
+            | "AT"
+            | "AUTO_INCREMENT"
+            | "AUTOINCREMENT"
+            | "BEFORE"
+            | "BEGIN"
+            | "BETWEEN"
+            | "BTREE"
+            | "BY"
+            | "CASCADE"
+            | "CASE"
+            | "CHANGE"
+            | "CHARACTER"
+            | "CHARSET"
+            | "CHECK"
+            | "COALESCE"
+            | "COLLATE"
+            | "COLUMN"
+            | "COMMENT"
+            | "COMPLETION"
+            | "CONSTRAINT"
+            | "CREATE"
+            | "CURRENT_TIMESTAMP"
+            | "DATABASE"
+            | "DECLARE"
+            | "DEFAULT"
+            | "DEFINER"
+            | "DELETE"
+            | "DESC"
+            | "DETERMINISTIC"
+            | "DISABLE"
+            | "DISTINCT"
+            | "DO"
+            | "DROP"
+            | "EACH"
+            | "ELSE"
+            | "ENABLE"
+            | "END"
+            | "ENDS"
+            | "ENGINE"
+            | "EVENT"
+            | "EVERY"
+            | "EXISTS"
+            | "FIRST"
+            | "FOR"
+            | "FOREIGN"
+            | "FROM"
+            | "FULLTEXT"
+            | "FUNCTION"
+            | "GENERATED"
+            | "GROUP"
+            | "HASH"
+            | "HAVING"
+            | "IF"
+            | "IN"
+            | "INDEX"
+            | "INNER"
+            | "INOUT"
+            | "INSERT"
+            | "INTO"
+            | "INVISIBLE"
+            | "INVOKER"
+            | "IS"
+            | "JOIN"
+            | "KEY"
+            | "LEFT"
+            | "LESS"
+            | "LIKE"
+            | "LIMIT"
+            | "LIST"
+            | "MATERIALIZED"
+            | "MAXVALUE"
+            | "MODIFY"
+            | "NO"
+            | "NOT"
+            | "NULL"
+            | "OFFSET"
+            | "ON"
+            | "OR"
+            | "ORDER"
+            | "OUT"
+            | "OUTER"
+            | "PARTITION"
+            | "PARTITIONING"
+            | "PARTITIONS"
+            | "PERSISTENT"
+            | "PRESERVE"
+            | "PRIMARY"
+            | "PROCEDURE"
+            | "RANGE"
+            | "RECURSIVE"
+            | "REFERENCES"
+            | "REMOVE"
+            | "RENAME"
+            | "REORGANIZE"
+            | "REPLACE"
+            | "RESTRICT"
+            | "RETURN"
+            | "RETURNS"
+            | "RIGHT"
+            | "ROW"
+            | "SCHEDULE"
+            | "SCHEMA"
+            | "SECURITY"
+            | "SELECT"
+            | "SET"
+            | "SPATIAL"
+            | "SQL"
+            | "STARTS"
+            | "STORED"
+            | "TABLE"
+            | "TEMPORARY"
+            | "THAN"
+            | "THEN"
+            | "TO"
+            | "TRIGGER"
+            | "TRUNCATE"
+            | "UNION"
+            | "UNIQUE"
+            | "UNSIGNED"
+            | "UPDATE"
+            | "USING"
+            | "VALUES"
+            | "VIEW"
+            | "VIRTUAL"
+            | "VISIBLE"
+            | "WHEN"
+            | "WHERE"
+            | "WITH"
+            | "ZEROFILL"
+    )
 }

@@ -137,7 +137,7 @@ impl StructurePane {
                 div()
                     .id(SharedString::from(format!("structure-pk-chip-{position}")))
                     .test_support()
-                    .h(px(metrics.control_h - 4.))
+                    .h(px(metrics.control_h - Space::XS))
                     .pl(px(Space::SM))
                     .pr(px(Space::XXS))
                     .flex()
@@ -155,7 +155,7 @@ impl StructurePane {
                         pane.move_primary_key(drag.position, position);
                         cx.notify();
                     }))
-                    .child(kit::icon(IconName::GripVertical, 11., p.text_faint))
+                    .child(kit::icon(IconName::GripVertical, kit::IconSize::INLINE, p.text_faint))
                     .child(div().text_size(px(TypeScale::XS)).text_color(p.warn).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(format!("{}", position + 1))))
                     .child(div().text_color(p.text).child(label))
                     .child(
@@ -197,17 +197,17 @@ impl StructurePane {
             .flex_col()
             .gap(px(Space::XS))
             .px(px(Space::MD))
-            .py(px(Space::SM))
+            .py(px(Space::XS))
             .rounded(px(Radius::CONTROL))
             .border_1()
             .border_color(if self.primary_key_changed() { p.warn } else { p.line_soft })
-            .bg(p.surface)
+            .bg(p.chrome)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(Space::SM))
-                    .child(kit::icon(IconName::Key, 13., p.warn))
+                    .child(kit::icon(IconName::Key, kit::IconSize::INLINE, p.warn))
                     .child(
                         div()
                             .id("structure-pk-title")

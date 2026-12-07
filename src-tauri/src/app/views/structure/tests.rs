@@ -3249,3 +3249,93 @@ fn primary_key_strip_and_two_pane_index_editor_render(cx: &mut gpui_kit::TestApp
     assert_eq!(found, (true, true, true, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// DDL 只读语法高亮在 UTF-8 / 注释 / 字符串 / 关键字 / 类型上严格对齐，并随全部 4 套联动主题 × 浅/深切换同步着色。
+#[gpui_kit::test]
+fn ddl_sql_highlighting_tracks_all_theme_presets_and_utf8_boundaries(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::component::input::HighlightStyleResolver as _;
+
+    cx.update(gpui_kit::init);
+    let sql = "-- 建表注释\nCREATE TABLE `orders` (\n  `id` BIGINT NOT NULL PRIMARY KEY,\n  `note` VARCHAR(64) DEFAULT '中文备注' /* 块注释 */,\n  `active` BOOLEAN DEFAULT TRUE,\n  `total` DECIMAL(10, 2) DEFAULT 0.00\n);";
+
+    for preset in kit::ThemePreset::ALL {
+        for dark in [false, true] {
+            cx.update(|cx| {
+                kit::apply_theme(dark, cx);
+                kit::set_theme_preset(preset, cx);
+                let runs = receipt::sql_highlight_runs(sql, cx.theme().highlight_theme.as_ref());
+                assert!(!runs.is_empty(), "{preset:?} dark={dark} 应产出 SQL 高亮片段");
+                let mut prev_end = 0usize;
+                for (range, _) in &runs {
+                    assert!(range.start < range.end, "空范围 {range:?}");
+                    assert!(range.start >= prev_end, "范围必须升序不重叠: prev={prev_end}, cur={range:?}");
+                    assert!(sql.is_char_boundary(range.start) && sql.is_char_boundary(range.end), "UTF-8 边界非法: {range:?}");
+                    prev_end = range.end;
+                }
+                let kw_start = sql.find("CREATE").unwrap();
+                let kw_run = runs.iter().find(|(r, _)| r.start == kw_start).expect("CREATE 应着色");
+                assert_eq!(kw_run.1.color, cx.theme().highlight_theme.style("keyword").and_then(|s| s.color));
+                let type_start = sql.find("BIGINT").unwrap();
+                let type_run = runs.iter().find(|(r, _)| r.start == type_start).expect("BIGINT 应着色");
+                assert_eq!(type_run.1.color, cx.theme().highlight_theme.style("type").and_then(|s| s.color));
+                let str_start = sql.find("'中文备注'").unwrap();
+                let str_run = runs.iter().find(|(r, _)| r.start == str_start).expect("中文字符串应着色");
+                assert_eq!(str_run.1.color, cx.theme().highlight_theme.style("string").and_then(|s| s.color));
+                let cmt_start = sql.find("-- 建表注释").unwrap();
+                let cmt_run = runs.iter().find(|(r, _)| r.start == cmt_start).expect("行注释应着色");
+                assert_eq!(cmt_run.1.color, cx.theme().highlight_theme.style("comment").and_then(|s| s.color));
+            });
+        }
+    }
+}
+
+/// 字段少的表不出现中下部大面积空洞：添加字段行紧贴最后一行，页头与下划线子页签正常渲染，DDL 预览与弹窗可用。
+#[gpui_kit::test]
+fn small_table_columns_card_avoids_sparse_void_and_renders_chrome_header_and_ddl(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    let (services, dir) = offline_services("studio-compact");
+    let (window, pane) = open_pane(cx, 1100., 800., move || pane_with_snapshot(services, 3));
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("structure-header").is_some(), "统一页头应渲染");
+        assert!(window.try_find("structure-tabs").is_some(), "下划线子页签条应渲染");
+        assert!(window.try_find("structure.section.columns").is_some(), "字段子页签应渲染");
+        assert!(window.try_find("structure.section.ddl").is_some(), "DDL 子页签应渲染");
+        assert!(window.try_find("structure-pk-strip").is_some(), "主键条应渲染");
+        assert!(window.try_find("structure-actions").is_some(), "底部状态/操作条应渲染");
+
+        let last_row = window.find("structure-row-columns-2").bounds();
+        let add_row = window.find("structure-add-column-row").bounds();
+        let gap = f32::from(add_row.origin.y) - f32::from(last_row.origin.y + last_row.size.height);
+        assert!(
+            (-1. ..=24.).contains(&gap),
+            "3 字段表添加行应紧贴最后一行，不能留大块空白: last_row={last_row:?}, add_row={add_row:?}, gap={gap}"
+        );
+
+        // 切到 DDL 子页并确认预览弹窗使用语法高亮 DDL。
+        window.click("structure.section.ddl", cx);
+        window.render_frame(cx);
+        assert_eq!(pane.read(cx).session.section, Section::Ddl);
+    })
+    .unwrap();
+
+    // 修改一列并打开预览弹窗，确认高亮 SQL 区域与遮罩正常渲染。
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |pane, cx| {
+            pane.session.section = Section::Columns;
+            pane.session.kept_columns[1].name = "renamed_col".into();
+            let snap = snapshot_with(3);
+            pane.session.arm_fixture(&snap);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("structure-preview-scrim").is_some(), "预览遮罩应渲染");
+        assert!(window.try_find("structure-preview-dialog").is_some(), "预览弹窗应渲染");
+        assert!(window.try_find("structure-preview-sql").is_some(), "预览 SQL 高亮区应渲染");
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

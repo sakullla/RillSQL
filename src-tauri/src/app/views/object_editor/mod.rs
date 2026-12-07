@@ -389,7 +389,7 @@ impl ObjectEditorSession {
     pub fn action(&self) -> Result<crate::ddl::Action, String> {
         use crate::ddl::model::{Action, EventCompletion, EventDraft, EventSchedule, RoutineDraft, RoutineKind, TriggerDraft, TriggerTiming};
         if self.name.trim().is_empty() {
-            return Err("先填对象名。".to_owned());
+            return Err(crate::ddl::english::localize("缺少对象名", self.locale));
         }
         let original = self.detail.as_ref().map(|detail| detail.name().to_owned());
         match self.kind {
@@ -427,7 +427,7 @@ impl ObjectEditorSession {
                     kind,
                     original: original.clone(),
                     name: self.name.trim().to_owned(),
-                    params: parse_params(&self.params, kind)?,
+                    params: parse_params_for_locale(&self.params, kind, self.locale)?,
                     returns: if kind == RoutineKind::Function { self.returns.clone() } else { String::new() },
                     body: self.body.clone(),
                     comment: self.comment.clone(),
@@ -437,7 +437,7 @@ impl ObjectEditorSession {
                     EditorVerb::Save if original.is_some() => Action::ReplaceRoutine { routine },
                     EditorVerb::Save => Action::CreateRoutine { routine },
                     EditorVerb::Drop => Action::DropRoutine { routine_kind: kind, name: self.name.trim().to_owned() },
-                    _ => return Err("例程没有启停动作。".to_owned()),
+                    _ => return Err(no_toggle_error(self.kind, self.locale)),
                 })
             }
             ObjectKind::Trigger => {
@@ -453,16 +453,35 @@ impl ObjectEditorSession {
                     EditorVerb::Save if original.is_some() => Action::ReplaceTrigger { trigger },
                     EditorVerb::Save => Action::CreateTrigger { trigger },
                     EditorVerb::Drop => Action::DropTrigger { trigger: self.name.trim().to_owned() },
-                    _ => return Err("触发器没有启停动作。".to_owned()),
+                    _ => return Err(no_toggle_error(self.kind, self.locale)),
                 })
             }
-            _ => Err("这里只编辑事件、函数、存储过程与触发器。".to_owned()),
+            _ => Err(unsupported_kind_error(self.locale)),
         }
     }
 
     /// 预览过的语句：确认时提交给执行链，与计划逐字比对。
     pub fn confirmed_sql(&self) -> Option<Vec<String>> {
         self.plan.as_ref().map(|plan| plan.steps.iter().map(|step| step.sql.clone()).collect())
+    }
+}
+
+pub(crate) fn unsupported_kind_error(locale: Locale) -> String {
+    let kinds = [ObjectKind::Event, ObjectKind::Function, ObjectKind::Procedure, ObjectKind::Trigger]
+        .into_iter()
+        .map(|kind| i18n::text(locale, title_key(kind)))
+        .collect::<Vec<_>>();
+    match locale {
+        Locale::ZhCn => format!("这里只编辑{}。", kinds.join("、")),
+        Locale::En => format!("Only {} can be edited here.", kinds.join(", ")),
+    }
+}
+
+fn no_toggle_error(kind: ObjectKind, locale: Locale) -> String {
+    let label = i18n::text(locale, title_key(kind));
+    match locale {
+        Locale::ZhCn => format!("{label}不支持启停动作。"),
+        Locale::En => format!("{label} does not support enable or disable actions."),
     }
 }
 
@@ -485,6 +504,15 @@ pub fn params_text(params: &[crate::ddl::model::RoutineParamState]) -> String {
 
 /// 解析参数行。空行跳过；缺名字或缺类型时给出具体行号，不把半行参数发给服务器。
 pub fn parse_params(text: &str, kind: crate::ddl::model::RoutineKind) -> Result<Vec<crate::ddl::model::RoutineParamDraft>, String> {
+    parse_params_for_locale(text, kind, Locale::ZhCn)
+}
+
+/// 按当前界面语言解析参数行并返回本地化错误。
+pub fn parse_params_for_locale(
+    text: &str,
+    kind: crate::ddl::model::RoutineKind,
+    locale: Locale,
+) -> Result<Vec<crate::ddl::model::RoutineParamDraft>, String> {
     use crate::ddl::model::{ParamMode, RoutineKind, RoutineParamDraft};
     let mut params = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -500,15 +528,25 @@ pub fn parse_params(text: &str, kind: crate::ddl::model::RoutineKind) -> Result<
             "INOUT" => (ParamMode::InOut, words.next().unwrap_or_default()),
             _ => (ParamMode::In, first),
         };
+        let row = index + 1;
         if name.is_empty() {
-            return Err(format!("第 {} 个参数缺名字。", index + 1));
+            return Err(match locale {
+                Locale::ZhCn => format!("第 {row} 个参数缺名字。"),
+                Locale::En => format!("Parameter #{row} is missing a name."),
+            });
         }
         if kind == RoutineKind::Function && mode != ParamMode::In {
-            return Err(format!("第 {} 个参数：函数的参数只能是 IN。", index + 1));
+            return Err(match locale {
+                Locale::ZhCn => format!("第 {row} 个参数：函数的参数只能是 IN。"),
+                Locale::En => format!("Parameter #{row}: function parameters must be IN."),
+            });
         }
         let type_name: String = words.collect::<Vec<_>>().join(" ");
         if type_name.is_empty() {
-            return Err(format!("第 {} 个参数缺类型。", index + 1));
+            return Err(match locale {
+                Locale::ZhCn => format!("第 {row} 个参数缺类型。"),
+                Locale::En => format!("Parameter #{row} is missing a type."),
+            });
         }
         params.push(RoutineParamDraft { mode, name: name.to_owned(), type_name });
     }
@@ -1023,6 +1061,121 @@ mod receipt_tests {
         })
         .unwrap();
         assert!(!cx.update(|cx| editor.read(cx).is_open()), "DROP 完成后对象编辑器应已关闭");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn object_editor_pins_sticky_footer_and_localizes_labels_and_errors(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // 1. 所有可见表单/按钮/无障碍文案键在中英文里均有翻译。
+        for key in [
+            "objectEditor.enable",
+            "objectEditor.disable",
+            "objectEditor.oneTime",
+            "objectEditor.recurring",
+            "objectEditor.at",
+            "objectEditor.every",
+            "objectEditor.unit",
+            "objectEditor.starts",
+            "objectEditor.ends",
+            "objectEditor.preserve",
+            "objectEditor.doBody",
+            "objectEditor.returns",
+            "objectEditor.triggerBody",
+            "objectEditor.bodyAria",
+        ] {
+            for locale in [Locale::ZhCn, Locale::En] {
+                let value = i18n::text(locale, key);
+                assert!(!value.is_empty() && value != key, "{key} 缺 {locale:?} 文案");
+            }
+        }
+
+        // 2. 表单校验错误随 Locale 切换，英文模式下不泄漏中文。
+        let en_blank = ObjectEditorSession { locale: Locale::En, kind: ObjectKind::Event, ..ObjectEditorSession::default() };
+        let err = en_blank.action().unwrap_err();
+        assert!(err.is_ascii(), "英文模式缺对象名错误不应含中文: {err}");
+
+        let mut en_routine = ObjectEditorSession { locale: Locale::En, kind: ObjectKind::Function, name: "fn_a".into(), ..ObjectEditorSession::default() };
+        en_routine.verb = EditorVerb::Enable;
+        let err = en_routine.action().unwrap_err();
+        assert!(err.is_ascii(), "英文模式例程启停错误不应含中文: {err}");
+
+        let en_param_err = parse_params_for_locale("OUT x INT", crate::ddl::model::RoutineKind::Function, Locale::En).unwrap_err();
+        assert!(en_param_err.is_ascii(), "英文模式参数错误不应含中文: {en_param_err}");
+
+        // 3. 在较矮窗口下渲染对象编辑器：页脚固定吸底在滚动容器之外，始终可见。
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rillsql-object-editor-footer-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let services = Arc::new(crate::application::AppServices::new(Arc::new(
+            crate::connections::Service::new_for_test(dir.join("connections.sqlite")),
+        )));
+
+        cx.update(gpui_kit::init);
+        let (window, pane) = cx.update(|cx| {
+            let bounds = gpui_kit::Bounds {
+                origin: gpui_kit::Point::default(),
+                size: gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(420.)),
+            };
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions { window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)), ..Default::default() },
+                cx,
+                |_window, cx| {
+                    cx.new(|cx| {
+                        let mut pane = ObjectEditorPane::new(services.clone());
+                        pane.set_locale(Locale::En);
+                        pane.open_request(EditorRequest::blank("conn-1", "app", "", "mysql", ObjectKind::Event), cx);
+                        pane
+                    })
+                },
+            )
+            .expect("object editor footer window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let dialog = window.find("object-editor").bounds();
+            let header = window.find("object-editor-header").bounds();
+            let scroll = window.find("object-editor-scroll").bounds();
+            let footer = window.find("object-editor-footer").bounds();
+            let preview_btn = window.find("object-editor-preview").bounds();
+            assert!(
+                f32::from(scroll.origin.y) >= f32::from(header.origin.y + header.size.height) - 0.5,
+                "滚动区应位于页头下方: header={header:?}, scroll={scroll:?}"
+            );
+            assert!(
+                f32::from(footer.origin.y) >= f32::from(scroll.origin.y + scroll.size.height) - 0.5,
+                "吸底页脚必须位于滚动区外部: scroll={scroll:?}, footer={footer:?}"
+            );
+            assert!(
+                f32::from(preview_btn.origin.y + preview_btn.size.height) <= f32::from(dialog.origin.y + dialog.size.height) + 0.5,
+                "页脚主操作按钮不得被裁出弹窗底部: dialog={dialog:?}, btn={preview_btn:?}"
+            );
+
+            // 预览计划渲染时 SQL 块也随主题渲染正常。
+            pane.update(cx, |pane, cx| {
+                pane.session.plan = Some(crate::ddl::Plan {
+                    target: "app.purge".into(),
+                    rule: String::new(),
+                    rebuild: false,
+                    risks: Vec::new(),
+                    blocked: Vec::new(),
+                    steps: vec![crate::ddl::model::Step {
+                        label: "create".into(),
+                        sql: "CREATE EVENT purge ON SCHEDULE EVERY 1 DAY DO DELETE FROM sessions;".into(),
+                    }],
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("object-editor-confirm").is_some(), "预览确认按钮应渲染");
+        })
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

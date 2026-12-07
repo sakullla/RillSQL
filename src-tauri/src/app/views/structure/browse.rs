@@ -480,6 +480,7 @@ impl StructurePane {
         let footer_presets = show_presets_in_footer.then(|| self.templates_button(&entity));
         let add = div()
             .id("structure-add-column-row")
+            .test_support()
             .flex()
             .flex_none()
             .items_center()
@@ -496,12 +497,20 @@ impl StructurePane {
                 });
             }))
             .children(footer_presets);
+        // 卡片高度按实际列数收口上限：字段少时紧贴末行不留大块空洞，字段多时由 flex_1 截顶并虚拟滚动。
+        let card_max_h = metrics.row_h
+            + (count.max(1) as f32) * metrics.row_h
+            + (metrics.row_h + Space::XS)
+            + if editing_issue.is_some() { metrics.row_h + Space::SM } else { 0. }
+            + if self.show_all_columns { Space::LG } else { 0. }
+            + Space::XS;
         kit::card(&p)
             .overflow_hidden()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .max_h(px(card_max_h))
             .child(table_area)
             .when_some(editing_issue, |this, text| {
                 this.child(

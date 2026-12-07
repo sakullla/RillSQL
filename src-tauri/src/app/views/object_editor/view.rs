@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
     Window, div, px, relative,
 };
 
@@ -160,7 +161,7 @@ impl ObjectEditorPane {
     /// 打开编辑器。已有对象先从服务器读回真实状态；新建只起一份空草稿。
     pub fn open_request(&mut self, request: EditorRequest, cx: &mut Context<Self>) {
         if !editable(request.kind) {
-            self.session.note = "这里只编辑事件、函数、存储过程与触发器。".to_owned();
+            self.session.note = super::unsupported_kind_error(self.session.locale);
             return;
         }
         let locale = self.session.locale;
@@ -210,7 +211,7 @@ impl ObjectEditorPane {
             return;
         }
         let Ok(engine) = Engine::parse(&self.session.engine) else {
-            self.session.detail_error = format!("不认识的引擎：{}", self.session.engine);
+            self.session.detail_error = format!("不支持的数据库 {}", self.session.engine);
             self.loading = false;
             cx.notify();
             return;
@@ -475,15 +476,20 @@ impl ObjectEditorPane {
 
     // ---------------------------------------------------------------- 渲染
 
-    fn heading(&self, entity: &Entity<Self>, p: &Palette) -> AnyElement {
+    fn heading(&self, entity: &Entity<Self>, metrics: &kit::Metrics, p: &Palette) -> AnyElement {
         let locale = self.session.locale;
         let title = SharedString::from(i18n::text(locale, title_key(self.session.kind)));
         let close_owner = entity.clone();
         let mut head = div()
+            .id("object-editor-header")
+            .test_support()
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(Space::SM))
-            .pb(px(Space::SM))
+            .px(px(metrics.card_pad()))
+            .py(px(Space::MD))
+            .bg(p.chrome)
             .border_b_1()
             .border_color(p.line_soft)
             .child(kit::icon(IconName::Code, kit::IconSize::CONTROL, p.accent))
@@ -492,11 +498,10 @@ impl ObjectEditorPane {
             head = head.child(kit::pill(SharedString::from(self.session.database.clone()), p.text_muted, p.sunken));
         }
         if self.session.is_edit() {
-            let metrics = kit::Metrics::compact();
             head = head.child(kit::chip(
                 SharedString::from(i18n::text(locale, "ui.structure.existing")),
                 kit::ChipTone::Neutral,
-                &metrics,
+                metrics,
                 p,
             ));
         }
@@ -535,7 +540,7 @@ impl ObjectEditorPane {
         kit::segmented_sized(items, p, metrics.control_h)
     }
 
-    fn field(&mut self, key: &'static str, label: SharedString, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn field(&mut self, key: &'static str, label: SharedString, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let value = self.session.field(key);
         let p = Palette::of(cx);
         let state = self.fields.bind(key, &value, FieldSpec { placeholder, masked: false }, window, cx, Self::on_field);
@@ -550,6 +555,7 @@ impl ObjectEditorPane {
 
     fn body_field(&mut self, label: SharedString, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
+        let locale = self.session.locale;
         let value = self.session.body.clone();
         let editor = self.ensure_body_editor(window, cx);
         // 模型改过主体（读回、换种类、换目标）就推给编辑器；模型没变时不碰输入框，免得冲掉刚打的字。
@@ -565,7 +571,12 @@ impl ObjectEditorPane {
                     .test_support()
                     .h(px(Space::XXL * 8.))
                     .p(px(Space::SM))
-                    .child(Editor::new(&editor).h(relative(1.)).bordered(false).aria_label(SharedString::from("body"))),
+                    .child(
+                        Editor::new(&editor)
+                            .h(relative(1.))
+                            .bordered(false)
+                            .aria_label(SharedString::from(i18n::text(locale, "objectEditor.bodyAria"))),
+                    ),
             )
             .into_any_element()
     }
@@ -610,13 +621,13 @@ impl ObjectEditorPane {
             vec![
                 (
                     SharedString::from("object-editor-one-time"),
-                    SharedString::from("AT"),
+                    SharedString::from(i18n::text(locale, "objectEditor.oneTime")),
                     one_time,
                     kit::click(move |_, _, cx| one_time_owner.update(cx, |pane, cx| pane.apply_toggle(EditorToggle::OneTime, cx))),
                 ),
                 (
                     SharedString::from("object-editor-recurring"),
-                    SharedString::from("EVERY"),
+                    SharedString::from(i18n::text(locale, "objectEditor.recurring")),
                     !one_time,
                     kit::click(move |_, _, cx| recurring_owner.update(cx, |pane, cx| pane.apply_toggle(EditorToggle::Recurring, cx))),
                 ),
@@ -626,37 +637,38 @@ impl ObjectEditorPane {
         );
         form = form.child(schedule);
         if one_time {
-            form = form.child(self.field("at", SharedString::from("AT"), "2026-01-01 00:00:00", window, cx));
+            form = form.child(self.field("at", SharedString::from(i18n::text(locale, "objectEditor.at")), "2026-01-01 00:00:00", window, cx));
         } else {
             let mut recurring = div().flex().items_end().gap(px(Space::SM));
-            recurring = recurring.child(self.field("every", SharedString::from("EVERY"), "1", window, cx));
-            recurring = recurring.child(self.field("unit", SharedString::from("UNIT"), "DAY", window, cx));
+            recurring = recurring.child(self.field("every", SharedString::from(i18n::text(locale, "objectEditor.every")), "1", window, cx));
+            recurring = recurring.child(self.field("unit", SharedString::from(i18n::text(locale, "objectEditor.unit")), "DAY", window, cx));
             form = form.child(recurring);
             let mut window_row = div().flex().items_end().gap(px(Space::SM));
-            window_row = window_row.child(self.field("starts", SharedString::from("STARTS"), "2026-01-01 00:00:00", window, cx));
-            window_row = window_row.child(self.field("ends", SharedString::from("ENDS"), "2030-01-01 00:00:00", window, cx));
+            window_row = window_row.child(self.field("starts", SharedString::from(i18n::text(locale, "objectEditor.starts")), "2026-01-01 00:00:00", window, cx));
+            window_row = window_row.child(self.field("ends", SharedString::from(i18n::text(locale, "objectEditor.ends")), "2030-01-01 00:00:00", window, cx));
             form = form.child(window_row);
         }
         let enabled = self.session.enabled;
         let preserve = self.session.preserve;
-        let mut flags = div().flex().items_center().gap(px(Space::SM));
+        let mut flags = div().flex().flex_wrap().items_center().gap(px(Space::SM));
         flags = flags.child(self.toggle(
             "object-editor-enabled",
             enabled,
-            SharedString::from(i18n::text(locale, "admin.action.event")),
+            SharedString::from(i18n::text(locale, "objectEditor.enable")),
             entity,
             EditorToggle::Enabled,
         ));
         flags = flags.child(self.toggle(
             "object-editor-preserve",
             preserve,
-            SharedString::from("ON COMPLETION PRESERVE"),
+            SharedString::from(i18n::text(locale, "objectEditor.preserve")),
             entity,
             EditorToggle::Preserve,
         ));
         form = form.child(flags);
-        form = form.child(self.field("comment", SharedString::from(i18n::text(locale, "structure.field.comment")), "comment", window, cx));
-        form = form.child(self.body_field(SharedString::from("DO"), window, cx));
+        let comment_label = i18n::text(locale, "structure.field.comment");
+        form = form.child(self.field("comment", SharedString::from(comment_label.clone()), &comment_label, window, cx));
+        form = form.child(self.body_field(SharedString::from(i18n::text(locale, "objectEditor.doBody")), window, cx));
         if self.session.detail.as_ref().and_then(|detail| detail.scheduler_running()) == Some(false) {
             form = form.child(
                 div()
@@ -686,7 +698,7 @@ impl ObjectEditorPane {
             cx,
         ));
         if function {
-            form = form.child(self.field("returns", SharedString::from("RETURNS"), "BIGINT", window, cx));
+            form = form.child(self.field("returns", SharedString::from(i18n::text(locale, "objectEditor.returns")), "BIGINT", window, cx));
         }
         form = form.child(self.body_field(SharedString::from(i18n::text(locale, "structure.section.definition")), window, cx));
         form.into_any_element()
@@ -746,22 +758,15 @@ impl ObjectEditorPane {
             .collect();
         let events = kit::segmented_sized(event_items, &p, metrics.control_h);
         form = form.child(div().flex().flex_wrap().items_center().gap(px(Space::MD)).child(timing).child(events));
-        form = form.child(self.body_field(SharedString::from("FOR EACH ROW"), window, cx));
+        form = form.child(self.body_field(SharedString::from(i18n::text(locale, "objectEditor.triggerBody")), window, cx));
         form.into_any_element()
     }
 
-    fn actions(&self, entity: &Entity<Self>, locale: Locale) -> AnyElement {
-        let mut row = div().flex().items_center().gap(px(Space::SM));
-        let owner = entity.clone();
-        row = row.child(kit::primary_button(
-            "object-editor-preview",
-            Some(IconName::Eye),
-            SharedString::from(i18n::text(locale, "structure.action.preview")),
-            move |_, _, cx| owner.update(cx, |pane, cx| pane.preview_with(EditorVerb::Save, cx)),
-        ));
+    fn actions(&self, entity: &Entity<Self>, metrics: &kit::Metrics, p: &Palette, locale: Locale) -> AnyElement {
+        let mut left = div().flex().flex_wrap().items_center().gap(px(Space::SM));
         if self.session.is_edit() {
             let owner = entity.clone();
-            row = row.child(kit::danger_soft_button(
+            left = left.child(kit::danger_soft_button(
                 "object-editor-drop",
                 Some(IconName::Trash),
                 SharedString::from(i18n::text(locale, "structure.section.danger")),
@@ -772,8 +777,8 @@ impl ObjectEditorPane {
             // 启停是独立动作：走现成的 SetEventEnabled 计划，不重写整个事件定义。
             let enable = !self.session.enabled;
             let owner = entity.clone();
-            let text = if enable { "ENABLE" } else { "DISABLE" };
-            row = row.child(kit::secondary_button(
+            let text = i18n::text(locale, if enable { "objectEditor.enable" } else { "objectEditor.disable" });
+            left = left.child(kit::secondary_button(
                 "object-editor-enable",
                 None,
                 SharedString::from(text),
@@ -785,19 +790,46 @@ impl ObjectEditorPane {
                 },
             ));
         }
-        let owner = entity.clone();
-        row = row.child(kit::subtle_button(
-            "object-editor-close",
-            None,
-            SharedString::from(i18n::text(locale, "common.close")),
-            move |_, window, cx| {
-                owner.update(cx, |pane, cx| {
-                    pane.close_in_window(window, cx);
-                    cx.notify();
-                })
-            },
-        ));
-        row.into_any_element()
+        let close_owner = entity.clone();
+        let preview_owner = entity.clone();
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(Space::SM))
+            .child(kit::subtle_button(
+                "object-editor-close",
+                None,
+                SharedString::from(i18n::text(locale, "common.close")),
+                move |_, window, cx| {
+                    close_owner.update(cx, |pane, cx| {
+                        pane.close_in_window(window, cx);
+                        cx.notify();
+                    })
+                },
+            ))
+            .child(kit::primary_button(
+                "object-editor-preview",
+                Some(IconName::Eye),
+                SharedString::from(i18n::text(locale, "structure.action.preview")),
+                move |_, _, cx| preview_owner.update(cx, |pane, cx| pane.preview_with(EditorVerb::Save, cx)),
+            ));
+        div()
+            .id("object-editor-footer")
+            .test_support()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(Space::SM))
+            .px(px(metrics.card_pad()))
+            .py(px(Space::MD))
+            .bg(p.chrome)
+            .border_t_1()
+            .border_color(p.line_soft)
+            .child(left)
+            .child(div().flex_1().min_w_0())
+            .child(right)
+            .into_any_element()
     }
 
     fn risk_rows(&self, plan: &crate::ddl::Plan, p: &Palette, locale: Locale) -> Option<AnyElement> {
@@ -834,17 +866,17 @@ impl ObjectEditorPane {
                     .bg(bg)
                     .text_color(fg)
                     .text_size(px(TypeScale::SM))
-                    .child(SharedString::from(risk.text.clone())),
+                    .child(SharedString::from(crate::ddl::english::localize(&risk.text, locale))),
             );
             any = true;
         }
         any.then(|| rows.into_any_element())
     }
 
-    fn preview_panel(&self, entity: &Entity<Self>, p: &Palette, locale: Locale) -> AnyElement {
+    fn preview_panel(&self, entity: &Entity<Self>, p: &Palette, locale: Locale, cx: &App) -> AnyElement {
         let mut panel = kit::card(p).p(px(Space::MD)).flex().flex_col().gap(px(Space::SM));
         if let Some(plan) = self.session.plan.as_ref() {
-            let mono = SharedString::from("monospace");
+            let mono = cx.theme().mono_font_family.clone();
             for step in &plan.steps {
                 panel = panel.child(
                     kit::sunken(p)
@@ -854,16 +886,18 @@ impl ObjectEditorPane {
                         .p(px(Space::SM))
                         .font_family(mono.clone())
                         .text_size(px(TypeScale::SM))
-                        .child(SharedString::from(step.sql.clone())),
+                        .text_color(p.text)
+                        .child(crate::app::views::structure::receipt::highlighted_sql(&step.sql, cx)),
                 );
             }
             if !plan.rule.is_empty() {
-                panel = panel.child(kit::muted(SharedString::from(plan.rule.clone()), p));
+                panel = panel.child(kit::muted(SharedString::from(crate::ddl::english::localize(&plan.rule, locale)), p));
             }
             if let Some(risks) = self.risk_rows(plan, p, locale) {
                 panel = panel.child(risks);
             }
             if !plan.blocked.is_empty() {
+                let blocked: Vec<String> = plan.blocked.iter().map(|text| crate::ddl::english::localize(text, locale)).collect();
                 panel = panel.child(
                     div()
                         .id("object-editor-blocked")
@@ -873,7 +907,7 @@ impl ObjectEditorPane {
                         .bg(p.danger_soft)
                         .text_color(p.danger)
                         .text_size(px(TypeScale::SM))
-                        .child(SharedString::from(plan.blocked.join(" "))),
+                        .child(SharedString::from(blocked.join(" "))),
                 );
             }
             let owner = entity.clone();
@@ -930,7 +964,7 @@ impl ObjectEditorPane {
         let locale = self.session.locale;
         let entity = cx.entity().clone();
         let title = SharedString::from(i18n::text(locale, title_key(self.session.kind)));
-        let mut body = div().flex().flex_col().gap(px(metrics.section_gap()));
+        let mut body = div().p(px(metrics.card_pad())).flex().flex_col().gap(px(metrics.section_gap()));
         if self.session.is_edit() {
             // 编辑时对象名是身份，不在这里改：改名要新建再删旧的，不偷偷替换。
             body = body.child(kit::muted(SharedString::from(self.session.name.clone()), &p));
@@ -950,7 +984,7 @@ impl ObjectEditorPane {
                     .bg(p.danger_soft)
                     .text_color(p.danger)
                     .text_size(px(TypeScale::SM))
-                    .child(SharedString::from(self.session.detail_error.clone())),
+                    .child(SharedString::from(crate::ddl::english::localize(&self.session.detail_error, locale))),
             );
         }
         body = body.child(match self.session.kind {
@@ -959,7 +993,6 @@ impl ObjectEditorPane {
             ObjectKind::Trigger => self.trigger_form(&entity, window, cx),
             _ => div().into_any_element(),
         });
-        body = body.child(self.actions(&entity, locale));
         if self.previewing {
             body = body.child(kit::inline_loading(i18n::text(locale, "structure.action.preview"), &metrics, &p));
         }
@@ -971,11 +1004,11 @@ impl ObjectEditorPane {
                     .p(px(Space::MD))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_muted)
-                    .child(SharedString::from(self.session.note.clone())),
+                    .child(SharedString::from(crate::ddl::english::localize(&self.session.note, locale))),
             );
         }
         if self.session.plan.is_some() {
-            body = body.child(self.preview_panel(&entity, &p, locale));
+            body = body.child(self.preview_panel(&entity, &p, locale, cx));
         }
         if let Some(receipt) = self.receipt_panel(&p, locale) {
             body = body.child(receipt);
@@ -991,7 +1024,7 @@ impl ObjectEditorPane {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui_kit::hsla(0., 0., 0., if p.dark { 0.45 } else { 0.25 }))
+            .bg(p.scrim)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 scrim_owner.update(cx, |pane, cx| {
@@ -1002,15 +1035,11 @@ impl ObjectEditorPane {
                 });
             })
             .child(
-                div()
-                    .id("object-editor")
+                kit::modal_surface("object-editor", title, kit::ModalWidth::WIDE, &p)
                     .test_support()
-                    .role(gpui_kit::Role::Dialog)
-                    .aria_label(title)
-                    .occlude()
+                    .overflow_hidden()
                     .track_focus(&dialog_focus)
                     .focus_trap("object-editor", &dialog_focus)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_key_down(move |event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key.as_str() == "escape" {
                             let closed = key_owner.update(cx, |pane, cx| {
@@ -1027,20 +1056,9 @@ impl ObjectEditorPane {
                             }
                         }
                     })
-                    .w(px(Space::XXL * 30.))
-                    .max_w(relative(0.92))
-                    .max_h(relative(0.88))
-                    .p(px(metrics.card_pad()))
-                    .flex()
-                    .flex_col()
-                    .gap(px(Space::MD))
-                    .bg(p.raised)
-                    .border_1()
-                    .border_color(if p.dark { p.line_soft } else { p.line })
-                    .rounded(px(Radius::PANEL))
-                    .shadow_lg()
-                    .child(self.heading(&entity, &p))
-                    .child(div().id("object-editor-scroll").flex_1().min_h(relative(0.)).scroll_area_y().child(body)),
+                    .child(self.heading(&entity, &metrics, &p))
+                    .child(div().id("object-editor-scroll").test_support().flex_1().min_h(relative(0.)).scroll_area_y().child(body))
+                    .child(self.actions(&entity, &metrics, &p, locale)),
             )
             .into_any_element()
     }

@@ -2876,10 +2876,10 @@ impl StructurePane {
                     .flex()
                     .items_center()
                     .px(px(metrics.page_pad))
-                    .py(px(kit::Space::MD))
+                    .py(px(kit::Space::SM))
                     .border_t_1()
                     .border_color(p.line_soft)
-                    .bg(p.surface)
+                    .bg(p.chrome)
                     // 操作提示写成键位 + 短语，一眼能扫到，不再是一整句说明文。
                     .child({
                         let key = |label: &str, text: &str| {
@@ -2929,8 +2929,8 @@ impl StructurePane {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(kit::icon(IconName::TriangleAlert, 13., p.warn))
+                .gap(px(kit::Space::SM))
+                .child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.warn))
                 .child(div().min_w_0().truncate().text_size(px(TypeScale::SM)).text_color(p.warn).font_weight(FontWeight::MEDIUM).child(SharedString::from(diag)))
                 .into_any_element()
         } else if pending > 0 {
@@ -2939,8 +2939,8 @@ impl StructurePane {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(kit::icon(IconName::CircleDot, 13., p.warn))
+                .gap(px(kit::Space::SM))
+                .child(kit::icon(IconName::CircleDot, kit::IconSize::INLINE, p.warn))
                 .child(div().truncate().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).child(SharedString::from(breakdown)))
                 .into_any_element()
         } else if let Some((no_pk, text)) = create_summary {
@@ -2949,8 +2949,8 @@ impl StructurePane {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .when(no_pk, |this| this.child(kit::icon(IconName::TriangleAlert, 13., p.warn)))
+                .gap(px(kit::Space::SM))
+                .when(no_pk, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.warn)))
                 .child(
                     div()
                         .min_w_0()
@@ -2970,12 +2970,12 @@ impl StructurePane {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(kit::Space::MD))
                 .px(px(metrics.page_pad))
-                .py(px(8.))
+                .py(px(kit::Space::SM))
                 .border_t_1()
                 .border_color(p.line_soft)
-                .bg(if pending > 0 { p.warn_soft } else { p.surface })
+                .bg(if pending > 0 { p.warn_soft } else { p.chrome })
                 .child(status_node)
                 .when(pending > 0, |this| {
                     let owner = entity.clone();
@@ -3707,7 +3707,7 @@ impl StructurePane {
         let row_h = metrics.row_h;
         let content_w = (self.content_width - 2. * metrics.page_pad).max(0.);
         let widths = FieldWidths::of(content_w, create).with_comment(content_w, create && self.shows_column_comments());
-        let mut editor = div().flex().flex_col().gap(px(metrics.section_gap()));
+        let mut editor = div().flex().flex_col().gap(px(kit::Space::SM));
         let mut browse_cols = browse::BrowseColumns::of(content_w, self.show_all_columns);
         if !create && !self.show_all_columns {
             let name_w = browse::BrowseColumns::name_width(self.session.kept_columns.iter().map(|column| column.name.as_str()));
@@ -4013,27 +4013,31 @@ impl StructurePane {
         if create {
             let live_sql = self.live_composer_sql();
             let mono = cx.theme().mono_font_family.clone();
+            let preview_content: AnyElement = match live_sql.as_deref() {
+                Some(sql) => receipt::highlighted_sql(sql, cx).into_any_element(),
+                None => {
+                    let key = if self.session.table_name.trim().is_empty() { "structure.create.nameHint" } else { "structure.create.fixHint" };
+                    SharedString::from(i18n::text(locale, key)).into_any_element()
+                }
+            };
             editor = editor.child(
                 div()
                     .id("structure-create-live-sql")
                     .test_support()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(kit::Space::SM))
                     .child(kit::eyebrow(t("structure.create.sqlPreview"), &p))
                     .child(
                         kit::sunken(&p)
                             .id("structure-create-live-sql-scroll")
-                            .p(px(12.))
+                            .p(px(kit::Space::LG))
                             .max_h(px(180.))
                             .scroll_area_y()
                             .font_family(mono)
                             .text_size(px(TypeScale::SM))
                             .text_color(if live_sql.is_some() { p.text } else { p.text_faint })
-                            .child(SharedString::from(live_sql.unwrap_or_else(|| {
-                                let key = if self.session.table_name.trim().is_empty() { "structure.create.nameHint" } else { "structure.create.fixHint" };
-                                i18n::text(locale, key)
-                            }))),
+                            .child(preview_content),
                     ),
             );
         }
@@ -5066,20 +5070,20 @@ impl StructurePane {
                             &i18n::text(locale, "structure.ddl.triggers"),
                             &[("count", &snap.triggers.len().to_string())],
                         ));
-                        let mut trig_list = div().flex().flex_col().gap(px(6.));
+                        let mut trig_list = div().flex().flex_col().gap(px(kit::Space::SM));
                         for (idx, trig) in snap.triggers.iter().enumerate() {
                             let trig_sql = trig.sql.clone();
                             trig_list = trig_list.child(
                                 kit::card(&p)
-                                    .p(px(10.))
+                                    .p(px(kit::Space::MD))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.))
+                                    .gap(px(kit::Space::XS))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.))
+                                            .gap(px(kit::Space::SM))
                                             .child(div().flex_1().font_weight(FontWeight::MEDIUM).text_size(px(TypeScale::SM)).child(SharedString::from(trig.name.clone())))
                                             .when(!trig_sql.trim().is_empty(), |this| {
                                                 this.child(
@@ -5095,30 +5099,31 @@ impl StructurePane {
                                     )
                                     .when(!trig.sql.trim().is_empty(), |this| {
                                         this.child(
-                                            div()
+                                            kit::sunken(&p)
                                                 .id(SharedString::from(format!("structure-trigger-sql-{idx}")))
                                                 .max_h(px(120.))
                                                 .scroll_area_y()
+                                                .p(px(kit::Space::SM))
                                                 .font_family(mono.clone())
                                                 .text_size(px(TypeScale::XS))
-                                                .text_color(p.text_muted)
-                                                .child(SharedString::from(trig.sql.clone())),
+                                                .text_color(p.text)
+                                                .child(receipt::highlighted_sql(&trig.sql, cx)),
                                         )
                                     }),
                             );
                         }
-                        form = form.child(div().flex().flex_col().gap(px(6.)).child(kit::eyebrow(heading, &p)).child(trig_list));
+                        form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::eyebrow(heading, &p)).child(trig_list));
                     }
                     if !snap.views.is_empty() {
                         let heading = SharedString::from(i18n::fill(
                             &i18n::text(locale, "structure.ddl.dependentViews"),
                             &[("count", &snap.views.len().to_string())],
                         ));
-                        let mut view_chips = div().flex().flex_wrap().gap(px(6.));
+                        let mut view_chips = div().flex().flex_wrap().gap(px(kit::Space::SM));
                         for dep in &snap.views {
                             view_chips = view_chips.child(kit::pill(SharedString::from(dep.name.clone()), p.text, p.hover));
                         }
-                        form = form.child(div().flex().flex_col().gap(px(6.)).child(kit::eyebrow(heading, &p)).child(view_chips));
+                        form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::eyebrow(heading, &p)).child(view_chips));
                     }
                 }
                 form
@@ -5297,10 +5302,7 @@ impl StructurePane {
             .flex()
             .flex_none()
             .items_center()
-            .p(px(kit::Space::XXS))
-            .gap(px(kit::Space::XXS))
-            .rounded(px(Radius::CONTROL))
-            .bg(p.sunken);
+            .gap(px(kit::Space::XS));
         for value in self.session.visible_sections() {
             if value == Section::Danger && section != Section::Danger {
                 continue;
@@ -5325,36 +5327,9 @@ impl StructurePane {
             let dirty_dot = value == Section::Columns && pending_cols > 0;
             let owner = entity.clone();
             tabs_track = tabs_track.child(
-                kit::interactive_states(div().id(SharedString::from(key)), &p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Tab)
-                    .aria_label(t(key))
-                    .aria_selected(selected)
-                    .flex_none()
+                kit::underline_tab(SharedString::from(key), t(key), selected, &metrics, &p)
                     .whitespace_nowrap()
-                    .h(px(metrics.control_h))
-                    .px(px(kit::Space::MD))
-                    .flex()
-                    .items_center()
-                    .gap(px(kit::Space::SM))
-                    .rounded(px(Radius::CONTROL))
-                    .text_size(px(TypeScale::SM))
-                    .when(selected, |this| {
-                        this.bg(if danger {
-                            p.danger_soft
-                        } else if p.dark {
-                            p.raised
-                        } else {
-                            p.surface
-                        })
-                        .text_color(if danger { p.danger } else { p.text })
-                        .font_weight(FontWeight::MEDIUM)
-                        .shadow_sm()
-                    })
-                    .when(!selected, |this| {
-                        this.text_color(p.text_muted).hover(|style| style.text_color(p.text))
-                    })
-                    .child(t(key))
+                    .when(selected && danger, |this| this.border_color(p.danger).text_color(p.danger))
                     .when_some(count, |this, count| {
                         this.child(
                             div()
@@ -5539,7 +5514,7 @@ impl StructurePane {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(kit::Space::SM))
                 .min_w_0()
                 .child(kit::copyable(
                     "structure-copy-name",
@@ -5562,7 +5537,7 @@ impl StructurePane {
                 .id("structure-banner")
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(kit::Space::SM))
                 .min_w_0()
                 .text_size(px(TypeScale::SM))
                 .text_color(p.text_muted)
@@ -5668,21 +5643,23 @@ impl StructurePane {
             .flex_col()
             .child(
                 div()
+                    .id("structure-header")
+                    .test_support()
                     .flex_none()
                     .px(px(metrics.page_pad))
                     .pt(px(metrics.page_pad_y))
-                    .pb(px(kit::Space::SM))
+                    .pb_0()
                     .flex()
                     .flex_col()
-                    .gap(px(kit::Space::MD))
-                    .bg(p.surface)
+                    .gap(px(kit::Space::SM))
+                    .bg(p.chrome)
                     .border_b_1()
                     .border_color(p.line_soft)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(kit::Space::MD))
                             .child(kit::engine_badge(&self.session.target.engine, 28.))
                             .child(div().flex_1().min_w_0().flex().flex_col().child(title_row).child(banner_row))
                             .children(refresh_btn)
@@ -5807,7 +5784,8 @@ impl StructurePane {
                 .test_support()
                 .flex_1()
                 .min_h_0()
-                .p(px(metrics.page_pad))
+                .px(px(metrics.page_pad))
+                .py(px(kit::Space::MD))
                 .flex()
                 .flex_col()
                 .child(body.flex_1().min_h_0())
@@ -5819,7 +5797,8 @@ impl StructurePane {
                 .flex_1()
                 .min_h_0()
                 .scroll_area_y()
-                .p(px(metrics.page_pad))
+                .px(px(metrics.page_pad))
+                .py(px(kit::Space::MD))
                 .flex()
                 .flex_col()
                 .child(body)
@@ -5949,7 +5928,7 @@ impl StructurePane {
             .test_support()
             .absolute()
             .inset_0()
-            .bg(gpui_kit::hsla(0., 0., 0., if p.dark { 0.45 } else { 0.25 }))
+            .bg(p.scrim)
             .flex()
             .items_center()
             .justify_center()
@@ -6009,14 +5988,14 @@ impl StructurePane {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(kit::Space::MD))
                             .px(px(metrics.card_pad()))
                             .pt(px(metrics.card_pad()))
-                            .pb(px(10.))
+                            .pb(px(kit::Space::MD))
                             .border_b_1()
                             .border_color(p.line_soft)
-                            .when(dangerous, |this| this.child(kit::icon(IconName::TriangleAlert, 16., p.danger)))
-                            .when(!dangerous, |this| this.child(kit::icon(IconName::Code, 16., p.accent)))
+                            .when(dangerous, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::CONTROL, p.danger)))
+                            .when(!dangerous, |this| this.child(kit::icon(IconName::Code, kit::IconSize::CONTROL, p.accent)))
                             .child(kit::title(preview_title, TypeScale::LG, p))
                             .child(div().flex_1().min_w_0())
                             .child(
@@ -6040,17 +6019,17 @@ impl StructurePane {
                             .min_h_0()
                             .scroll_area_y()
                             .px(px(metrics.card_pad()))
-                            .py(px(10.))
+                            .py(px(kit::Space::MD))
                             .flex()
                             .flex_col()
-                            .gap(px(10.))
+                            .gap(px(kit::Space::MD))
                             .child(kit::muted(banner, p))
                             .when(!nothing_to_run, |this| {
                                 this.child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.))
+                                        .gap(px(kit::Space::SM))
                                         .child(
                                             div()
                                                 .flex()
@@ -6088,18 +6067,20 @@ impl StructurePane {
                                         .child(
                                             kit::sunken(p)
                                                 .id("structure-preview-sql")
+                                                .test_support()
                                                 .max_h(px(240.))
                                                 .scroll_area_y()
                                                 .p(px(kit::Space::LG))
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_size(px(TypeScale::SM))
-                                                .child(SharedString::from(sql_display)),
+                                                .text_color(p.text)
+                                                .child(receipt::highlighted_sql(&sql_display, cx)),
                                         ),
                                 )
                             })
                             .child(kit::muted(target, p))
                             .when(!risks.is_empty(), |this| {
-                                let mut list = div().flex().flex_col().gap(px(4.));
+                                let mut list = div().flex().flex_col().gap(px(kit::Space::XS));
                                 for (level, text) in risks {
                                     let (fg, bg, ic) = if level == "danger" {
                                         (p.danger, p.danger_soft, IconName::TriangleAlert)
@@ -6112,14 +6093,14 @@ impl StructurePane {
                                         div()
                                             .flex()
                                             .items_start()
-                                            .gap(px(8.))
-                                            .px(px(10.))
-                                            .py(px(6.))
+                                            .gap(px(kit::Space::MD))
+                                            .px(px(kit::Space::MD))
+                                            .py(px(kit::Space::SM))
                                             .rounded(px(Radius::PANEL))
                                             .bg(bg)
                                             .text_color(fg)
                                             .text_size(px(TypeScale::SM))
-                                            .child(div().pt(px(2.)).flex_none().child(kit::icon(ic, 13., fg)))
+                                            .child(div().pt(px(kit::Space::XXS)).flex_none().child(kit::icon(ic, kit::IconSize::INLINE, fg)))
                                             .child(div().flex_1().min_w_0().child(SharedString::from(text))),
                                     );
                                 }
@@ -6131,8 +6112,8 @@ impl StructurePane {
                                 this.child(
                                     div()
                                         .id("structure-preview-blocked")
-                                        .px(px(12.))
-                                        .py(px(8.))
+                                        .px(px(kit::Space::LG))
+                                        .py(px(kit::Space::MD))
                                         .rounded(px(Radius::PANEL))
                                         .bg(bg)
                                         .text_color(fg)
@@ -6146,15 +6127,15 @@ impl StructurePane {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.))
-                                            .px(px(10.))
-                                            .py(px(8.))
+                                            .gap(px(kit::Space::MD))
+                                            .px(px(kit::Space::MD))
+                                            .py(px(kit::Space::MD))
                                             .rounded(px(Radius::PANEL))
                                             .bg(p.danger_soft)
                                             .text_color(p.danger)
                                             .text_size(px(TypeScale::SM))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(kit::icon(IconName::TriangleAlert, 14., p.danger))
+                                            .child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.danger))
                                             .child(div().flex_1().min_w_0().child(SharedString::from(note_text))),
                                     )
                                 } else {
@@ -6174,9 +6155,9 @@ impl StructurePane {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.))
+                            .gap(px(kit::Space::MD))
                             .px(px(metrics.card_pad()))
-                            .py(px(10.))
+                            .py(px(kit::Space::MD))
                             .border_t_1()
                             .border_color(p.line_soft)
                             .child(kit::secondary_button("structure-cancel", None, cancel_label, cancel).disabled(executing))
