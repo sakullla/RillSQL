@@ -189,12 +189,80 @@ const ANALYZE_QUERY_LEADS: &[&str] = &["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", 
 /// `ANALYZE` 与内层查询之间允许出现的选项词（MariaDB 的 `ANALYZE FORMAT=JSON SELECT …`）。
 const ANALYZE_OPTION_WORDS: &[&str] = &["FORMAT", "JSON"];
 
+/// 守卫判定里的控制/会话语句开头：在事务控制之外补上 T-SQL 的 `SAVE TRANSACTION`（保存点）。
+const GUARDED_CONTROL_LEADS: &[&str] = &[
+    "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "SAVE", "USE", "SET",
+];
+
+/// 控制/会话语句自身语法里的词。它们在方言副作用词表里也常见（BEGIN、COMMIT、SET、USE、
+/// TRANSACTION、OFF…），不算「后面还接着别的语句」；这些词也都不能单独开始一条有后果的语句。
+const CONTROL_OWN_WORDS: &[&str] = &[
+    "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "SAVE", "USE", "SET",
+    "TRANSACTION", "TRAN", "WORK", "DISTRIBUTED", "TO", "AND", "CHAIN", "NO", "NOT", "WITH", "CONSISTENT",
+    "SESSION", "LOCAL", "ON", "OFF", "AS", "DEFAULT",
+    "ISOLATION", "LEVEL", "READ", "WRITE", "ONLY", "COMMITTED", "UNCOMMITTED", "REPEATABLE", "SERIALIZABLE",
+    "SNAPSHOT", "DEFERRABLE", "DEFERRED", "IMMEDIATE", "EXCLUSIVE", "NAMES", "CHARACTER", "CHARACTERISTICS", "AUTOCOMMIT",
+];
+
+/// 控制/会话语句里名字可以出现的位置：这些词后面允许跟一个标识符（库名、保存点名、事务名）。
+const CONTROL_NAME_POSITIONS: &[&str] = &["USE", "SAVEPOINT", "RELEASE", "TO", "TRANSACTION", "TRAN"];
+
+/// 控制/会话语句里即使不在写入词与方言词表里也按写入处理的词：
+/// 服务端级设置、复制启停与账号口令都会改动服务器状态。
+const CONTROL_DENY_WORDS: &[&str] = &["GLOBAL", "PERSIST", "SLAVE", "REPLICA", "GROUP_REPLICATION", "PASSWORD"];
+
+/// 这个开头是守卫判定里的控制/会话语句（事务控制、USE、SET）。
+pub(crate) fn is_guarded_control_lead(lead: &str) -> bool {
+    GUARDED_CONTROL_LEADS.contains(&lead)
+}
+
+/// 控制/会话语句里第一个不该出现的词（大写）及其字节起点；整条语句都是它自己的合法词时为 None。
+/// 风险分类据此按后面那条语句的后果确认（`BEGIN … DBCC … END`、`SET NOCOUNT ON` 后面直接接 DBCC）。
+pub(crate) fn control_statement_offender(engine: &str, text: &str) -> Option<(String, usize)> {
+    let dialect = crate::adapters::query::side_effect_words_named(engine);
+    let executable = crate::adapters::query::lexis_named(engine).executable_comments;
+    control_offender(&scan_code_words(engine, text, false, executable).words, &dialect)
+}
+
+/// 控制/会话语句自身语法之外的词：写入词、服务端级设置词、复制与账号词，以及不属于控制语句语法的方言副作用词。
+fn control_blocker(word: &str, dialect: &[&str]) -> bool {
+    WRITE_WORDS.contains(&word)
+        || CONTROL_DENY_WORDS.contains(&word)
+        || (dialect.contains(&word) && !CONTROL_OWN_WORDS.contains(&word))
+}
+
+/// 控制/会话语句里第一个不该出现的词。事务控制与 USE 按语句形态判断（只有自身语法的词，
+/// 标识符只允许出现在名字位置上）；SET 的选项名与取值是任意词，只能按词表拦截。
+fn control_offender(words: &[(String, usize, usize)], dialect: &[&str]) -> Option<(String, usize)> {
+    let lead = words.first()?.0.as_str();
+    if lead == "SET" {
+        return words
+            .iter()
+            .find(|(word, _, _)| control_blocker(word, dialect))
+            .map(|(word, at, _)| (word.clone(), *at));
+    }
+    let mut name_position = false;
+    for (word, at, _) in words {
+        if CONTROL_OWN_WORDS.contains(&word.as_str()) {
+            name_position = CONTROL_NAME_POSITIONS.contains(&word.as_str());
+            continue;
+        }
+        if name_position && !control_blocker(word, dialect) {
+            name_position = false;
+            continue;
+        }
+        return Some((word.clone(), *at));
+    }
+    None
+}
+
 /// 只读连接守卫用的只读判定（R1）。
 ///
 /// 比 [`is_clearly_read_only`] 多放行不改变服务器数据的语句：事务控制、`USE`、不含
-/// `GLOBAL`/`PERSIST` 的 `SET`、`VALUES` / `TABLE` 查询，以及 `ANALYZE` / `ANALYSE` 后接只读查询
-/// （MariaDB 的实际执行分析）。其余一律按「会写入或无法判定」处理：`PRAGMA`、`EXEC`、`CALL`、
-/// 切分被拒、含歧义反斜杠转义、任意层级出现写入词。判定不出时调用方按拦截处理。
+/// `GLOBAL`/`PERSIST` 的会话 `SET`、`VALUES` / `TABLE` 查询，以及 `ANALYZE` / `ANALYSE` 后接只读查询
+/// （MariaDB 的实际执行分析）。控制/会话语句按语句形态放行：整条语句只能由它自己语法的词构成，
+/// 后面还接着别的语句（T-SQL 批次可以首尾相接）时不可放行。其余一律按「会写入或无法判定」处理：
+/// `PRAGMA`、`EXEC`、`CALL`、切分被拒、含歧义反斜杠转义、任意层级出现写入词。判定不出时调用方按拦截处理。
 pub fn is_guarded_read_only(engine: &str, sql: &str) -> bool {
     let report = split_sql(engine, sql);
     if report.refusal.is_some() || report.pieces.is_empty() {
@@ -212,8 +280,7 @@ pub fn is_guarded_read_only(engine: &str, sql: &str) -> bool {
     })
 }
 
-/// 一条语句（全层级代码词）是否可放行。只读查询额外要求没有方言副作用词；
-/// 会话与事务控制语句只按写入词判断（方言词表里 BEGIN/SET/USE/TABLE 本身就在）。
+/// 一条语句（全层级代码词）是否可放行。只读查询额外要求没有方言副作用词。
 fn guarded_piece_is_read_only(words: &[(String, usize, usize)], dialect: &[&str]) -> bool {
     let Some((lead, _, _)) = words.first() else { return false };
     // 任意层级（含括号里的 CTE 体与可执行注释）出现写入词即按写入处理。
@@ -222,11 +289,9 @@ fn guarded_piece_is_read_only(words: &[(String, usize, usize)], dialect: &[&str]
     }
     let has_dialect_word = || words.iter().any(|(word, _, _)| dialect.contains(&word.as_str()));
     let lead = lead.as_str();
-    if TRANSACTION_CONTROL_LEADS.contains(&lead) || lead == "USE" {
-        return true;
-    }
-    if lead == "SET" {
-        return !words.iter().any(|(word, _, _)| matches!(word.as_str(), "GLOBAL" | "PERSIST"));
+    if is_guarded_control_lead(lead) {
+        // 事务控制、USE、SET：整条语句只能是它自己的合法词，后面接着别的语句就不放行。
+        return control_offender(words, dialect).is_none();
     }
     if lead == "ANALYZE" || lead == "ANALYSE" {
         // 跳过选项词后的第一个词就是内层语句的开头；认不出内层只读查询就不放行。

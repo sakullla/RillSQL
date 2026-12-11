@@ -124,7 +124,20 @@ fn classify(engine: &str, text: &str) -> Vec<Consequence> {
             None => Vec::new(),
         };
     }
-    classify_at(engine, &lead, text)
+    let mut out = classify_at(engine, &lead, text);
+    if split::is_guarded_control_lead(&lead) {
+        // 控制/会话语句只有在整条语句都是它自己的合法词时没有后果；后面还接着别的语句
+        // （`BEGIN … DBCC … END`、`SET NOCOUNT ON` 后面直接接 DBCC、`START SLAVE`）时按后面那条语句的后果确认，
+        // 认不出具体后果也按服务端状态确认。
+        if let Some((inner, at)) = split::control_statement_offender(engine, text) {
+            out.extend(classify_at(engine, &inner, &text[at..]));
+        }
+        if out.is_empty() {
+            out.push(consequence(RiskKind::ServerState, None));
+        }
+        out = dedupe(out);
+    }
+    out
 }
 
 /// 按开头关键字与顶层词分档。inner 是参与判断的语句文本（内层写语句时为它的后半段）。
@@ -325,7 +338,13 @@ fn readonly(engine: &str, text: &str) -> bool {
     }
     // 会话设置、事务控制与只读元数据语句不产生数据后果。
     match lead.as_str() {
-        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "HELP" | "USE" => return true,
+        "HELP" => return true,
+        // 事务控制、USE 与 SET：与只读守卫用同一个判定——整条语句只有它自己的合法词时没有后果；
+        // 后面还接着别的语句（T-SQL 批次可以首尾相接，如 `BEGIN … DBCC … END`、`SET NOCOUNT ON` 接 DBCC）
+        // 或带服务端级设置时不能直通。
+        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "SAVE" | "USE" | "SET" => {
+            return split::is_guarded_read_only(engine, text);
+        }
         // EXPLAIN ANALYZE 与 ANALYZE 开头（MariaDB 的实际执行分析）会真的执行内层语句：
         // 与只读守卫用同一个判定，内层是写语句时不能直通。
         // `EXPLAIN (ANALYZE, FORMAT JSON) …` 的选项在括号里，顶层词取不到，所以按任意层级的代码词找 ANALYZE。
@@ -337,14 +356,6 @@ fn readonly(engine: &str, text: &str) -> bool {
                 return true;
             }
             return split::is_guarded_read_only(engine, text);
-        }
-        "SET" => {
-            let words = Words::of(engine, text);
-            let upper = text.to_ascii_uppercase();
-            let global = words.has("GLOBAL") || words.has("PERSIST") || upper.contains("@@GLOBAL.");
-            if !global {
-                return true;
-            }
         }
         "EXEC" | "EXECUTE" => {
             let words = Words::of(engine, text);
@@ -743,6 +754,38 @@ mod tests {
         // 统计信息维护不是实际执行分析：行为与本轮之前一致，不产生后果。
         assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
         assert_eq!(risky("postgres", "ANALYZE orders"), 0);
+    }
+
+    /// 控制/会话语句后面还接着别的语句（T-SQL 批次首尾相接）、复制启停与服务端级设置之前都直通：
+    /// 这些形态要按后面那条语句的后果确认，认不出具体后果也按服务端状态确认。
+    #[test]
+    fn control_statements_carrying_another_statement_need_confirmation() {
+        assert_eq!(
+            kinds("sqlserver", "BEGIN\nDBCC CHECKIDENT ('orders', RESEED, 0)\nEND"),
+            vec![RiskKind::ServerState]
+        );
+        assert_eq!(
+            kinds("sqlserver", "BEGIN\nRESTORE DATABASE shop FROM DISK='/tmp/shop.bak'\nEND"),
+            vec![RiskKind::ServerState]
+        );
+        assert_eq!(kinds("sqlserver", "BEGIN\nUPDATETEXT orders.note 0 0 'x'\nEND"), vec![RiskKind::ServerState]);
+        assert_eq!(
+            kinds("sqlserver", "SET NOCOUNT ON\nDBCC CHECKIDENT ('orders', RESEED, 0)"),
+            vec![RiskKind::ServerState]
+        );
+        assert_eq!(kinds("sqlserver", "BEGIN\nUPDATE orders SET total = 0\nEND"), vec![RiskKind::MassRewrite]);
+        assert_eq!(kinds("mysql", "START SLAVE"), vec![RiskKind::ServerState]);
+        assert_eq!(kinds("mysql", "START REPLICA"), vec![RiskKind::ServerState]);
+        assert_eq!(kinds("mariadb", "START GROUP_REPLICATION"), vec![RiskKind::ServerState]);
+        // 纯控制与会话语句仍然直通。
+        assert_eq!(risky("sqlserver", "BEGIN TRANSACTION"), 0);
+        assert_eq!(risky("sqlserver", "COMMIT TRANSACTION"), 0);
+        assert_eq!(risky("sqlserver", "SET NOCOUNT ON"), 0);
+        assert_eq!(risky("sqlserver", "SET SHOWPLAN_ALL ON"), 0);
+        assert_eq!(risky("postgres", "ROLLBACK TO SAVEPOINT before_import"), 0);
+        assert_eq!(risky("postgres", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"), 0);
+        assert_eq!(risky("mysql", "START TRANSACTION"), 0);
+        assert_eq!(risky("mysql", "USE shop"), 0);
     }
 
     #[test]

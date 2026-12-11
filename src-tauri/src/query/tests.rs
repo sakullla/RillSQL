@@ -161,19 +161,35 @@ fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermine
         ("postgres", "TABLE orders"),
         ("mariadb", "ANALYZE FORMAT=JSON SELECT 1"),
         ("mariadb", "ANALYZE SELECT * FROM orders"),
-        // 事务控制、会话设置与切换库不改变服务器数据。
+        // 事务控制、会话设置与切换库不改变服务器数据：整条语句只能由它自己的合法词构成。
         ("postgres", "BEGIN"),
         ("postgres", "START TRANSACTION"),
         ("sqlserver", "BEGIN TRANSACTION"),
+        ("sqlserver", "BEGIN DISTRIBUTED TRANSACTION"),
+        ("sqlserver", "COMMIT TRANSACTION"),
+        ("sqlserver", "ROLLBACK TRANSACTION"),
+        ("sqlserver", "SAVE TRANSACTION [before_import]"),
         ("postgres", "COMMIT"),
+        ("postgres", "END"),
+        ("postgres", "ABORT"),
         ("postgres", "ROLLBACK"),
+        ("postgres", "ROLLBACK TO SAVEPOINT before_import"),
+        ("postgres", "ROLLBACK TO before_import"),
         ("postgres", "SAVEPOINT before_import"),
         ("postgres", "RELEASE SAVEPOINT before_import"),
+        ("mysql", "START TRANSACTION READ ONLY"),
+        ("mysql", "START TRANSACTION WITH CONSISTENT SNAPSHOT"),
+        ("mysql", "COMMIT AND NO CHAIN"),
         ("mysql", "USE shop"),
         ("postgres", "SET search_path = public"),
+        ("postgres", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        ("postgres", "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"),
         ("mysql", "SET @x = 1"),
         ("mysql", "SET SESSION sql_mode = ''"),
         ("sqlserver", "SET NOCOUNT ON"),
+        ("sqlserver", "SET TRANSACTION ISOLATION LEVEL SNAPSHOT"),
+        ("sqlserver", "SET SHOWPLAN_ALL ON"),
+        ("sqlserver", "SET SHOWPLAN_ALL OFF"),
         // 整段都只读才放行。
         ("postgres", "SELECT 1; BEGIN; SELECT 2"),
     ] {
@@ -195,14 +211,25 @@ fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermine
         ("mariadb", "ANALYZE FORMAT=JSON DELETE FROM orders"),
         ("postgres", "SELECT * INTO new_table FROM orders"),
         ("mysql", "SELECT * FROM orders /*!50000 INTO OUTFILE '/tmp/o.csv' */"),
+        // 控制/会话语句后面还接着别的语句：T-SQL 批次可以首尾相接。
         ("sqlserver", "BEGIN\nUPDATE orders SET total = 0\nEND"),
+        ("sqlserver", "BEGIN\nDBCC CHECKIDENT ('orders', RESEED, 0)\nEND"),
+        ("sqlserver", "BEGIN\nRESTORE DATABASE shop FROM DISK='/tmp/shop.bak'\nEND"),
+        ("sqlserver", "BEGIN\nUPDATETEXT orders.note 0 0 'x'\nEND"),
+        ("sqlserver", "SET NOCOUNT ON\nDBCC CHECKIDENT ('orders', RESEED, 0)"),
+        ("sqlserver", "USE shop\nKILL 53"),
+        // 复制启停不是事务控制。
+        ("mysql", "START SLAVE"),
+        ("mysql", "START REPLICA"),
+        ("mariadb", "START GROUP_REPLICATION"),
         // ANALYZE 后面不是只读查询：统计信息维护不是查询。
         ("mariadb", "ANALYZE TABLE orders"),
         ("postgres", "ANALYZE orders"),
-        // 服务端级设置会改动服务器状态。
+        // 服务端级设置与账号口令会改动服务器状态。
         ("mysql", "SET GLOBAL max_connections = 50"),
         ("mysql", "SET PERSIST max_connections = 50"),
         ("mysql", "SET @@GLOBAL.max_connections = 50"),
+        ("mysql", "SET PASSWORD FOR app = 'x'"),
         // 其它写入与整段里混进一条写入。
         ("postgres", "CREATE TABLE orders (id int)"),
         ("mysql", "RENAME TABLE a TO b"),
