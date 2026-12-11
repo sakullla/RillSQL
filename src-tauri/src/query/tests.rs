@@ -146,6 +146,80 @@ fn clearly_read_only_follows_adapter_backslash_rules() {
     assert!(!split::has_mode_dependent_escape("mysql", "SELECT 1 -- a\\b"));
 }
 
+/// 只读连接守卫的判定（R1）：在 `is_clearly_read_only` 之外放行不改变服务器数据的语句，
+/// 其余（含无法判定的）一律按拦截处理。
+#[test]
+fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermined() {
+    for (engine, sql) in [
+        // 只读查询（含 VALUES / TABLE 与 MariaDB 的实际执行分析）。
+        ("postgres", "SELECT 1"),
+        ("postgres", "EXPLAIN SELECT 1"),
+        ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"),
+        ("mysql", "SHOW TABLES; DESCRIBE t"),
+        ("postgres", "VALUES (1)"),
+        ("mysql", "VALUES ROW(1)"),
+        ("postgres", "TABLE orders"),
+        ("mariadb", "ANALYZE FORMAT=JSON SELECT 1"),
+        ("mariadb", "ANALYZE SELECT * FROM orders"),
+        // 事务控制、会话设置与切换库不改变服务器数据。
+        ("postgres", "BEGIN"),
+        ("postgres", "START TRANSACTION"),
+        ("sqlserver", "BEGIN TRANSACTION"),
+        ("postgres", "COMMIT"),
+        ("postgres", "ROLLBACK"),
+        ("postgres", "SAVEPOINT before_import"),
+        ("postgres", "RELEASE SAVEPOINT before_import"),
+        ("mysql", "USE shop"),
+        ("postgres", "SET search_path = public"),
+        ("mysql", "SET @x = 1"),
+        ("mysql", "SET SESSION sql_mode = ''"),
+        ("sqlserver", "SET NOCOUNT ON"),
+        // 整段都只读才放行。
+        ("postgres", "SELECT 1; BEGIN; SELECT 2"),
+    ] {
+        assert!(split::is_guarded_read_only(engine, sql), "{engine}: {sql} 应当放行");
+    }
+    for (engine, sql) in [
+        // 无法判定：PRAGMA、EXEC、CALL 与切分被拒。
+        ("sqlite", "PRAGMA journal_mode = WAL"),
+        ("sqlite", "PRAGMA table_info(t)"),
+        ("sqlserver", "EXEC dbo.purge_orders"),
+        ("sqlserver", "EXEC sp_help"),
+        ("postgres", "CALL refresh_rollups()"),
+        ("postgres", "SELECT 'unterminated"),
+        ("postgres", "   -- only a comment"),
+        // 任意层级含写入词。
+        ("postgres", "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d"),
+        ("postgres", "EXPLAIN ANALYZE DELETE FROM orders"),
+        ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0"),
+        ("mariadb", "ANALYZE FORMAT=JSON DELETE FROM orders"),
+        ("postgres", "SELECT * INTO new_table FROM orders"),
+        ("mysql", "SELECT * FROM orders /*!50000 INTO OUTFILE '/tmp/o.csv' */"),
+        ("sqlserver", "BEGIN\nUPDATE orders SET total = 0\nEND"),
+        // ANALYZE 后面不是只读查询：统计信息维护不是查询。
+        ("mariadb", "ANALYZE TABLE orders"),
+        ("postgres", "ANALYZE orders"),
+        // 服务端级设置会改动服务器状态。
+        ("mysql", "SET GLOBAL max_connections = 50"),
+        ("mysql", "SET PERSIST max_connections = 50"),
+        ("mysql", "SET @@GLOBAL.max_connections = 50"),
+        // 其它写入与整段里混进一条写入。
+        ("postgres", "CREATE TABLE orders (id int)"),
+        ("mysql", "RENAME TABLE a TO b"),
+        ("postgres", "COMMENT ON TABLE t IS 'x'"),
+        ("postgres", "SELECT 1; DELETE FROM orders;"),
+        // 引号边界读法取决于设置：按拦截处理。
+        ("mysql", "SELECT 'a\\' INTO OUTFILE '/tmp/x' -- '"),
+    ] {
+        assert!(!split::is_guarded_read_only(engine, sql), "{engine}: {sql} 应当按拦截处理");
+    }
+    // 守卫判定比 is_clearly_read_only 宽，但后者语义不变。
+    assert!(!split::is_clearly_read_only("postgres", "BEGIN"));
+    assert!(split::is_guarded_read_only("postgres", "BEGIN"));
+    assert!(!split::is_clearly_read_only("mariadb", "ANALYZE FORMAT=JSON SELECT 1"));
+    assert!(split::is_guarded_read_only("mariadb", "ANALYZE FORMAT=JSON SELECT 1"));
+}
+
 #[test]
 fn engine_boundaries_keep_routine_bodies_and_hash_rules() {
     let mysql = "DELIMITER $$\nCREATE PROCEDURE p()\nBEGIN\n  UPDATE t SET n = 1;\nEND$$\nDELIMITER ;\nSELECT 1;";

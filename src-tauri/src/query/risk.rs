@@ -116,8 +116,9 @@ fn classify(engine: &str, text: &str) -> Vec<Consequence> {
     }
     let words = Words::of(engine, text);
     let lead = words.lead();
-    // EXPLAIN ANALYZE 与 WITH ... (DELETE ...) 会真的执行写操作：按内层语句的后果算。
-    if lead == "EXPLAIN" || lead == "WITH" {
+    // EXPLAIN ANALYZE、ANALYZE 开头（MariaDB 的实际执行分析）与 WITH ... (DELETE ...) 会真的执行写操作：
+    // 按内层语句的后果算。
+    if matches!(lead.as_str(), "EXPLAIN" | "WITH" | "ANALYZE" | "ANALYSE") {
         return match inner_write(engine, text) {
             Some((inner, at)) => classify_at(engine, &inner, &text[at..]),
             None => Vec::new(),
@@ -324,13 +325,18 @@ fn readonly(engine: &str, text: &str) -> bool {
     }
     // 会话设置、事务控制与只读元数据语句不产生数据后果。
     match lead.as_str() {
-        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "ANALYZE" | "HELP" | "USE" => return true,
-        "EXPLAIN" => {
-            // 只有 EXPLAIN ANALYZE（会真的执行）才继续往内层看。
-            let words = Words::of(engine, text);
-            if !words.has("ANALYZE") {
+        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "HELP" | "USE" => return true,
+        // EXPLAIN ANALYZE 与 ANALYZE 开头（MariaDB 的实际执行分析）会真的执行内层语句：
+        // 与只读守卫用同一个判定，内层是写语句时不能直通。
+        // `EXPLAIN (ANALYZE, FORMAT JSON) …` 的选项在括号里，顶层词取不到，所以按任意层级的代码词找 ANALYZE。
+        "EXPLAIN" | "ANALYZE" | "ANALYSE" => {
+            let executes = lead != "EXPLAIN"
+                || split::all_code_words(engine, text).iter().any(|(word, _, _)| matches!(word.as_str(), "ANALYZE" | "ANALYSE"));
+            if !executes {
+                // 不带 ANALYZE 的 EXPLAIN 不执行内层语句，只读直通。
                 return true;
             }
+            return split::is_guarded_read_only(engine, text);
         }
         "SET" => {
             let words = Words::of(engine, text);
@@ -393,11 +399,12 @@ fn read_only_procedure(name: &str) -> bool {
     )
 }
 
-/// 内层写语句：EXPLAIN ANALYZE DELETE ...、WITH x AS (DELETE ...) SELECT ...
+/// 内层写语句：EXPLAIN ANALYZE DELETE ...、EXPLAIN (ANALYZE, FORMAT JSON) UPDATE ...、
+/// ANALYZE FORMAT=JSON DELETE ...（MariaDB）、WITH x AS (DELETE ...) SELECT ...
 fn inner_write(engine: &str, text: &str) -> Option<(String, usize)> {
     let code = split::all_code_words(engine, text);
     let lead = code.first()?.0.clone();
-    if lead != "EXPLAIN" && lead != "WITH" {
+    if !matches!(lead.as_str(), "EXPLAIN" | "WITH" | "ANALYZE" | "ANALYSE") {
         return None;
     }
     code.iter()
@@ -715,6 +722,27 @@ mod tests {
             vec![RiskKind::DataLoss]
         );
         assert_eq!(risky("postgres", "EXPLAIN SELECT 1"), 0);
+    }
+
+    /// 实际执行分析的两种写法（选项在括号里的 EXPLAIN、MariaDB 的 ANALYZE 开头）之前都直通：
+    /// 它们会真的执行内层写语句，必须按内层语句的后果确认。
+    #[test]
+    fn actual_analysis_of_dml_needs_confirmation_in_every_spelling() {
+        assert_eq!(
+            kinds("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0"),
+            vec![RiskKind::MassRewrite]
+        );
+        assert_eq!(kinds("postgres", "EXPLAIN (ANALYZE) DELETE FROM orders"), vec![RiskKind::DataLoss]);
+        assert_eq!(kinds("mariadb", "ANALYZE FORMAT=JSON DELETE FROM orders"), vec![RiskKind::DataLoss]);
+        assert_eq!(kinds("mariadb", "ANALYZE UPDATE orders SET total = 0"), vec![RiskKind::MassRewrite]);
+        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE DELETE FROM orders"), vec![RiskKind::DataLoss]);
+        // 不带 ANALYZE 的 EXPLAIN 不执行内层语句；只读的实际执行分析也没有后果。
+        assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) UPDATE orders SET total = 0"), 0);
+        assert_eq!(risky("postgres", "EXPLAIN SELECT 1"), 0);
+        assert_eq!(risky("mariadb", "ANALYZE FORMAT=JSON SELECT 1"), 0);
+        // 统计信息维护不是实际执行分析：行为与本轮之前一致，不产生后果。
+        assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
+        assert_eq!(risky("postgres", "ANALYZE orders"), 0);
     }
 
     #[test]

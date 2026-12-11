@@ -132,10 +132,14 @@ pub fn is_write(sql: &str) -> bool {
     )
 }
 
+/// 事务控制语句的开头关键字。
+const TRANSACTION_CONTROL_LEADS: &[&str] =
+    &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE"];
+
 /// 事务控制语句。断连时这些语句的最终结果同样无法确认，不能因为它们不是数据写入
 /// 就当成普通失败；`END` 是 SQLite/PostgreSQL 的提交别名，T-SQL 的 `BEGIN` 也按控制语句保守处理。
 pub fn is_transaction_control(sql: &str) -> bool {
-    matches!(first_keyword(sql).as_str(), "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE")
+    TRANSACTION_CONTROL_LEADS.contains(&first_keyword(sql).as_str())
 }
 
 /// 只读语句允许的开头关键字。其余开头（SET、PRAGMA、EXEC、RENAME、COMMENT 等）一律按可能写入处理。
@@ -173,6 +177,70 @@ pub fn is_clearly_read_only(engine: &str, sql: &str) -> bool {
         READ_ONLY_LEADS.contains(&lead.as_str())
             && !words.iter().any(|(word, _, _)| WRITE_WORDS.contains(&word.as_str()) || dialect.contains(&word.as_str()))
     })
+}
+
+/// 守卫判定里的只读查询开头：在 [`READ_ONLY_LEADS`] 之外补上 VALUES / TABLE 这两种不跟写入动作的查询写法。
+const GUARDED_QUERY_LEADS: &[&str] =
+    &["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "WITH", "VALUES", "TABLE"];
+
+/// `ANALYZE` / `ANALYSE` 之后允许的只读查询开头。故意不含 TABLE：`ANALYZE TABLE t` 是统计信息维护，不是查询。
+const ANALYZE_QUERY_LEADS: &[&str] = &["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "WITH", "VALUES"];
+
+/// `ANALYZE` 与内层查询之间允许出现的选项词（MariaDB 的 `ANALYZE FORMAT=JSON SELECT …`）。
+const ANALYZE_OPTION_WORDS: &[&str] = &["FORMAT", "JSON"];
+
+/// 只读连接守卫用的只读判定（R1）。
+///
+/// 比 [`is_clearly_read_only`] 多放行不改变服务器数据的语句：事务控制、`USE`、不含
+/// `GLOBAL`/`PERSIST` 的 `SET`、`VALUES` / `TABLE` 查询，以及 `ANALYZE` / `ANALYSE` 后接只读查询
+/// （MariaDB 的实际执行分析）。其余一律按「会写入或无法判定」处理：`PRAGMA`、`EXEC`、`CALL`、
+/// 切分被拒、含歧义反斜杠转义、任意层级出现写入词。判定不出时调用方按拦截处理。
+pub fn is_guarded_read_only(engine: &str, sql: &str) -> bool {
+    let report = split_sql(engine, sql);
+    if report.refusal.is_some() || report.pieces.is_empty() {
+        return false;
+    }
+    let dialect = crate::adapters::query::side_effect_words_named(engine);
+    let executable = crate::adapters::query::lexis_named(engine).executable_comments;
+    report.pieces.iter().all(|piece| {
+        let scan = scan_code_words(engine, &piece.text, false, executable);
+        // 字符串里的反斜杠读法取决于设置或前缀时，引号边界可能移位：按写入处理。
+        if scan.mode_dependent {
+            return false;
+        }
+        guarded_piece_is_read_only(&scan.words, &dialect)
+    })
+}
+
+/// 一条语句（全层级代码词）是否可放行。只读查询额外要求没有方言副作用词；
+/// 会话与事务控制语句只按写入词判断（方言词表里 BEGIN/SET/USE/TABLE 本身就在）。
+fn guarded_piece_is_read_only(words: &[(String, usize, usize)], dialect: &[&str]) -> bool {
+    let Some((lead, _, _)) = words.first() else { return false };
+    // 任意层级（含括号里的 CTE 体与可执行注释）出现写入词即按写入处理。
+    if words.iter().any(|(word, _, _)| WRITE_WORDS.contains(&word.as_str())) {
+        return false;
+    }
+    let has_dialect_word = || words.iter().any(|(word, _, _)| dialect.contains(&word.as_str()));
+    let lead = lead.as_str();
+    if TRANSACTION_CONTROL_LEADS.contains(&lead) || lead == "USE" {
+        return true;
+    }
+    if lead == "SET" {
+        return !words.iter().any(|(word, _, _)| matches!(word.as_str(), "GLOBAL" | "PERSIST"));
+    }
+    if lead == "ANALYZE" || lead == "ANALYSE" {
+        // 跳过选项词后的第一个词就是内层语句的开头；认不出内层只读查询就不放行。
+        let Some(inner) = words
+            .iter()
+            .skip(1)
+            .map(|(word, _, _)| word.as_str())
+            .find(|word| !ANALYZE_OPTION_WORDS.contains(word))
+        else {
+            return false;
+        };
+        return ANALYZE_QUERY_LEADS.contains(&inner) && !has_dialect_word();
+    }
+    GUARDED_QUERY_LEADS.contains(&lead) && !has_dialect_word()
 }
 
 /// 所有层级的代码词及其字节区间（含括号内与可执行注释里的内容）。
