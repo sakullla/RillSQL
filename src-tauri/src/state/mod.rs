@@ -6,6 +6,7 @@ mod compat;
 mod document;
 mod legacy;
 mod leveldb;
+pub(crate) mod snippets;
 mod ui_prefs;
 
 use atomic::write_atomic_off_ui;
@@ -17,6 +18,8 @@ pub use column_layout::{ColumnLayout, ColumnLayoutKey, ColumnLayoutStore};
 pub use document::{parse_stored, to_bytes, AppState, SessionState, SessionTab, ShellSettings, StateError, APP_STATE_FILE};
 use legacy::import_legacy;
 pub use legacy::{ImportReport, Platform};
+#[allow(unused_imports)]
+pub use snippets::{Snippet, SnippetProblem, SnippetStore, SNIPPETS_FILE};
 #[allow(unused_imports)]
 pub use ui_prefs::{UiPrefs, UiPrefsStore, UI_PREFS_FILE};
 
@@ -30,12 +33,19 @@ pub struct StateStore {
     column_layouts: Arc<ColumnLayoutStore>,
     /// 界面小偏好（R11 计划视图等）：克隆的 StateStore 共用同一份。
     ui_prefs: Arc<UiPrefsStore>,
+    /// 用户 SQL 片段（R4）：进程内唯一一份，补全与设置页共用；见 `snippets::install_global`。
+    snippets: Arc<SnippetStore>,
 }
 
 impl StateStore {
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         let dir = data_dir.as_ref();
-        Self { path: dir.join(APP_STATE_FILE), column_layouts: Arc::new(ColumnLayoutStore::new(dir)), ui_prefs: Arc::new(UiPrefsStore::new(dir)) }
+        Self {
+            path: dir.join(APP_STATE_FILE),
+            column_layouts: Arc::new(ColumnLayoutStore::new(dir)),
+            ui_prefs: Arc::new(UiPrefsStore::new(dir)),
+            snippets: snippets::install_global(dir),
+        }
     }
 
     pub fn column_layouts(&self) -> &Arc<ColumnLayoutStore> {
@@ -44,6 +54,10 @@ impl StateStore {
 
     pub fn ui_prefs(&self) -> &Arc<UiPrefsStore> {
         &self.ui_prefs
+    }
+
+    pub fn snippets(&self) -> &Arc<SnippetStore> {
+        &self.snippets
     }
 
     pub fn path(&self) -> &Path {

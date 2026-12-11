@@ -1699,8 +1699,12 @@ impl Desk {
     }
 
     /// 草稿和光标不属于元数据：键入、滚动和结果刷新不重建整库快照。
+    /// 用户片段（R4）的代次并进第一项：保存或删除片段后，下一次输入即按新的片段表重建候选。
+    /// 两个计数各占 32 位，碰撞需要其中之一超过 42 亿次改动。
     pub fn completion_stamp(&self) -> (u64, Option<Target>, bool) {
-        (self.completion_revision, self.target(), self.active_tab().is_some_and(|tab| tab.provider))
+        let snippets = crate::state::snippets::global().map(|store| store.revision()).unwrap_or(0);
+        let revision = self.completion_revision.wrapping_mul(1 << 32) ^ snippets;
+        (revision, self.target(), self.active_tab().is_some_and(|tab| tab.provider))
     }
 
     pub fn catalog_revision(&self) -> u64 { self.catalog_revision }

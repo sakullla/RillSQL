@@ -29,24 +29,27 @@ pub fn is_settings_command(id: &str) -> bool {
         || id.starts_with("alias-")
 }
 
-/// 设置页的左侧分区导航：设计 S8.3 的三块，右侧只显示当前分区的表单。
+/// 设置页的左侧分区导航：设计 S8.3 的三块加上「编辑器」分区，右侧只显示当前分区的表单。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     /// 外观与编辑器：主题、密度、语言、编辑器字号与配色。
     Appearance,
     /// 数据读取：每页行数、预览上限、对象分页、NULL 文本与查询超时。
     Data,
+    /// 编辑器：SQL 片段管理（R4）；快捷键管理（R5）后续也挂在这个分区。
+    Editor,
     /// 本地数据：更新检查与本机状态说明。
     Local,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 3] = [SettingsSection::Appearance, SettingsSection::Data, SettingsSection::Local];
+    pub const ALL: [SettingsSection; 4] = [SettingsSection::Appearance, SettingsSection::Data, SettingsSection::Editor, SettingsSection::Local];
 
     pub fn label_key(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "ui.settings.navAppearance",
             SettingsSection::Data => "ui.settings.navData",
+            SettingsSection::Editor => "ui.settings.navEditor",
             SettingsSection::Local => "ui.settings.navLocal",
         }
     }
@@ -56,6 +59,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "settings-section-appearance",
             SettingsSection::Data => "settings-section-data",
+            SettingsSection::Editor => "settings-section-editor",
             SettingsSection::Local => "settings-section-local",
         }
     }
@@ -64,9 +68,126 @@ impl SettingsSection {
         match id {
             "settings-section-appearance" => Some(SettingsSection::Appearance),
             "settings-section-data" => Some(SettingsSection::Data),
+            "settings-section-editor" => Some(SettingsSection::Editor),
             "settings-section-local" => Some(SettingsSection::Local),
             _ => None,
         }
+    }
+}
+
+/// 片段表单里的三个输入框；与外壳的 `DraftField` 一一对应。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnippetField {
+    Name,
+    Prefix,
+    Body,
+}
+
+/// 设置页「编辑器」分区里正在新增或编辑的片段草稿。`original` 是被编辑那条的名称，新增时为 None。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnippetDraft {
+    pub original: Option<String>,
+    pub name: String,
+    pub prefix: String,
+    pub body: String,
+}
+
+impl SnippetDraft {
+    pub fn editing(snippet: &crate::state::Snippet) -> Self {
+        Self { original: Some(snippet.name.clone()), name: snippet.name.clone(), prefix: snippet.prefix.clone(), body: snippet.body.clone() }
+    }
+
+    pub fn value(&self, field: SnippetField) -> &str {
+        match field {
+            SnippetField::Name => &self.name,
+            SnippetField::Prefix => &self.prefix,
+            SnippetField::Body => &self.body,
+        }
+    }
+
+    pub fn set(&mut self, field: SnippetField, value: String) {
+        match field {
+            SnippetField::Name => self.name = value,
+            SnippetField::Prefix => self.prefix = value,
+            SnippetField::Body => self.body = value,
+        }
+    }
+}
+
+/// 片段管理面板上一次成功的结果；界面据此显示“已保存”或“已删除”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnippetNotice {
+    Saved,
+    Deleted,
+}
+
+/// 片段管理面板的状态：正在编辑的草稿与上一次保存或删除的结果。
+/// 校验或写盘失败时原因留在这里，界面就地显示，原有片段不受影响。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnippetPanel {
+    pub draft: Option<SnippetDraft>,
+    pub problem: Option<crate::state::SnippetProblem>,
+    pub notice: Option<SnippetNotice>,
+}
+
+impl SnippetPanel {
+    /// 开始新增一条片段。
+    pub fn open_new(&mut self) {
+        self.draft = Some(SnippetDraft::default());
+        self.problem = None;
+        self.notice = None;
+    }
+
+    /// 把已有片段放进表单编辑。
+    pub fn open_edit(&mut self, snippet: &crate::state::Snippet) {
+        self.draft = Some(SnippetDraft::editing(snippet));
+        self.problem = None;
+        self.notice = None;
+    }
+
+    /// 放弃草稿；已保存的片段不受影响。
+    pub fn cancel(&mut self) {
+        self.draft = None;
+        self.problem = None;
+        self.notice = None;
+    }
+
+    pub fn set(&mut self, field: SnippetField, value: String) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.set(field, value);
+        }
+        self.problem = None;
+        self.notice = None;
+    }
+
+    pub fn value(&self, field: SnippetField) -> String {
+        self.draft.as_ref().map(|draft| draft.value(field).to_owned()).unwrap_or_default()
+    }
+
+    /// 保存草稿：校验与写盘都通过才算成功；失败时草稿保留，用户可以改了再存。
+    pub fn save(&mut self, store: &crate::state::SnippetStore) -> Result<(), crate::state::SnippetProblem> {
+        let Some(draft) = self.draft.clone() else {
+            return Ok(());
+        };
+        let result = store.upsert(draft.original.as_deref(), &draft.name, &draft.prefix, &draft.body);
+        self.problem = result.clone().err();
+        self.notice = result.is_ok().then_some(SnippetNotice::Saved);
+        if result.is_ok() {
+            // 保存成功后回到列表：新增与编辑都不留草稿，避免把已存内容再存一次。
+            self.draft = None;
+        }
+        result
+    }
+
+    /// 删除一条已保存的片段；正在编辑的就是它时同时放弃草稿。
+    pub fn delete(&mut self, store: &crate::state::SnippetStore, name: &str) -> Result<(), crate::state::SnippetProblem> {
+        let result = store.remove(name);
+        self.problem = result.clone().err();
+        self.notice = result.is_ok().then_some(SnippetNotice::Deleted);
+        if result.is_ok() && self.draft.as_ref().is_some_and(|draft| draft.original.as_deref() == Some(name)) {
+            self.draft = None;
+        }
+        result
     }
 }
 
@@ -630,7 +751,7 @@ mod tests {
 
     #[test]
     fn sections_have_stable_commands_and_labels() {
-        assert_eq!(SettingsSection::ALL.len(), 3, "设计 S8.3 是三块分区");
+        assert_eq!(SettingsSection::ALL.len(), 4, "设计 S8.3 的三块分区加上「编辑器」分区");
         for section in SettingsSection::ALL {
             assert_eq!(SettingsSection::parse(section.command()), Some(section));
             assert_ne!(section.label_key(), section.command());
@@ -638,6 +759,52 @@ mod tests {
         assert_eq!(SettingsSection::parse("settings-section-bogus"), None);
         assert_ne!(SettingsSection::Appearance.label_key(), SettingsSection::Data.label_key());
         assert_ne!(SettingsSection::Data.label_key(), SettingsSection::Local.label_key());
+        assert_ne!(SettingsSection::Editor.label_key(), SettingsSection::Appearance.label_key());
+        assert_ne!(SettingsSection::Editor.label_key(), SettingsSection::Data.label_key());
+        assert_ne!(SettingsSection::Editor.label_key(), SettingsSection::Local.label_key());
+    }
+
+    /// R4：片段草稿保存成功才回到列表；被拒绝时草稿与原因都留着，原有片段不动。
+    #[test]
+    fn snippet_panel_keeps_the_draft_and_the_reason_when_saving_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("rillsql-snippet-panel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::state::SnippetStore::new(&dir);
+        store.upsert(None, "查订单", "sel", "SELECT * FROM ").unwrap();
+
+        let mut panel = SnippetPanel::default();
+        assert!(panel.draft.is_none(), "没有打开表单时不带草稿");
+        panel.open_new();
+        panel.set(SnippetField::Name, "重复".into());
+        panel.set(SnippetField::Prefix, "sel".into());
+        panel.set(SnippetField::Body, "SELECT 1".into());
+        assert_eq!(panel.value(SnippetField::Prefix), "sel");
+        let problem = panel.save(&store).expect_err("前缀与已有片段重复");
+        assert_eq!(problem, crate::state::SnippetProblem::DuplicatePrefix("sel".into()));
+        assert_eq!(panel.problem.as_ref(), Some(&problem), "原因留在这里给界面显示");
+        assert!(panel.notice.is_none());
+        assert!(panel.draft.is_some(), "被拒绝时草稿保留，可以改了再存");
+        assert_eq!(store.list().len(), 1, "原有片段不受影响");
+
+        panel.set(SnippetField::Prefix, "selx".into());
+        panel.save(&store).expect("改完前缀后可以保存");
+        assert_eq!(panel.notice, Some(SnippetNotice::Saved));
+        assert!(panel.draft.is_none(), "保存成功后回到列表");
+        assert_eq!(store.list().len(), 2);
+
+        // 编辑与删除。
+        let edited = crate::state::Snippet { name: "重复".into(), prefix: "selx".into(), body: "SELECT 1".into() };
+        panel.open_edit(&edited);
+        assert_eq!(panel.value(SnippetField::Name), "重复");
+        panel.set(SnippetField::Body, "SELECT 2".into());
+        panel.save(&store).unwrap();
+        assert_eq!(store.list().iter().find(|item| item.name == "重复").map(|item| item.body.clone()), Some("SELECT 2".to_owned()));
+        panel.open_edit(&edited);
+        panel.delete(&store, "重复").unwrap();
+        assert_eq!(panel.notice, Some(SnippetNotice::Deleted));
+        assert!(panel.draft.is_none(), "删掉的正是正在编辑的那条时草稿一并放弃");
+        assert_eq!(store.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

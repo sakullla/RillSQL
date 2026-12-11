@@ -877,6 +877,11 @@ const SNIPPETS: &[(&str, &str)] = &[
     ("alter-table", "ALTER TABLE  ADD COLUMN "),
 ];
 
+/// 内置片段（触发前缀 → 正文）。用户片段保存时不能占用这些前缀。
+pub(crate) fn builtin_snippets() -> &'static [(&'static str, &'static str)] {
+    SNIPPETS
+}
+
 const BASE_KEYWORDS: &[&str] = &[
     "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
     "DELETE", "CREATE", "ALTER", "DROP", "TABLE", "VIEW", "INDEX", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS",
@@ -900,14 +905,16 @@ struct Gather<'a> {
     engine: &'a str,
     prefix: &'a str,
     locale: Locale,
+    /// 用户自定义片段（R4）：与内置片段一起进候选，只插入不执行。
+    user: &'a [crate::state::Snippet],
     items: Vec<(usize, Candidate)>,
     order: usize,
     position: Position,
 }
 
 impl<'a> Gather<'a> {
-    fn new(engine: &'a str, prefix: &'a str, locale: Locale) -> Self {
-        Self { engine, prefix, locale, items: Vec::new(), order: 0, position: Position::Other }
+    fn new(engine: &'a str, prefix: &'a str, locale: Locale, user: &'a [crate::state::Snippet]) -> Self {
+        Self { engine, prefix, locale, user, items: Vec::new(), order: 0, position: Position::Other }
     }
 
     fn push(&mut self, label: String, insert: String, kind: &'static str, detail: String, group: u8, keyword: bool) {
@@ -927,7 +934,8 @@ impl<'a> Gather<'a> {
     ) {
         let cap = match group {
             group::CONDITION => 10,
-            group::SNIPPET => 6,
+            // 片段组的额度是「内置条数 + 用户片段数」：用户片段不该把内置片段挤掉。
+            group::SNIPPET => SNIPPETS.len() + self.user.len(),
             group::CTE | group::DATABASE | group::SCHEMA => 20,
             _ => 40,
         };
@@ -1084,12 +1092,37 @@ impl<'a> Gather<'a> {
         }
     }
 
+    /// 内置片段与用户片段（R4）一起入队：标签是触发前缀，详情是片段名称或正文，插入文本是正文。
+    /// 用户片段只进补全，选中后由编辑器插入，不在这里执行。
     fn push_snippets(&mut self) {
         let prefix = self.prefix.to_ascii_lowercase();
         for (label, body) in SNIPPETS {
             if label.to_ascii_lowercase().starts_with(&prefix) {
                 self.push((*label).to_owned(), (*body).to_owned(), "snippet", (*body).to_owned(), group::SNIPPET, false);
             }
+        }
+        let cap = SNIPPETS.len() + self.user.len();
+        for snippet in self.user {
+            // 触发前缀和片段名称都算命中；只按名称命中时排序靠后（finalize 按标签重新分档）。
+            if match_tier(&snippet.prefix, self.prefix, false).is_none() && match_tier(&snippet.name, self.prefix, false).is_none() {
+                continue;
+            }
+            if self.items.iter().filter(|(_, item)| item.group == group::SNIPPET).count() >= cap {
+                return;
+            }
+            self.order += 1;
+            self.items.push((
+                self.order,
+                Candidate {
+                    label: snippet.prefix.clone(),
+                    insert: snippet.body.clone(),
+                    kind: "snippet",
+                    detail: snippet.name.clone(),
+                    group: group::SNIPPET,
+                    keyword: false,
+                    info: None,
+                },
+            ));
         }
     }
 
@@ -1426,7 +1459,21 @@ pub fn plan(scope: &CompletionScope, text: &str, cursor: usize, locale: Locale) 
 }
 
 /// 与 plan 相同；auto_alias 为真时，FROM/JOIN 后补全表名会自动附带别名（设置“补全表名时自动添加别名”）。
+/// 用户片段（R4）每次请求都从进程内片段表读最新的一份，保存或删除后下一次输入即可见。
 pub fn plan_with(scope: &CompletionScope, text: &str, cursor: usize, locale: Locale, auto_alias: bool) -> Plan {
+    let user = crate::state::snippets::global().map(|store| store.list()).unwrap_or_default();
+    plan_with_snippets(scope, text, cursor, locale, auto_alias, &user)
+}
+
+/// 与 plan_with 相同，片段由调用方给出（测试与不经过进程内片段表的调用方使用）。
+pub fn plan_with_snippets(
+    scope: &CompletionScope,
+    text: &str,
+    cursor: usize,
+    locale: Locale,
+    auto_alias: bool,
+    user: &[crate::state::Snippet],
+) -> Plan {
     let end = floor_boundary(text, cursor);
     let mut plan = Plan { span: Span { start: end, end }, ..Default::default() };
     if crate::adapters::query::workbench_named(&scope.engine) == Some(crate::adapters::Workbench::Redis) {
@@ -1484,7 +1531,7 @@ pub fn plan_with(scope: &CompletionScope, text: &str, cursor: usize, locale: Loc
         MetadataState::NoTarget | MetadataState::NoProvider | MetadataState::Failed(_)
     );
     let frequency: HashMap<String, u32> = scope.frequency.iter().cloned().collect();
-    let mut gather = Gather::new(&scope.engine, &prefix, locale);
+    let mut gather = Gather::new(&scope.engine, &prefix, locale, user);
     gather.position = position;
     // 自动别名：只在 FROM/JOIN 的表位置，单表 DELETE/SHOW 之类不加；表名后面已经写了别名或限定点时也不加。
     let alias_allowed = auto_alias
@@ -2624,5 +2671,65 @@ mod tests {
         let sql = "DELETE FROM ord";
         let planned = plan_with(&shop, sql, sql.len(), Locale::ZhCn, true);
         assert_eq!(insert_of(&planned, "public.orders").as_deref(), Some("public.orders"));
+    }
+
+    /// R4：用户片段与内置片段一起进补全；标签是触发前缀，详情是片段名称，插入文本是正文。
+    #[test]
+    fn user_snippets_join_the_builtin_ones_and_insert_the_body() {
+        let user = [
+            crate::state::Snippet { name: "查订单".into(), prefix: "sel".into(), body: "SELECT * FROM ".into() },
+            crate::state::Snippet { name: "按名称过滤".into(), prefix: "whn".into(), body: "WHERE name = ''".into() },
+        ];
+        let planned = plan_with_snippets(&scope("postgres"), "sel", 3, Locale::ZhCn, false, &user);
+        let mine = planned.candidates.iter().find(|item| item.kind == "snippet" && item.label == "sel").expect("用户片段候选");
+        assert_eq!(mine.insert, "SELECT * FROM ", "选中后插入的是正文");
+        assert_eq!(mine.detail, "查订单", "详情是片段名称");
+        assert!(planned.candidates.iter().any(|item| item.kind == "snippet" && item.label == "select-from"), "内置片段仍可用");
+
+        // 语句中间的字段位置（WHERE）同样给出用户片段；片段只在语句开头、字段位置与没有子句时入队。
+        let sql = "SELECT * FROM orders WHERE whn";
+        let planned = plan_with_snippets(&scope("postgres"), sql, sql.len(), Locale::ZhCn, false, &user);
+        assert!(planned.candidates.iter().any(|item| item.kind == "snippet" && item.label == "whn"), "{:?}", labels(&planned));
+    }
+
+    /// R4：片段按名称也能命中；分组额度是「内置条数 + 用户片段数」，用户片段不会把内置片段挤掉。
+    #[test]
+    fn user_snippets_match_by_name_and_do_not_push_out_the_builtins() {
+        let user: Vec<crate::state::Snippet> = (0..10)
+            .map(|index| crate::state::Snippet {
+                name: format!("片段{index}"),
+                prefix: format!("u{index}"),
+                body: format!("SELECT {index}"),
+            })
+            .collect();
+        // 输入前缀 u1：按触发前缀命中。
+        let planned = plan_with_snippets(&scope("postgres"), "u1", 2, Locale::ZhCn, false, &user);
+        assert!(planned.candidates.iter().any(|item| item.kind == "snippet" && item.label == "u1"), "{:?}", labels(&planned));
+
+        // 输入「片段3」的名称片段：按名称命中，排序落在按标签命中的候选之后。
+        let planned = plan_with_snippets(&scope("postgres"), "片段3", "片段3".len(), Locale::ZhCn, false, &user);
+        let hit = planned.candidates.iter().find(|item| item.kind == "snippet" && item.label == "u3").expect("按名称命中的用户片段");
+        assert_eq!(hit.insert, "SELECT 3");
+
+        // 空前缀给出全部内置片段与全部用户片段：用户片段多于内置条数时内置片段一个都不能少。
+        let planned = plan_with_snippets(&scope("postgres"), "", 0, Locale::ZhCn, false, &user);
+        let snippets: Vec<&str> = planned.candidates.iter().filter(|item| item.kind == "snippet").map(|item| item.label.as_str()).collect();
+        for (label, _) in SNIPPETS {
+            assert!(snippets.contains(label), "内置片段 {label} 被挤掉了：{snippets:?}");
+        }
+        assert_eq!(snippets.len(), SNIPPETS.len() + user.len(), "片段组额度 = 内置条数 + 用户片段数");
+    }
+
+    /// R4：片段只参与补全插入，不改写替换范围之外的内容，也不触发任何执行通道。
+    #[test]
+    fn user_snippet_candidates_only_carry_insert_text() {
+        let user = [crate::state::Snippet { name: "查订单".into(), prefix: "sel".into(), body: "SELECT * FROM ".into() }];
+        let sql = "sel";
+        let planned = plan_with_snippets(&scope("postgres"), sql, sql.len(), Locale::ZhCn, false, &user);
+        let mine = planned.candidates.iter().find(|item| item.label == "sel").expect("用户片段候选");
+        assert_eq!(mine.kind, "snippet");
+        assert!(!mine.keyword);
+        assert!(mine.info.is_none(), "片段没有结构化说明");
+        assert_eq!(planned.span, Span { start: 0, end: 3 }, "只替换当前词");
     }
 }

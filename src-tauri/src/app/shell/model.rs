@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::app::views::connections::{blank_draft, draft_fingerprint, draft_is_untouched, ConnectionPage, Secrets};
 use crate::app::views::history::{HistoryPage, HistorySection, LoadPlan};
-use crate::app::views::settings::{SaveState, SettingsForm, SettingsSection};
+use crate::app::views::settings::{SaveState, SettingsForm, SettingsSection, SnippetField, SnippetPanel};
 use crate::app::views::welcome::{WelcomePage, WelcomeWorkTab};
 use crate::app::model::ObjectTarget;
 use crate::app::{AppPage, CommandSpec, Density, Effect, FocusTarget, Locale, Shell, ThemePreference, COMMANDS};
@@ -325,6 +325,12 @@ pub enum DraftField {
     IndexNamingUnique,
     /// 设置页“数据”分区：索引名里列名之间的连接符。
     IndexNamingJoiner,
+    /// 设置页“编辑器”分区：片段名称。
+    SnippetName,
+    /// 设置页“编辑器”分区：片段触发前缀。
+    SnippetPrefix,
+    /// 设置页“编辑器”分区：片段正文。
+    SnippetBody,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -695,6 +701,8 @@ pub struct WorkbenchModel {
     pub settings_section: SettingsSection,
     /// 设置写盘结果：设置页与状态栏都从这里读，失败不静默。
     pub settings_save: SaveState,
+    /// 设置页「编辑器」分区的片段管理：正在编辑的草稿与上一次保存或删除的结果。
+    pub snippets: SnippetPanel,
     /// 应用内更新：检查、下载、安装与待重启。
     pub update: super::update::UpdateState,
     /// 这份安装能否原地更新；启动时判定一次。
@@ -916,6 +924,7 @@ impl WorkbenchModel {
             settings,
             settings_section: SettingsSection::Appearance,
             settings_save: SaveState::Idle,
+            snippets: SnippetPanel::default(),
             update: super::update::UpdateState::default(),
             update_route: super::update::startup_route(),
             update_job: None,
@@ -1234,9 +1243,55 @@ impl WorkbenchModel {
         }
     }
 
+    /// 设置页「编辑器」分区的片段管理（R4）：新增、编辑、删除、保存与取消。
+    /// 保存与删除走进程内片段表；校验或写盘失败时原因留在面板里，界面就地显示，原有片段不受影响。
+    fn snippet_command(&mut self, id: &str) -> bool {
+        match id {
+            "snippet-new" => {
+                self.snippets.open_new();
+                return true;
+            }
+            "snippet-cancel" => {
+                self.snippets.cancel();
+                return true;
+            }
+            "snippet-save" => {
+                match crate::state::snippets::global() {
+                    Some(store) => {
+                        let _ = self.snippets.save(store);
+                    }
+                    None => self.snippets.problem = Some(crate::state::SnippetProblem::Unavailable),
+                }
+                return true;
+            }
+            _ => {}
+        }
+        let editing = id.starts_with("snippet-edit-");
+        let Some(name) = id.strip_prefix("snippet-edit-").or_else(|| id.strip_prefix("snippet-delete-")) else {
+            return false;
+        };
+        let Some(store) = crate::state::snippets::global() else {
+            self.snippets.problem = Some(crate::state::SnippetProblem::Unavailable);
+            return true;
+        };
+        let Some(snippet) = store.list().into_iter().find(|item| item.name == name) else {
+            self.snippets.problem = Some(crate::state::SnippetProblem::Missing(name.to_owned()));
+            return true;
+        };
+        if editing {
+            self.snippets.open_edit(&snippet);
+        } else {
+            let _ = self.snippets.delete(store, name);
+        }
+        true
+    }
+
     fn local(&mut self, id: &str) -> bool {
         if self.transaction_local(id) {
             return true;
+        }
+        if id.starts_with("snippet-") {
+            return self.snippet_command(id);
         }
         if id == "help-group-all" {
             self.help_group = None;
@@ -7393,6 +7448,9 @@ impl WorkbenchModel {
             DraftField::IndexNamingNormal => self.settings.index_naming.normal = value,
             DraftField::IndexNamingUnique => self.settings.index_naming.unique = value,
             DraftField::IndexNamingJoiner => self.settings.index_naming.joiner = value,
+            DraftField::SnippetName => self.snippets.set(SnippetField::Name, value),
+            DraftField::SnippetPrefix => self.snippets.set(SnippetField::Prefix, value),
+            DraftField::SnippetBody => self.snippets.set(SnippetField::Body, value),
             other => {
                 if other == DraftField::Host && value.contains("://") && value.trim().len() > 6 {
                     let trimmed = value.trim().to_owned();
@@ -7461,6 +7519,9 @@ impl WorkbenchModel {
             DraftField::IndexNamingNormal => self.settings.index_naming.normal.clone(),
             DraftField::IndexNamingUnique => self.settings.index_naming.unique.clone(),
             DraftField::IndexNamingJoiner => self.settings.index_naming.joiner.clone(),
+            DraftField::SnippetName => self.snippets.value(SnippetField::Name),
+            DraftField::SnippetPrefix => self.snippets.value(SnippetField::Prefix),
+            DraftField::SnippetBody => self.snippets.value(SnippetField::Body),
             other => self.connections.editor.as_ref().map(|draft| field_slot_ref(draft, other).to_owned()).unwrap_or_default(),
         }
     }
@@ -7481,6 +7542,7 @@ impl WorkbenchModel {
             node("settings-nav", "Navigation", "ui.settings.nav", "current", "navigate"),
             node("settings-nav-appearance", "Button", "ui.settings.navAppearance", if self.settings_section == SettingsSection::Appearance { "selected" } else { "enabled" }, SettingsSection::Appearance.command()),
             node("settings-nav-data", "Button", "ui.settings.navData", if self.settings_section == SettingsSection::Data { "selected" } else { "enabled" }, SettingsSection::Data.command()),
+            node("settings-nav-editor", "Button", "ui.settings.navEditor", if self.settings_section == SettingsSection::Editor { "selected" } else { "enabled" }, SettingsSection::Editor.command()),
             node("settings-nav-local", "Button", "ui.settings.navLocal", if self.settings_section == SettingsSection::Local { "selected" } else { "enabled" }, SettingsSection::Local.command()),
             node("editor", "MultilineTextInput", "query.editor.area", "editable", "edit"),
             node("grid", "Grid", "shell.shortcuts.groupGrid", if self.grid_writable { "editable" } else { "readonly" }, "grid"),

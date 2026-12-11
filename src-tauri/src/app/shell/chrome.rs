@@ -6928,6 +6928,7 @@ impl Workbench {
         // 只构建当前分区的表单：另一个分区的控件不进元素树，Tab 也不会走到看不见的控件上。
         let section = self.model.settings_section;
         let section_body = match section {
+            SettingsSection::Editor => self.snippet_settings(&p, &m, window, cx),
             SettingsSection::Appearance => stack_frame(|| {
                 let theme_seg = seg(
                     self,
@@ -7553,6 +7554,185 @@ impl Workbench {
             )
             .child(body)
             .into_any_element()
+    }
+
+    /// 设置页「编辑器」分区：SQL 片段管理（R4）。
+    /// 列表给出每条片段的名称、触发前缀与正文，右侧是编辑与删除；表单保存即写盘，
+    /// 校验或写盘失败时原因就地显示，原有片段不受影响。快捷键管理（R5）后续也挂在这个分区。
+    fn snippet_settings(&mut self, p: &Palette, m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::app::views::settings::SnippetNotice;
+        let panel = self.model.snippets.clone();
+        let listed = crate::state::snippets::global().map(|store| store.list()).unwrap_or_default();
+        // 状态文字先取好：下面绑定输入框要独占 self。
+        let problem = panel.problem.as_ref().map(|problem| {
+            (
+                SharedString::from(i18n::fill(&self.model.text(problem.label_key()), &[("value", problem.value())])),
+                SharedString::from(problem.detail().to_owned()),
+            )
+        });
+        let notice = panel.notice.map(|notice| {
+            self.t(match notice {
+                SnippetNotice::Saved => "ui.settings.snippetSaved",
+                SnippetNotice::Deleted => "ui.settings.snippetDeleted",
+            })
+        });
+
+        let mut list = div().flex().flex_col();
+        if listed.is_empty() {
+            list = list.child(kit::empty_state(IconName::Braces, self.t("ui.settings.snippetNone"), self.t("ui.settings.snippetNoneHint"), p));
+        }
+        for snippet in &listed {
+            let name = snippet.name.clone();
+            let edit = format!("snippet-edit-{name}");
+            let delete = format!("snippet-delete-{name}");
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("snippet-row-{name}")))
+                    .test_support()
+                    .role(gpui_kit::Role::ListItem)
+                    .aria_label(SharedString::from(name.clone()))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(Space::MD))
+                    .px(px(Space::MD))
+                    .py(px(m.row_pad_y))
+                    .border_b_1()
+                    .border_color(p.line_soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(kit::ControlSize::PICKER_MIN_W))
+                            .flex()
+                            .flex_col()
+                            .gap(px(Space::XXS))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(SharedString::from(name.clone())))
+                            .child(
+                                div()
+                                    .text_size(px(TypeScale::SM))
+                                    .text_color(p.text_faint)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .truncate()
+                                    .child(SharedString::from(snippet.body.clone())),
+                            ),
+                    )
+                    .child(kit::chip(SharedString::from(snippet.prefix.clone()), kit::ChipTone::Neutral, m, p))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::XS))
+                            .child(
+                                kit::tool_button(SharedString::from(edit.clone()), Some(IconName::Pencil), self.t("ui.settings.snippetEdit"), act(edit, cx)).xsmall(),
+                            )
+                            .child(
+                                kit::tool_button(SharedString::from(delete.clone()), Some(IconName::Trash), self.t("ui.settings.snippetDelete"), act(delete, cx)).xsmall(),
+                            ),
+                    ),
+            );
+        }
+
+        let list_card = div()
+            .id("settings-group-snippets")
+            .test_support()
+            .role(gpui_kit::Role::Group)
+            .aria_label(self.t("ui.settings.snippets"))
+            .flex()
+            .flex_col()
+            .gap(px(Space::SM))
+            .child(kit::eyebrow(self.t("ui.settings.snippets"), p))
+            .child(kit::card(p).flex().flex_col().child(list))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(Space::MD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(kit::ControlSize::PICKER_MIN_W))
+                            .text_size(px(TypeScale::SM))
+                            .text_color(p.text_muted)
+                            .child(self.t("ui.settings.snippetsHint")),
+                    )
+                    .child(kit::secondary_button("snippet-new", Some(IconName::Plus), self.t("ui.settings.snippetNew"), act("snippet-new", cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .child(self.t("ui.settings.snippetBuiltinNote")),
+            );
+
+        let mut column = div().flex().flex_col().gap(px(m.section_gap())).child(list_card);
+        if let Some(draft) = panel.draft.clone() {
+            let name_placeholder = self.model.text("ui.settings.snippetNamePlaceholder");
+            let prefix_placeholder = self.model.text("ui.settings.snippetPrefixPlaceholder");
+            let body_placeholder = self.model.text("ui.settings.snippetBodyPlaceholder");
+            let name_input = self.input_for(DraftField::SnippetName, &name_placeholder, false, window, cx);
+            let prefix_input = self.input_for(DraftField::SnippetPrefix, &prefix_placeholder, false, window, cx);
+            let body_input = self.input_for(DraftField::SnippetBody, &body_placeholder, false, window, cx);
+            let title = if draft.original.is_some() { self.t("ui.settings.snippetEditing") } else { self.t("ui.settings.snippetCreating") };
+            column = column.child(
+                div()
+                    .id("settings-group-snippet-form")
+                    .test_support()
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(title.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::SM))
+                    .child(kit::eyebrow(title, p))
+                    .child(
+                        kit::card(p)
+                            .flex()
+                            .flex_col()
+                            .gap(px(Space::MD))
+                            .p(px(Space::MD))
+                            .child(kit::form_row(self.t("ui.settings.snippetName"), name_input, p))
+                            .child(kit::form_row(self.t("ui.settings.snippetPrefix"), prefix_input, p))
+                            .child(kit::form_row(self.t("ui.settings.snippetBody"), body_input, p))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(Space::SM))
+                                    .child(kit::primary_button("snippet-save", Some(IconName::Check), self.t("ui.settings.snippetSave"), act("snippet-save", cx)))
+                                    .child(kit::tool_button("snippet-cancel", None, self.t("ui.settings.snippetCancel"), act("snippet-cancel", cx))),
+                            ),
+                    ),
+            );
+        }
+
+        let status: AnyElement = match (problem, notice) {
+            (Some((message, detail)), _) => {
+                let mut line = div()
+                    .id("settings-snippet-problem")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.danger)
+                    .child(message);
+                if !detail.is_empty() {
+                    line = line.child(div().text_color(p.text_muted).child(detail));
+                }
+                line.into_any_element()
+            }
+            (None, Some(message)) => div()
+                .id("settings-snippet-notice")
+                .test_support()
+                .text_size(px(TypeScale::SM))
+                .text_color(p.text_muted)
+                .child(message)
+                .into_any_element(),
+            _ => div().into_any_element(),
+        };
+        column.child(status).into_any_element()
     }
 
     /// 软件更新卡片：当前版本、检查状态、主操作；有新版本时给下载进度与更新说明；
