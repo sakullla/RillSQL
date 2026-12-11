@@ -1233,6 +1233,7 @@ fn redraft(saved: &model::SavedConnection) -> ConnectionDraft {
     draft.name = saved.name.clone();
     draft.env = saved.env.clone();
     draft.save_password = false;
+    draft.read_only = saved.read_only;
     if saved.engine == Engine::Sqlite {
         draft.file_path = saved.file_path.clone().unwrap_or_default();
         return draft;
@@ -2303,5 +2304,126 @@ async fn a_denied_keychain_or_corrupt_vault_explains_how_to_recover_when_opening
         .filter_map(|entry| entry.ok())
         .any(|entry| entry.file_name().to_string_lossy().starts_with("secrets.vault.corrupt-"));
     assert!(kept, "损坏的文件改名保留");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R1：只读开关随连接保存，连接没打开时也能查到，关闭开关后恢复可写。
+#[tokio::test]
+async fn read_only_flag_survives_save_and_reopen_and_answers_without_an_open_session() {
+    let dir = temp_workspace();
+    let path = dir.join("connections.sqlite");
+    let file = dir.join("notes.sqlite");
+    sqlite_fixture(&file).await;
+    let service = group_service(&path);
+
+    let mut writable = ConnectionDraft::blank(Engine::Sqlite);
+    writable.file_path = file.display().to_string();
+    let writable_id = service.save(writable, SecretInput::default()).await.unwrap().connection.id;
+
+    let mut guarded = ConnectionDraft::blank(Engine::Sqlite);
+    guarded.name = "只读笔记".to_owned();
+    guarded.file_path = file.display().to_string();
+    guarded.read_only = true;
+    let saved = service.save(guarded, SecretInput::default()).await.unwrap().connection;
+    assert!(saved.read_only, "保存结果带着只读开关");
+
+    // 两条连接都没有打开：只读状态仍要能回答。
+    assert!(service.is_read_only(&saved.id).await.unwrap());
+    assert!(!service.is_read_only(&writable_id).await.unwrap());
+    assert!(!service.is_read_only("missing-connection").await.unwrap(), "不存在的连接不是只读");
+
+    // 重新打开配置库：开关还在。
+    let reopened = group_service(&path);
+    let rows = reopened.list().await.unwrap();
+    assert!(rows.iter().find(|row| row.saved.id == saved.id).unwrap().saved.read_only);
+    assert!(!rows.iter().find(|row| row.saved.id == writable_id).unwrap().saved.read_only);
+
+    // 关掉开关再保存：恢复可写。
+    let mut draft = redraft(&rows.iter().find(|row| row.saved.id == saved.id).unwrap().saved);
+    draft.read_only = false;
+    let turned_off = reopened.save(draft, SecretInput::default()).await.unwrap().connection;
+    assert!(!turned_off.read_only);
+    assert!(!reopened.is_read_only(&saved.id).await.unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 本轮之前的配置库没有 read_only 列：升级后照常打开，存量连接默认可写。
+#[tokio::test]
+async fn legacy_store_without_the_read_only_column_opens_with_writable_connections() {
+    let dir = temp_workspace();
+    let path = dir.join("connections.sqlite");
+    {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE connections (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, engine TEXT NOT NULL, env TEXT NOT NULL,
+                host TEXT, port INTEGER, database_name TEXT, username TEXT, file_path TEXT,
+                tls_mode TEXT, tls_server_name TEXT, ca_mode TEXT, ca_file TEXT, client_cert TEXT, client_key TEXT,
+                ssh_host TEXT, ssh_port INTEGER, ssh_user TEXT, ssh_auth TEXT, ssh_key_path TEXT,
+                password_saved INTEGER NOT NULL, ssh_password_saved INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO connections (id, name, engine, env, file_path, password_saved, ssh_password_saved) VALUES ('legacy-1', '旧库', 'sqlite', 'none', ?1, 0, 0)")
+            .bind(dir.join("old.sqlite").display().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    let service = group_service(&path);
+    let rows = service.list().await.unwrap();
+    assert_eq!(rows.len(), 1, "补列不能丢已有连接");
+    assert_eq!(rows[0].saved.id, "legacy-1");
+    assert!(!rows[0].saved.read_only, "存量连接升级后默认可写");
+
+    // 升级后的库可以保存只读连接；再次打开迁移幂等。
+    let mut draft = ConnectionDraft::blank(Engine::Sqlite);
+    draft.name = "只读笔记".to_owned();
+    draft.file_path = dir.join("notes.sqlite").display().to_string();
+    draft.read_only = true;
+    let saved = service.save(draft, SecretInput::default()).await.unwrap().connection;
+    assert!(saved.read_only);
+    drop(service);
+
+    let reopened = group_service(&path);
+    assert_eq!(reopened.list().await.unwrap().len(), 2);
+    assert!(reopened.is_read_only(&saved.id).await.unwrap());
+    assert!(!reopened.is_read_only("legacy-1").await.unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 本轮之前导出的连接文件没有 readOnly 字段：整行照常导入，连接默认可写。
+#[tokio::test]
+async fn an_export_file_without_the_read_only_field_imports_as_writable() {
+    let dir = temp_workspace();
+    let service = group_service(&dir.join("connections.sqlite"));
+    let mut draft = ConnectionDraft::blank(Engine::Sqlite);
+    draft.file_path = dir.join("notes.sqlite").display().to_string();
+    let saved = service.save(draft, SecretInput::default()).await.unwrap().connection;
+
+    let mut object = serde_json::to_value(&saved).unwrap().as_object().unwrap().clone();
+    object.remove("readOnly");
+    let old = format!(
+        "{{\"format\":\"rillsql-connections\",\"version\":1,\"connections\":[{}]}}",
+        serde_json::to_string(&serde_json::Value::Object(object)).unwrap()
+    );
+    let path = dir.join("old.json");
+    std::fs::write(&path, old).unwrap();
+
+    let target = group_service(&dir.join("target.sqlite"));
+    let parsed = target.import_file(&path, None).await.unwrap();
+    assert!(parsed.skipped.is_empty(), "缺 readOnly 的旧行不能被跳过：{:?}", parsed.skipped);
+    assert_eq!(parsed.connections.len(), 1);
+    assert!(!parsed.connections[0].read_only);
+    let imported = target.save(redraft(&parsed.connections[0]), SecretInput::default()).await.unwrap().connection;
+    assert!(!imported.read_only, "导入的旧连接默认可写");
+    assert!(!target.is_read_only(&imported.id).await.unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }

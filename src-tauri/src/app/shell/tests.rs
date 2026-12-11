@@ -1217,6 +1217,7 @@ fn long_copy_is_truncated_but_fully_available_and_never_holds_neighbours(cx: &mu
                     ssh: None,
                     password_saved: false,
                     ssh_password_saved: false,
+                    read_only: false,
                 },
                 ssh_host_key: None,
             });
@@ -6392,6 +6393,7 @@ fn locale_theme_and_density_refresh_existing_inputs_tree_and_palette(cx: &mut gp
                     ssh: None,
                     password_saved: false,
                     ssh_password_saved: false,
+                    read_only: false,
                 },
                 ssh_host_key: None,
             });
@@ -6749,6 +6751,7 @@ fn pg_saved(id: &str, env: &str) -> ConnectionRecord {
             ssh: None,
             password_saved: false,
             ssh_password_saved: false,
+            read_only: false,
         },
         ssh_host_key: None,
     }

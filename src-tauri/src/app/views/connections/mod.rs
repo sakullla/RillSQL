@@ -539,6 +539,7 @@ pub fn blank_draft(engine: Engine) -> ConnectionDraft {
         ssh_auth: SshAuthKind::Key,
         ssh_key: String::new(),
         save_password: !meta.file_based(),
+        read_only: false,
     }
 }
 
@@ -631,6 +632,7 @@ pub fn draft_from_saved(saved: &crate::connections::model::SavedConnection) -> C
         ssh_auth: ssh.as_ref().map(|item| item.auth).unwrap_or(SshAuthKind::Key),
         ssh_key: ssh.and_then(|item| item.key_path).unwrap_or_default(),
         save_password: saved.password_saved,
+        read_only: saved.read_only,
     }
 }
 

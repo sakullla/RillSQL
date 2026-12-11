@@ -183,6 +183,7 @@ fn blank(engine: Engine, name: &str) -> ConnectionDraft {
         ssh_auth: SshAuthKind::Password,
         ssh_key: String::new(),
         save_password: false,
+        read_only: false,
     }
 }
 

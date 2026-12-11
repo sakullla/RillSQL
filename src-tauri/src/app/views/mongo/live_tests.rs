@@ -96,6 +96,7 @@ fn sidebar_mongo_button_opens_the_browser(cx: &mut TestAppContext) {
                     ssh: None,
                     password_saved: false,
                     ssh_password_saved: false,
+                    read_only: false,
                 },
                 ssh_host_key: None,
             });

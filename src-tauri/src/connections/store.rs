@@ -116,13 +116,21 @@ impl Store {
                 ssh_key_path TEXT,
                 password_saved INTEGER NOT NULL,
                 ssh_password_saved INTEGER NOT NULL,
-                replica_set TEXT
+                replica_set TEXT,
+                read_only INTEGER NOT NULL DEFAULT 0
             )",
         )
         .execute(&self.pool)
         .await?;
         // 旧配置库补列（MongoDB 副本集参数，R12）；列已存在时报错直接忽略。
         if let Err(err) = sqlx::query("ALTER TABLE connections ADD COLUMN replica_set TEXT").execute(&self.pool).await {
+            let text = err.to_string();
+            if !text.contains("duplicate column") {
+                return Err(err);
+            }
+        }
+        // R1：连接级只读开关。旧配置库没有这一列：补列后存量连接默认可写，升级前后行为一致。
+        if let Err(err) = sqlx::query("ALTER TABLE connections ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0").execute(&self.pool).await {
             let text = err.to_string();
             if !text.contains("duplicate column") {
                 return Err(err);
@@ -305,7 +313,7 @@ impl Store {
             "SELECT id, name, engine, env, host, port, database_name, username, file_path,
                     tls_mode, tls_server_name, ca_mode, ca_file, client_cert, client_key,
                     ssh_host, ssh_port, ssh_user, ssh_auth, ssh_key_path,
-                    password_saved, ssh_password_saved, replica_set
+                    password_saved, ssh_password_saved, replica_set, read_only
              FROM connections WHERE id = ?1",
         )
         .bind(id)
@@ -733,8 +741,8 @@ async fn write_connection(
                 id, name, engine, env, host, port, database_name, username, file_path,
                 tls_mode, tls_server_name, ca_mode, ca_file, client_cert, client_key,
                 ssh_host, ssh_port, ssh_user, ssh_auth, ssh_key_path,
-                password_saved, ssh_password_saved, replica_set, position
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                password_saved, ssh_password_saved, replica_set, read_only, position
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
                 (SELECT COALESCE(MAX(position), -1) + 1 FROM connections))",
     );
     if update_existing {
@@ -761,7 +769,8 @@ async fn write_connection(
                 ssh_key_path = excluded.ssh_key_path,
                 password_saved = excluded.password_saved,
                 ssh_password_saved = excluded.ssh_password_saved,
-                replica_set = excluded.replica_set",
+                replica_set = excluded.replica_set,
+                read_only = excluded.read_only",
         );
     }
     statement.build()
@@ -788,6 +797,7 @@ async fn write_connection(
         .bind(i64::from(u8::from(connection.password_saved)))
         .bind(i64::from(u8::from(connection.ssh_password_saved)))
         .bind(&connection.replica_set)
+        .bind(i64::from(u8::from(connection.read_only)))
         .execute(db)
         .await?;
     Ok(())
@@ -798,7 +808,7 @@ async fn list_connections(db: &mut sqlx::SqliteConnection, candidate: Option<&Sa
         "SELECT id, name, engine, env, host, port, database_name, username, file_path,
                 tls_mode, tls_server_name, ca_mode, ca_file, client_cert, client_key,
                 ssh_host, ssh_port, ssh_user, ssh_auth, ssh_key_path,
-                password_saved, ssh_password_saved, replica_set FROM connections",
+                password_saved, ssh_password_saved, replica_set, read_only FROM connections",
     );
     if let Some(profile) = candidate {
         // 旧名称可带 Unicode 空白；SQL 只缩小候选，最终以 Rust 的 trim 比对。
@@ -888,6 +898,8 @@ fn row_to_connection(row: &sqlx::sqlite::SqliteRow) -> Result<SavedConnection, s
         ssh,
         password_saved: row.try_get::<i64, _>(20)? != 0,
         ssh_password_saved: row.try_get::<i64, _>(21)? != 0,
+        // 列由迁移补齐；外部工具写进 NULL 时按可写处理，不让一条连接凭空变成只读。
+        read_only: row.try_get::<Option<i64>, _>(23)?.unwrap_or(0) != 0,
     })
 }
 

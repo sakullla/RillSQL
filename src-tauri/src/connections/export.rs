@@ -267,6 +267,7 @@ mod tests {
             // 已保存密码的连接：导出后必须既没有值也没有标志。
             password_saved: true,
             ssh_password_saved: true,
+            read_only: false,
         }
     }
 
@@ -286,6 +287,7 @@ mod tests {
             replica_set: None,
             password_saved: false,
             ssh_password_saved: false,
+            read_only: false,
         }
     }
 
@@ -426,5 +428,30 @@ mod tests {
         // 非 UTF-8 也不是加密导出：整体拒绝。
         let binary = parse_import(&[0xff, 0xfe, 0x00, 0x01], None).unwrap_err();
         assert!(binary.contains("无法识别"), "{binary}");
+    }
+
+    #[test]
+    fn read_only_survives_a_round_trip_and_old_files_without_it_import_as_writable() {
+        let mut rows = sample();
+        rows[0].read_only = true;
+        for passphrase in [None, Some("fixture-unlock")] {
+            let file = encode_export(&rows, passphrase).unwrap();
+            let parsed = parse_import(&file, passphrase).unwrap();
+            assert!(parsed.skipped.is_empty(), "只读开关不改变行的可导入性");
+            assert_eq!(parsed.connections.len(), 2);
+            assert!(parsed.connections[0].read_only, "只读开关随连接一起导出");
+            assert!(!parsed.connections[1].read_only);
+        }
+        // 本轮之前导出的文件没有 readOnly 字段：整行照常导入，连接默认可写，不落进 skipped。
+        let mut object = serde_json::to_value(sqlite_row("lite-1")).unwrap().as_object().unwrap().clone();
+        object.remove("readOnly");
+        let old = format!(
+            "{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"connections\":[{}]}}",
+            serde_json::to_string(&serde_json::Value::Object(object)).unwrap()
+        );
+        let parsed = parse_import(old.as_bytes(), None).unwrap();
+        assert!(parsed.skipped.is_empty(), "缺 readOnly 的旧行不能被跳过：{:?}", parsed.skipped);
+        assert_eq!(parsed.connections.len(), 1);
+        assert!(!parsed.connections[0].read_only, "旧文件里的连接默认可写");
     }
 }

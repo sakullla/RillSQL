@@ -338,6 +338,14 @@ impl Service {
         Ok(records)
     }
 
+    /// R1：这条连接是否被标记为只读。
+    /// 只读是连接配置的一部分，从配置库读，所以连接未打开时也能回答。
+    /// 配置库打不开时返回 Err（调用方按「无法判定」处理，不静默放行）；连接不存在时为 false。
+    pub async fn is_read_only(&self, id: &str) -> Result<bool, String> {
+        let store = self.store().await?;
+        Ok(store.get(id).await.map_err(db_err)?.is_some_and(|saved| saved.read_only))
+    }
+
     /// 按连接保存的界面偏好（JSON 文本），没有时为 None。
     pub async fn connection_prefs(&self, id: &str, ns: &str) -> Result<Option<String>, String> {
         self.store().await?.prefs(id, ns).await.map_err(db_err)

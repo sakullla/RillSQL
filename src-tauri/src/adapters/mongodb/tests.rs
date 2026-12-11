@@ -42,6 +42,7 @@ fn saved(host: &str, port: u16, database: Option<&str>, username: Option<&str>, 
         ssh: None,
         password_saved: false,
         ssh_password_saved: false,
+        read_only: false,
     }
 }
 

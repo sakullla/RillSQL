@@ -219,6 +219,10 @@ pub struct SavedConnection {
     pub ssh: Option<SshSettings>,
     pub password_saved: bool,
     pub ssh_password_saved: bool,
+    /// R1：连接级只读。写入落点由守卫按它拦截；读取不受影响。
+    /// `#[serde(default)]` 让缺少该字段的旧连接导出文件仍能整行导入（默认可写）。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -292,6 +296,9 @@ pub struct ConnectionDraft {
     pub ssh_auth: SshAuthKind,
     pub ssh_key: String,
     pub save_password: bool,
+    /// R1：连接级只读开关（表单草稿）。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl ConnectionDraft {
@@ -332,6 +339,7 @@ impl ConnectionDraft {
             ssh_auth: SshAuthKind::Key,
             ssh_key: String::new(),
             save_password: engine.is_remote(),
+            read_only: false,
         }
     }
 }
@@ -375,6 +383,7 @@ fn normalize_file(draft: &ConnectionDraft, id: String) -> Result<SavedConnection
         ssh: None,
         password_saved: false,
         ssh_password_saved: false,
+        read_only: draft.read_only,
     })
 }
 
@@ -500,6 +509,7 @@ fn normalize_remote(draft: &ConnectionDraft, id: String) -> Result<SavedConnecti
         ssh,
         password_saved: false,
         ssh_password_saved: false,
+        read_only: draft.read_only,
     })
 }
 
