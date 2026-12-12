@@ -700,6 +700,9 @@ impl ExchangePane {
             if let Some(draft) = self.create.as_mut() {
                 draft.stopped = true;
             }
+            // 运行中取消：CREATE TABLE 可能已经发出且无法撤回，提示要说清楚这一点。
+            let done = self.log.tasks.iter().rev().find(|task| task.kind == "import").map(|task| task.done_rows).unwrap_or(0);
+            self.notice = i18n::fill(&i18n::text(self.locale, "export.create.cancelRunning"), &[("done", &done.to_string())]);
             return;
         }
         let stopped = self.create.as_ref().is_some_and(|draft| draft.stopped);
@@ -732,7 +735,7 @@ impl ExchangePane {
                     .and_then(|owner| owner.upgrade())
                     .is_some_and(|workbench| workbench.read(cx).model.connection_is_prod(&connection_id));
                 if let Some(view) = view.upgrade() {
-                    view.update(cx, |this, cx| this.begin_create(prod, cx));
+                    view.update(cx, |this, cx| this.begin_create(prod, &connection_id, cx));
                 }
             });
         })
@@ -747,8 +750,14 @@ impl ExchangePane {
         self.create_ready()
     }
 
+    /// 此刻的导入目标是不是还算生产状态时的那个连接：这一跳之间换了连接就不能拿旧判定放行。
+    fn target_connection_matches(&self, connection_id: &str) -> bool {
+        self.import_target().is_some_and(|table| table.connection_id == connection_id)
+    }
+
     /// 真正开始建表并导入：到这一步生产状态已经是此刻的，条件不满足就不发出任何语句。
-    fn begin_create(&mut self, prod: bool, cx: &mut Context<Self>) {
+    /// 生产状态是按 `connection_id` 算的：这一跳之间目标连接若换了，就不能拿旧连接的判定放行。
+    fn begin_create(&mut self, prod: bool, connection_id: &str, cx: &mut Context<Self>) {
         if self.log.tasks.iter().any(|task| task.kind == "import" && task.running_now()) {
             self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
             return;
@@ -757,6 +766,11 @@ impl ExchangePane {
             self.notice = i18n::text(self.locale, "export.import.unconfirmed");
             return;
         };
+        if !self.target_connection_matches(connection_id) {
+            self.notice = i18n::text(self.locale, "export.create.targetChanged");
+            cx.notify();
+            return;
+        }
         let Some(draft) = self.create.clone() else { return };
         let Some(plan) = draft.plan.clone().filter(|plan| plan.executable()) else {
             self.notice = i18n::text(self.locale, "export.create.notReady");
@@ -837,12 +851,13 @@ impl ExchangePane {
         }
     }
 
-    /// 改某一列的类型：草稿变了就要重新读一次建表预览。类型是用户自己选的了，默认类型的宽度提示不再适用。
+    /// 改某一列的类型：草稿变了就要重新读一次建表预览；提示按新类型重新评估，
+    /// 改回装不下的类型时提示会重新出现。
     fn set_create_type(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
         if let Some(draft) = self.create.as_mut() {
             if let Some(column) = draft.columns.get_mut(index) {
+                column.note = column.note_for(&value);
                 column.type_name = value;
-                column.note = None;
             }
         }
         self.request_create_plan(cx);
@@ -2712,8 +2727,9 @@ mod tests {
     }
 
     fn create_draft(prod: bool) -> CreateDraft {
+        let parsed = crate::export::ParsedTable { columns: vec!["id".to_owned()], rows: vec![vec![Some("1".to_owned())]] };
         CreateDraft {
-            columns: vec![CreateColumn { name: "id".to_owned(), type_name: "INTEGER".to_owned(), nullable: false, source: "id".to_owned(), note: None }],
+            columns: crate::export::create_columns("sqlite", &parsed),
             plan: Some(crate::export::CreateTablePlan { sql: vec!["CREATE TABLE orders_new (id INTEGER);".to_owned()], ..Default::default() }),
             prod,
             ..CreateDraft::default()
@@ -2781,6 +2797,34 @@ mod tests {
         assert!(!pane.apply_prod_before_run(true), "执行前重算成生产：没输入新表名不能执行");
         assert!(pane.create.as_ref().is_some_and(|draft| draft.prod));
         assert!(pane.apply_prod_before_run(false), "标签改回非生产后可以执行");
+    }
+
+    /// 生产状态是按某一跳之前的连接算的：这一跳之间换了连接就不能拿旧判定放行。
+    #[test]
+    fn a_target_connection_change_blocks_the_run() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        pane.import_table = "orders_new".to_owned();
+        assert!(pane.target_connection_matches("notes"), "同一连接照常放行");
+        let mut other = table_source("orders", &["id"]);
+        other.table.as_mut().expect("目标表").connection_id = "other".to_owned();
+        pane.bind_source(other);
+        pane.import_table = "orders_new".to_owned();
+        assert!(!pane.target_connection_matches("notes"), "换了连接：旧连接的生产判定不能放行新连接");
+    }
+
+    /// 用户从下拉改选类型后提示要重新评估：把装不下的类型选回来，提示要重新出现。
+    #[test]
+    fn re_picking_a_narrow_type_brings_the_note_back() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        pane.import_table = "orders_new".to_owned();
+        let parsed = crate::export::ParsedTable { columns: vec!["note".to_owned()], rows: vec![vec![Some("x".repeat(5000))]] };
+        pane.create = Some(CreateDraft { columns: crate::export::create_columns("sqlserver", &parsed), ..CreateDraft::default() });
+        let column = &pane.create.as_ref().expect("建表草稿").columns[0];
+        assert_eq!(column.note_for("varchar(255)"), column.note, "默认类型与改回的类型同样装不下时提示一致");
+        assert!(column.note_for("varchar(255)").is_some());
+        assert!(column.note_for("nvarchar(max)").is_none(), "选到足够宽的类型后提示消失");
     }
 
     /// 建表与导入进行中点「取消建表」：真正取消后台任务，提示如实说已完成的范围，

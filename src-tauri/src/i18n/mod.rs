@@ -984,6 +984,12 @@ dict! {
     "export.import.cancel" => "取消导入", "Cancel import";
     "export.import.unconfirmed" => "未确认，没有写入目标表。", "Not confirmed, so the target table was not written.";
     "export.import.onlyTable" => "只有数据表可以导入，不能写入视图。", "Only tables can be imported. Views are not written.";
+    "export.import.requiredGaps" => "必填字段 {fields} 没有对应列，不能开始写入。", "Required fields {fields} have no matching column, so nothing will be written.";
+    "export.import.noMapping" => "还没有列映射，不能开始写入。", "There is no column mapping yet, so nothing will be written.";
+    "export.import.cancelled" => "已取消。实际完成范围 {applied} 行。不是全部成功，也不是仍在运行。", "Cancelled. Actual completed range: {applied} rows. Not a full success, and not still running.";
+    "export.import.rowFailed" => "第 {row} 行失败：{message}。已写入 {applied} 行，还有 {waiting} 行没有写入。导入不是全部成功。", "Row {row} failed: {message}. {applied} rows were written and {waiting} rows were not. The import was not fully successful.";
+    "export.import.wrote" => "已写入 {applied} 行。", "{applied} rows written.";
+    "export.import.partialWrote" => "已写入 {applied} 行，但不是全部 {total} 行。导入不是全部成功。", "{applied} rows were written, but not all {total}. The import was not fully successful.";
     "export.import.gaps" => "必填字段没有对应列，不能开始写入。", "Required columns are unmapped, so nothing will be written.";
     "export.import.partial" => "导入没有全部成功。", "The import was not fully successful.";
     "export.import.done" => "已写入全部已读取的行。", "Every read row was written.";
@@ -1003,6 +1009,9 @@ dict! {
     "export.create.run" => "建表并导入", "Create table and import";
     "export.create.cancelled" => "已取消建表：没有建表，也没有写入任何行。", "Table creation cancelled: no table was created and no row was written.";
     "export.create.cancelledAfterRun" => "已收起建表草稿：后台任务已经停过，表可能已经创建，已写入的行数以任务详情为准。", "The create draft was dismissed: the background task was stopped, the table may exist, and the rows already written are listed in the task detail.";
+    "export.create.cancelledBeforeRun" => "已取消：建表语句还没有发出，没有建表，也没有写入任何行。", "Cancelled: the CREATE TABLE statement was not sent, so no table was created and no row was written.";
+    "export.create.cancelRunning" => "已取消：建表语句可能已经发出且无法撤回，后续写入已停止；实际完成范围 {done} 行。", "Cancelled: the CREATE TABLE statement may already have been sent and can't be withdrawn, and the remaining writes are stopped; actual completed range: {done} rows.";
+    "export.create.targetChanged" => "目标连接已经切换：没有执行建表，请重新确认后再试。", "The target connection changed, so no table was created; confirm again before retrying.";
     "export.create.notReady" => "现在不能建表：先等建表预览，或按提示补全确认。", "The table can't be created yet: wait for the preview, or finish the confirmation it asks for.";
     "export.create.noColumns" => "文件里没有可用的列名，不建表。", "The file has no usable column names, so no table is created.";
     "export.create.blankColumn" => "文件里有空的列名，不建表。", "The file has an empty column name, so no table is created.";

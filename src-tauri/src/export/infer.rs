@@ -41,7 +41,8 @@ pub struct ColumnShape {
 }
 
 /// 建表草稿里的一列。名称、类型与可空都可以在确认前改；`source` 是它取自文件的哪一列，
-/// 建表后按它把文件列映射到新表的列；`note` 是默认类型可能丢数据时的提示（i18n 键）。
+/// 建表后按它把文件列映射到新表的列；`note` 是当前类型可能丢数据时的提示（i18n 键）。
+/// 推断家族与文件宽度不公开：用户改选类型后经 [`CreateColumn::note_for`] 重新评估提示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateColumn {
     pub name: String,
@@ -49,6 +50,15 @@ pub struct CreateColumn {
     pub nullable: bool,
     pub source: String,
     pub note: Option<&'static str>,
+    family: InferredFamily,
+    shape: ColumnShape,
+}
+
+impl CreateColumn {
+    /// 按这一列的推断家族与文件宽度复核一个类型写法：装不下时返回提示键。
+    pub fn note_for(&self, type_name: &str) -> Option<&'static str> {
+        type_note(self.family, self.shape, type_name)
+    }
 }
 
 /// 默认类型，以及它在文件宽度下可能丢数据时的提示（i18n 键）。
@@ -156,18 +166,13 @@ fn declared_args(choice: &str) -> Option<Vec<String>> {
     Some(choice[start + 1..end].split(',').map(|part| part.trim().to_ascii_lowercase()).collect())
 }
 
-/// 没有长度上限的文本类型（标准写法；`uuid`、`json` 这类没有括号但同样装不下长文本的不算）。
-const UNBOUNDED_TEXT: &[&str] = &["text", "longtext", "mediumtext", "clob", "nclob", "ntext", "string"];
 /// 没有精度上限的小数类型（`money` 这类固定精度的也不算）。
 const UNBOUNDED_DECIMAL: &[&str] = &["numeric", "decimal", "number"];
+/// 字节估算按每字符最多 4 字节：一个中日韩字符在常见编码下不超过 4 字节。
+const MAX_BYTES_PER_CHAR: usize = 4;
 
 fn has_max_argument(choice: &str) -> bool {
     declared_args(choice).is_some_and(|args| args.iter().any(|arg| arg == "max"))
-}
-
-/// 文本类型没有长度上限：基名本身无界，或长度写成 `max`。
-fn is_unbounded_text(choice: &str) -> bool {
-    UNBOUNDED_TEXT.contains(&type_base(choice).as_str()) || has_max_argument(choice)
 }
 
 /// 小数类型没有精度上限：基名是可变精度类型且没有写精度。
@@ -179,6 +184,75 @@ fn declared_number(choice: &str, index: usize) -> Option<usize> {
     declared_args(choice)?.get(index)?.parse::<usize>().ok()
 }
 
+/// 文本类型按名字估的容量（字节）。None 表示足够宽，不需要再估。
+/// 引擎自己的上限在适配器之外核对不到，所以这里只按类型名字给保守值：
+/// 声明了长度的按「每字符最多 4 字节」折算，`text` 与 `mediumtext` 按通用上限估，
+/// `longtext` / `clob` / `ntext` / `string` 与 `max` 写法视为足够宽；
+/// 既没有声明长度又不在这些名字里的（如 `uuid`、`json`）按 0 算，不会被当成宽类型。
+fn text_capacity(choice: &str) -> Option<usize> {
+    if has_max_argument(choice) {
+        return None;
+    }
+    match type_base(choice).as_str() {
+        "longtext" | "clob" | "nclob" | "ntext" | "string" => None,
+        "mediumtext" => Some(16 * 1024 * 1024),
+        "text" => Some(64 * 1024),
+        _ => Some(declared_number(choice, 0).unwrap_or(0).saturating_mul(MAX_BYTES_PER_CHAR)),
+    }
+}
+
+/// 文本类型从窄到宽的排序键：先按类别，声明长度的再按长度。
+fn text_width(choice: &str) -> (u8, usize) {
+    if has_max_argument(choice) {
+        return (4, 0);
+    }
+    match type_base(choice).as_str() {
+        "longtext" | "clob" | "nclob" | "ntext" | "string" => (4, 0),
+        "mediumtext" => (3, 0),
+        "text" => (2, 0),
+        _ => (1, declared_number(choice, 0).unwrap_or(0)),
+    }
+}
+
+/// 这个写法能不能当文本列的默认类型：`uuid`、`json` 这类既没有声明长度、名字也不在已知文本类型里的不算。
+fn is_named_text_type(choice: &str) -> bool {
+    has_max_argument(choice)
+        || declared_number(choice, 0).is_some()
+        || matches!(
+            type_base(choice).as_str(),
+            "longtext" | "clob" | "nclob" | "ntext" | "string" | "mediumtext" | "text"
+        )
+}
+
+/// 按这一列的推断家族与文件宽度复核一个类型写法：装不下时返回提示键。
+/// 用户改选类型后也走这里，提示不会因为改过一次就消失。
+pub fn type_note(family: InferredFamily, shape: ColumnShape, type_name: &str) -> Option<&'static str> {
+    match family {
+        InferredFamily::Text => {
+            let needed = shape.max_chars.saturating_mul(MAX_BYTES_PER_CHAR);
+            match text_capacity(type_name) {
+                Some(capacity) if capacity < needed => Some(TOO_NARROW),
+                _ => None,
+            }
+        }
+        InferredFamily::Decimal => {
+            if is_unbounded_decimal(type_name) {
+                return None;
+            }
+            let (Some(precision), Some(scale)) = (declared_number(type_name, 0), declared_number(type_name, 1)) else {
+                return None;
+            };
+            if shape.exponent || precision.saturating_sub(scale) < shape.int_digits || scale < shape.scale {
+                Some(TOO_NARROW)
+            } else {
+                None
+            }
+        }
+        InferredFamily::Integer => (shape.int_digits > 18).then_some(TOO_NARROW),
+        _ => None,
+    }
+}
+
 fn exact(type_name: &str) -> TypeChoice {
     TypeChoice { type_name: type_name.to_owned(), warning: None }
 }
@@ -187,28 +261,34 @@ fn warned(type_name: &str, warning: &'static str) -> TypeChoice {
     TypeChoice { type_name: type_name.to_owned(), warning: Some(warning) }
 }
 
-/// 文本列：优先无界类型；只有有界候选时取第一个装得下最长值的，装不下就取最宽的并提示。
+/// 文本列：优先更宽的候选（longtext > mediumtext > text > 声明长度的），装得下的里面取最宽的；
+/// 都装不下就取最宽的候选并提示。
 fn pick_text(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) -> TypeChoice {
-    if let Some(choice) = matching.iter().find(|choice| is_unbounded_text(choice)) {
-        return exact(choice);
-    }
-    let mut widest: Option<(&str, usize)> = None;
-    for choice in matching {
-        let length = declared_number(choice, 0).unwrap_or(0);
-        if length >= shape.max_chars {
-            return exact(choice);
+    let needed = shape.max_chars.saturating_mul(MAX_BYTES_PER_CHAR);
+    let mut fitting: Option<(&str, (u8, usize))> = None;
+    let mut widest: Option<(&str, (u8, usize))> = None;
+    for choice in matching.iter().filter(|choice| is_named_text_type(choice)) {
+        let width = text_width(choice);
+        if text_capacity(choice).is_none_or(|capacity| capacity >= needed) {
+            // 装得下的里面取最宽的；同级里声明长度的取最小的够用长度。
+            let better = fitting.is_none_or(|(_, current)| width.0 > current.0 || (width.0 == current.0 && width.1 < current.1));
+            if better {
+                fitting = Some((choice, width));
+            }
         }
-        if widest.is_none_or(|(_, best)| length > best) {
-            widest = Some((choice, length));
+        let wider = widest.is_none_or(|(_, current)| width.0 > current.0 || (width.0 == current.0 && width.1 > current.1));
+        if wider {
+            widest = Some((choice, width));
         }
     }
-    match widest {
-        Some((choice, _)) => warned(choice, TOO_NARROW),
+    match fitting.or(widest) {
+        Some((choice, _)) => TypeChoice { type_name: (*choice).to_owned(), warning: type_note(InferredFamily::Text, shape, choice) },
         None => warned(types.default_column_type(), NO_CANDIDATE),
     }
 }
 
-/// 小数列：优先无界类型；有界候选够宽就用，否则按文件实际需要的整数位与小数位重新生成。
+/// 小数列：优先无界类型；有界候选够宽就用，否则按文件实际需要的整数位与小数位重新生成，
+/// 生成的精度不超过候选表里最宽的有界写法，超出时退回该最宽候选并提示。
 fn pick_decimal(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) -> TypeChoice {
     if let Some(choice) = matching.iter().find(|choice| is_unbounded_decimal(choice)) {
         // 无界小数类型本身装得下任何位数；带指数的值只有它能保证不丢。
@@ -222,23 +302,28 @@ fn pick_decimal(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) ->
                 return exact(choice);
             }
         }
-        if let Some(choice) = matching.first() {
+    }
+    // 候选表里最宽的有界写法：生成的精度以它为上限。
+    let widest = matching
+        .iter()
+        .filter_map(|choice| declared_number(choice, 0).map(|precision| (*choice, precision)))
+        .max_by_key(|(_, precision)| *precision);
+    if let Some((choice, max_precision)) = widest {
+        if !shape.exponent {
             let scale = shape.scale;
             let precision = (shape.int_digits + shape.scale).max(1);
-            let widened = format!("{}({precision},{scale})", type_base(choice));
-            if widened.len() <= TYPE_TEXT_LIMIT {
-                return exact(&widened);
+            if precision <= max_precision && scale <= max_precision {
+                let widened = format!("{}({precision},{scale})", type_base(choice));
+                if widened.len() <= TYPE_TEXT_LIMIT {
+                    return exact(&widened);
+                }
             }
         }
+        return TypeChoice { type_name: choice.to_owned(), warning: type_note(InferredFamily::Decimal, shape, choice).or(Some(TOO_NARROW)) };
     }
-    // 带指数的值推不出宽度，或生成的写法超长：取最宽的候选并提示用户确认前改类型。
-    let widest = matching.iter().max_by_key(|choice| declared_number(choice, 0).unwrap_or(0));
-    match widest {
+    match types.type_choices().iter().find(|choice| types.numeric_type(&type_base(choice))) {
         Some(choice) => warned(choice, TOO_NARROW),
-        None => match types.type_choices().iter().find(|choice| types.numeric_type(&type_base(choice))) {
-            Some(choice) => warned(choice, TOO_NARROW),
-            None => warned(types.default_column_type(), NO_CANDIDATE),
-        },
+        None => warned(types.default_column_type(), NO_CANDIDATE),
     }
 }
 
@@ -247,7 +332,7 @@ fn pick_integer(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) ->
     let wide = types.id_column_type();
     if value_family(wide) == ValueFamily::Integer {
         // 64 位整数也只装得下 18 位十进制；超过就得在预览里提醒。
-        return if shape.int_digits > 18 { warned(wide, TOO_NARROW) } else { exact(wide) };
+        return TypeChoice { type_name: wide.to_owned(), warning: type_note(InferredFamily::Integer, shape, wide) };
     }
     match matching.first() {
         Some(choice) if shape.int_digits <= 9 => exact(choice),
@@ -279,6 +364,7 @@ pub fn column_type_for(engine: &str, family: InferredFamily, shape: ColumnShape)
 }
 
 /// 推断出的建表草稿：每列的类型按引擎候选与文件宽度给出，装不下时带提示。
+/// `family` 与 `shape` 留着：用户改选类型后要按它们重新评估提示。
 pub fn create_columns(engine: &str, table: &ParsedTable) -> Vec<CreateColumn> {
     let shapes = column_shapes(table);
     infer_columns(table)
@@ -292,6 +378,8 @@ pub fn create_columns(engine: &str, table: &ParsedTable) -> Vec<CreateColumn> {
                 nullable: column.nullable,
                 source: column.name.clone(),
                 note: choice.warning,
+                family: column.family,
+                shape,
             }
         })
         .collect()
@@ -492,7 +580,7 @@ mod tests {
         assert_eq!(column_name_problem(&table(&["a", "b"], &[])), None);
     }
 
-    /// 默认类型必须装得下文件里的值：文本不截断、小数不四舍五入、整数不溢出。
+    /// 默认类型必须装得下文件里的值：文本不截断、小数不四舍五入、整数不溢出；装不下时必须带提示。
     #[test]
     fn default_types_never_narrower_than_the_file() {
         let long = "x".repeat(1000);
@@ -504,22 +592,30 @@ mod tests {
         for engine in crate::adapters::registry::ENGINES {
             let id = crate::adapters::adapter(engine).meta().id();
             let types = types_named(id);
-            // 文本：默认类型要么无界或声明的长度不小于最长值，要么在草稿上带提示。
-            let text = column_type_for(id, InferredFamily::Text, shapes[1]);
-            let declared = declared_number(&text.type_name, 0).unwrap_or(0);
-            let text_fits = is_unbounded_text(&text.type_name) || declared >= shapes[1].max_chars;
-            assert!(text_fits || text.warning.is_some(), "{id} 文本默认类型 {} 装不下 {} 且没有提示", text.type_name, shapes[1].max_chars);
-            // 小数：整数位与小数位都装得下，否则带提示。
-            let decimal = column_type_for(id, InferredFamily::Decimal, shapes[0]);
-            let precision = declared_number(&decimal.type_name, 0).unwrap_or(0);
-            let scale = declared_number(&decimal.type_name, 1).unwrap_or(0);
-            let decimal_fits = is_unbounded_decimal(&decimal.type_name) || (precision.saturating_sub(scale) >= shapes[0].int_digits && scale >= shapes[0].scale);
-            assert!(decimal_fits || decimal.warning.is_some(), "{id} 小数默认类型 {} 装不下 {:?} 且没有提示", decimal.type_name, shapes[0]);
+            // 文本与小数：默认类型装得下，或者在草稿上带提示，二者必居其一。
+            for (family, shape) in [(InferredFamily::Text, shapes[1]), (InferredFamily::Decimal, shapes[0])] {
+                let choice = column_type_for(id, family, shape);
+                let fits = type_note(family, shape, &choice.type_name).is_none();
+                assert!(fits || choice.warning.is_some(), "{id} {family:?} 默认类型 {} 装不下 {shape:?} 且没有提示", choice.type_name);
+            }
             // 整数：默认类型是方言自己的宽整数类型。
             let integer = column_type_for(id, InferredFamily::Integer, shapes[2]);
             assert_eq!(integer.type_name, types.id_column_type(), "{id}");
             assert_eq!(integer.warning, None, "{id} 的宽整数类型装得下 18 位");
         }
+    }
+
+    /// 中日韩长文本按字节估算：候选里最宽的只有 `text` 时不能既选它又不给提示。
+    #[test]
+    fn cjk_text_beyond_the_generic_text_capacity_gets_a_note() {
+        let long = "甲".repeat(20_000);
+        let parsed = table(&["note"], &[&[Some(long.as_str())]]);
+        let columns = create_columns("mysql", &parsed);
+        assert_eq!(columns[0].type_name, "text", "候选里最宽的文本类型就是 text：{:?}", columns[0]);
+        assert_eq!(columns[0].note, Some(TOO_NARROW), "两万字符按 4 字节估已超过通用 text 上限，必须提示");
+        // 短的中日韩文本不需要提示。
+        let short = table(&["note"], &[&[Some("甲乙丙")]]);
+        assert_eq!(create_columns("mysql", &short)[0].note, None);
     }
 
     /// 候选表里只有有界类型时，装不下的值要在草稿上带提示，而不是静默截断。
@@ -534,8 +630,23 @@ mod tests {
         let decimal = create_columns("mysql", &wide);
         assert_eq!(decimal[0].type_name, "decimal(4,3)", "{:?}", decimal[0]);
         assert_eq!(decimal[0].note, None);
+        // 生成的精度不超过候选表里最宽的有界写法：超出时退回该最宽候选并提示。
+        let huge = format!("{}.123456", "1".repeat(40));
+        let overflow = create_columns("mysql", &table(&["amount"], &[&[Some(huge.as_str())]]));
+        assert_eq!(overflow[0].type_name, "decimal(10,2)", "{:?}", overflow[0]);
+        assert_eq!(overflow[0].note, Some(TOO_NARROW));
         // 带指数的值推不出宽度：没有无界候选时也要提示。
         let exponent = table(&["amount"], &[&[Some("1e30")]]);
         assert_eq!(create_columns("mysql", &exponent)[0].note, Some(TOO_NARROW));
+    }
+
+    /// 用户改选类型后重新评估提示：把 5000 字符的文本改回 varchar(255) 时提示要重新出现。
+    #[test]
+    fn re_picking_a_narrow_type_brings_the_note_back() {
+        let long = "x".repeat(5000);
+        let parsed = table(&["note"], &[&[Some(long.as_str())]]);
+        let column = &create_columns("sqlserver", &parsed)[0];
+        assert_eq!(column.note_for("varchar(255)"), Some(TOO_NARROW));
+        assert_eq!(column.note_for("nvarchar(max)"), None);
     }
 }

@@ -105,12 +105,13 @@ async fn write_import(
     confirmed: bool,
     stop: Option<(&TaskBoard, TaskToken)>,
 ) -> Result<ImportReport, String> {
+    let locale = interface_locale();
     if !confirmed {
-        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: "未确认，没有写入目标表。".to_owned() });
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: text(locale, "export.import.unconfirmed") });
     }
     let schema = crate::application::grid::describe(service, table).await?;
     if schema.kind != "table" {
-        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: "只有数据表可以导入，不能写入视图。".to_owned() });
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: text(locale, "export.import.onlyTable") });
     }
     let fields = schema
         .columns
@@ -124,7 +125,7 @@ async fn write_import(
             success: false,
             applied: 0,
             cancelled: false,
-            message: format!("必填字段 {} 没有对应列，不能开始写入。", gaps.join("、")),
+            message: fill(&text(locale, "export.import.requiredGaps"), &[("fields", &gaps.join("、"))]),
         });
     }
     if !mapping.values().any(|source| !source.is_empty()) {
@@ -133,7 +134,7 @@ async fn write_import(
             success: false,
             applied: 0,
             cancelled: false,
-            message: "还没有列映射，不能开始写入。".to_owned(),
+            message: text(locale, "export.import.noMapping"),
         });
     }
     let changes = import_changes(preview, mapping, &fields);
@@ -146,7 +147,7 @@ async fn write_import(
                     success: false,
                     applied,
                     cancelled: true,
-                    message: format!("已取消。实际完成范围 {applied} 行。不是全部成功，也不是仍在运行。"),
+                    message: fill(&text(locale, "export.import.cancelled"), &[("applied", &applied.to_string())]),
                 });
             }
         }
@@ -173,15 +174,18 @@ async fn write_import(
                 success: false,
                 applied,
                 cancelled: false,
-                message: format!("第 {row} 行失败：{}。已写入 {applied} 行，还有 {waiting} 行没有写入。导入不是全部成功。", failed.message),
+                message: fill(
+                    &text(locale, "export.import.rowFailed"),
+                    &[("row", row), ("message", &failed.message), ("applied", &applied.to_string()), ("waiting", &waiting.to_string())],
+                ),
             });
         }
     }
     let success = applied == preview.rows.len();
     let message = if success {
-        format!("已写入 {applied} 行。")
+        fill(&text(locale, "export.import.wrote"), &[("applied", &applied.to_string())])
     } else {
-        format!("已写入 {applied} 行，但不是全部 {} 行。导入不是全部成功。", preview.rows.len())
+        fill(&text(locale, "export.import.partialWrote"), &[("applied", &applied.to_string()), ("total", &preview.rows.len().to_string())])
     };
     Ok(ImportReport { wrote: applied > 0, success, applied, cancelled: false, message })
 }
@@ -254,6 +258,10 @@ pub async fn create_table_and_import(
     if !confirmed {
         return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: text(locale, "export.create.unconfirmed") });
     }
+    // 建表前先看任务代次：已经取消就不发出 CREATE TABLE（语句一旦发出无法撤回）。
+    if matches!(tasks.accept("import", token, ()), TaskOutcome::Cancelled { .. }) {
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: true, message: text(locale, "export.create.cancelledBeforeRun") });
+    }
     let request = create_request(table, columns)?;
     // 建表与结构页同一条执行通道：只读连接由守卫拦下，不会发出任何语句。
     let executed = crate::application::ddl::execute_request_tracked(service, &table.connection_id, &request, confirmed_sql, true).await?;
@@ -270,14 +278,8 @@ pub async fn create_table_and_import(
         let reason = if problems.is_empty() { text(locale, "export.create.noStatement") } else { problems.join(" ") };
         // 建表是单条语句加可选的注释语句：后面的步骤失败时表可能已经建好，但仍然一行都不写。
         let created = receipt.steps.iter().any(|step| step.status == StepStatus::Ok);
-        let key = if created { "export.create.partialCreate" } else { "export.create.failed" };
-        return Ok(ImportReport {
-            wrote: false,
-            success: false,
-            applied: 0,
-            cancelled: false,
-            message: format!("{} {}", text(locale, key), reason),
-        });
+        let message = create_failure_message(locale, created, &reason, executed.implicit_commit, executed.applied_not_committed);
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message });
     }
     let mapping: BTreeMap<String, String> = columns.iter().map(|column| (column.name.trim().to_owned(), column.source.clone())).collect();
     let mut report = write_import(service, table, preview, &mapping, true, Some((tasks, token))).await?;
@@ -309,6 +311,24 @@ pub(crate) fn create_transaction_note(implicit_commit: bool, not_committed: bool
     } else {
         None
     }
+}
+
+/// 建表失败的结果文案：原因照给，事务说明同样要带——被服务器拒绝的语句也算发出过，
+/// 隐式提交照样会结束用户事务并一并提交此前的修改。
+pub(crate) fn create_failure_message(
+    locale: crate::i18n::Locale,
+    created: bool,
+    reason: &str,
+    implicit_commit: bool,
+    not_committed: bool,
+) -> String {
+    let key = if created { "export.create.partialCreate" } else { "export.create.failed" };
+    let mut message = format!("{} {}", text(locale, key), reason);
+    if let Some(note) = create_transaction_note(implicit_commit, not_committed) {
+        message.push(' ');
+        message.push_str(&text(locale, note));
+    }
+    message
 }
 
 #[cfg(test)]

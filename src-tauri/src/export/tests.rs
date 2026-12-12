@@ -1008,3 +1008,38 @@ async fn an_active_transaction_reports_that_the_table_and_rows_are_not_committed
     assert_eq!(coordinator.snapshot().map(|snapshot| snapshot.state), Some(TransactionState::Active), "建表与写入不能结束用户事务");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 建表被服务器拒绝时也要带事务说明：隐式提交照样结束了用户事务。
+#[test]
+fn a_rejected_create_table_still_reports_an_implicit_commit() {
+    let message = super::desk::create_failure_message(Locale::ZhCn, false, "权限不足", true, false);
+    assert!(message.contains("没有新增表"), "{message}");
+    assert!(message.contains("隐式提交"), "{message}");
+    let english = super::desk::create_failure_message(Locale::En, false, "permission denied", true, false);
+    assert!(english.contains("implicit commit"), "{english}");
+    // 没有事务效果时不加说明。
+    let plain = super::desk::create_failure_message(Locale::ZhCn, false, "权限不足", false, false);
+    assert!(!plain.contains("隐式提交") && !plain.contains("尚未提交"), "{plain}");
+}
+
+/// 建表前取消：不发出 CREATE TABLE，也不写入任何行。
+#[tokio::test]
+async fn a_cancelled_create_table_never_sends_the_statement() {
+    let dir = temp_dir("create-cancelled");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,note\n1,甲\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("import");
+    tasks.cancel("import", token.id);
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(report.cancelled && !report.wrote && report.applied == 0, "{}", report.message);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'orders'").await, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
