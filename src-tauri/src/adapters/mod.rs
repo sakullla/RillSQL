@@ -476,6 +476,13 @@ pub trait SqlSyntax: Sync {
         false
     }
 
+    /// 手写语句以 `EXPLAIN` 开头且带 ANALYZE 时，本方言是否把它当作实际执行分析写法
+    /// （PostgreSQL 的 `EXPLAIN [ ( … ANALYZE … ) ]`）。MariaDB 的实际分析写法是 `ANALYZE …` 开头，
+    /// 因此为 false：手写的 `EXPLAIN ANALYZE …` 仍由 [`SqlSyntax::allows_explain_analyze`] 的形态判定拒绝。
+    fn allows_handwritten_explain_analyze(&self, _server_version: Option<&str>) -> bool {
+        false
+    }
+
     /// 把一条（已去掉末尾分号、非 EXPLAIN 的）语句包成实际执行分析的语句；不支持时返回 None。
     /// 返回的语句会真的执行内层语句：调用方必须先经过风险确认与只读守卫。
     fn explain_analyze_for(&self, _body: &str, _server_version: Option<&str>) -> Option<String> {

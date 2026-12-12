@@ -94,12 +94,22 @@ pub fn assess(engine: &str, sql: &str) -> RiskReport {
         && !refused
         && pieces.len() > 1
         && pieces.iter().any(|text| is_ddl(&split::first_keyword(text)));
+    let mut analyze_notice = false;
     for (index, (text, items)) in pieces.iter().zip(consequences).enumerate() {
-        if items.is_empty() {
-            report.passthrough += 1;
-        } else {
+        let must_confirm = analyze_must_confirm(engine, text);
+        analyze_notice |= must_confirm;
+        if !items.is_empty() {
             report.statements.push(RiskStatement { index, sql: text.clone(), consequences: items });
+        } else if must_confirm {
+            // 实际执行分析会真实执行内层语句：内层不是只读查询时一律先确认，即使正常执行同一条语句不需要确认。
+            // 这条语句按后果分不出具体风险，确认面板里不列后果，只给整批说明。
+            report.statements.push(RiskStatement { index, sql: text.clone(), consequences: Vec::new() });
+        } else {
+            report.passthrough += 1;
         }
+    }
+    if analyze_notice {
+        report.notices.push(analyze_notice_text(crate::i18n::interface_locale()));
     }
     if ddl_batch {
         report
@@ -108,6 +118,41 @@ pub fn assess(engine: &str, sql: &str) -> RiskReport {
     }
     report
 }
+
+/// 实际执行分析会真实执行内层语句：内层不是只读查询时，确认面板里的整批说明（按界面语言，中英成对）。
+fn analyze_notice_text(locale: crate::i18n::Locale) -> String {
+    crate::i18n::text(locale, "query.plan.analyzeNotice")
+}
+
+/// 这条语句是不是「实际执行分析」且整条语句不是只读查询——只要成立就必须在执行前确认，
+/// 即使按后果模型分不出具体风险（带 WHERE 的 UPDATE / DELETE 等）。
+///
+/// 只认真的在分析一条语句的写法：`EXPLAIN` 带 ANALYZE（选项在括号里也认），或 `ANALYZE` 后面跟着语句。
+/// `ANALYZE TABLE …` 与 PostgreSQL 的 `ANALYZE 表名` 是统计信息维护，不执行内层语句，不在这里拦。
+fn analyze_must_confirm(engine: &str, text: &str) -> bool {
+    if split::is_guarded_read_only(engine, text) {
+        return false;
+    }
+    let code = split::all_code_words(engine, text);
+    let Some((lead, _, _)) = code.first() else {
+        return false;
+    };
+    match lead.as_str() {
+        "EXPLAIN" => code.iter().any(|(word, _, _)| matches!(word.as_str(), "ANALYZE" | "ANALYSE")),
+        "ANALYZE" | "ANALYSE" => code
+            .iter()
+            .skip(1)
+            .map(|(word, _, _)| word.as_str())
+            .find(|word| !matches!(*word, "FORMAT" | "JSON" | "ANALYZE" | "ANALYSE" | "VERBOSE"))
+            .is_some_and(|inner| ANALYZE_INNER_STATEMENTS.contains(&inner)),
+        _ => false,
+    }
+}
+
+/// `ANALYZE` 后面可以是实际执行分析的内层语句的开头。故意不含 TABLE：`ANALYZE TABLE` 是统计信息维护。
+const ANALYZE_INNER_STATEMENTS: &[&str] = &[
+    "SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "EXEC", "EXECUTE",
+];
 
 /// 单条语句的后果。
 fn classify(engine: &str, text: &str) -> Vec<Consequence> {
@@ -803,6 +848,49 @@ mod tests {
         assert_eq!(risky("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"), 0);
         // 不带 ANALYZE 的 EXPLAIN 不执行内层语句，行为与本轮之前一致。
         assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"), 0);
+    }
+
+    /// 实际执行分析会真实执行内层语句：内层不是只读查询时一律先确认（含带 WHERE 的 UPDATE / DELETE），
+    /// 并给出「会真实执行并可能修改数据」的说明；只读查询的实际分析不确认；正常执行路径的确认语义不变。
+    #[test]
+    fn actual_analysis_of_any_non_read_only_statement_needs_confirmation() {
+        for (engine, sql) in [
+            ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0 WHERE id = 1"),
+            ("postgres", "EXPLAIN ANALYZE DELETE FROM orders WHERE id = 1"),
+            ("postgres", "EXPLAIN ANALYZE INSERT INTO orders (id) VALUES (1)"),
+            ("mariadb", "ANALYZE FORMAT=JSON UPDATE orders SET total = 0 WHERE id = 1"),
+            ("mariadb", "ANALYZE DELETE FROM orders WHERE id = 1"),
+        ] {
+            let report = assess(engine, sql);
+            assert!(report.needs_confirmation(), "{engine} / {sql}: {:?}", report.statements);
+            assert_eq!(report.statements.len(), 1, "{engine} / {sql}");
+            assert_eq!(report.passthrough, 0, "{engine} / {sql}");
+            let expected = analyze_notice_text(crate::i18n::interface_locale());
+            assert!(report.notices.contains(&expected), "{engine} / {sql}: {:?}", report.notices);
+        }
+        // 说明按界面语言给出，中英成对；英文界面下不留中文。
+        let zh = analyze_notice_text(crate::i18n::Locale::ZhCn);
+        let en = analyze_notice_text(crate::i18n::Locale::En);
+        assert_eq!(zh, "实际执行分析会真实执行这条语句并可能修改数据。");
+        assert_eq!(en, "Analyzing by executing really runs this statement and may change data.");
+        assert!(!en.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)), "{en}");
+        assert_ne!(zh, en);
+        // 只读查询的实际分析不出现确认。
+        for (engine, sql) in [
+            ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"),
+            ("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"),
+            ("mariadb", "ANALYZE FORMAT=JSON SELECT * FROM orders"),
+        ] {
+            assert!(!assess(engine, sql).needs_confirmation(), "{engine} / {sql}");
+        }
+        // 正常执行路径的确认语义不变：带 WHERE 的增删改仍然直通。
+        assert_eq!(risky("postgres", "UPDATE orders SET total = 0 WHERE id = 1"), 0);
+        assert_eq!(risky("postgres", "DELETE FROM orders WHERE id = 1"), 0);
+        assert_eq!(risky("postgres", "INSERT INTO orders (id) VALUES (1)"), 0);
+        // 统计信息维护不是实际执行分析。
+        assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
+        assert_eq!(risky("postgres", "ANALYZE orders"), 0);
+        assert_eq!(risky("postgres", "ANALYZE VERBOSE orders"), 0);
     }
 
     /// 控制/会话语句后面还接着别的语句（T-SQL 批次首尾相接）、复制启停与服务端级设置之前都直通：

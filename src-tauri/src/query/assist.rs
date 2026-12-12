@@ -684,9 +684,10 @@ pub fn explain_sql_for(engine: &str, statement: &str, server_version: Option<&st
             None => body,
         };
         if matches!(split::first_keyword(inner).as_str(), "EXPLAIN" | "ANALYZE" | "ANALYSE") {
-            // 手写的计划语句不改写：带 ANALYZE 的本身就是实际执行分析，原样发送；
-            // 不带 ANALYZE 的改写不了它的选项，本地拒绝而不是发送一条预估计划。
-            return if has_any_analyze(inner, engine) { Ok(inner.to_owned()) } else { Err(key_text("query.plan.analyzeNeedsPlainStatement")) };
+            // 手写的计划语句不改写：只有形态确实是本方言的实际分析写法（带 ANALYZE 且方言认这种写法）才原样发送；
+            // 不带 ANALYZE、或写法不是本方言的实际分析写法时本地拒绝，不发送引擎不支持的语句。
+            let shape_ok = has_any_analyze(inner, engine) && allows_dialect_explain_analyze(engine, inner, server_version);
+            return if shape_ok { Ok(inner.to_owned()) } else { Err(key_text("query.plan.analyzeShapeUnsupported")) };
         }
         return syntax
             .explain_analyze_for(inner, server_version)
@@ -726,8 +727,9 @@ fn analyze_refusal_key(engine: &str, server_version: Option<&str>) -> &'static s
 }
 
 /// 由对应方言适配器决定是否放行带 ANALYZE 的执行计划语句。
-/// 适配器按语句形态放行（`EXPLAIN ANALYZE …`、`ANALYZE FORMAT=JSON …`，排除 `ANALYZE TABLE`）；
-/// 形态之外的手写 `EXPLAIN ANALYZE` 按引擎是否支持实际执行分析判定。
+/// 适配器按语句形态放行（MySQL 的 `EXPLAIN ANALYZE …`、MariaDB 的 `ANALYZE FORMAT=JSON …`，排除 `ANALYZE TABLE`）；
+/// 手写的 `EXPLAIN [ ( … ANALYZE … ) ]` 只在本方言确实以 EXPLAIN 开头作为实际分析写法时才放行（PostgreSQL），
+/// MariaDB 与 MySQL 的其它写法保持本轮之前的本地拒绝，不发送引擎不支持的语句。
 fn allows_dialect_explain_analyze(engine: &str, body: &str, server_version: Option<&str>) -> bool {
     let Some(syntax) = crate::adapters::query::syntax_named(engine) else {
         return false;
@@ -738,8 +740,7 @@ fn allows_dialect_explain_analyze(engine: &str, body: &str, server_version: Opti
     if syntax.allows_explain_analyze(first, second, server_version) {
         return true;
     }
-    // 手写的 EXPLAIN ANALYZE（选项在括号里的写法顶层词取不到）：按引擎支持判定放行。
-    first == Some("EXPLAIN") && syntax.supports_explain_analyze(server_version)
+    first == Some("EXPLAIN") && syntax.allows_handwritten_explain_analyze(server_version)
 }
 
 pub fn sql_save_name() -> String {
@@ -1982,6 +1983,50 @@ mod tests {
         assert!(explain_sql_for("postgres", "EXPLAIN SELECT 1", None, ExplainMode::Analyze).is_err());
         // EXPLAIN 同义词（DESC SELECT …）对内层语句做实际执行分析。
         assert_eq!(explain_sql_for("mysql", "DESC SELECT 1", Some("8.0.36"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+    }
+
+    /// 手写语句的放行只在形态确实是该方言的实际分析写法时成立：MariaDB 没有 `EXPLAIN ANALYZE`，
+    /// 保持本轮之前的本地拒绝；MySQL 只放行 `EXPLAIN ANALYZE …` 这一种形态。两种模式都不发送引擎不支持的语句。
+    #[test]
+    fn handwritten_explain_analyze_is_only_allowed_in_the_dialect_shape() {
+        // MariaDB：手写 EXPLAIN ANALYZE 不是它的实际分析写法（它用 ANALYZE FORMAT=JSON …），本地拒绝。
+        for mode in [ExplainMode::Estimate, ExplainMode::Analyze] {
+            assert!(explain_sql_for("mariadb", "EXPLAIN ANALYZE SELECT 1", Some("10.11.6-MariaDB"), mode).is_err(), "{mode:?}");
+            assert!(explain_sql_for("mariadb", "EXPLAIN ANALYZE DELETE FROM orders", Some("10.11.6-MariaDB"), mode).is_err(), "{mode:?}");
+        }
+        // MariaDB 自己的实际分析写法照常放行。
+        assert_eq!(
+            explain_sql_for("mariadb", "ANALYZE FORMAT=JSON SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Estimate).unwrap(),
+            "ANALYZE FORMAT=JSON SELECT 1"
+        );
+        // MySQL：只有 EXPLAIN ANALYZE … 这一种形态放行；其它带 ANALYZE 的写法保持本轮之前的本地拒绝。
+        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.18"), ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert!(explain_sql_for("mysql", "EXPLAIN FORMAT=JSON ANALYZE SELECT 1", Some("8.0.36"), ExplainMode::Estimate).is_err());
+        assert!(explain_sql_for("mysql", "EXPLAIN FORMAT=JSON ANALYZE SELECT 1", Some("8.0.36"), ExplainMode::Analyze).is_err());
+        // 括号里的选项顶层词取不到，本轮之前就不拦（预估模式行为不变）；实际分析模式下不发送这种引擎不支持的写法。
+        assert_eq!(explain_sql_for("mysql", "EXPLAIN (ANALYZE) SELECT 1", Some("8.0.36"), ExplainMode::Estimate).unwrap(), "EXPLAIN (ANALYZE) SELECT 1");
+        assert!(explain_sql_for("mysql", "EXPLAIN (ANALYZE) SELECT 1", Some("8.0.36"), ExplainMode::Analyze).is_err());
+        // PostgreSQL：EXPLAIN ANALYZE 与括号选项里的 ANALYZE 都是它的实际分析写法。
+        assert_eq!(explain_sql_for("postgres", "EXPLAIN ANALYZE SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert_eq!(
+            explain_sql_for("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", None, ExplainMode::Analyze).unwrap(),
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"
+        );
+    }
+
+    /// 引擎登记为 MySQL、服务器横幅却是 MariaDB 时按 MariaDB 处理：实际分析生成 MariaDB 的写法，
+    /// 手写的 `EXPLAIN ANALYZE` 保持本地拒绝，不发送 MySQL 语法。
+    #[test]
+    fn a_mysql_connection_serving_mariadb_uses_the_mariadb_form() {
+        let banner = Some("10.11.6-MariaDB");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", banner, ExplainMode::Analyze).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
+        assert_eq!(
+            explain_sql_for("mysql", "UPDATE orders SET total = 0 WHERE id = 1", banner, ExplainMode::Analyze).unwrap(),
+            "ANALYZE FORMAT=JSON UPDATE orders SET total = 0 WHERE id = 1"
+        );
+        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", banner, ExplainMode::Estimate).is_err());
+        // 服务器确实是 MySQL 时行为不变。
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.36"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
     }
 
     #[test]

@@ -112,7 +112,7 @@ impl SqlSyntax for MysqlSyntax {
     }
 
     fn allows_explain_analyze(&self, first: Option<&str>, second: Option<&str>, server_version: Option<&str>) -> bool {
-        if self.mariadb {
+        if self.serves_mariadb(server_version) {
             first == Some("ANALYZE") && second.is_some_and(|next| next != "TABLE")
         } else {
             first == Some("EXPLAIN")
@@ -124,7 +124,7 @@ impl SqlSyntax for MysqlSyntax {
     /// MySQL 8.0.18 起才有 `EXPLAIN ANALYZE`（TREE 格式带实际指标）；MariaDB 用 `ANALYZE FORMAT=JSON`。
     /// 版本未知时按不支持处理，不发送会真实执行却拿不到指标的语句。
     fn supports_explain_analyze(&self, server_version: Option<&str>) -> bool {
-        if self.mariadb {
+        if self.serves_mariadb(server_version) {
             true
         } else {
             server_version.and_then(version_triple).is_some_and(|version| version >= (8, 0, 18))
@@ -135,7 +135,7 @@ impl SqlSyntax for MysqlSyntax {
         if !self.supports_explain_analyze(server_version) {
             return None;
         }
-        Some(if self.mariadb { format!("ANALYZE FORMAT=JSON {body}") } else { format!("EXPLAIN ANALYZE {body}") })
+        Some(if self.serves_mariadb(server_version) { format!("ANALYZE FORMAT=JSON {body}") } else { format!("EXPLAIN ANALYZE {body}") })
     }
 
     fn explain_analyze_unsupported_key(&self, _server_version: Option<&str>) -> &'static str {
@@ -151,6 +151,14 @@ impl SqlSyntax for MysqlSyntax {
 
     fn functions(&self) -> &'static [FunctionSig] {
         super::functions::MYSQL
+    }
+}
+
+impl MysqlSyntax {
+    /// 这条连接实际连的是不是 MariaDB：引擎登记为 MySQL、但服务器横幅带 MariaDB 标识时也按 MariaDB 处理，
+    /// 不生成 MariaDB 不支持的 `EXPLAIN ANALYZE`（它的实际分析写法是 `ANALYZE FORMAT=JSON …`）。
+    fn serves_mariadb(&self, server_version: Option<&str>) -> bool {
+        self.mariadb || server_version.is_some_and(|version| version.to_ascii_lowercase().contains("mariadb"))
     }
 }
 

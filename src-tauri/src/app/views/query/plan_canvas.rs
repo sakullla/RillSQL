@@ -141,8 +141,9 @@ fn text_width(text: &str, size: f32) -> f32 {
 pub fn pill_width_for(node: &PlanNode, locale: Locale) -> f32 {
     let title = text_width(&node.title(), TypeScale::SM);
     let rows = rows_badge(node, locale).map(|label| text_width(&label, TypeScale::XS) + Space::XS).unwrap_or(0.);
+    let loops = loops_badge(node, locale).map(|label| text_width(&label, TypeScale::XS) + Space::XS).unwrap_or(0.);
     let chrome = CARD_PAD * 1.5 * 2. + 14. + Space::XS + 4.;
-    (chrome + title + rows).ceil().clamp(PILL_W, NODE_W)
+    (chrome + title + rows + loops).ceil().clamp(PILL_W, NODE_W)
 }
 
 /// JOIN 胶囊宽度（跨中英文取安全上限）：有空间时放下完整标题和行数，不早早截断；
@@ -521,10 +522,11 @@ impl CardStyle {
     }
 }
 
-/// JOIN 节点：紧凑胶囊，连接方式加产出行数（与卡片徽标同一份文案，实际执行分析时并列预估）。
+/// JOIN 节点：紧凑胶囊，连接方式加产出行数（与卡片徽标同一份文案，实际执行分析时并列预估与循环次数）。
 fn join_pill(node: &PlanNode, style: &CardStyle, locale: Locale, p: &Palette) -> AnyElement {
     let (text_sm, text_xs) = (style.text_sm, style.text_xs);
     let rows = rows_badge(node, locale);
+    let loops = loops_badge(node, locale);
     div()
         .size_full()
         .px(px(style.pad * 1.5))
@@ -535,6 +537,9 @@ fn join_pill(node: &PlanNode, style: &CardStyle, locale: Locale, p: &Palette) ->
         .child(div().flex_1().min_w_0().truncate().text_size(px(text_sm)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(SharedString::from(node.title())))
         .when_some(rows, |this, rows| {
             this.child(div().flex_none().text_size(px(text_xs)).font_features(kit::tabular_figures()).text_color(p.text_muted).child(SharedString::from(rows)))
+        })
+        .when_some(loops, |this, loops| {
+            this.child(div().flex_none().text_size(px(text_xs)).font_features(kit::tabular_figures()).text_color(p.text_faint).child(SharedString::from(loops)))
         })
         .into_any_element()
 }
@@ -581,6 +586,11 @@ pub(super) fn rows_badge(node: &PlanNode, locale: Locale) -> Option<String> {
     }
 }
 
+/// 卡片上的循环次数：只有实际执行分析带回循环次数时才显示（详情面板另有完整指标）。
+pub(super) fn loops_badge(node: &PlanNode, locale: Locale) -> Option<String> {
+    node.loops.map(|loops| i18n::fill(&i18n::text(locale, "query.plan.loopsBadge"), &[("loops", &count_text(loops as f64))]))
+}
+
 /// 表、操作与子查询卡片：顶部热度条；左上相对代价、右上行数；标题（表名加别名）与访问类型标签；
 /// 索引或条件一行；底部风险标签。
 #[allow(clippy::too_many_arguments)]
@@ -605,6 +615,7 @@ fn node_card(node: &PlanNode, kind: NodeKind, share: Option<f32>, time_share: bo
         None => text,
     });
     let rows_badge = rows_badge(node, locale);
+    let loops_badge = loops_badge(node, locale);
     let hot = share.is_some_and(|share| share > 0.6);
     let badges = div()
         .flex()
@@ -622,7 +633,8 @@ fn node_card(node: &PlanNode, kind: NodeKind, share: Option<f32>, time_share: bo
                 .text_color(if hot { p.danger } else { p.text_faint })
                 .child(SharedString::from(cost_badge.unwrap_or_default())),
         )
-        .when_some(rows_badge, |this, rows| this.child(div().flex_none().text_color(p.text_muted).child(SharedString::from(rows))));
+        .when_some(rows_badge, |this, rows| this.child(div().flex_none().text_color(p.text_muted).child(SharedString::from(rows))))
+        .when_some(loops_badge, |this, loops| this.child(div().flex_none().text_color(p.text_faint).child(SharedString::from(loops))));
 
     // 标题：表名（加别名）或操作名；访问类型是带颜色的标签，没有访问类型的表节点用操作名作标签。
     let mut title = div()
@@ -1144,6 +1156,12 @@ mod tests {
         let only_actual = PlanNode { actual_rows: Some(42.), ..Default::default() };
         assert_eq!(rows_badge(&only_actual, Locale::ZhCn).as_deref(), Some("实际 42 行"), "没有预估行数时只显示实际");
         assert_eq!(rows_badge(&PlanNode::default(), Locale::ZhCn), None);
+        // 循环次数只在实际执行分析带回时显示（R6：画布各节点显示实际耗时、实际行数与循环次数）。
+        let looped = PlanNode { actual_rows: Some(42.), loops: Some(3), ..scan(5000., Some(10.)) };
+        assert_eq!(loops_badge(&looped, Locale::ZhCn).as_deref(), Some("3 次循环"));
+        assert_eq!(loops_badge(&looped, Locale::En).as_deref(), Some("3 loops"));
+        assert_eq!(loops_badge(&PlanNode { loops: Some(1200), ..Default::default() }, Locale::ZhCn).as_deref(), Some("1.2K 次循环"));
+        assert_eq!(loops_badge(&scan(5000., None), Locale::ZhCn), None, "只有预估时没有循环次数");
     }
 
     /// 无障碍名称跟卡片一致：标题（表名加别名或操作名）在前，访问类型在后。

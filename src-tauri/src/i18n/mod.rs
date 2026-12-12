@@ -797,10 +797,12 @@ dict! {
     "query.plan.sqlserverAnalyze" => "SQL Server 的计划不实际执行语句，没有发送会修改数据的语句。", "SQL Server plans do not execute the statement; no statement that could change data was sent.";
     "query.plan.analyzeUnsupported" => "当前引擎不支持实际执行分析，没有发送这条语句。", "This engine cannot analyze by executing; the statement was not sent.";
     "query.plan.analyzeVersion" => "实际执行分析需要 MySQL 8.0.18 及以上，当前版本或版本未知，没有发送这条语句。", "Analyzing by executing needs MySQL 8.0.18 or later; the version is older or unknown, so the statement was not sent.";
-    "query.plan.analyzeNeedsPlainStatement" => "这条语句已经是 EXPLAIN 语句，没有发送。请对内层语句使用「实际执行分析」，或直接在语句里写明 ANALYZE。", "This statement is already an EXPLAIN; it was not sent. Use Analyze by executing on the inner statement, or write ANALYZE in the statement itself.";
+    "query.plan.analyzeShapeUnsupported" => "这条语句的写法不是当前引擎的实际执行分析写法，没有发送。请对内层语句使用「实际执行分析」。", "This statement is not how this engine analyzes by executing; it was not sent. Use Analyze by executing on the inner statement.";
+    "query.plan.analyzeNotice" => "实际执行分析会真实执行这条语句并可能修改数据。", "Analyzing by executing really runs this statement and may change data.";
     "query.plan.analyzeReadOnly" => "连接为只读：实际执行分析会真实执行语句，没有发送这条语句。", "This connection is read-only: analyzing by executing would run the statement, so nothing was sent.";
     "query.plan.analyzeReadOnlyUnknown" => "无法判定这条连接是否只读：实际执行分析没有发送这条语句。", "Could not determine whether this connection is read-only; nothing was sent for analyzing by executing.";
     "query.plan.actualAndEstRows" => "实际 {actual} 行 / 预估 {rows} 行", "{actual} actual / ~{rows} est. rows";
+    "query.plan.loopsBadge" => "{loops} 次循环", "{loops} loops";
     "query.split.quoteUnclosed" => "引号没有闭合。", "A quote is unclosed.";
     "query.split.blockCommentUnclosed" => "块注释没有闭合。", "A block comment is unclosed.";
     "query.split.dollarUnclosed" => "dollar-quote 没有闭合。", "A dollar quote is unclosed.";

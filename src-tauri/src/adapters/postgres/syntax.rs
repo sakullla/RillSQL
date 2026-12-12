@@ -84,6 +84,11 @@ impl SqlSyntax for PostgresSyntax {
         Some(format!("EXPLAIN (ANALYZE, FORMAT JSON) {body}"))
     }
 
+    /// PostgreSQL 的实际分析写法就是 `EXPLAIN [ ( … ANALYZE … ) ]`：手写的这类语句可以放行。
+    fn allows_handwritten_explain_analyze(&self, _server_version: Option<&str>) -> bool {
+        true
+    }
+
     fn parse_plan(&self, _sql: &str, explained: bool, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<Vec<PlanNode>> {
         if !explained {
             return None;
