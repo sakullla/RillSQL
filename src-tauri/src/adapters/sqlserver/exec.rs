@@ -174,7 +174,13 @@ pub(crate) fn order_showplan_results(columns: &[String], rows: Vec<Vec<Option<St
     indexed.into_iter().map(|(_, _, position)| rows[position].clone()).collect()
 }
 
-fn tds_string_cell(row: &tiberius::Row, index: usize) -> Option<String> {
+/// TDS 行的一格文本。查询窗口与导出共用这一个转换（`grid_read::tds_cell` 调用它），
+/// 免得同一列在查询窗口看得到、导出却落成 NULL。
+/// 列下标越界按缺失处理：tiberius 的 `try_get` 在下标越界时会 panic（`data.get(idx).unwrap()`）。
+pub(crate) fn tds_string_cell(row: &tiberius::Row, index: usize) -> Option<String> {
+    if index >= row.len() {
+        return None;
+    }
     if let Ok(Some(text)) = row.try_get::<&str, _>(index) {
         return Some(text.to_owned());
     }
@@ -191,6 +197,10 @@ fn tds_string_cell(row: &tiberius::Row, index: usize) -> Option<String> {
         return Some(value.to_string());
     }
     if let Ok(Some(value)) = row.try_get::<f64, _>(index) {
+        return Some(value.to_string());
+    }
+    // real / float(24)：tiberius 的 f64 只认 ColumnData::F64，F32 要单独取。
+    if let Ok(Some(value)) = row.try_get::<f32, _>(index) {
         return Some(value.to_string());
     }
     if let Ok(Some(value)) = row.try_get::<bool, _>(index) {

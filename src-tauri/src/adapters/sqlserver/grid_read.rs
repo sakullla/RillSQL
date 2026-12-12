@@ -46,7 +46,12 @@ pub(in crate::adapters) async fn foreign_keys(client: &TdsHandle, database: &str
     Ok(assemble_foreign_keys(&rows))
 }
 
-/// 导出：TDS 结果流先整批收下（同一把锁上不能边读边写别的语句），再逐行写。
+/// 导出：持有业务句柄锁期间逐行取、逐行写，不把整批行收进内存。
+///
+/// - 流中途出错按失败处理（`sink.fail`）：不调 `finish`，不会把不完整的文件改名成最终文件。
+/// - 取消只停本地写入并丢流（`proceed()` 返回 false）；tiberius 没有客户端 Attention 通道，
+///   残留数据由下一条语句发出前的 `flush_stream` 排空。
+/// - 列名已知（表导出）时直接用；否则取结果集元数据，没有元数据时按第一行的列数兜底。
 pub(in crate::adapters) async fn stream(client: &TdsHandle, sql: &str, known_names: Option<Vec<String>>, sink: &mut dyn ExportSink) {
     let mut locked = client.lock().await;
     let mut stream = match locked.simple_query(sql).await {
@@ -54,86 +59,77 @@ pub(in crate::adapters) async fn stream(client: &TdsHandle, sql: &str, known_nam
         Err(err) => return sink.fail(&crate::error_text::chain(&err)),
     };
     let mut names = known_names;
-    let mut rows: Vec<tiberius::Row> = Vec::new();
+    let mut started = false;
     {
         use futures::TryStreamExt;
         // QueryItem 不公开导出，经 as_metadata/into_row 取内容。
-        while let Ok(Some(item)) = stream.try_next().await {
+        loop {
+            if started && !sink.proceed() {
+                return;
+            }
+            let item = match stream.try_next().await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                // 中途出错不能当读完：否则不完整的文件会被 finish 改名成最终文件并报成功。
+                Err(err) => return sink.fail(&crate::error_text::chain(&err)),
+            };
             if let Some(meta) = item.as_metadata() {
                 if names.is_none() {
                     names = Some(meta.columns().iter().map(|column| column.name().to_owned()).collect());
                 }
                 continue;
             }
-            if let Some(row) = item.into_row() {
-                rows.push(row);
+            let Some(row) = item.into_row() else { continue };
+            if names.is_none() {
+                names = Some((0..row.len()).map(|index| format!("col{}", index + 1)).collect());
+            }
+            let names = names.as_deref().unwrap_or_default();
+            if !started {
+                if !sink.start(names) {
+                    return;
+                }
+                started = true;
+                if !sink.proceed() {
+                    return;
+                }
+            }
+            let cells = match tds_row_cells(&row, names.len()) {
+                Ok(cells) => cells,
+                Err(message) => return sink.fail(&message),
+            };
+            if !sink.row(&cells) {
+                return;
             }
         }
     }
     drop(stream);
     drop(locked);
-    let names = names.unwrap_or_default();
-    if !sink.start(&names) {
+    // 没有行（空结果集或没有结果集的语句）也要建文件写表头，行为与之前一致。
+    if !started && !sink.start(names.as_deref().unwrap_or_default()) {
         return;
-    }
-    for row in rows {
-        if !sink.proceed() {
-            return;
-        }
-        let cells = (0..names.len()).map(|index| tds_cell(&row, index)).collect::<Vec<_>>();
-        if !sink.row(&cells) {
-            return;
-        }
     }
     sink.finish()
 }
 
 pub(crate) type TdsHandle = std::sync::Arc<tokio::sync::Mutex<crate::connections::drivers::TdsClient>>;
 
-fn tds_text_cell(row: &tiberius::Row, index: usize) -> Option<String> {
-    row.try_get::<&str, _>(index).ok().flatten().map(str::to_owned)
-}
-
-/// TDS 行到 Cell：文本优先，数字/浮点/布尔逐类兜底，二进制转十六进制（与前端投影协议一致）。
+/// TDS 行到 Cell：与查询窗口共用同一个转换（`exec::tds_string_cell`），
+/// decimal/numeric、uniqueidentifier、xml 与日期时间不再「查询窗口看得到、导出成 NULL」；
+/// NULL 仍导出为 NULL，列下标越界按缺失处理（不触碰 tiberius 的越界 panic）。
 fn tds_cell(row: &tiberius::Row, index: usize) -> Cell {
-    if let Some(text) = tds_text_cell(row, index) {
-        return Cell::Text(text);
+    match super::exec::tds_string_cell(row, index) {
+        Some(text) => Cell::Text(text),
+        None => Cell::Null,
     }
-    if let Ok(Some(value)) = row.try_get::<i64, _>(index) {
-        return Cell::Text(value.to_string());
-    }
-    if let Ok(Some(value)) = row.try_get::<i32, _>(index) {
-        return Cell::Text(value.to_string());
-    }
-    if let Ok(Some(value)) = row.try_get::<i16, _>(index) {
-        return Cell::Text(value.to_string());
-    }
-    if let Ok(Some(value)) = row.try_get::<u8, _>(index) {
-        return Cell::Text(value.to_string());
-    }
-    if let Ok(Some(value)) = row.try_get::<f64, _>(index) {
-        return Cell::Text(value.to_string());
-    }
-    if let Ok(Some(value)) = row.try_get::<f32, _>(index) {
-        return Cell::Text(value.to_string());
-    }
-    if let Ok(Some(value)) = row.try_get::<bool, _>(index) {
-        return Cell::Text(if value { "1" } else { "0" }.to_owned());
-    }
-    if let Ok(Some(value)) = row.try_get::<&[u8], _>(index) {
-        return Cell::Text(to_hex_text(value));
-    }
-    Cell::Null
 }
 
-fn to_hex_text(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+/// 按列数把一行读成 Cell。行的实际列数与列名数不一致时给出明确错误，
+/// 由调用方按失败处理——不崩溃，也不写出表头与数据对不上的文件。
+fn tds_row_cells(row: &tiberius::Row, width: usize) -> Result<Vec<Cell>, String> {
+    if row.len() != width {
+        return Err(format!("结果集的列数（{}）与导出列名（{width}）不一致，没有生成完整结果。", row.len()));
     }
-    out
+    Ok((0..width).map(|index| tds_cell(row, index)).collect())
 }
 
 pub(crate) async fn sqlserver_rows(client: &TdsHandle, sql: &str) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
@@ -155,8 +151,8 @@ pub(crate) async fn sqlserver_rows(client: &TdsHandle, sql: &str) -> Result<(Vec
                 if names.is_empty() {
                     names = (0..row.len()).map(|index| format!("col{}", index + 1)).collect();
                 }
-                let cells = (0..names.len()).map(|index| tds_cell(&row, index)).collect();
-                rows.push(cells);
+                // 列数不一致时给出明确错误而不是越界 panic（tiberius 的 try_get 在越界时会崩）。
+                rows.push(tds_row_cells(&row, names.len())?);
             }
         }
     }

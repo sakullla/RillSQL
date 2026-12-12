@@ -10,6 +10,8 @@ mod english;
 pub(crate) mod exec;
 mod functions;
 pub(crate) mod grid_read;
+#[cfg(test)]
+mod grid_read_live_tests;
 mod plan;
 mod syntax;
 pub(crate) mod transaction;
