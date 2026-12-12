@@ -132,6 +132,9 @@ pub struct SnippetPanel {
     pub pending_delete: Option<String>,
     /// 上一次保存或删除时为读不懂、或有条目被丢弃的原片段文件另存的备份路径；界面把它显示给用户。
     pub backup: Option<String>,
+    /// 表单或删除确认层消失后请求把键盘焦点交给「新增片段」按钮：保存成功、确认删除（不论成败）
+    /// 与取消确认都会让原来聚焦的控件消失，焦点不能跟着一起落到界外。界面在下一帧取走并交给按钮。
+    pub focus_new: bool,
 }
 
 impl SnippetPanel {
@@ -140,6 +143,7 @@ impl SnippetPanel {
         self.draft = Some(SnippetDraft::default());
         self.problem = None;
         self.notice = None;
+        self.focus_new = false;
     }
 
     /// 把已有片段放进表单编辑。
@@ -147,6 +151,7 @@ impl SnippetPanel {
         self.draft = Some(SnippetDraft::editing(snippet));
         self.problem = None;
         self.notice = None;
+        self.focus_new = false;
     }
 
     /// 放弃草稿；已保存的片段不受影响。
@@ -154,6 +159,7 @@ impl SnippetPanel {
         self.draft = None;
         self.problem = None;
         self.notice = None;
+        self.focus_new = false;
     }
 
     pub fn set(&mut self, field: SnippetField, value: String) {
@@ -162,6 +168,7 @@ impl SnippetPanel {
         }
         self.problem = None;
         self.notice = None;
+        self.focus_new = false;
     }
 
     pub fn value(&self, field: SnippetField) -> String {
@@ -181,6 +188,8 @@ impl SnippetPanel {
             self.draft = None;
             // 读不懂或有条目被丢弃的原文件被覆盖之前另存了备份：位置留在这里，界面显示给用户。
             self.backup = store.backup().map(|path| path.display().to_string());
+            // 表单连同「保存」按钮一起消失：键盘焦点交给列表区的「新增片段」按钮。
+            self.focus_new = true;
         }
         result
     }
@@ -190,11 +199,16 @@ impl SnippetPanel {
         self.pending_delete = Some(name.to_owned());
         self.problem = None;
         self.notice = None;
+        // 确认层打开时焦点先进确认层，不再等列表区接手。
+        self.focus_new = false;
     }
 
     /// 取消删除：片段与文件都不变。
     pub fn cancel_delete(&mut self) {
-        self.pending_delete = None;
+        if self.pending_delete.take().is_some() {
+            // 确认层连同它聚焦的按钮一起消失：键盘焦点交给列表区的「新增片段」按钮。
+            self.focus_new = true;
+        }
     }
 
     /// 确认删除：写盘删除等待确认的那条；没有待确认的片段时什么都不做。
@@ -208,6 +222,8 @@ impl SnippetPanel {
             // 之前保存时已经留过底的话，这里读到的还是同一份备份。
             self.backup = store.backup().map(|path| path.display().to_string());
         }
+        // 确认层不论成败都会消失：键盘焦点交给列表区的「新增片段」按钮。
+        self.focus_new = true;
         result
     }
 

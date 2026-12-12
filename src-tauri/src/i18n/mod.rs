@@ -44,6 +44,13 @@ pub fn interface_locale() -> Locale {
 }
 
 pub fn set_interface_locale(locale: Locale) {
+    // 只在测试构建里存在钉住：产品代码不受影响。
+    #[cfg(test)]
+    {
+        if PINNED_INTERFACE_LOCALE.load(std::sync::atomic::Ordering::Relaxed) != u8::MAX {
+            return;
+        }
+    }
     let value = match locale {
         Locale::En => 1,
         Locale::ZhCn => 0,
@@ -51,7 +58,23 @@ pub fn set_interface_locale(locale: Locale) {
     INTERFACE_LOCALE.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 把进程级界面语言钉在 `locale`（`None` 取消钉住）；钉住期间外壳渲染不再改它。
+/// 只在测试构建里存在：并行跑的用例用它把「只检查英文界面排版」的渲染与后端文案的语言隔开，
+/// 否则另一条用例渲染英文界面的那一帧会把后端文案的语言带给并行的守卫用例。
+#[cfg(test)]
+pub fn pin_interface_locale(locale: Option<Locale>) {
+    let value = match locale {
+        None => u8::MAX,
+        Some(Locale::En) => 1,
+        Some(Locale::ZhCn) => 0,
+    };
+    PINNED_INTERFACE_LOCALE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 static INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 钉住的界面语言；`u8::MAX` 表示没有钉住。只在测试构建里存在。
+#[cfg(test)]
+static PINNED_INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 macro_rules! dict {
     ($($key:literal => $zh:literal, $en:literal;)*) => {

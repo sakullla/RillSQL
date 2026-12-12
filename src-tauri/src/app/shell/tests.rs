@@ -30,6 +30,43 @@ fn request_of(model: &mut WorkbenchModel, token: crate::application::tasks::Task
     job_request(model, job, token)
 }
 
+/// 渲染外壳会把模型语言写进进程级的 `i18n::INTERFACE_LOCALE`（`chrome.rs` 的 `render_root`）。
+/// 英文渲染的用例结束后要把它恢复成默认中文：守卫等后端文案按这个值取语言，
+/// 并行跑的中文断言用例（例如 `-- read_only` 里的拦截原因）会读到英文提示而失败。
+/// 守卫在 panic 时也会恢复；英文段结束得早就再显式调一次 `restore`，把窗口收得更小。
+struct InterfaceLocaleGuard {
+    pinned: bool,
+}
+
+impl InterfaceLocaleGuard {
+    /// 需要后端文案跟着界面语言走的用例（确认层、定义查看器的错误来自后端）：不钉住，
+    /// 用完（含 panic）把进程级界面语言恢复成默认中文。
+    fn new() -> Self {
+        Self { pinned: false }
+    }
+
+    /// 只检查英文界面排版的用例：把进程级界面语言钉在默认中文，渲染外壳时不再改它，
+    /// 并行的守卫用例永远读不到英文；用完（含 panic）取消钉住并恢复成默认中文。
+    fn pinned() -> Self {
+        crate::i18n::pin_interface_locale(Some(crate::i18n::Locale::ZhCn));
+        Self { pinned: true }
+    }
+
+    /// 立刻把进程级界面语言恢复成默认中文（模型语言不动，下一次渲染会重新发布）。
+    fn restore(&self) {
+        crate::i18n::set_interface_locale(crate::i18n::Locale::ZhCn);
+    }
+}
+
+impl Drop for InterfaceLocaleGuard {
+    fn drop(&mut self) {
+        if self.pinned {
+            crate::i18n::pin_interface_locale(None);
+        }
+        self.restore();
+    }
+}
+
 #[tokio::test]
 async fn dbeaver_import_jobs_preview_cancel_select_and_report() {
     use super::conn_import::{ImportResult, ImportState, ProfileFormat};
@@ -267,6 +304,8 @@ fn english_copy_has_no_chinese_and_query_titles_follow_locale() {
 
 #[gpui_kit::test]
 fn density_theme_and_language_reach_the_rendered_chrome(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     use gpui_kit::component::ActiveTheme as _;
 
     // 页面切换会在真实 Tokio 线程读取连接/历史，设置也异步写盘。
@@ -1629,6 +1668,8 @@ fn grid_edits_block_close_and_structure_admin_bind_the_target(cx: &mut gpui_kit:
 /// 面板曾经拿窗口视口宽当内容宽，900 默认侧栏和 640 下右侧动作被 overflow_hidden 裁掉。
 #[gpui_kit::test]
 fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     use crate::app::views::structure::StructureMode;
 
     let dir = std::env::temp_dir().join(format!("rillsql-structure-width-{}", uuid::Uuid::new_v4()));
@@ -1744,6 +1785,8 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
                 cx.update(|cx| view.update(cx, |view, _| view.model.shell.sidebar_open = true));
             }
         }
+        // 这一档可能刚用英文渲染过：先把进程级界面语言收回默认中文，别留给并行的用例。
+        _interface_locale.restore();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6493,6 +6536,8 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
 /// 语言、主题和密度切换后，已创建的输入框、对象树和命令面板立即跟着变，不需要重开窗口。
 #[gpui_kit::test]
 fn locale_theme_and_density_refresh_existing_inputs_tree_and_palette(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     use crate::catalog::hierarchy::{database_node_id, group_node_id, schema_node_id};
     use crate::catalog::model::{ObjectKind, ObjectRow};
     use gpui_kit::component::ActiveTheme as _;
@@ -6627,6 +6672,8 @@ fn locale_theme_and_density_refresh_existing_inputs_tree_and_palette(cx: &mut gp
 /// 查询页新增的消息页、右侧面板和结果表格里的记录视图，切换语言、主题和密度后立即跟着变。
 #[gpui_kit::test]
 fn query_log_side_panel_and_record_view_follow_locale_theme_and_density(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     use crate::query::desk::StatementView;
     use crate::ui::kit::Palette;
     use gpui_kit::component::ActiveTheme as _;
@@ -7648,6 +7695,8 @@ fn pump_until(
 /// 删除表经确认层两次点击后执行，表从树上消失；结构页删表成功后树也去掉它。
 #[gpui_kit::test]
 fn sqlite_tree_ddl_viewer_and_drop_go_through_the_confirm_layer(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     let (window, view, dir) = sqlite_notes_workbench(cx, true);
     wait_for_shell_ready(cx, window, &view);
     let database = dir.join("items.sqlite");
@@ -7887,6 +7936,8 @@ fn sqlite_tables(path: &std::path::Path) -> Vec<String> {
 /// 错误文字来自真实的执行层与应用层（SQL 和预览不一致、连接 id 不存在），不在测试里手写。
 #[gpui_kit::test]
 fn english_danger_layer_errors_have_no_chinese(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     let (window, view, dir) = sqlite_notes_workbench(cx, true);
     wait_for_shell_ready(cx, window, &view);
     let database = dir.join("items.sqlite");
@@ -7958,6 +8009,8 @@ fn english_danger_layer_errors_have_no_chinese(cx: &mut gpui_kit::TestAppContext
 /// 错误文字来自真实的读取层，不在测试里手写。
 #[gpui_kit::test]
 fn english_danger_layer_preview_of_dropped_table_has_no_chinese(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     let (window, view, dir) = sqlite_notes_workbench(cx, true);
     wait_for_shell_ready(cx, window, &view);
     let database = dir.join("items.sqlite");
@@ -8007,6 +8060,8 @@ fn english_danger_layer_preview_of_dropped_table_has_no_chinese(cx: &mut gpui_ki
 /// 连接没有可查询的数据库、种类没有定义）。生成 SQL 里的注释保持中文原样。
 #[gpui_kit::test]
 fn english_ddl_viewer_rebuilt_and_error_labels_have_no_chinese(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     use crate::catalog::definition::{object_ddl, rebuilt_from_snapshot, DdlKey};
     use crate::catalog::model::ObjectKind;
     use crate::ddl::{Column, DdlEngine, Snapshot};
@@ -11233,6 +11288,8 @@ fn welcome_rows_open_context_menus_and_dispatch_their_actions(cx: &mut gpui_kit:
 /// 三种窗口宽度各取一种密度，检查页签的垂直对齐、裁切和关闭、右键、中键与键盘操作。
 #[gpui_kit::test]
 fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_kit::TestAppContext) {
+    // 渲染会把模型语言写进进程级界面语言；用例结束（含 panic）时恢复成默认中文。
+    let _interface_locale = InterfaceLocaleGuard::new();
     use gpui_kit::SharedString;
 
     cx.executor().allow_parking();
@@ -11376,6 +11433,8 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
             })
             .unwrap();
         assert_eq!(rendered.0, Some(true), "{width}: 键盘切换后的当前页签表达选中");
+        // 这一档可能刚用英文渲染过：先把进程级界面语言收回默认中文，别留给并行的用例。
+        _interface_locale.restore();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -16870,6 +16929,9 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
 /// 连接名拿到的宽度与同名的可写连接行只差这个徽标本身。
 #[gpui_kit::test]
 fn explorer_read_only_marker_does_not_take_width_from_the_connection_name(cx: &mut gpui_kit::TestAppContext) {
+    // 这个用例只看英文界面下的排版：把进程级界面语言钉在默认中文，渲染外壳时不再改它，
+    // 并行跑的守卫用例不会因为这里渲染英文而读到英文拦截原因。用例结束（含 panic）时取消钉住。
+    let _interface_locale = InterfaceLocaleGuard::pinned();
     let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-width-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let services = services_at(&dir);
@@ -17676,16 +17738,25 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-delete-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
-    let listed = |cx: &mut gpui_kit::TestAppContext| cx.update(|_| crate::state::snippets::global().map(|store| store.list()));
+    // 片段表是进程内唯一一份，别的用例也会往里写：只盯住本用例自己那一条。
+    let store = crate::state::snippets::install_global(&dir);
+    let name = format!("t10-cancel-{}", uuid::Uuid::new_v4());
+    store.upsert(None, &name, "t10cancel", "SELECT 1").expect("写一条片段");
+    let kept = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|_| crate::state::snippets::global().is_some_and(|store| store.list().iter().any(|item| item.name == name)))
+    };
     let pending = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).model.snippets.pending_delete.clone());
-    cx.update(|cx| {
-        view.update(cx, |view, cx| {
-            view.perform("settings", cx);
-            view.perform("settings-section-editor", cx);
-            view.model.snippets.ask_delete("演示片段");
-        })
-    });
-    let before = listed(cx);
+    let ask = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.perform("settings", cx);
+                view.perform("settings-section-editor", cx);
+                view.perform(&format!("snippet-delete-{name}"), cx);
+            })
+        });
+    };
+    ask(cx);
+    assert_eq!(pending(cx).as_deref(), Some(name.as_str()), "点删除只是进入确认");
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("snippet-delete-confirm").is_some(), "确认层画出来");
@@ -17696,13 +17767,10 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     })
     .unwrap();
     assert!(pending(cx).is_none(), "Esc 取消确认");
-    assert_eq!(listed(cx), before, "取消不触碰片段表");
+    assert!(kept(cx), "取消不触碰片段表");
 
     // 点遮罩也是取消。
-    cx.update(|cx| view.update(cx, |view, cx| {
-        view.model.snippets.ask_delete("演示片段");
-        cx.notify();
-    }));
+    ask(cx);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         // 遮罩铺满整个工作台：从工作台左上角点下去，命中的是遮罩而不是居中的对话框。
@@ -17711,13 +17779,10 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     })
     .unwrap();
     assert!(pending(cx).is_none(), "点遮罩取消确认");
-    assert_eq!(listed(cx), before, "点遮罩不触碰片段表");
+    assert!(kept(cx), "点遮罩不触碰片段表");
 
     // 取消按钮同理。
-    cx.update(|cx| view.update(cx, |view, cx| {
-        view.model.snippets.ask_delete("演示片段");
-        cx.notify();
-    }));
+    ask(cx);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.click("cmd-snippet-delete-cancel", cx);
@@ -17725,12 +17790,13 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     })
     .unwrap();
     assert!(pending(cx).is_none(), "取消按钮取消确认");
-    assert_eq!(listed(cx), before, "取消按钮不触碰片段表");
+    assert!(kept(cx), "取消按钮不触碰片段表");
 
     // 没有待确认的片段时，确认命令什么都不做，也不改片段表。
     cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-confirm-delete", cx)));
     assert!(pending(cx).is_none());
-    assert_eq!(listed(cx), before, "没有待确认的片段时确认命令不写盘");
+    assert!(kept(cx), "没有待确认的片段时确认命令不写盘");
+    let _ = store.remove(&name);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -17819,4 +17885,86 @@ fn a_multi_line_snippet_body_is_inserted_verbatim(cx: &mut gpui_kit::TestAppCont
         assert_eq!(editor.read(cx).value(cx), body, "插入后正文逐字保留，含换行");
     })
     .unwrap();
+}
+
+/// R4：片段保存成功后键盘焦点不能落在界外——表单连同「保存」按钮一起消失，
+/// 焦点交给列表区的「新增片段」按钮，从那里按 Tab 还能继续往后走。
+#[gpui_kit::test]
+fn snippet_save_success_leaves_keyboard_focus_on_the_new_snippet_button(cx: &mut gpui_kit::TestAppContext) {
+    use crate::app::views::settings::SnippetField;
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-focus-save-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let store = crate::state::snippets::install_global(&dir);
+    let name = format!("t10-focus-{}", uuid::Uuid::new_v4());
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            view.perform("snippet-new", cx);
+            view.model.snippets.set(SnippetField::Name, name.clone());
+            view.model.snippets.set(SnippetField::Prefix, "t10focus".into());
+            view.model.snippets.set(SnippetField::Body, "SELECT 1".into());
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-group-snippet-form").is_some(), "表单打开");
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-save", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-group-snippet-form").is_none(), "保存成功后表单收起");
+        let focused = window.focused(cx).expect("保存成功后键盘焦点不能落在界外");
+        assert!(focused == view.read(cx).snippet_new_focus, "焦点在「新增片段」按钮上");
+        window.press("tab", cx);
+        let next = window.focused(cx).expect("按 Tab 之后焦点仍在某个控件上");
+        assert!(next != view.read(cx).snippet_new_focus, "按 Tab 要能走到别的控件");
+    })
+    .unwrap();
+    assert!(store.list().iter().any(|item| item.name == name), "片段已经写盘");
+    // 片段表是进程内唯一一份：用完把自己那条删掉，别留给并行的用例。
+    let _ = store.remove(&name);
+}
+
+/// R4：删除确认层打开时键盘焦点先进「取消」；Tab 到「删除」再回车才写盘；
+/// 删除成功后焦点回到列表区的「新增片段」按钮，不会落在界外。
+#[gpui_kit::test]
+fn snippet_delete_layer_takes_focus_and_delete_success_leaves_it_on_a_control(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-focus-delete-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let store = crate::state::snippets::install_global(&dir);
+    let name = format!("t10-delete-{}", uuid::Uuid::new_v4());
+    store.upsert(None, &name, "t10del", "SELECT 1").expect("写一条片段");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            view.perform(&format!("snippet-delete-{name}"), cx);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("snippet-delete-confirm").is_some(), "确认层画出来");
+        let focused = window.focused(cx).expect("确认层打开时键盘焦点要进确认层");
+        assert!(focused == view.read(cx).snippet_delete_cancel_focus, "初始焦点在「取消」按钮上");
+        assert!(store.list().iter().any(|item| item.name == name), "进入确认层不写盘");
+        // Tab 到「删除」，回车才写盘。
+        window.press("tab", cx);
+        let on_confirm = window.focused(cx).expect("Tab 之后焦点仍在确认层");
+        assert!(on_confirm == view.read(cx).snippet_delete_confirm_focus, "Tab 走到「删除」按钮");
+        assert!(store.list().iter().any(|item| item.name == name), "Tab 不写盘");
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("snippet-delete-confirm").is_none(), "确认后确认层收起");
+        let after = window.focused(cx).expect("删除成功后键盘焦点不能落在界外");
+        assert!(after == view.read(cx).snippet_new_focus, "焦点回到「新增片段」按钮");
+        window.press("tab", cx);
+        let next = window.focused(cx).expect("按 Tab 之后焦点仍在某个控件上");
+        assert!(next != view.read(cx).snippet_new_focus, "按 Tab 要能走到别的控件");
+    })
+    .unwrap();
+    assert!(store.list().iter().all(|item| item.name != name), "回车确认后才写盘删除");
 }

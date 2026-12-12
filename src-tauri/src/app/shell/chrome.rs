@@ -488,7 +488,7 @@ impl Workbench {
         }
         if self.model.snippets.pending_delete.is_some() {
             covered = true;
-            root = root.child(self.snippet_delete_layer(cx));
+            root = root.child(self.snippet_delete_layer(window, cx));
         }
         if self.model.password_prompt.is_some() {
             covered = true;
@@ -640,6 +640,27 @@ impl Workbench {
         if key == "escape" && self.model.snippets.pending_delete.is_some() && self.model.menu.is_none() && self.model.close_prompt.is_none() {
             self.perform("snippet-cancel-delete", cx);
             self.restore_focus(window, cx);
+            return;
+        }
+        // 片段删除确认层：回车或空格落在已聚焦的按钮上就激活它（初始焦点在「取消」，Tab 到「删除」再回车才写盘）。
+        if matches!(key, "enter" | "space")
+            && self.model.snippets.pending_delete.is_some()
+            && self.model.menu.is_none()
+            && self.model.close_prompt.is_none()
+            && self.snippet_delete_activate_focused(window, cx)
+        {
+            return;
+        }
+        // 片段管理：焦点在「新增片段」按钮上时（保存或删除成功后落在这里），回车或空格打开新增表单。
+        if matches!(key, "enter" | "space")
+            && self.model.snippets.pending_delete.is_none()
+            && self.model.menu.is_none()
+            && self.model.close_prompt.is_none()
+            && !self.model.conn_modal.open
+            && window.focused(cx).is_some_and(|focused| focused == self.snippet_new_focus)
+        {
+            self.perform("snippet-new", cx);
+            cx.notify();
             return;
         }
         if key == "escape" && self.model.history.confirm_clear && self.model.menu.is_none() && self.model.close_prompt.is_none() {
@@ -7799,6 +7820,8 @@ impl Workbench {
     /// 校验或写盘失败时原因就地显示，原有片段不受影响。快捷键管理（R5）并列挂在同一个分区。
     fn snippet_settings(&mut self, p: &Palette, m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::app::views::settings::{SnippetField, SnippetNotice};
+        // 保存成功或确认层关闭后，表单/确认层连同聚焦的按钮一起消失：焦点交给「新增片段」按钮。
+        let focus_new = std::mem::take(&mut self.model.snippets.focus_new);
         let panel = self.model.snippets.clone();
         let listed = crate::state::snippets::global().map(|store| store.list()).unwrap_or_default();
         // 状态文字先取好：下面绑定输入框要独占 self。
@@ -7898,7 +7921,10 @@ impl Workbench {
                             .text_color(p.text_muted)
                             .child(self.t("ui.settings.snippetsHint")),
                     )
-                    .child(kit::secondary_button("snippet-new", Some(IconName::Plus), self.t("ui.settings.snippetNew"), act("snippet-new", cx))),
+                    .child(
+                        kit::secondary_button("snippet-new", Some(IconName::Plus), self.t("ui.settings.snippetNew"), act("snippet-new", cx))
+                            .focus_handle(&self.snippet_new_focus),
+                    ),
             )
             .child(
                 div()
@@ -8011,7 +8037,27 @@ impl Workbench {
                 .into_any_element(),
             None => div().into_any_element(),
         };
+        // 保存成功或确认层关闭后，键盘焦点落到「新增片段」按钮上：它是列表区里始终存在的控件，
+        // 有可见的焦点环，从这里按 Tab 还能继续往后走。
+        if focus_new {
+            window.focus(&self.snippet_new_focus, cx);
+        }
         column.child(backup_line).child(status).into_any_element()
+    }
+
+    /// 片段删除确认层：回车或空格激活当前聚焦的按钮；焦点不在这两个按钮上时返回 false。
+    fn snippet_delete_activate_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(focused) = window.focused(cx) else { return false };
+        let command = if focused == self.snippet_delete_cancel_focus {
+            "snippet-cancel-delete"
+        } else if focused == self.snippet_delete_confirm_focus {
+            "snippet-confirm-delete"
+        } else {
+            return false;
+        };
+        self.perform(command, cx);
+        cx.notify();
+        true
     }
 
     /// 片段表单的多行 SQL 正文编辑器（R4）：实体与订阅常驻外壳，输入时把正文逐字写回模型，
@@ -9428,7 +9474,8 @@ impl Workbench {
 
     /// 片段删除确认层（R4）：与对象树的危险操作同一套模态确认——先看要删的是哪一条，
     /// 取消不碰片段与文件，确认后才写盘删除。
-    fn snippet_delete_layer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// 确认层打开时键盘焦点先进「取消」按钮：键盘用户不用鼠标就能取消，Tab 到「删除」再回车才写盘。
+    fn snippet_delete_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let Some(name) = self.model.snippets.pending_delete.clone() else {
             return div().into_any_element();
@@ -9447,16 +9494,27 @@ impl Workbench {
         .test_support()
         .child(
             kit::modal_actions()
-                .child(kit::secondary_button("cmd-snippet-delete-cancel", None, self.t("common.cancel"), act("snippet-cancel-delete", cx)))
+                .child(
+                    kit::secondary_button("cmd-snippet-delete-cancel", None, self.t("common.cancel"), act("snippet-cancel-delete", cx))
+                        .focus_handle(&self.snippet_delete_cancel_focus),
+                )
                 .child(
                     kit::danger_button(
                         "cmd-snippet-delete-confirm",
                         Some(IconName::Trash),
                         self.t("ui.settings.snippetDelete"),
                         act("snippet-confirm-delete", cx),
-                    ),
+                    )
+                    .focus_handle(&self.snippet_delete_confirm_focus),
                 ),
         );
+        // 焦点已经在这层的按钮上就不再动它（用户可能已经 Tab 到「删除」）；不在就交给「取消」。
+        let inside = window
+            .focused(cx)
+            .is_some_and(|focused| focused == self.snippet_delete_cancel_focus || focused == self.snippet_delete_confirm_focus);
+        if !inside {
+            window.focus(&self.snippet_delete_cancel_focus, cx);
+        }
         backdrop("snippet-delete-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
