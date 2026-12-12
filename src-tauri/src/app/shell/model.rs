@@ -757,6 +757,8 @@ pub struct WorkbenchModel {
     pub import_notes: Vec<String>,
     /// 导入结果里单独归类的说明（例如「本机已有连接是只读，导入后保持只读」）：不是跳过。
     pub import_notices: Vec<String>,
+    /// 用户关掉了当前的导入结果面板：本次导入报告不再画面板，直到下一次导入报告到达。
+    pub import_report_dismissed: bool,
     pub grid_writable: bool,
     /// 打开网格菜单那一刻从活动网格读到的现场事实。
     pub grid_menu: super::menus::GridMenuFacts,
@@ -973,6 +975,7 @@ impl WorkbenchModel {
             profile_import: super::conn_import::ImportState::Idle,
             import_notes: Vec::new(),
             import_notices: Vec::new(),
+            import_report_dismissed: false,
             grid_writable: false,
             grid_menu: super::menus::GridMenuFacts::default(),
             results_menu: super::menus::ResultsMenuFacts::default(),
@@ -1256,6 +1259,7 @@ impl WorkbenchModel {
 
     /// 设置页「编辑器」分区的片段管理（R4）：新增、编辑、删除、保存与取消。
     /// 保存与删除走进程内片段表；校验或写盘失败时原因留在面板里，界面就地显示，原有片段不受影响。
+    /// 删除是破坏性操作：点删除只进确认层，取消不碰片段与文件，确认后才写盘。
     fn snippet_command(&mut self, id: &str) -> bool {
         match id {
             "snippet-new" => {
@@ -1272,6 +1276,24 @@ impl WorkbenchModel {
                         let _ = self.snippets.save(store);
                     }
                     None => self.snippets.problem = Some(crate::state::SnippetProblem::Unavailable),
+                }
+                return true;
+            }
+            "snippet-cancel-delete" => {
+                self.snippets.cancel_delete();
+                return true;
+            }
+            // 确认删除的命令 id 不带片段名（待删的是哪一条记在面板里），
+            // 因此不会和列表里的 `snippet-delete-{name}` 撞上。
+            "snippet-confirm-delete" => {
+                match crate::state::snippets::global() {
+                    Some(store) => {
+                        let _ = self.snippets.confirm_delete(store);
+                    }
+                    None => {
+                        self.snippets.cancel_delete();
+                        self.snippets.problem = Some(crate::state::SnippetProblem::Unavailable);
+                    }
                 }
                 return true;
             }
@@ -1292,7 +1314,8 @@ impl WorkbenchModel {
         if editing {
             self.snippets.open_edit(&snippet);
         } else {
-            let _ = self.snippets.delete(store, name);
+            // 只进确认层：片段与文件此刻都不变。
+            self.snippets.ask_delete(&snippet.name);
         }
         true
     }
@@ -1341,6 +1364,11 @@ impl WorkbenchModel {
         }
         if id.starts_with("snippet-") {
             return self.snippet_command(id);
+        }
+        // 导入结果面板的关闭入口：关掉后本次导入报告不再画面板，状态栏摘要不变。
+        if id == "import-report-close" {
+            self.import_report_dismissed = true;
+            return true;
         }
         if id.starts_with("keybinding-") {
             return self.keybinding_command(id);
@@ -2759,6 +2787,7 @@ impl WorkbenchModel {
             || self.close_prompt.is_some()
             || self.danger.is_some()
             || self.tag_manager.is_some()
+            || self.snippets.pending_delete.is_some()
             || self.ddl_view.as_ref().is_some_and(|view| !view.copy_only)
     }
 
@@ -2997,6 +3026,10 @@ impl WorkbenchModel {
         }
         // 确认层与定义查看器：关掉就是取消，不发送任何语句。
         if self.danger.take().is_some() {
+            return Effect::None;
+        }
+        // 片段删除确认层：点遮罩等于取消，片段与文件都不变。
+        if self.snippets.pending_delete.take().is_some() {
             return Effect::None;
         }
         if self.ddl_view.as_ref().is_some_and(|view| !view.copy_only) {

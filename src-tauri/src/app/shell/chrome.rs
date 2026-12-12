@@ -147,9 +147,11 @@ impl Workbench {
 
     /// 导入结果面板：状态栏那一格是单行摘要（从末尾截断），完整内容——跳过清单与「保持只读」等说明——
     /// 在这里逐行列出，可以完整阅读。只在当前通知还是导入报告时画在状态栏上方。
+    /// 面板自带关闭入口：关掉后本次导入报告不再画面板，下一次导入报告到达时重新出现。
+    /// 面板盖住自己范围内的鼠标事件，不会穿透到被它遮住的下层控件。
     fn import_report_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let key = self.model.notice_key?;
-        if !key.starts_with("connections.importReport.") {
+        if !key.starts_with("connections.importReport.") || self.model.import_report_dismissed {
             return None;
         }
         let skipped = self.model.import_notes.clone();
@@ -182,6 +184,14 @@ impl Workbench {
                 }),
             );
         }
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(Space::SM))
+            .child(kit::eyebrow(self.t("connections.importReport.panelTitle"), &p))
+            .child(kit::icon_button("import-report-close", IconName::X, self.t("common.close"), act("import-report-close", cx)));
         Some(
             div()
                 .id("import-report")
@@ -201,6 +211,10 @@ impl Workbench {
                 .rounded(px(Radius::PANEL))
                 .shadow_lg()
                 .overflow_hidden()
+                // 面板盖在工作区上方：鼠标事件只到面板，不穿透到被它遮住的编辑器/表格。
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(header)
                 .child(div().id("import-report-body").flex_1().min_h_0().scroll_area_y().child(body))
                 .into_any_element(),
         )
@@ -444,6 +458,10 @@ impl Workbench {
             covered = true;
             root = root.child(self.danger_layer(window, cx));
         }
+        if self.model.snippets.pending_delete.is_some() {
+            covered = true;
+            root = root.child(self.snippet_delete_layer(cx));
+        }
         if self.model.password_prompt.is_some() {
             covered = true;
             root = root.child(self.password_layer(window, cx));
@@ -590,6 +608,12 @@ impl Workbench {
             self.restore_focus(window, cx);
             return;
         }
+        // 片段删除确认层：Esc 就是取消，片段与文件都不变。
+        if key == "escape" && self.model.snippets.pending_delete.is_some() && self.model.menu.is_none() && self.model.close_prompt.is_none() {
+            self.perform("snippet-cancel-delete", cx);
+            self.restore_focus(window, cx);
+            return;
+        }
         if key == "escape" && self.model.history.confirm_clear && self.model.menu.is_none() && self.model.close_prompt.is_none() {
             self.perform("history-clear-cancel", cx);
             self.restore_focus(window, cx);
@@ -617,6 +641,7 @@ impl Workbench {
             || self.model.shell.help_open
             || self.model.danger.is_some()
             || self.model.password_prompt.is_some()
+            || self.model.snippets.pending_delete.is_some()
             || self.model.ddl_view.as_ref().is_some_and(|view| !view.copy_only)
             || (self.model.shell.page == AppPage::Structure
                 && self.model.tool == WorkTool::Structure
@@ -3531,6 +3556,10 @@ impl Workbench {
         if seen != self.notice_seen {
             self.notice_seen = seen;
             self.notice_since = std::time::Instant::now();
+            // 换了一条新的导入报告：之前被用户关掉的面板重新出现。
+            if self.model.notice_key.is_some_and(|key| key.starts_with("connections.importReport.")) {
+                self.model.import_report_dismissed = false;
+            }
             if self.model.notice_key.is_some() && !cfg!(test) {
                 self.notice_timer = Some(cx.spawn(async move |view, cx| {
                     cx.background_executor().timer(NOTICE_TTL + std::time::Duration::from_millis(50)).await;
@@ -7904,7 +7933,26 @@ impl Workbench {
                 .into_any_element(),
             _ => div().into_any_element(),
         };
-        column.child(status).into_any_element()
+        // 读不懂的原片段文件：覆盖之前另存的备份位置在这里显示，用户可以自己去找回原内容。
+        let backup_pending = crate::state::snippets::global().is_some_and(|store| store.backup_pending());
+        let backup_line: AnyElement = match panel.backup.clone() {
+            Some(path) => div()
+                .id("settings-snippet-backup")
+                .test_support()
+                .text_size(px(TypeScale::SM))
+                .text_color(p.warn)
+                .child(SharedString::from(i18n::fill(&self.model.text("ui.settings.snippetBackup"), &[("value", &path)])))
+                .into_any_element(),
+            None if backup_pending => div()
+                .id("settings-snippet-backup-pending")
+                .test_support()
+                .text_size(px(TypeScale::SM))
+                .text_color(p.text_muted)
+                .child(self.t("ui.settings.snippetBackupPending"))
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+        column.child(backup_line).child(status).into_any_element()
     }
 
     /// 设置页「编辑器」分区：快捷键管理（R5）。
@@ -9308,6 +9356,40 @@ impl Workbench {
                 .child(kit::danger_button("cmd-history-clear-confirm", Some(IconName::Trash), self.t("ui.history.clear"), act("history-clear", cx))),
         );
         backdrop("clear-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
+    }
+
+    /// 片段删除确认层（R4）：与对象树的危险操作同一套模态确认——先看要删的是哪一条，
+    /// 取消不碰片段与文件，确认后才写盘删除。
+    fn snippet_delete_layer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::of(cx);
+        let Some(name) = self.model.snippets.pending_delete.clone() else {
+            return div().into_any_element();
+        };
+        let body = SharedString::from(i18n::fill(&self.model.text("ui.settings.snippetDeleteConfirmBody"), &[("name", &name)]));
+        // 确认与取消的命令 id 不带片段名：列表里的删除按钮是 `snippet-delete-{name}`，
+        // 片段名恰好叫 confirm 之类时也不会和确认命令撞上。
+        let dialog = kit::modal_card(
+            "snippet-delete-confirm",
+            IconName::Trash,
+            p.danger,
+            self.t("ui.settings.snippetDeleteConfirmTitle"),
+            body,
+            &p,
+        )
+        .test_support()
+        .child(
+            kit::modal_actions()
+                .child(kit::secondary_button("cmd-snippet-delete-cancel", None, self.t("common.cancel"), act("snippet-cancel-delete", cx)))
+                .child(
+                    kit::danger_button(
+                        "cmd-snippet-delete-confirm",
+                        Some(IconName::Trash),
+                        self.t("ui.settings.snippetDelete"),
+                        act("snippet-confirm-delete", cx),
+                    ),
+                ),
+        );
+        backdrop("snippet-delete-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
     fn delete_saved_layer(&mut self, cx: &mut Context<Self>) -> AnyElement {

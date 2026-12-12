@@ -128,6 +128,10 @@ pub struct SnippetPanel {
     pub draft: Option<SnippetDraft>,
     pub problem: Option<crate::state::SnippetProblem>,
     pub notice: Option<SnippetNotice>,
+    /// 等待确认删除的片段名称：点删除只是进入确认，确认后才写盘删除。
+    pub pending_delete: Option<String>,
+    /// 上一次保存时为读不懂的原片段文件另存的备份路径；界面把它显示给用户。
+    pub backup: Option<String>,
 }
 
 impl SnippetPanel {
@@ -175,11 +179,38 @@ impl SnippetPanel {
         if result.is_ok() {
             // 保存成功后回到列表：新增与编辑都不留草稿，避免把已存内容再存一次。
             self.draft = None;
+            // 读不懂的原文件被覆盖之前另存了备份：位置留在这里，界面显示给用户。
+            self.backup = store.backup().map(|path| path.display().to_string());
+        }
+        result
+    }
+
+    /// 请求删除：只记下要删的那条，片段与文件都不变，等确认。
+    pub fn ask_delete(&mut self, name: &str) {
+        self.pending_delete = Some(name.to_owned());
+        self.problem = None;
+        self.notice = None;
+    }
+
+    /// 取消删除：片段与文件都不变。
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    /// 确认删除：写盘删除等待确认的那条；没有待确认的片段时什么都不做。
+    pub fn confirm_delete(&mut self, store: &crate::state::SnippetStore) -> Result<(), crate::state::SnippetProblem> {
+        let Some(name) = self.pending_delete.take() else {
+            return Ok(());
+        };
+        let result = self.delete(store, &name);
+        if result.is_ok() {
+            self.backup = store.backup().map(|path| path.display().to_string());
         }
         result
     }
 
     /// 删除一条已保存的片段；正在编辑的就是它时同时放弃草稿。
+    /// 删除是破坏性操作，界面只在用户确认之后才调用它（见 `ask_delete` / `confirm_delete`）。
     pub fn delete(&mut self, store: &crate::state::SnippetStore, name: &str) -> Result<(), crate::state::SnippetProblem> {
         let result = store.remove(name);
         self.problem = result.clone().err();
@@ -912,10 +943,43 @@ mod tests {
         panel.save(&store).unwrap();
         assert_eq!(store.list().iter().find(|item| item.name == "重复").map(|item| item.body.clone()), Some("SELECT 2".to_owned()));
         panel.open_edit(&edited);
-        panel.delete(&store, "重复").unwrap();
+        panel.ask_delete("重复");
+        assert_eq!(panel.pending_delete.as_deref(), Some("重复"), "点删除只是进入确认");
+        panel.cancel_delete();
+        assert!(panel.pending_delete.is_none(), "取消确认后不再有待删片段");
+        assert!(panel.notice.is_none(), "取消确认不算删除成功");
+        assert_eq!(store.list().len(), 2, "取消确认时片段与文件都不变");
+        panel.ask_delete("重复");
+        panel.confirm_delete(&store).unwrap();
+        assert!(panel.pending_delete.is_none(), "确认后待删片段清空");
         assert_eq!(panel.notice, Some(SnippetNotice::Deleted));
         assert!(panel.draft.is_none(), "删掉的正是正在编辑的那条时草稿一并放弃");
         assert_eq!(store.list().len(), 1);
+        // 没有待确认的片段时确认删除什么都不做。
+        assert!(panel.confirm_delete(&store).is_ok());
+        assert_eq!(store.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4：读不懂的原片段文件在第一次保存覆盖它之前另存一份备份，面板记下备份位置给界面显示。
+    #[test]
+    fn snippet_panel_reports_the_backup_of_an_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!("rillsql-snippet-backup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::state::SNIPPETS_FILE), b"{ not json").unwrap();
+        let store = crate::state::SnippetStore::new(&dir);
+
+        let mut panel = SnippetPanel::default();
+        assert!(panel.backup.is_none(), "还没保存过，没有备份可显示");
+        panel.open_new();
+        panel.set(SnippetField::Name, "n".into());
+        panel.set(SnippetField::Prefix, "p".into());
+        panel.set(SnippetField::Body, "SELECT 1".into());
+        panel.save(&store).unwrap();
+        let backup = panel.backup.clone().expect("覆盖读不懂的原文件之前另存了备份");
+        assert!(backup.ends_with("sql-snippets.json.bak"), "{backup}");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json", "备份里是原文件内容");
+        assert_eq!(store.list().len(), 1, "新内容照常保存");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

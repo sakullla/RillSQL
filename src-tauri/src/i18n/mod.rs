@@ -1995,6 +1995,10 @@ dict! {
     "ui.settings.snippetMissing" => "这条片段已经不存在：{value}", "This snippet no longer exists: {value}";
     "ui.settings.snippetUnavailable" => "片段文件暂时不可用，片段没有保存。", "The snippet file is unavailable, so the snippet was not saved.";
     "ui.settings.snippetWriteFailed" => "片段没有保存，原有片段不受影响。", "The snippet was not saved; existing snippets are unchanged.";
+    "ui.settings.snippetDeleteConfirmTitle" => "删除片段", "Delete snippet";
+    "ui.settings.snippetDeleteConfirmBody" => "删除后无法恢复。确认删除片段「{name}」？", "This cannot be undone. Delete the snippet \"{name}\"?";
+    "ui.settings.snippetBackupPending" => "片段文件无法读取，已按空列表处理；下次保存前会先把原文件另存一份备份。", "The snippet file could not be read and is treated as empty; the original file is backed up before the next save.";
+    "ui.settings.snippetBackup" => "原片段文件无法读取，覆盖前已另存备份：{value}", "The previous snippet file could not be read and was backed up before being replaced: {value}";
     // R5：设置页「编辑器」分区的快捷键管理。条目与组合键是用户数据，不翻译。
     "ui.settings.shortcuts" => "快捷键", "Keyboard shortcuts";
     "ui.settings.shortcutsHint" => "改绑后立即生效并同步到命令面板、菜单与快捷键面板；重启后仍然生效。", "A new shortcut applies immediately and shows up in the command palette, menus and the shortcuts panel; it survives a restart.";
@@ -2762,6 +2766,7 @@ dict! {
     "connections.editor.readOnlyHint" => "开启后，这条连接上所有会改变服务器数据或对象的操作都会在发出前被拦截；查询、导出与结构对比照常可用。", "When on, every operation on this connection that changes server data or objects is blocked before it is sent; queries, exports and structure comparison keep working.";
     "connections.importReport.notesTitle" => "导入说明", "Import notes";
     "connections.importReport.skippedAndNotesTitle" => "已跳过（另有导入说明）", "Skipped (with import notes)";
+    "connections.importReport.panelTitle" => "导入结果", "Import result";
     "connections.import.keptReadOnly" => "{name}：本机已有连接是只读，导入后保持只读。", "{name}: the connection already on this machine is read-only, so it stays read-only after the import.";
     "grid.readonly.connection" => "连接为只读：这张表不能提交修改。", "This connection is read-only: changes to this table cannot be committed.";
 }
