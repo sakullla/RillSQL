@@ -38,6 +38,9 @@ use crate::transaction::TransactionCapabilities;
 
 use crate::ui::kit::stack_frame;
 
+/// 资源管理器连接行里只读小徽标的边长（像素）。定宽，与语言和文字长度无关。
+const READ_ONLY_MARKER_SIZE: f32 = 14.;
+
 /// 拖拽连接时的拖动图形：不画内容，避免挡住目标分组标题。
 pub(super) struct ConnectionDragGhost;
 
@@ -121,6 +124,7 @@ impl Workbench {
     }
 
     /// 只读连接的标识小块（R1）：与环境标签并列；连接没有开只读时不画。
+    /// 只用在位置足够的地方（状态栏）；资源管理器连接行用下面的紧凑标识。
     pub(super) fn read_only_pill(&self, id: &str, read_only: bool, p: &Palette) -> Option<AnyElement> {
         read_only.then(|| {
             div()
@@ -128,6 +132,30 @@ impl Workbench {
                 .test_support()
                 .flex_none()
                 .child(kit::pill(self.t("ui.readonly.tag"), p.warn, p.warn_soft))
+                .into_any_element()
+        })
+    }
+
+    /// 只读连接在资源管理器连接行里的紧凑标识（R1）。
+    /// 侧栏只有两百多像素，带文字的「只读」小块会把连接名挤到只剩几个字符，
+    /// 所以这一处改成宽度固定的锁形小徽标：不量文字、不随语言变宽，连接名拿回自己的宽度。
+    /// 只读状态本身不靠悬停就能看见；「这条连接是只读」的完整说明放在无障碍名称与提示里。
+    pub(super) fn read_only_row_marker(&self, id: &str, read_only: bool, p: &Palette) -> Option<AnyElement> {
+        read_only.then(|| {
+            let label = self.t("connections.editor.readOnly");
+            div()
+                .id(SharedString::from(id.to_owned()))
+                .test_support()
+                .flex_none()
+                .size(px(READ_ONLY_MARKER_SIZE))
+                .rounded(px(Radius::TAG))
+                .bg(p.warn_soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .aria_label(label.clone())
+                .tooltip_text(label)
+                .child(kit::icon(IconName::Lock, kit::IconSize::INLINE, p.warn))
                 .into_any_element()
         })
     }
@@ -1983,8 +2011,17 @@ impl Workbench {
                     })),
             )
             .child(kit::engine_badge(row.saved.engine.as_str(), 18.))
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
-            .children(self.read_only_pill(&format!("side-readonly-{id}"), row.saved.read_only, p))
+            .child(
+                div()
+                    .id(SharedString::from(format!("side-name-{id}")))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(name),
+            )
+            .children(self.read_only_row_marker(&format!("side-readonly-{id}"), row.saved.read_only, p))
             .when(status == LinkStatus::Connecting, |this| this.child(self.spinners.element(format!("conn-{}", row.saved.id), Size::XSmall, Some(p.text_muted), cx)))
             .when(supports_query, |this| {
                 this.child(explorer_hover_icon(

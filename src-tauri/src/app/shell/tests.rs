@@ -16833,6 +16833,83 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
         assert!(window.try_find("side-readonly-rw").is_none(), "没开只读的连接不画只读标识");
     })
     .unwrap();
+
+    // 页签与状态栏的只读标识保持带文字的小块：那里有位置，不占用连接名的宽度。
+    // 直接走模型派发：不经过按需连接，工作项当场建出来。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.model.dispatch("open-table:ro|只读库|main||customers|postgres|dev").is_some(), "只读连接的工作项要建出来");
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let tab_id = cx.update(|cx| view.read(cx).model.active_tab.clone()).expect("只读连接的工作项");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let tab_marker = window.find(format!("tab-{tab_id}-readonly"));
+        let status_marker = window.find("status-readonly");
+        // 带文字的小块比 14px 的图标徽标宽得多；图标徽标本身有单独一条测试盯着。
+        assert!(
+            f32::from(tab_marker.bounds().size.width) > 20.,
+            "页签标识仍是带文字的小块：{}",
+            f32::from(tab_marker.bounds().size.width)
+        );
+        assert!(
+            f32::from(status_marker.bounds().size.width) > 20.,
+            "状态栏标识仍是带文字的小块：{}",
+            f32::from(status_marker.bounds().size.width)
+        );
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R1（返工）：资源管理器连接行里的只读标识是定宽小徽标，只占自己那点宽度，
+/// 不再把连接名挤成「demo…」。两种语言、两种窗口宽度下都一样：标识宽度与语言无关，
+/// 连接名拿到的宽度与同名的可写连接行只差这个徽标本身。
+#[gpui_kit::test]
+fn explorer_read_only_marker_does_not_take_width_from_the_connection_name(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-width-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    for (width, height) in [(1360., 900.), (760., 820.)] {
+        let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, width, height);
+        for (locale, dict) in [(Locale::ZhCn, i18n::Locale::ZhCn), (Locale::En, i18n::Locale::En)] {
+            let mut read_only = record_for("ro", "orders-prod", Engine::Postgres);
+            read_only.saved.read_only = true;
+            let writable = record_for("rw", "orders-prod", Engine::Postgres);
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = vec![read_only, writable];
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    view.model.shell.locale = locale;
+                    cx.notify();
+                });
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let marker = window.find("side-readonly-ro");
+                let marker_width = f32::from(marker.bounds().size.width);
+                assert!(marker_width <= 20., "{locale:?} {width}: 连接行只读标识要定宽，实际 {marker_width}");
+                // 不靠悬停也看得见：无障碍名称直接说明这条连接是只读。
+                assert_eq!(marker.label(), Some(i18n::text(dict, "connections.editor.readOnly").as_str()), "{locale:?} {width}");
+                assert!(marker.visible(), "{locale:?} {width}: 只读状态不靠悬停也可见");
+                let read_only_name = f32::from(window.find("side-name-ro").bounds().size.width);
+                let writable_name = f32::from(window.find("side-name-rw").bounds().size.width);
+                // 两条行除只读标识外内容相同：连接名少的宽度只应是徽标本身加一个间距（14 + 6）。
+                // 预算写死，不跟着徽标自己量出来的宽度走：换回带文字的小块这里就会拦住。
+                let taken = writable_name - read_only_name;
+                assert!(
+                    taken <= 20.5,
+                    "{locale:?} {width}: 只读标识占走了连接名 {taken}px（徽标 {marker_width}px），名字会被截断"
+                );
+                assert!(window.try_find("side-readonly-rw").is_none(), "没开只读的连接不画只读标识");
+            })
+            .unwrap();
+        }
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
