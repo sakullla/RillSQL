@@ -97,37 +97,68 @@ pub(crate) enum State {
     Undetermined,
 }
 
-/// 读配置库判定这条连接的只读状态。
-///
-/// 守卫必须在业务操作发出之前完成判定，而判定不能给执行链路加一段异步往返（查询执行在界面任务里
-/// 发起，多一次等待就会把界面任务拖到下一帧之后）。所以这里用一条独立线程 + 独立运行时同步读一次
-/// 配置库：调用方等一个本地文件读取的耗时，不占业务运行时，也不和业务会话抢连接池。
-///
-/// 配置库打不开或找不到这条连接都按无法判定处理；只有配置库里确有这条连接时才区分只读与可写
-/// （不存在的 id 不能当成可写放行）。
-pub(crate) fn state_sync(service: &Service, connection_id: &str) -> State {
-    let path = service.config_path().to_path_buf();
-    let id = connection_id.to_owned();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let state = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(state_at(&path, &id)),
-            Err(_) => State::Undetermined,
-        };
-        let _ = tx.send(state);
-    });
-    rx.recv().unwrap_or(State::Undetermined)
+/// 守卫等一次判定的时间上限。超时按「无法判定」拦截，绝不让界面或导入任务无限等配置库
+/// （配置库被占用时 SQLite 会一直重试到自己的 busy 超时）。
+const GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 守卫读配置库用的独立运行时：读取不占用业务运行时，也不和业务会话抢连接池。
+fn guard_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("rillsql-guard")
+            .enable_all()
+            .build()
+            .expect("守卫运行时")
+    })
+}
+
+/// 已打开的配置库句柄（按路径缓存）。守卫每次判定只做一次按 id 的只读读取，
+/// 不再每次重新打开配置库（建目录、建连接池、跑完整迁移）。数据导入逐行提交时尤其明显。
+fn opened_stores() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, crate::connections::store::Store>> {
+    static STORES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, crate::connections::store::Store>>> =
+        std::sync::OnceLock::new();
+    STORES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn store_for(path: &std::path::Path) -> Option<crate::connections::store::Store> {
+    if let Some(store) = opened_stores().lock().ok().and_then(|cache| cache.get(path).cloned()) {
+        return Some(store);
+    }
+    // 打开失败不缓存：配置库稍后建好或恢复后，下一次判定会重新尝试。
+    let store = crate::connections::store::Store::open(path).await.ok()?;
+    if let Ok(mut cache) = opened_stores().lock() {
+        cache.insert(path.to_path_buf(), store.clone());
+    }
+    Some(store)
 }
 
 async fn state_at(path: &std::path::Path, connection_id: &str) -> State {
-    let Ok(store) = crate::connections::store::Store::open(path).await else {
+    let Some(store) = store_for(path).await else {
         return State::Undetermined;
     };
-    match store.get(connection_id).await {
-        Ok(Some(saved)) if saved.read_only => State::ReadOnly,
-        Ok(Some(_)) => State::Writable,
+    match store.read_only(connection_id).await {
+        Ok(Some(true)) => State::ReadOnly,
+        Ok(Some(false)) => State::Writable,
         _ => State::Undetermined,
     }
+}
+
+/// 读配置库判定这条连接的只读状态。
+///
+/// 守卫必须在业务操作发出之前完成判定，而判定不能给执行链路加一段异步往返（查询执行在界面任务里
+/// 发起，多一次等待就会把界面任务拖到下一帧之后）。所以这里把读取丢到守卫自己的运行时上，
+/// 调用方同步等结果，最多等 [`GUARD_TIMEOUT`]：超时、配置库打不开、连接 id 不在配置库里都按
+/// 「无法判定」拦截（不存在的 id 不能当成可写放行），只有确认存在且没有开只读的连接才放行。
+pub(crate) fn state_sync(service: &Service, connection_id: &str) -> State {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = service.config_path().to_path_buf();
+    let id = connection_id.to_owned();
+    guard_runtime().spawn(async move {
+        let _ = tx.send(state_at(&path, &id).await);
+    });
+    rx.recv_timeout(GUARD_TIMEOUT).unwrap_or(State::Undetermined)
 }
 
 /// 发起查询执行前的只读状态：以配置库为准同步读一次。

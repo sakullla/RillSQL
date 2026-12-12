@@ -2665,9 +2665,9 @@ dict! {
     "guard.readOnly.statement" => "连接为只读：第 {n} 条语句会写入或无法判定是否会写入，整批没有发送。", "This connection is read-only: statement {n} writes or cannot be judged, so the whole batch was not sent.";
     "guard.readOnly.redisCommand" => "连接为只读：{command} 不在只读命令清单里，没有发送。", "This connection is read-only: {command} is not in the read-only command list, so it was not sent.";
     "ui.readonly.tag" => "只读", "Read-only";
-    "ui.readonly.hint" => "这条连接被标记为只读：写入操作会在发出前被拦截。", "This connection is marked read-only: writes are blocked before they are sent.";
     "connections.editor.readOnly" => "只读连接", "Read-only connection";
     "connections.editor.readOnlyHint" => "开启后，这条连接上所有会改变服务器数据或对象的操作都会在发出前被拦截；查询、导出与结构对比照常可用。", "When on, every operation on this connection that changes server data or objects is blocked before it is sent; queries, exports and structure comparison keep working.";
+    "connections.importReport.notesTitle" => "导入说明", "Import notes";
     "connections.import.keptReadOnly" => "{name}：本机已有连接是只读，导入后保持只读。", "{name}: the connection already on this machine is read-only, so it stays read-only after the import.";
     "grid.readonly.connection" => "连接为只读：这张表不能提交修改。", "This connection is read-only: changes to this table cannot be committed.";
 }

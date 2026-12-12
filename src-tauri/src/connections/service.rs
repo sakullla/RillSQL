@@ -340,7 +340,12 @@ impl Service {
 
     /// R1：这条连接是否被标记为只读。
     /// 只读是连接配置的一部分，从配置库读，所以连接未打开时也能回答。
-    /// 配置库打不开时返回 Err（调用方按「无法判定」处理，不静默放行）；连接不存在时为 false。
+    /// 配置库打不开时返回 Err（调用方按「无法判定」处理，不静默放行）；连接不存在时为 `Ok(false)`。
+    ///
+    /// 注意：`Ok(false)` 只说明「配置库里没有标记为只读」，**不代表这条连接可写**——
+    /// 配置库里根本没有这个 id 时它同样是 `Ok(false)`。写入是否放行只由 `application::guard` 判定：
+    /// 守卫自己确认这个 id 在配置库里存在且没有开只读才放行，其余（`Err`、id 不存在）一律按无法判定拦截。
+    /// 新调用者不要拿这个函数的 `Ok(false)` 直接当放行依据。
     pub async fn is_read_only(&self, id: &str) -> Result<bool, String> {
         let store = self.store().await?;
         Ok(store.get(id).await.map_err(db_err)?.is_some_and(|saved| saved.read_only))

@@ -826,9 +826,12 @@ pub async fn export_rows(services: &AppServices, ids: Option<Vec<String>>, passp
 /// 导入报告里“分组与顺序恢复失败”那一行的前缀。
 pub const IMPORT_LAYOUT_LABEL: &str = "分组与顺序";
 
-pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option<&str>) -> Result<(usize, Vec<String>), String> {
+/// 导入连接文件：返回（导入条数、跳过的连接与原因、单独归类的说明）。
+/// 「保持只读」是说明不是跳过：它进 `notes`，不进 `skipped`。
+pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option<&str>) -> Result<(usize, Vec<String>, Vec<String>), String> {
     let parsed = services.import_connections(path, passphrase).await?;
     let mut imported = 0;
+    let mut notes: Vec<String> = Vec::new();
     let mut skipped = parsed.skipped.into_iter().map(|row| format!("{}: {}", row.name, row.reason)).collect::<Vec<_>>();
     let groups = parsed.groups.clone();
     // R1：覆盖同 id 的既有连接时保留较严格的只读，不把本机已有的只读连接改回可写；读不到本机清单时无从比较。
@@ -840,7 +843,7 @@ pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option
             draft.read_only = true;
             let locale = crate::i18n::interface_locale();
             let template = crate::i18n::text(locale, "connections.import.keptReadOnly");
-            skipped.push(crate::i18n::fill(&template, &[("name", &row.saved.name)]));
+            notes.push(crate::i18n::fill(&template, &[("name", &row.saved.name)]));
         }
         match save_draft(services, draft, &Secrets::default()).await {
             Ok(outcome) => {
@@ -854,7 +857,7 @@ pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option
     if let Err(err) = services.connections.restore_import_layout(&groups, &imported_ids).await {
         skipped.push(format!("{IMPORT_LAYOUT_LABEL}: {err}"));
     }
-    Ok((imported, skipped))
+    Ok((imported, skipped, notes))
 }
 
 fn none_if_empty(value: &str) -> Option<String> {

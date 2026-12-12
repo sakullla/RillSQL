@@ -2199,8 +2199,9 @@ impl QueryPane {
             limit: prepared.limit,
             timeout_ms,
         };
-        // R1：发起执行前先过只读守卫。状态取自 AppServices 的同步快照，界面任务里不再等数据库；
-        // 快照里没有这条连接时按无法判定处理，含写入的整批不会发出去。
+        // R1：发起执行前先过只读守卫。守卫同步回读一次配置库（在发起执行任务之前完成，
+        // 执行链路里不再等数据库）；配置库打不开、连接 id 不存在或读取超时都按无法判定处理，
+        // 含写入的整批不会发出去。
         let guarded = crate::query::commands::Guarded::State(crate::application::guard::state_for_run(&services.connections, &request.connection_id));
         runtime().spawn(async move {
             let started = match crate::query::commands::start_workbench_run(
@@ -2242,6 +2243,11 @@ impl QueryPane {
         // 运行态由结果标题的 spinner 表达；note 留给错误或提示，避免“正在执行”重复两遍。
         self.desk.set_active_note("");
         cx.notify();
+    }
+
+    /// R1：连接配置变了之后同步查询结果网格的只读状态（外壳每帧调用一次）。
+    pub fn sync_grid_read_only(&mut self, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
     }
 
     /// 执行中每 200ms 重绘一次结果头，让耗时实时走动；所有执行结束后自己停下。

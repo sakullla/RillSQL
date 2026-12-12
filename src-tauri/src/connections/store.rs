@@ -322,6 +322,16 @@ impl Store {
         row.as_ref().map(row_to_connection).transpose()
     }
 
+    /// 这条连接是否开了只读；连接不存在时为 None。只查一列，不读整行：
+    /// 只读守卫每次写入前都要判定一次，不能为它把整行配置读一遍。
+    pub async fn read_only(&self, id: &str) -> Result<Option<bool>, sqlx::Error> {
+        let flag: Option<i64> = sqlx::query_scalar("SELECT read_only FROM connections WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(flag.map(|value| value != 0))
+    }
+
     pub async fn delete(&self, id: &str) -> Result<Option<SavedConnection>, sqlx::Error> {
         let existing = self.get(id).await?;
         sqlx::query("DELETE FROM connections WHERE id = ?1")

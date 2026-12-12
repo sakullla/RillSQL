@@ -1284,7 +1284,7 @@ impl GridPane {
         self.counting = None;
         self.count_scope = None;
         self.session.target = target;
-        self.sync_connection_read_only();
+        self.apply_connection_read_only();
         self.session.locale = self.locale;
         self.edit_target = None;
         self.pending_edit = None;
@@ -1452,7 +1452,7 @@ impl GridPane {
         self.persist_column_layout();
         self.session.mode = GridMode::Table;
         let switched = self.session.switch_target(target);
-        self.sync_connection_read_only();
+        self.apply_connection_read_only();
         self.session.locale = self.locale;
         self.session.set_page(0, limit);
         if switched {
@@ -1470,12 +1470,25 @@ impl GridPane {
         self.clear_search = true;
     }
 
-    /// R1：目标换了之后按 AppServices 的同步快照设置这条连接的只读状态。
+    /// R1：目标换了之后按 AppServices 的同步快照设置这条连接的只读状态（换目标时无条件套用）。
     /// 只读连接上网格不暂存也不提交修改，只读标识的来源是连接本身；写入仍由应用层守卫再拦一道。
     /// 快照里没有这条连接时按可写显示（是否真的能写由应用层守卫判定）。
-    fn sync_connection_read_only(&mut self) {
+    fn apply_connection_read_only(&mut self) {
         let read_only = self.services.cached_read_only(&self.session.target.connection_id).unwrap_or(false);
         self.session.set_connection_read_only(read_only);
+    }
+
+    /// R1：连接配置变了之后（保存、导入覆盖、删除）同步这份已打开网格的只读状态。
+    /// 状态真的变了才动：变成只读时立即拒绝新的暂存并显示「连接为只读」（已暂存的编辑保留），
+    /// 变回可写时恢复可暂存。外壳每帧调用一次，所以打开着的页签不会停在旧配置上。
+    pub fn sync_connection_read_only(&mut self, cx: &mut Context<Self>) {
+        let read_only = self.services.cached_read_only(&self.session.target.connection_id).unwrap_or(false);
+        if read_only == self.session.connection_read_only() {
+            return;
+        }
+        self.session.set_connection_read_only(read_only);
+        self.sync_table(cx);
+        cx.notify();
     }
 
     /// 表格控件自己的滚动句柄回到左上角（会话里的 scroll 只管可见行计算）。
@@ -7800,6 +7813,11 @@ pub(crate) fn runtime_for_views() -> &'static tokio::runtime::Runtime {
 
 #[cfg(test)]
 impl GridPane {
+    /// 测试用：这条连接当前是否按只读处理（外壳在连接配置变更后同步它）。
+    pub fn connection_read_only_for_test(&self) -> bool {
+        self.session.connection_read_only()
+    }
+
     /// 测试用：按预览确认并让数据库“全部写入成功”，回执走与真实写入同一个落地入口。
     pub fn commit_all_for_test(&mut self, cx: &mut Context<Self>) {
         let _ = self.preview(cx);
@@ -11001,6 +11019,57 @@ mod pane_tests {
             assert!(pane.read(cx).session.viewer().is_none(), "Esc 应关闭查看面板");
             let handle = pane.read(cx).focus_handle();
             assert!(handle.is_focused(window), "关闭后焦点要回到网格");
+        })
+        .unwrap();
+    }
+
+    /// R1：连接配置变了之后，已打开的网格页签立刻同步只读状态——变成只读时显示「连接为只读」并拒绝
+    /// 新的暂存（已暂存的编辑保留），变回可写时恢复可暂存；不用重新打开这张表。
+    #[gpui_kit::test]
+    fn an_open_grid_follows_the_connection_read_only_flag(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                plant_writable(pane, cx);
+                assert!(pane.session.writable(), "可写连接上的表网格可编辑");
+                // 先暂存一处修改：配置变成只读后它必须保留。
+                assert_eq!(pane.session.stage_text(0, 1, Some("丙".into())), session::Gate::Writable);
+                assert!(pane.session.uncommitted());
+            });
+        });
+
+        // 连接在配置里改成只读：已打开的页签立即同步（外壳每帧调用一次）。
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.services.query.note_read_only("notes", true);
+                pane.sync_connection_read_only(cx);
+                assert!(pane.session.connection_read_only());
+                assert!(!pane.session.writable(), "只读连接上的表网格不再可写");
+                assert_eq!(pane.session.readonly_reason(), "grid.readonly.connection");
+                assert!(pane.session.uncommitted(), "被拦下时已暂存的编辑保留");
+                assert_eq!(pane.session.stage_insert(), session::Gate::Readonly, "不再新增暂存行");
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("grid-readonly-reason").is_some(), "网格上要显示只读标识");
+        })
+        .unwrap();
+
+        // 关掉只读：同一个已打开的页签恢复可暂存。
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.services.query.note_read_only("notes", false);
+                pane.sync_connection_read_only(cx);
+                assert!(!pane.session.connection_read_only());
+                assert!(pane.session.writable(), "关闭只读后写入恢复可用");
+                assert_eq!(pane.session.readonly_reason(), "");
+                assert!(pane.session.uncommitted(), "此前的暂存仍在");
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("grid-readonly-reason").is_none(), "可写连接上不显示只读标识");
         })
         .unwrap();
     }

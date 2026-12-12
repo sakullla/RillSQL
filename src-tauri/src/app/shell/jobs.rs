@@ -48,7 +48,7 @@ pub enum JobDone {
     Notice(TaskToken, Result<String, String>),
     ProfilesPreview(TaskToken, Result<ImportPreview, String>),
     ProfilesReport(TaskToken, ImportReport),
-    Imported(TaskToken, Result<(connections::ConnectionSnapshot, usize, Vec<String>), String>),
+    Imported(TaskToken, Result<(connections::ConnectionSnapshot, usize, Vec<String>, Vec<String>), String>),
     History(TaskToken, Result<(Vec<HistoryEntry>, Vec<SavedQuery>), String>),
     /// 分组与成员关系的快照：(分组, 连接 id → 分组 id)。
     Groups(TaskToken, Result<(Vec<ConnectionGroup>, std::collections::BTreeMap<String, String>), String>),
@@ -213,8 +213,8 @@ pub async fn execute_job(services: &AppServices, request: JobRequest) -> JobDone
                 return JobDone::Notice(token, Err("connections.page.importRillSql".into()));
             };
             match connections::import_rows(services, PathBuf::from(path).as_path(), request.bundle_passphrase.as_deref()).await {
-                Ok((count, skipped)) => match connections::list_rows(services).await {
-                    Ok(rows) => JobDone::Imported(token, Ok((rows, count, skipped))),
+                Ok((count, skipped, notes)) => match connections::list_rows(services).await {
+                    Ok(rows) => JobDone::Imported(token, Ok((rows, count, skipped, notes))),
                     Err(err) => JobDone::Imported(token, Err(err)),
                 },
                 Err(err) => JobDone::Imported(token, Err(err)),
@@ -426,20 +426,25 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
                 model.enqueue(PendingJob::RefreshConnections);
             }
         }
-        JobDone::Imported(token, Ok((snapshot, count, skipped))) => {
+        JobDone::Imported(token, Ok((snapshot, count, skipped, notes))) => {
             if owner == "connections" && model.connections.accept_list(&services.tasks, token, snapshot.rows) {
                 model.connections.recent_ids = snapshot.recent;
                 model.welcome.has_connections = !model.connections.rows.is_empty();
                 model.import_notes = skipped.clone();
+                // 「保持只读」等说明单独归类：不放在跳过清单里，免得被读成这条连接被跳过。
+                model.import_notices = notes.clone();
                 model.enqueue(PendingJob::RefreshGroups);
                 model.bundle_unlock = None;
                 model.bundle_passphrase.clear();
-                if skipped.is_empty() {
-                    model.notice_key = Some("connections.page.importRillSql");
-                    model.notice_detail = count.to_string();
-                } else {
+                if !skipped.is_empty() {
                     model.notice_key = Some("connections.importReport.skippedTitle");
                     model.notice_detail = skipped.join("\n");
+                } else if !notes.is_empty() {
+                    model.notice_key = Some("connections.importReport.notesTitle");
+                    model.notice_detail = notes.join("\n");
+                } else {
+                    model.notice_key = Some("connections.page.importRillSql");
+                    model.notice_detail = count.to_string();
                 }
             }
         }

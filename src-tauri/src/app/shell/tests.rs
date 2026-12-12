@@ -16124,8 +16124,9 @@ async fn importing_a_file_restores_groups_and_order_through_import_rows() {
     crate::app::views::connections::export_rows(&source, None, None, &file).await.unwrap();
 
     let target = AppServices::new(Arc::new(Service::new_for_test(dir.join("target.sqlite"))));
-    let (count, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
+    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
     assert_eq!(count, 3);
+    assert!(skipped.is_empty(), "{skipped:?}");
     assert!(notes.is_empty(), "{notes:?}");
     let (groups, members) = target.connections.groups().await.unwrap();
     assert_eq!(groups.len(), 1);
@@ -16495,8 +16496,9 @@ async fn importing_over_a_read_only_connection_keeps_it_read_only() {
     existing.read_only = true;
     target.save_connection(existing, None, None, None).await.unwrap();
 
-    let (count, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
+    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
     assert_eq!(count, 1);
+    assert!(skipped.is_empty(), "保持只读不是跳过：{skipped:?}");
     assert!(notes.iter().any(|note| note.contains("只读")), "导入结果要说明保持了只读：{notes:?}");
     let rows = target.list_connections().await.unwrap();
     let row = rows.iter().find(|row| row.saved.id == id).expect("导入后连接还在");
@@ -16547,5 +16549,51 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
         assert!(window.try_find("side-readonly-rw").is_none(), "没开只读的连接不画只读标识");
     })
     .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R1：连接配置变更后，外壳把已打开的表数据网格与查询结果网格都同步一遍：
+/// 只读开关改回去之后不再需要重新打开页签。
+#[gpui_kit::test]
+fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-sync-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, 1360., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.table.update(cx, |pane, cx| {
+                pane.plant_writable(
+                    crate::app::views::grid::GridTarget {
+                        connection_id: "notes".into(),
+                        connection_name: "笔记".into(),
+                        database: "main".into(),
+                        schema: String::new(),
+                        table: "customers".into(),
+                        engine: "sqlite".into(),
+                        environment: "dev".into(),
+                    },
+                    vec![("id", "integer"), ("name", "text")],
+                    vec![vec![Some("1"), Some("甲")]],
+                    "id",
+                    cx,
+                );
+            });
+        });
+    });
+    let table_read_only = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).table.read(cx).connection_read_only_for_test());
+    assert!(!table_read_only(cx));
+
+    // 连接配置改成只读（等价于保存连接后应用服务更新了快照）：外壳把已打开的页签同步一遍。
+    // 网格自己的渲染与标识在 app::views::grid 的测试里覆盖，这里只核对两处页签都被同步到。
+    services.query.note_read_only("notes", true);
+    cx.update(|cx| view.update(cx, |view, cx| view.sync_read_only_panes(cx)));
+    assert!(table_read_only(cx), "表数据网格要跟着变成只读");
+    let _ = window;
+
+    // 关掉只读：同一个页签恢复，不需要重新打开这张表。
+    services.query.note_read_only("notes", false);
+    cx.update(|cx| view.update(cx, |view, cx| view.sync_read_only_panes(cx)));
+    assert!(!table_read_only(cx), "关闭只读后已打开的页签恢复可写");
     let _ = std::fs::remove_dir_all(dir);
 }

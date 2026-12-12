@@ -23,8 +23,9 @@ pub struct QueryState {
     runs: Arc<Mutex<HashMap<String, Arc<RunSlot>>>>,
     history_path: PathBuf,
     history: Arc<tokio::sync::Mutex<Option<HistoryStore>>>,
-    /// 连接只读状态的同步快照（R1）：由应用服务在读连接列表、保存与删除时更新。
-    /// 查询执行前的守卫预检读它，不在执行链路上等配置库；快照里没有的连接按无法判定处理。
+    /// 连接只读状态的同步快照（R1）：由应用服务在读连接列表、保存、删除与导入时更新。
+    /// 只用来画只读标识（网格徽标、状态栏、连接行）；写入是否放行由守卫每次回读配置库判定，
+    /// 不依赖这份快照。
     read_only: Arc<Mutex<HashMap<String, bool>>>,
 }
 
@@ -199,12 +200,13 @@ impl Drop for Reservation {
     }
 }
 
-/// 只读预检用哪一份只读状态。
+/// 只读预检用哪一份只读状态。两种方式最终都以配置库为准：守卫每次判定都同步回读一次配置库，
+/// 应用服务的同步快照只用来画只读标识，不参与放行判定。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Guarded {
-    /// 用 `QueryState` 里的同步快照（应用服务随连接列表、保存与删除更新）。
+    /// 这里直接向守卫要状态（`guard::state_sync`）。
     Check,
-    /// 调用方已经知道这条连接的只读状态（视图从应用服务的同一份快照里取）。
+    /// 调用方已经向守卫要过状态（查询视图在发起执行任务之前取，避免执行链路里再等一次）。
     State(crate::application::guard::State),
 }
 

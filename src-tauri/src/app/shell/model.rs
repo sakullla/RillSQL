@@ -749,6 +749,8 @@ pub struct WorkbenchModel {
     pub(super) bundle_unlock: Option<&'static str>,
     pub(super) profile_import: super::conn_import::ImportState,
     pub import_notes: Vec<String>,
+    /// 导入结果里单独归类的说明（例如「本机已有连接是只读，导入后保持只读」）：不是跳过。
+    pub import_notices: Vec<String>,
     pub grid_writable: bool,
     /// 打开网格菜单那一刻从活动网格读到的现场事实。
     pub grid_menu: super::menus::GridMenuFacts,
@@ -962,6 +964,7 @@ impl WorkbenchModel {
             bundle_unlock: None,
             profile_import: super::conn_import::ImportState::Idle,
             import_notes: Vec::new(),
+            import_notices: Vec::new(),
             grid_writable: false,
             grid_menu: super::menus::GridMenuFacts::default(),
             results_menu: super::menus::ResultsMenuFacts::default(),

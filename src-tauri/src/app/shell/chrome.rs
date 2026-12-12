@@ -115,6 +115,14 @@ impl Workbench {
         })
     }
 
+    /// R1：连接配置变了（保存、导入覆盖、删除）之后，已打开的表数据网格与查询结果网格
+    /// 立刻同步只读状态：变成只读时显示标识并拒绝新的暂存，变回可写时恢复可暂存。
+    /// 每帧调用一次，只有状态真的变了才动网格。
+    pub(super) fn sync_read_only_panes(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
+        self.query.update(cx, |pane, cx| pane.sync_grid_read_only(cx));
+    }
+
     /// 当前密度的尺寸指标；绘制只读这一处。
     pub(super) fn metrics(&self) -> kit::Metrics {
         self.model.shell.density.metrics()
@@ -146,6 +154,7 @@ impl Workbench {
     pub(super) fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 后端（只读守卫等）生成的提示按界面语言写：每帧把当前语言同步过去。
         crate::i18n::set_interface_locale(self.model.locale());
+        self.sync_read_only_panes(cx);
         if self.seen_page != self.model.shell.page {
             let page = self.model.shell.page;
             self.seen_page = page;
