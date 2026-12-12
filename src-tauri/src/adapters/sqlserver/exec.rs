@@ -233,9 +233,9 @@ pub(crate) fn tds_string_cell(row: &tiberius::Row, index: usize) -> Option<Strin
     if let Ok(Some(value)) = row.try_get::<chrono::NaiveTime, _>(index) {
         return Some(tds_naive_time_text(value));
     }
-    // datetimeoffset（带时区偏移）。
-    if let Ok(Some(value)) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(index) {
-        return Some(tds_datetime_offset_text(value));
+    // datetimeoffset：按线上值取真实瞬间，不走 tiberius 的 DateTime<Utc> 换算（见 tds_datetime_offset_utc）。
+    if let Some((_, tiberius::ColumnData::DateTimeOffset(Some(value)))) = row.cells().nth(index) {
+        return tds_datetime_offset_utc(*value).map(tds_datetime_offset_text);
     }
     None
 }
@@ -265,6 +265,19 @@ pub(crate) fn tds_naive_time_text(value: chrono::NaiveTime) -> String {
 
 pub(crate) fn tds_datetime_offset_text(value: chrono::DateTime<chrono::Utc>) -> String {
     value.to_rfc3339()
+}
+
+/// datetimeoffset 的线上值 → 真实瞬间（UTC）。
+///
+/// TDS 把 datetimeoffset 传成「已经是 UTC 的 datetime2 + 偏移分钟数」，偏移只说明原始本地时间怎么写。
+/// tiberius 0.12.3 的 `chrono::DateTime<Utc>` 换算（`src/tds/time/chrono.rs`）会把这个 UTC datetime2
+/// 再减一次 offset，得到的瞬间少一个偏移量（`2024-01-02 15:04:05 +02:00` 会变成 11:04:05，
+/// 而服务器按 CONVERT(..., 127) 给出的是 13:04:05Z）。因此这里只取线上 datetime2 当 UTC，
+/// offset 不参与换算；datetime2 → NaiveDateTime 复用 tiberius 自己的换算，不在这里重写日期算术。
+pub(crate) fn tds_datetime_offset_utc(value: tiberius::time::DateTimeOffset) -> Option<chrono::DateTime<chrono::Utc>> {
+    let column = tiberius::ColumnData::DateTime2(Some(value.datetime2()));
+    let naive = <chrono::NaiveDateTime as tiberius::FromSql>::from_sql(&column).ok().flatten()?;
+    Some(chrono::DateTime::from_naive_utc_and_offset(naive, chrono::Utc))
 }
 
 pub(crate) fn tds_type_name(kind: tiberius::ColumnType) -> &'static str {
@@ -383,4 +396,44 @@ fn scan_top_n(sql: &str) -> Option<CountSpan> {
         index += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod datetime_offset_tests {
+    use super::{tds_datetime_offset_text, tds_datetime_offset_utc};
+
+    /// 自 0001-01-01 起的天数（tiberius 的 `Date` 口径）。
+    fn days(year: i32, month: u32, day: u32) -> u32 {
+        let start = chrono::NaiveDate::from_ymd_opt(1, 1, 1).expect("起点");
+        (chrono::NaiveDate::from_ymd_opt(year, month, day).expect("日期") - start).num_days() as u32
+    }
+
+    /// 线上值：UTC 的 datetime2（scale 7，10^-7 秒增量）+ 偏移分钟数。
+    fn text(days: u32, seconds: u64, offset_minutes: i16) -> String {
+        let value = tiberius::time::DateTimeOffset::new(
+            tiberius::time::DateTime2::new(tiberius::time::Date::new(days), tiberius::time::Time::new(seconds * 10_000_000, 7)),
+            offset_minutes,
+        );
+        tds_datetime_offset_text(tds_datetime_offset_utc(value).expect("可换算"))
+    }
+
+    /// 真实瞬间只由线上 datetime2 决定：偏移不参与换算。
+    /// 2024-01-02 15:04:05 +02:00 的线上 datetime2 是 13:04:05，服务器 CONVERT(..., 127) 给 13:04:05Z。
+    #[test]
+    fn datetimeoffset_renders_the_server_instant_not_one_offset_earlier() {
+        assert_eq!(text(days(2024, 1, 2), 13 * 3600 + 4 * 60 + 5, 120), "2024-01-02T13:04:05+00:00");
+        // 零偏移：本地时间就是 UTC。
+        assert_eq!(text(days(2024, 1, 2), 15 * 3600 + 4 * 60 + 5, 0), "2024-01-02T15:04:05+00:00");
+        // 负偏移：2024-01-02 15:04:05 -05:00 的线上 datetime2 是 20:04:05。
+        assert_eq!(text(days(2024, 1, 2), 20 * 3600 + 4 * 60 + 5, -300), "2024-01-02T20:04:05+00:00");
+    }
+
+    /// 同一线上 datetime2 配不同偏移，文本必须一致——回归点是「偏移被再减一次」。
+    #[test]
+    fn offset_minutes_do_not_shift_the_instant() {
+        let instant = 13 * 3600 + 4 * 60 + 5;
+        let day = days(2024, 1, 2);
+        assert_eq!(text(day, instant, 0), text(day, instant, 120));
+        assert_eq!(text(day, instant, 120), text(day, instant, -300));
+    }
 }

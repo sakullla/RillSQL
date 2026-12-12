@@ -139,21 +139,27 @@ async fn typed_columns_export_as_text_instead_of_null() {
                CAST('15:04:05' AS time) AS t, \
                CAST('2024-01-02 15:04:05' AS datetime2) AS dt, \
                CAST('2024-01-02 15:04:05 +02:00' AS datetimeoffset) AS dto, \
+               CAST('2024-01-02 15:04:05 +00:00' AS datetimeoffset) AS dto_zero, \
+               CAST('2024-01-02 15:04:05 -05:00' AS datetimeoffset) AS dto_minus, \
                CAST(NULL AS decimal(10, 2)) AS missing";
     let mut sink = RecordingSink::default();
     grid_read::stream(&handle, sql, None, &mut sink).await;
     assert!(sink.failure.is_none(), "{:?}", sink.failure);
     assert!(sink.finished);
     let row = sink.rows.first().expect("至少一行");
-    assert_eq!(row.len(), 8, "{row:?}");
+    assert_eq!(row.len(), 10, "{row:?}");
     assert!(text(row.first()).contains("128.50"), "decimal 不能落 NULL：{row:?}");
     assert_eq!(text(row.get(1)), "0f8fad5b-d9cb-469f-a165-70867728950e", "uniqueidentifier：{row:?}");
     assert!(text(row.get(2)).contains("<a>1</a>"), "xml：{row:?}");
     assert_eq!(text(row.get(3)), "2024-01-02", "date：{row:?}");
     assert!(text(row.get(4)).starts_with("15:04:05"), "time：{row:?}");
     assert!(text(row.get(5)).starts_with("2024-01-02 15:04:05"), "datetime2：{row:?}");
-    assert!(text(row.get(6)).contains("2024-01-02T13:04:05"), "datetimeoffset 按 UTC 落文本：{row:?}");
-    assert_eq!(row.get(7), Some(&Cell::Null), "NULL 仍导出为 NULL：{row:?}");
+    // datetimeoffset 落真实瞬间（UTC 文本），与服务器 CONVERT(..., 127) 一致：
+    // +02:00 → 13:04:05Z，零偏移 → 15:04:05Z，-05:00 → 20:04:05Z。
+    assert_eq!(text(row.get(6)), "2024-01-02T13:04:05+00:00", "datetimeoffset +02:00：{row:?}");
+    assert_eq!(text(row.get(7)), "2024-01-02T15:04:05+00:00", "datetimeoffset 零偏移：{row:?}");
+    assert_eq!(text(row.get(8)), "2024-01-02T20:04:05+00:00", "datetimeoffset -05:00：{row:?}");
+    assert_eq!(row.get(9), Some(&Cell::Null), "NULL 仍导出为 NULL：{row:?}");
 }
 
 /// 取消：只停本地写入并丢流，不 finish；连接仍可继续用（残留数据由下一条语句前的 flush_stream 排空）。
