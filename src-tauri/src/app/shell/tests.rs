@@ -16995,7 +16995,244 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     })
     .unwrap();
 
+    // 单项恢复默认与另一条目的改绑冲突：那条改绑被撤销，设置页说明是哪一条。
+    store.set("quick-open", factory).expect("占用刚让出的出厂组合键");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            view.perform("keybinding-reset-reveal-active-tab", cx);
+        })
+    });
+    cx.update(|cx| assert_eq!(view.read(cx).model.keybindings.revoked, ["quick-open"], "面板记下被撤销的那一条"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let revoked = window.try_find("settings-keybinding-revoked").expect("设置页提示被撤销的改绑");
+        assert!(revoked.label().unwrap_or_default().contains("快速打开"), "提示里写明是哪一条命令");
+    })
+    .unwrap();
+    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some("Mod+P"), "被撤销的那条回到自己的出厂组合键");
+
     store.reset_all().expect("恢复默认");
     assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "恢复默认后回到出厂组合键");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R5：跨条目换键（A 让出的键被 B 占用）之后，三种恢复路径都回到正确的生效绑定。
+/// 同一轮里先注册停用标记、再注册新增绑定：否则 B 旧键的标记会晚于 A 重新注册的出厂绑定，把 A 的出厂键盖掉。
+#[gpui_kit::test]
+fn swapping_keys_between_two_commands_survives_every_reset_path(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-swap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, _view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let (palette_key, quick_key, moved_key) = if mac { ("cmd-k", "cmd-p", "cmd-alt-k") } else { ("ctrl-k", "ctrl-p", "ctrl-alt-k") };
+    let resolve = |key: &'static str, cx: &gpui_kit::App, window: &gpui_kit::Window| -> Option<Box<dyn gpui_kit::Action>> {
+        let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+        let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&[keystroke], &window.context_stack());
+        bindings.first().map(|binding| binding.action().boxed_clone())
+    };
+    let is = |key: &'static str, action: &dyn gpui_kit::Action, cx: &gpui_kit::App, window: &gpui_kit::Window| {
+        let resolved = resolve(key, cx, window).unwrap_or_else(|| panic!("{key} 没有绑定"));
+        assert!(resolved.partial_eq(action), "{key} 解析成了 {}", resolved.name());
+    };
+    let is_not = |key: &'static str, action: &dyn gpui_kit::Action, cx: &gpui_kit::App, window: &gpui_kit::Window| {
+        let resolved = resolve(key, cx, window);
+        assert!(resolved.as_ref().is_none_or(|resolved| !resolved.partial_eq(action)), "{key} 仍触发 {}", action.name());
+    };
+
+    // X（命令面板）让出出厂键 K，Y（快速打开）占用 K。
+    let mut swapped = crate::app::keymap::Overrides::default();
+    swapped.set("command-palette", "Mod+Alt+K", mac);
+    swapped.set("quick-open", "Mod+K", mac);
+    cx.update(crate::app::bind_keys);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&swapped)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        is(moved_key, &crate::app::CommandPalette, cx, window);
+        is(palette_key, &crate::app::QuickOpen, cx, window);
+        is_not(quick_key, &crate::app::QuickOpen, cx, window);
+    })
+    .unwrap();
+
+    // 只恢复 Y：X 仍然占着 K3；Y 回到自己的出厂键，同一轮里 K 是 Y 的停用键。
+    let mut without_quick = swapped.clone();
+    without_quick.remove("quick-open", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&without_quick)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        is(moved_key, &crate::app::CommandPalette, cx, window);
+        is(quick_key, &crate::app::QuickOpen, cx, window);
+        is_not(palette_key, &crate::app::QuickOpen, cx, window);
+        is_not(palette_key, &crate::app::CommandPalette, cx, window);
+    })
+    .unwrap();
+
+    // 恢复 X（存储层会撤销占着 K 的 Y 改绑）＝ 全部恢复默认：同一轮里 K 既是 Y 的停用键，
+    // 又是 X 重新注册的出厂绑定；先停用、后新增，X 的出厂键必须赢。
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&swapped)));
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&crate::app::keymap::Overrides::default())));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        is(palette_key, &crate::app::CommandPalette, cx, window);
+        is(quick_key, &crate::app::QuickOpen, cx, window);
+        is_not(moved_key, &crate::app::CommandPalette, cx, window);
+    })
+    .unwrap();
+
+    // 全部恢复默认：再走一遍同样的跨条目换键后恢复，结果一致。
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&swapped)));
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        is(palette_key, &crate::app::CommandPalette, cx, window);
+        is(quick_key, &crate::app::QuickOpen, cx, window);
+        is_not(moved_key, &crate::app::CommandPalette, cx, window);
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R5：把全局条目从带修饰键的出厂键改走后，旧键在输入框上下文里仍然派发输入框自己的内建绑定；
+/// 恢复默认后出厂键重新生效。无谓词条目用的是按动作名的 Unbind 标记，不会吞掉同键的其它动作。
+#[gpui_kit::test]
+fn rebinding_a_global_entry_hands_the_old_key_back_to_the_input(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-input-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, _view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let (factory, new_key) = if mac { ("cmd-enter", "cmd-alt-r") } else { ("ctrl-enter", "ctrl-alt-r") };
+    let input_context = {
+        let mut context = gpui_kit::KeyContext::default();
+        context.add("Input");
+        vec![context]
+    };
+    let resolve = |key: &'static str, contexts: &[gpui_kit::KeyContext], cx: &gpui_kit::App| -> Vec<String> {
+        let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+        let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&[keystroke], contexts);
+        bindings.iter().map(|binding| binding.action().name().to_owned()).collect()
+    };
+
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let names = resolve(factory, &input_context, cx);
+        assert!(names.iter().any(|name| name == "rillsql_shell::ExecuteQuery"), "改绑前应用绑定在输入框里优先：{names:?}");
+        assert!(names.iter().any(|name| name.starts_with("input::") || name.contains("Enter")), "输入框自己的回车绑定也在：{names:?}");
+    })
+    .unwrap();
+
+    let mut overrides = crate::app::keymap::Overrides::default();
+    overrides.set("run-selection", "Mod+Alt+R", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&overrides)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let names = resolve(factory, &input_context, cx);
+        assert!(!names.iter().any(|name| name == "rillsql_shell::ExecuteQuery"), "改绑后旧键仍触发运行选区：{names:?}");
+        assert!(!names.iter().any(|name| name == "rillsql_keymap::Suppressed"), "全局条目的旧键被遮蔽绑定吞掉：{names:?}");
+        assert!(!names.is_empty(), "旧键在输入框里没有任何绑定，等于被吞掉");
+        let new = resolve(new_key, &input_context, cx);
+        assert!(new.iter().any(|name| name == "rillsql_shell::ExecuteQuery"), "新键触发运行选区：{new:?}");
+    })
+    .unwrap();
+
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let names = resolve(factory, &input_context, cx);
+        assert!(names.iter().any(|name| name == "rillsql_shell::ExecuteQuery"), "恢复默认后出厂键重新生效：{names:?}");
+        let new = resolve(new_key, &input_context, cx);
+        assert!(!new.iter().any(|name| name == "rillsql_shell::ExecuteQuery"), "恢复默认后新键不再触发：{new:?}");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R5：真实键击派发（不是只读 `bindings_for_input`）。改绑后旧键不再触发命令、新键触发命令；
+/// 恢复默认后反过来。全局条目走 Unbind 标记（命令面板），带谓词条目走同谓词的遮蔽绑定（编辑器里的重做）。
+#[gpui_kit::test]
+fn real_key_presses_follow_the_rebinding(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-press-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let palette_open = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).model.shell.palette_open);
+    let editor_text = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).query_editor_text(cx));
+    let (old_palette, new_palette) = if mac { ("cmd-k", "cmd-alt-k") } else { ("ctrl-k", "ctrl-alt-k") };
+    let (old_redo, new_redo) = if mac { ("cmd-shift-z", "cmd-alt-y") } else { ("ctrl-shift-z", "ctrl-alt-y") };
+    let press = |cx: &mut gpui_kit::TestAppContext, key: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let undo = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.press("secondary-z", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+
+    cx.update(crate::app::bind_keys);
+    // 出厂：⌘K 打开命令面板。
+    press(cx, old_palette);
+    assert!(palette_open(cx), "出厂键没有打开命令面板");
+    press(cx, "escape");
+    assert!(!palette_open(cx), "Esc 关闭命令面板");
+
+    // 出厂：编辑器里按重做键恢复刚撤销的文字。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("new-query", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).query_editor_focused(window, cx), "焦点在查询编辑器");
+        window.press("secondary-a", cx);
+        window.input("select 42", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(editor_text(cx), "select 42");
+    undo(cx);
+    assert_ne!(editor_text(cx), "select 42", "撤销没有生效");
+    press(cx, old_redo);
+    assert_eq!(editor_text(cx), "select 42", "出厂的重做键没有恢复文字");
+
+    let mut overrides = crate::app::keymap::Overrides::default();
+    overrides.set("command-palette", "Mod+Alt+K", mac);
+    overrides.set("redo", "Mod+Alt+Y", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&overrides)));
+
+    // 带谓词条目（遮蔽绑定）：旧重做键不再生效，新键生效。
+    undo(cx);
+    assert_ne!(editor_text(cx), "select 42");
+    press(cx, old_redo);
+    assert_ne!(editor_text(cx), "select 42", "改绑后旧重做键仍然生效");
+    press(cx, new_redo);
+    assert_eq!(editor_text(cx), "select 42", "改绑后新重做键没有生效");
+
+    // 恢复默认：出厂键重新生效，新键不再触发（先在编辑器里验，避免焦点被面板带走）。
+    cx.update(crate::app::bind_keys);
+    undo(cx);
+    assert_ne!(editor_text(cx), "select 42", "撤销没有生效");
+    press(cx, new_redo);
+    assert_ne!(editor_text(cx), "select 42", "恢复默认后新重做键仍然生效");
+    press(cx, old_redo);
+    assert_eq!(editor_text(cx), "select 42", "恢复默认后出厂重做键没有生效");
+
+    // 全局条目（Unbind 标记）：改绑后旧键不再打开命令面板、新键打开；恢复默认后反过来。
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&overrides)));
+    press(cx, old_palette);
+    assert!(!palette_open(cx), "改绑后旧键仍打开命令面板");
+    press(cx, new_palette);
+    assert!(palette_open(cx), "改绑后新键没有打开命令面板");
+    press(cx, "escape");
+    cx.update(crate::app::bind_keys);
+    press(cx, new_palette);
+    assert!(!palette_open(cx), "恢复默认后新键仍打开命令面板");
+    press(cx, old_palette);
+    assert!(palette_open(cx), "恢复默认后出厂键没有打开命令面板");
+    press(cx, "escape");
     let _ = std::fs::remove_dir_all(&dir);
 }

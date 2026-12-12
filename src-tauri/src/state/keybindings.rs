@@ -183,19 +183,39 @@ impl KeybindingStore {
     }
 
     /// 单项恢复默认；本来就没有覆盖时不写盘。
-    pub fn reset(&self, id: &str) -> Result<(), KeybindingProblem> {
+    /// 恢复默认随时可用：出厂组合键若被另一条目的改绑占着，就撤销那条改绑（它回到自己的出厂组合键），
+    /// 返回被撤销改绑的条目 id，界面据此提示。两条命令不会同键共存。
+    pub fn reset(&self, id: &str) -> Result<Vec<String>, KeybindingProblem> {
+        self.reset_for(id, cfg!(target_os = "macos"))
+    }
+
+    /// 同 [`Self::reset`]，指定平台。
+    pub fn reset_for(&self, id: &str, mac: bool) -> Result<Vec<String>, KeybindingProblem> {
         self.ensure_loaded();
-        let mac = cfg!(target_os = "macos");
         let mut inner = self.lock();
         if keymap::shortcut(id).is_none() {
             return Err(KeybindingProblem::Unknown(id.to_owned()));
         }
         if inner.overrides.chord(id, mac).is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut next = (*inner.overrides).clone();
         next.remove(id, mac);
-        self.commit(&mut inner, next)
+        let factory = keymap::factory_keys(id, mac);
+        let occupying: Vec<String> = next
+            .table(mac)
+            .iter()
+            .filter(|(_, chord)| {
+                let keys = keymap::keystrokes(chord, mac);
+                !keys.is_empty() && keys.iter().any(|key| factory.contains(key))
+            })
+            .map(|(other, _)| other.clone())
+            .collect();
+        for other in &occupying {
+            next.remove(other, mac);
+        }
+        self.commit(&mut inner, next)?;
+        Ok(occupying)
     }
 
     /// 全部恢复默认：两个平台的覆盖都清空。
@@ -338,6 +358,32 @@ mod tests {
         let mixed = KeybindingStore::new(&dir);
         assert_eq!(mixed.overrides().chord("run-selection", false), Some("Mod+Alt+R"));
         assert_eq!(mixed.overrides().table(false).len(), 1, "其余四条各因冲突、无法解析、不可重绑或等于出厂值被丢掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R5：单项恢复默认随时可用——出厂组合键被另一条目的改绑占着时，撤销那条改绑并报告是哪一条。
+    #[test]
+    fn single_reset_revokes_another_entry_that_occupied_the_factory_chord() {
+        let dir = temp_dir("revoke");
+        let store = KeybindingStore::new(&dir);
+        // 命令面板让出出厂键 K，快速打开随后占用 K（校验只比对当前覆盖层，此时 K 已空出来）。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        store.set_for("quick-open", "Mod+K", false).unwrap();
+        assert_eq!(store.overrides().table(false).len(), 2);
+        let revoked = store.reset_for("command-palette", false).unwrap();
+        assert_eq!(revoked, ["quick-open"], "占用同一组合键的改绑被撤销");
+        assert!(store.overrides().is_empty(), "被撤销的那条回到自己的出厂组合键");
+        assert!(KeybindingStore::new(&dir).overrides().is_empty(), "撤销也落了盘");
+
+        // 没有冲突时不撤销任何东西。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        assert!(store.reset_for("command-palette", false).unwrap().is_empty());
+
+        // 两个平台各自独立。
+        store.set_for("command-palette", "Mod+Alt+K", true).unwrap();
+        store.set_for("quick-open", "Mod+K", true).unwrap();
+        assert_eq!(store.reset_for("command-palette", true).unwrap(), ["quick-open"]);
+        assert!(store.overrides().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

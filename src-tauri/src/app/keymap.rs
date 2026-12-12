@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use gpui_kit::component::input;
-use gpui_kit::KeyBinding;
+use gpui_kit::{KeyBinding, Unbind};
 
 gpui_kit::actions!(rillsql_keymap, [Suppressed]);
 
@@ -420,13 +420,19 @@ struct AppliedState(Mutex<Applied>);
 impl gpui_kit::Global for AppliedState {}
 
 /// 把注册表注册成进程内的按键绑定：只注册本轮变化的条目——新增的生效绑定照常注册；
-/// 不再生效的旧绑定（被改绑替换掉的出厂按键、上一次生效的旧组合键）用同一按键、同一上下文谓词的
-/// 空动作 [`Suppressed`] 遮蔽。保存、恢复默认与启动都走这里；首次注册（没有上一轮记录）是全量。
+/// 不再生效的旧绑定（被改绑替换掉的出厂按键、上一次生效的旧组合键）按它有没有上下文谓词停用。
+/// 保存、恢复默认与启动都走这里；首次注册（没有上一轮记录）是全量。
 ///
-/// 为什么用「同谓词的空动作」而不是 `Unbind`：gpui 派发先按上下文深度、再按注册顺序排序，
-/// `Unbind` 不比较上下文且无谓词时深度取 `contexts.len()`，一旦留下就会让同键同动作的出厂绑定
-/// 在更深的上下文里永久失效，恢复默认后回不来。同谓词的遮蔽绑定与被停用的绑定深度相同、后注册，
-/// 因此只在同一个上下文里盖住它；恢复默认时新注册的出厂绑定又比遮蔽绑定更晚，照常生效。
+/// 停用旧绑定分两种，因为 gpui 派发先按上下文深度、再按注册顺序排序：
+/// - **无谓词（全局）条目**用按动作名的 [`Unbind`] 标记：它是动作专属的，只让同键同动作的旧绑定失效，
+///   不会吞掉同一按键上输入框与组件的内建绑定（否则把「运行选区」从 Mod+Enter 改走后，
+///   输入框里的 Ctrl/⌘+Enter 就被一起吞掉）；恢复默认时重新注册的出厂绑定与标记同深度且更晚，能盖回来。
+/// - **带谓词条目**用同一按键、同一上下文谓词的空动作 [`Suppressed`] 遮蔽：标记不比较上下文，
+///   深度取 `contexts.len()`，一旦留下会让同键同动作的出厂绑定在更深的上下文里永久失效；
+///   同谓词的遮蔽绑定与被停用的绑定深度相同、后注册，只在同一个上下文里盖住它。
+///
+/// 两种情况都遵守同一条顺序：**先注册停用标记，再注册新增绑定**。否则跨条目换键
+/// （A 让出的键被 B 占用）后恢复默认时，B 旧键的停用标记会晚于 A 重新注册的出厂绑定，把 A 的出厂键盖掉。
 ///
 /// 不用 `clear_key_bindings`：它会把输入框内建绑定一起清掉。
 pub fn apply(cx: &mut gpui_kit::App) {
@@ -478,10 +484,22 @@ pub fn apply_with(cx: &mut gpui_kit::App, overrides: Option<&Overrides>) {
         }
     }
 
-    cx.bind_keys(added);
-    cx.bind_keys(removed.into_iter().map(|record| {
-        KeyBinding::new(intern(record.key), Suppressed, record.predicate.map(intern))
+    // 先停用旧绑定，再注册新增绑定：同一轮里被别的条目重新占用的按键要以后者为准。
+    cx.bind_keys(removed.into_iter().map(|record| match record.predicate {
+        None => KeyBinding::new(intern(record.key), Unbind(record.action.into()), None),
+        Some(predicate) => KeyBinding::new(intern(record.key), Suppressed, Some(intern(predicate))),
     }));
+    cx.bind_keys(added);
+}
+
+/// 条目出厂绑定实际占着的按键串（当前平台）。
+pub fn factory_keys(id: &str, mac: bool) -> BTreeSet<String> {
+    let Some(shortcut) = shortcut(id) else {
+        return BTreeSet::new();
+    };
+    let mut keys: BTreeSet<String> = keystrokes(shortcut.factory_chord_for(mac), mac).into_iter().collect();
+    keys.extend(binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false).into_iter().map(|(key, _)| key));
+    keys
 }
 
 /// 输入框内建的按键（gpui-base 0.9.0 `src/input/base/state.rs` 的 `init`，以上下文 `"Input"` 一次注册）。
@@ -1107,6 +1125,29 @@ mod tests {
                     assert_eq!(shadow.predicate(), binding.predicate(), "{} 的遮蔽绑定谓词不一致", shortcut.id);
                     assert_eq!(shadow.action().name(), "rillsql_keymap::Suppressed");
                 }
+            }
+        }
+    }
+
+    /// R5：遮蔽绑定与 Unbind 标记注册在正确的按键上：记录下来的按键串重新解析后与原绑定是同一组按键。
+    /// 两个平台的写法都核对（含 macOS 的 cmd-?），按各自的宿主系统往返。
+    #[test]
+    fn recorded_key_strings_round_trip_on_both_platforms() {
+        for (mac, os) in [(true, gpui_kit::OperatingSystem::Mac), (false, gpui_kit::OperatingSystem::Windows)] {
+            // 注册表在这个平台上生成的每一条绑定：记录下来的按键串重新解析后与绑定本身一致。
+            for shortcut in SHORTCUTS {
+                for (key, binding) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
+                    let reparsed = gpui_kit::Keystroke::parse(intern(key.clone())).unwrap_or_else(|err| panic!("{} 的按键串 {key} 重新解析失败：{err}", shortcut.id));
+                    assert_eq!(reparsed, *binding.keystrokes()[0].inner(), "{} 的按键串 {key} 往返后不是同一个按键", shortcut.id);
+                }
+            }
+            // 常见写法：unparse 之后再 parse 得到同一个按键（修饰键的书写顺序会变，按键本身不会变），
+            // 遮蔽绑定与 Unbind 标记因此不会落到别的按键上。
+            for spelling in ["ctrl-?", "cmd-?", "ctrl-shift-/", "cmd-shift-/", "?", "ctrl-alt-q", "cmd-alt-q", "alt-1", "escape", "ctrl-enter", "cmd-enter", "ctrl-.", "cmd-."] {
+                let parsed = gpui_kit::Keystroke::parse(intern(spelling.to_owned())).unwrap_or_else(|err| panic!("{spelling} 解析失败：{err}"));
+                let back = parsed.unparse(os);
+                let again = gpui_kit::Keystroke::parse(intern(back.clone())).unwrap_or_else(|err| panic!("{back} 重新解析失败：{err}"));
+                assert_eq!(again, parsed, "{spelling} 往返成 {back} 后不是同一个按键");
             }
         }
     }

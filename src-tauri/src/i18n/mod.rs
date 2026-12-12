@@ -2022,6 +2022,7 @@ dict! {
     "ui.settings.keyConflictCommand" => "与另一个命令的组合键相同：{value}", "Another command already uses this shortcut: {value}";
     "ui.settings.keyConflictDisplay" => "与一个只展示条目的组合键相同：{value}", "An entry that cannot be rebound already uses this shortcut: {value}";
     "ui.settings.keyConflictInput" => "与输入框内建的按键相同，会破坏文本输入：{value}", "The text input already uses this key, so typing would break: {value}";
+    "ui.settings.keyRevoked" => "这些命令的改绑占用了刚恢复的出厂组合键，已撤销并回到各自的默认组合键：{value}", "These commands had been rebound to the shortcut that was just restored, so their custom shortcuts were undone: {value}";
     "ui.settings.keyUnavailable" => "快捷键文件暂时不可用，组合键没有保存。", "The shortcut file is unavailable, so nothing was saved.";
     "ui.settings.keyWriteFailed" => "组合键没有保存，原有绑定不受影响。", "The shortcut was not saved; existing bindings are unchanged.";
     "ui.settings.saving" => "正在保存设置…", "Saving settings…";
