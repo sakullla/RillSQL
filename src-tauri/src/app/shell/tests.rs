@@ -16470,3 +16470,82 @@ fn query_target_button_resolves_custom_prod_and_info_env_tags(cx: &mut gpui_kit:
     .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---------------------------------------------------------------- T3 只读连接：导入不降级、界面标识
+
+/// R1：导入连接文件覆盖同 id 的既有连接时保留较严格的只读，不把本机已有的只读连接改回可写；导入结果里说明。
+#[tokio::test]
+async fn importing_over_a_read_only_connection_keeps_it_read_only() {
+    let dir = std::env::temp_dir().join(format!("rillsql-import-readonly-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = AppServices::new(Arc::new(Service::new_for_test(dir.join("source.sqlite"))));
+    let mut draft = sample_draft(Engine::Postgres);
+    draft.name = "shop".into();
+    draft.save_password = false;
+    // 导出文件里的这条连接是可写的。
+    let id = source.save_connection(draft, None, None, None).await.unwrap().connection.id;
+    let file = dir.join("export.json");
+    crate::app::views::connections::export_rows(&source, None, None, &file).await.unwrap();
+
+    // 本机同 id 的连接是只读的。
+    let target = AppServices::new(Arc::new(Service::new_for_test(dir.join("target.sqlite"))));
+    let mut existing = sample_draft(Engine::Postgres);
+    existing.id = Some(id.clone());
+    existing.name = "shop".into();
+    existing.read_only = true;
+    target.save_connection(existing, None, None, None).await.unwrap();
+
+    let (count, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
+    assert_eq!(count, 1);
+    assert!(notes.iter().any(|note| note.contains("只读")), "导入结果要说明保持了只读：{notes:?}");
+    let rows = target.list_connections().await.unwrap();
+    let row = rows.iter().find(|row| row.saved.id == id).expect("导入后连接还在");
+    assert!(row.saved.read_only, "本机已有的只读连接不能被导入改回可写");
+
+    // 反过来：文件里是只读、本机可写时，导入照文件走。
+    let mut strict = sample_draft(Engine::Postgres);
+    strict.name = "shop".into();
+    strict.read_only = true;
+    strict.save_password = false;
+    let strict_id = source.save_connection(strict, None, None, None).await.unwrap().connection.id;
+    let strict_file = dir.join("strict.json");
+    crate::app::views::connections::export_rows(&source, Some(vec![strict_id.clone()]), None, &strict_file).await.unwrap();
+    let mut loose = sample_draft(Engine::Postgres);
+    loose.id = Some(strict_id.clone());
+    loose.name = "shop".into();
+    target.save_connection(loose, None, None, None).await.unwrap();
+    crate::app::views::connections::import_rows(&target, &strict_file, None).await.unwrap();
+    let rows = target.list_connections().await.unwrap();
+    assert!(rows.iter().find(|row| row.saved.id == strict_id).expect("连接还在").saved.read_only);
+    drop((source, target));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R1：只读连接在资源管理器连接行与状态栏都有只读标识；没开只读的连接不画。
+#[gpui_kit::test]
+fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, 1360., 800.);
+    let mut read_only = record_for("ro", "只读库", Engine::Postgres);
+    read_only.saved.read_only = true;
+    let writable = record_for("rw", "可写库", Engine::Postgres);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.rows = vec![read_only, writable];
+            view.model.connections.loaded = true;
+            view.model.shell.sidebar_open = true;
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("side-ro").is_some(), "只读连接行要画出来");
+        assert!(window.try_find("side-readonly-ro").is_some(), "连接行要画只读标识");
+        assert!(window.try_find("side-rw").is_some(), "可写连接行要画出来");
+        assert!(window.try_find("side-readonly-rw").is_none(), "没开只读的连接不画只读标识");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -23,6 +23,9 @@ pub struct QueryState {
     runs: Arc<Mutex<HashMap<String, Arc<RunSlot>>>>,
     history_path: PathBuf,
     history: Arc<tokio::sync::Mutex<Option<HistoryStore>>>,
+    /// 连接只读状态的同步快照（R1）：由应用服务在读连接列表、保存与删除时更新。
+    /// 查询执行前的守卫预检读它，不在执行链路上等配置库；快照里没有的连接按无法判定处理。
+    read_only: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 struct RunSlot {
@@ -123,7 +126,33 @@ impl QueryState {
             runs: Arc::new(Mutex::new(HashMap::new())),
             history_path,
             history: Arc::new(tokio::sync::Mutex::new(None)),
+            read_only: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// 整份替换连接只读快照（读连接列表之后）。
+    pub fn replace_read_only(&self, rows: impl IntoIterator<Item = (String, bool)>) {
+        if let Ok(mut snapshot) = self.read_only.lock() {
+            snapshot.clear();
+            snapshot.extend(rows);
+        }
+    }
+
+    pub fn note_read_only(&self, id: &str, read_only: bool) {
+        if let Ok(mut snapshot) = self.read_only.lock() {
+            snapshot.insert(id.to_owned(), read_only);
+        }
+    }
+
+    pub fn forget_read_only(&self, id: &str) {
+        if let Ok(mut snapshot) = self.read_only.lock() {
+            snapshot.remove(id);
+        }
+    }
+
+    /// 同步读取这条连接的只读状态；快照里没有时为 None。
+    pub fn cached_read_only(&self, id: &str) -> Option<bool> {
+        self.read_only.lock().ok().and_then(|snapshot| snapshot.get(id).copied())
     }
 
     pub fn from_config_path(config: &Path) -> Self {
@@ -170,8 +199,17 @@ impl Drop for Reservation {
     }
 }
 
+/// 只读预检用哪一份只读状态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Guarded {
+    /// 用 `QueryState` 里的同步快照（应用服务随连接列表、保存与删除更新）。
+    Check,
+    /// 调用方已经知道这条连接的只读状态（视图从应用服务的同一份快照里取）。
+    State(crate::application::guard::State),
+}
+
 pub async fn start_run(service: &Arc<Service>, state: &QueryState, request: StartRequest) -> Result<RunDto, String> {
-    start_workbench_run(service, state, request, None).await
+    start_workbench_run(service, state, request, None, Guarded::Check).await
 }
 
 pub(crate) async fn start_workbench_run(
@@ -179,6 +217,7 @@ pub(crate) async fn start_workbench_run(
     state: &QueryState,
     request: StartRequest,
     answers: Option<tokio::sync::mpsc::UnboundedReceiver<BatchAnswer>>,
+    guarded: Guarded,
 ) -> Result<RunDto, String> {
     let report = split_sql(&request.engine, &request.sql);
     if let Some(reason) = report.refusal {
@@ -242,6 +281,15 @@ pub(crate) async fn start_workbench_run(
     // 任何 await 之前占住这条连接，失败时由 Reservation 撤掉占位。
     let mut reservation = reserve_run(state, snapshot.clone(), Arc::clone(&cancel_flag))?;
     cancel_flag.store(false, Ordering::SeqCst);
+    // R1：只读连接上整批预检。占位在预检之前已拿到，所以预检期间同一条连接不会插进第二个执行。
+    let current = match guarded {
+        // 以配置库为准（同步读一次，不给执行链路加异步往返）；界面快照只用来画只读标识。
+        Guarded::Check => crate::application::guard::state_sync(service, &request.connection_id),
+        Guarded::State(current) => current,
+    };
+    if let Some(refusal) = crate::application::guard::run_refusal(current, &request.engine, &request.sql) {
+        return Err(refusal.message());
+    }
     let query = service.query_session(&request.connection_id).await?.ok_or_else(|| {
         // lost 状态明确拒绝新执行：结果未知的写语句不会被静默排队重放（R4）。
         if matches!(service.session_condition(&request.connection_id), Some(SessionCondition::Lost { .. })) {

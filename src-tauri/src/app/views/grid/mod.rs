@@ -1284,6 +1284,7 @@ impl GridPane {
         self.counting = None;
         self.count_scope = None;
         self.session.target = target;
+        self.sync_connection_read_only();
         self.session.locale = self.locale;
         self.edit_target = None;
         self.pending_edit = None;
@@ -1451,6 +1452,7 @@ impl GridPane {
         self.persist_column_layout();
         self.session.mode = GridMode::Table;
         let switched = self.session.switch_target(target);
+        self.sync_connection_read_only();
         self.session.locale = self.locale;
         self.session.set_page(0, limit);
         if switched {
@@ -1466,6 +1468,14 @@ impl GridPane {
         self.pending_page = None;
         self.search_text.clear();
         self.clear_search = true;
+    }
+
+    /// R1：目标换了之后按 AppServices 的同步快照设置这条连接的只读状态。
+    /// 只读连接上网格不暂存也不提交修改，只读标识的来源是连接本身；写入仍由应用层守卫再拦一道。
+    /// 快照里没有这条连接时按可写显示（是否真的能写由应用层守卫判定）。
+    fn sync_connection_read_only(&mut self) {
+        let read_only = self.services.cached_read_only(&self.session.target.connection_id).unwrap_or(false);
+        self.session.set_connection_read_only(read_only);
     }
 
     /// 表格控件自己的滚动句柄回到左上角（会话里的 scroll 只管可见行计算）。

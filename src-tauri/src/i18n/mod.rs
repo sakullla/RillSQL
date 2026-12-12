@@ -31,6 +31,28 @@ pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
     text
 }
 
+/// 后端（应用服务层）生成提示时用的界面语言。
+///
+/// 守卫等落点没有视图句柄，拿不到界面语言；外壳每次渲染时把当前语言同步到这里，
+/// 后端生成的提示因此和界面语言一致。测试与后台任务默认中文。
+/// 只是给提示选语言，不影响任何视图自己的文案。
+pub fn interface_locale() -> Locale {
+    match INTERFACE_LOCALE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Locale::En,
+        _ => Locale::ZhCn,
+    }
+}
+
+pub fn set_interface_locale(locale: Locale) {
+    let value = match locale {
+        Locale::En => 1,
+        Locale::ZhCn => 0,
+    };
+    INTERFACE_LOCALE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+static INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 macro_rules! dict {
     ($($key:literal => $zh:literal, $en:literal;)*) => {
         fn zh(key: &str) -> Option<&'static str> {
@@ -2630,6 +2652,24 @@ dict! {
     "mongo.status.readError" => "读取集合失败", "Failed to read collection";
     "diagram.status.empty" => "当前模式下没有可展示的表", "No tables to display in this schema";
     "diagram.action.fitView" => "适配画布", "Fit view";
+    // R1：只读连接守卫与只读标识。
+    "guard.op.query" => "执行查询", "running the query";
+    "guard.op.grid" => "提交表数据", "committing table data";
+    "guard.op.structure" => "执行结构变更", "applying the structure change";
+    "guard.op.migrate" => "写入迁移目标端", "writing to the migration target";
+    "guard.op.redis" => "执行 Redis 写命令", "running the Redis write command";
+    "guard.op.redisConsole" => "执行 Redis 查询台命令", "running the Redis console command";
+    "guard.op.mongo" => "修改 MongoDB 文档", "changing the MongoDB document";
+    "guard.readOnly.connection" => "连接为只读：{op}已被拦截，没有向服务器发送任何内容。已暂存的修改保留；在连接配置里关闭只读开关后可以恢复写入。", "This connection is read-only: {op} was blocked and nothing was sent to the server. Staged edits are kept; turn the read-only switch off in the connection settings to write again.";
+    "guard.readOnly.undetermined" => "无法确认这条连接是否只读（配置库打不开，或配置里没有这条连接）：{op}已按拦截处理，没有向服务器发送任何内容。", "It could not be confirmed whether this connection is read-only (the connection store cannot be opened, or it has no such connection): {op} was blocked and nothing was sent to the server.";
+    "guard.readOnly.statement" => "连接为只读：第 {n} 条语句会写入或无法判定是否会写入，整批没有发送。", "This connection is read-only: statement {n} writes or cannot be judged, so the whole batch was not sent.";
+    "guard.readOnly.redisCommand" => "连接为只读：{command} 不在只读命令清单里，没有发送。", "This connection is read-only: {command} is not in the read-only command list, so it was not sent.";
+    "ui.readonly.tag" => "只读", "Read-only";
+    "ui.readonly.hint" => "这条连接被标记为只读：写入操作会在发出前被拦截。", "This connection is marked read-only: writes are blocked before they are sent.";
+    "connections.editor.readOnly" => "只读连接", "Read-only connection";
+    "connections.editor.readOnlyHint" => "开启后，这条连接上所有会改变服务器数据或对象的操作都会在发出前被拦截；查询、导出与结构对比照常可用。", "When on, every operation on this connection that changes server data or objects is blocked before it is sent; queries, exports and structure comparison keep working.";
+    "connections.import.keptReadOnly" => "{name}：本机已有连接是只读，导入后保持只读。", "{name}: the connection already on this machine is read-only, so it stays read-only after the import.";
+    "grid.readonly.connection" => "连接为只读：这张表不能提交修改。", "This connection is read-only: changes to this table cannot be committed.";
 }
 
 #[cfg(test)]

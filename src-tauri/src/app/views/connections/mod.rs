@@ -182,6 +182,14 @@ impl ConnectionPage {
         }
     }
 
+    /// 表单里的只读开关（R1）。只读只能在这里改，没有会话级临时解除。
+    pub fn toggle_read_only(&mut self) -> bool {
+        let Some(draft) = self.editor.as_mut() else { return false };
+        draft.read_only = !draft.read_only;
+        self.draft_touched();
+        true
+    }
+
     /// 在表单里换数据库类型：能沿用的字段都留着（见 [`switch_engine`]），跨 SQLite 来回切也恢复先前暂存的字段。
     pub fn change_engine(&mut self, engine: Engine) {
         let Some(draft) = self.editor.clone() else { return };
@@ -217,6 +225,8 @@ impl ConnectionPage {
                 next.file_path = file_path.clone();
             }
         }
+        // 无论中间恢复的是哪一份暂存草稿，只读状态都跟着屏幕上的这一份走（R1）。
+        next.read_only = draft.read_only;
         self.editor = Some(next);
         self.issues.clear();
         self.draft_touched();
@@ -562,6 +572,8 @@ pub fn switch_engine(current: &ConnectionDraft, engine: Engine) -> ConnectionDra
     let mut next = blank_draft(engine);
     next.id = current.id.clone();
     next.name = current.name.clone();
+    // 只读是这条连接的配置，不是引擎的默认值：换数据库类型不会把它降回可写（R1）。
+    next.read_only = current.read_only;
     if current.env != before.env {
         next.env = current.env.clone();
     }
@@ -819,9 +831,17 @@ pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option
     let mut imported = 0;
     let mut skipped = parsed.skipped.into_iter().map(|row| format!("{}: {}", row.name, row.reason)).collect::<Vec<_>>();
     let groups = parsed.groups.clone();
+    // R1：覆盖同 id 的既有连接时保留较严格的只读，不把本机已有的只读连接改回可写；读不到本机清单时无从比较。
+    let existing = services.list_connections().await.unwrap_or_default();
     let mut imported_ids = Vec::new();
     for saved in parsed.connections {
-        let draft = draft_from_saved(&saved);
+        let mut draft = draft_from_saved(&saved);
+        if let Some(row) = existing.iter().find(|row| row.saved.id == saved.id).filter(|row| row.saved.read_only && !draft.read_only) {
+            draft.read_only = true;
+            let locale = crate::i18n::interface_locale();
+            let template = crate::i18n::text(locale, "connections.import.keptReadOnly");
+            skipped.push(crate::i18n::fill(&template, &[("name", &row.saved.name)]));
+        }
         match save_draft(services, draft, &Secrets::default()).await {
             Ok(outcome) => {
                 imported += 1;
@@ -1226,6 +1246,41 @@ mod tests {
         draft.id = Some("c1".into());
         assert_eq!(switch_engine(&draft, Engine::Postgres).id.as_deref(), Some("c1"));
         assert_eq!(switch_engine(&draft, Engine::Mysql), draft, "同一类型原样返回");
+    }
+
+    /// R1：只读是连接的配置，不是引擎的默认值。编辑连接时换数据库类型（含跨文件型来回切）只读不变；
+    /// 表单里的开关是唯一的修改入口。
+    #[test]
+    fn switching_engine_never_downgrades_read_only() {
+        for engine in engines() {
+            let mut draft = sample_draft(engine);
+            draft.read_only = true;
+            for target in engines() {
+                assert!(switch_engine(&draft, target).read_only, "{engine:?} → {target:?}");
+            }
+            draft.read_only = false;
+            for target in engines() {
+                assert!(!switch_engine(&draft, target).read_only, "{engine:?} → {target:?}");
+            }
+        }
+
+        // 表单里换类型（含 SQLite 来回切，走暂存草稿恢复）同样沿用屏幕上的只读状态。
+        let mut page = ConnectionPage::default();
+        page.start_new(Engine::Mysql);
+        page.editor.as_mut().unwrap().host = "db.example.test".into();
+        page.editor.as_mut().unwrap().username = "app".into();
+        assert!(page.toggle_read_only());
+        page.change_engine(Engine::Mariadb);
+        assert!(page.editor.as_ref().unwrap().read_only, "联网引擎之间换类型");
+        page.change_engine(Engine::Sqlite);
+        assert!(page.editor.as_ref().unwrap().read_only, "切到文件型");
+        page.change_engine(Engine::Mysql);
+        assert!(page.editor.as_ref().unwrap().read_only, "从暂存草稿恢复也不降级");
+        // 开关本身可来回切，关闭后写入恢复。
+        assert!(page.toggle_read_only());
+        assert!(!page.editor.as_ref().unwrap().read_only);
+        page.change_engine(Engine::Postgres);
+        assert!(!page.editor.as_ref().unwrap().read_only);
     }
 
     /// 只选了类型或环境的新草稿不算“填过”；填了任何字段或密码就算。

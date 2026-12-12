@@ -250,7 +250,12 @@ fn set_consequences(text: &str, words: &Words) -> Vec<Consequence> {
     let mut out = Vec::new();
     // 会话级 SET 只影响当前连接；只有服务端级设置才算改动服务器状态。
     let upper = text.to_ascii_uppercase();
-    let global = words.has("GLOBAL") || words.has("PERSIST") || upper.contains("@@GLOBAL.");
+    // PERSIST_ONLY 与 PERSIST 同族：都写进服务器配置（前者不改运行时值），同样按服务端状态确认。
+    let global = words.has("GLOBAL")
+        || words.has("PERSIST")
+        || words.has("PERSIST_ONLY")
+        || upper.contains("@@GLOBAL.")
+        || upper.contains("@@PERSIST_ONLY.");
     if global {
         let scheduler = upper.contains("EVENT_SCHEDULER");
         let kind = if scheduler { RiskKind::ExternalSchedule } else { RiskKind::ServerState };

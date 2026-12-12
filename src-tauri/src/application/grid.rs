@@ -265,6 +265,10 @@ pub async fn export(service: &Service, request: &ExportRequest) -> Result<Export
 pub async fn commit(service: &Service, request: &CommitRequest, confirmed: bool) -> Result<CommitDto, String> {
     require_commit(confirmed)?;
     let changes = map_changes(&request.changes)?;
+    // R1：只读连接上不发出任何写入；已暂存的修改留在界面上，由调用方把原因显示在提交条。
+    crate::application::guard::ensure_writable(service, &request.table.connection_id, crate::application::guard::Operation::GridCommit)
+        .await
+        .map_err(|refusal| refusal.message())?;
     let business = business(service, &request.table.connection_id).await?;
     let state = business.state();
     if !state.allows_statements() {

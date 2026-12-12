@@ -4,6 +4,7 @@
 pub(crate) mod ddl;
 pub(crate) mod files;
 pub(crate) mod grid;
+pub(crate) mod guard;
 pub(crate) mod mongo;
 pub(crate) mod redis;
 pub(crate) mod tasks;
@@ -50,12 +51,25 @@ impl AppServices {
     }
 
     pub async fn list_connections(&self) -> Result<Vec<ConnectionRecord>, String> {
-        self.connections.list().await
+        let rows = self.connections.list().await?;
+        // 只读状态的同步快照跟着连接列表走：界面与查询执行前的守卫预检读它，不在任务里等配置库。
+        self.query.replace_read_only(rows.iter().map(|row| (row.saved.id.clone(), row.saved.read_only)));
+        Ok(rows)
+    }
+
+    /// 同步读取这条连接的只读状态：快照里有才回答，没有为 None（调用方按无法判定处理）。
+    pub fn cached_read_only(&self, id: &str) -> Option<bool> {
+        self.query.cached_read_only(id)
+    }
+
+    fn note_read_only(&self, id: &str, read_only: bool) {
+        self.query.note_read_only(id, read_only);
     }
 
     pub async fn save_connection(&self, draft: ConnectionDraft, password: Option<String>, ssh_password: Option<String>, ssh_passphrase: Option<String>) -> Result<SaveOutcome, ServiceError> {
         let save_password = draft.save_password;
-        self.connections
+        let outcome = self
+            .connections
             .save(
                 draft,
                 SecretInput {
@@ -65,11 +79,15 @@ impl AppServices {
                     save_password,
                 },
             )
-            .await
+            .await?;
+        self.note_read_only(&outcome.connection.id, outcome.connection.read_only);
+        Ok(outcome)
     }
 
     pub async fn delete_connection(&self, id: &str) -> Result<DeleteOutcome, String> {
-        self.connections.delete(id).await
+        let outcome = self.connections.delete(id).await?;
+        self.query.forget_read_only(id);
+        Ok(outcome)
     }
 
     pub async fn test_connection(&self, id: &str, password: Option<String>, ssh_password: Option<String>, ssh_passphrase: Option<String>) -> Result<TestReport, String> {
@@ -136,7 +154,12 @@ impl AppServices {
     }
 
     pub(crate) async fn insert_imported_connection(&self, draft: &ConnectionDraft) -> Result<crate::connections::store::ImportInsert, ServiceError> {
-        self.connections.insert_imported_connection(draft).await
+        let outcome = self.connections.insert_imported_connection(draft).await?;
+        if matches!(outcome, crate::connections::store::ImportInsert::Inserted) {
+            // 导入自己生成连接 id：按 id 记不到快照上，直接重读一次连接列表把快照对齐。
+            let _ = self.list_connections().await;
+        }
+        Ok(outcome)
     }
 
     pub async fn list_tags(&self) -> Result<Vec<EnvTag>, String> {

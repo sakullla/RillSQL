@@ -228,6 +228,8 @@ fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermine
         // 服务端级设置与账号口令会改动服务器状态。
         ("mysql", "SET GLOBAL max_connections = 50"),
         ("mysql", "SET PERSIST max_connections = 50"),
+        ("mysql", "SET PERSIST_ONLY max_connections = 50"),
+        ("mysql", "SET @@PERSIST_ONLY.max_connections = 50"),
         ("mysql", "SET @@GLOBAL.max_connections = 50"),
         ("mysql", "SET PASSWORD FOR app = 'x'"),
         // 其它写入与整段里混进一条写入。
@@ -245,6 +247,24 @@ fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermine
     assert!(split::is_guarded_read_only("postgres", "BEGIN"));
     assert!(!split::is_clearly_read_only("mariadb", "ANALYZE FORMAT=JSON SELECT 1"));
     assert!(split::is_guarded_read_only("mariadb", "ANALYZE FORMAT=JSON SELECT 1"));
+}
+
+/// `PERSIST_ONLY` 与 `PERSIST` 同族：守卫判定拦截，风险分类也按服务端状态要求确认。
+#[test]
+fn persist_only_is_a_server_side_setting() {
+    for sql in ["SET PERSIST_ONLY max_connections = 50", "SET @@PERSIST_ONLY.max_connections = 50"] {
+        assert!(!split::is_guarded_read_only("mysql", sql), "{sql} 应当按拦截处理");
+        let report = super::risk::assess("mysql", sql);
+        assert_eq!(report.statements.len(), 1, "{sql}: {:?}", report.statements);
+        assert!(
+            report.statements[0].consequences.iter().any(|item| item.kind == super::risk::RiskKind::ServerState),
+            "{sql}: {:?}",
+            report.statements[0].consequences
+        );
+    }
+    // 会话级 SET 仍然直通。
+    assert!(split::is_guarded_read_only("mysql", "SET SESSION max_connections = 50"));
+    assert!(!super::risk::assess("mysql", "SET SESSION max_connections = 50").needs_confirmation());
 }
 
 #[test]

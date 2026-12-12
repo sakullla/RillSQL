@@ -619,6 +619,8 @@ pub struct SharedGrid {
     /// TSV 里数据库 NULL 的显示文本；SQL 字面量始终是 NULL。
     null_copy: String,
     readonly_reason: String,
+    /// 连接配置里开了只读（R1）：这张表不能暂存或提交修改，来源与表结构无关。
+    connection_read_only: bool,
     seq: u64,
     pub token: u64,
     sql: String,
@@ -795,6 +797,7 @@ impl SharedGrid {
             export_revision: 0,
             null_copy: "NULL".to_owned(),
             readonly_reason: String::new(),
+            connection_read_only: false,
             seq: 0,
             token: 0,
             sql: String::new(),
@@ -1083,14 +1086,17 @@ impl SharedGrid {
         self.mode == GridMode::Query && self.readonly_reason == "grid.readonly.locatePending"
     }
 
-    /// 查询结果能否点“解锁编辑”：结构证明已通过、还没开始读主键。
+    /// 查询结果能否点“解锁编辑”：结构证明已通过、还没开始读主键。连接只读时不能解锁。
     pub fn unlockable(&self) -> bool {
-        self.mode == GridMode::Query && self.readonly_reason == "grid.readonly.locked"
+        !self.connection_read_only && self.mode == GridMode::Query && self.readonly_reason == "grid.readonly.locked"
     }
 
     /// 点了“解锁编辑”：再证明一次这条语句（去注释后）是单表 SELECT。通过后进入“正在确认唯一键”，
     /// 由调用方读结构并交给 finish_locate；不通过则把具体原因留在只读标签旁。
     pub fn begin_unlock(&mut self, live: bool) -> Result<TableProof, &'static str> {
+        if self.connection_read_only {
+            return Err("grid.readonly.connection");
+        }
         if self.mode != GridMode::Query {
             return Err("grid.readonly.notSelect");
         }
@@ -1119,7 +1125,7 @@ impl SharedGrid {
     }
 
     pub fn writable(&self) -> bool {
-        self.readonly_reason.is_empty() && self.schema.as_ref().is_some_and(|schema| schema.kind == "table" && !schema.key.is_empty())
+        !self.connection_read_only && self.readonly_reason.is_empty() && self.schema.as_ref().is_some_and(|schema| schema.kind == "table" && !schema.key.is_empty())
     }
 
     /// 读这份行列时用的预览上限；查看、复制、编辑、WHERE、导出和外键判断都按它比较。
@@ -1158,8 +1164,22 @@ impl SharedGrid {
     }
 
     /// 只读时给出的具体原因；可写时为空。界面用它解释禁写，而不是只画一个“只读”。
+    /// 连接开了只读（R1）时，来源是连接本身，优先于表结构与查询结果的原因。
     pub fn readonly_reason(&self) -> &str {
-        &self.readonly_reason
+        if self.connection_read_only {
+            "grid.readonly.connection"
+        } else {
+            &self.readonly_reason
+        }
+    }
+
+    /// 这条连接在配置库里开了只读：网格不能暂存或提交任何修改。
+    pub fn set_connection_read_only(&mut self, value: bool) {
+        self.connection_read_only = value;
+    }
+
+    pub fn connection_read_only(&self) -> bool {
+        self.connection_read_only
     }
 
     pub fn uncommitted(&self) -> bool {
@@ -3282,10 +3302,10 @@ impl SharedGrid {
         let key = match gate {
             Gate::Writable => return String::new(),
             Gate::Readonly => {
-                if self.readonly_reason.is_empty() {
+                if self.readonly_reason().is_empty() {
                     "grid.status.readonly"
                 } else {
-                    self.readonly_reason.as_str()
+                    self.readonly_reason()
                 }
             }
             Gate::Unlocated => "grid.status.unlocated",
@@ -3420,6 +3440,10 @@ impl SharedGrid {
     }
 
     pub fn stage_insert(&mut self) -> Gate {
+        if self.connection_read_only {
+            // 只读连接：不新增暂存行，也不动表结构给出的原因。
+            return Gate::Readonly;
+        }
         if self.mode == GridMode::Query || !self.writable() {
             // 查询结果本身不能新增行：即使定位成功，也只读。原因要具体，不能退回一句"只读"。
             if self.readonly_reason.is_empty() {
@@ -8687,6 +8711,43 @@ mod tests {
         assert!(pending.unlockable(), "读主键失败后可以再试");
         assert!(!pending.relock(), "不在等解锁时不算失败");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1：连接开了只读时，网格的只读来源是连接本身（优先于表结构与查询结果的原因），
+    /// 不能暂存、不能提交、也不能“解锁编辑”；已经暂存的修改不丢。
+    #[test]
+    fn a_read_only_connection_is_its_own_readonly_source() {
+        let mut grid = defaults_grid(vec![row("1", vec![Some("1"), None, None, Some("甲"), None, None, None], true)]);
+        assert!(grid.writable());
+        assert_eq!(grid.readonly_reason(), "");
+        // 先暂存一条修改，再把连接标成只读：暂存保留，提交被拒。
+        let row_id = grid.row_id(0).unwrap().to_owned();
+        assert_eq!(grid.stage_text_by_id(&row_id, 3, Some("乙".into())), Gate::Writable);
+        assert!(grid.uncommitted());
+        grid.set_connection_read_only(true);
+        assert!(grid.connection_read_only());
+        assert!(!grid.writable());
+        assert_eq!(grid.readonly_reason(), "grid.readonly.connection");
+        assert!(grid.uncommitted(), "被拦下时已暂存的编辑保留");
+        assert_eq!(grid.gate_text(Gate::Readonly), i18n::text(Locale::ZhCn, "grid.readonly.connection"));
+        assert_ne!(i18n::text(Locale::En, "grid.readonly.connection"), "grid.readonly.connection", "英文界面也要有这句原因");
+        assert_eq!(grid.stage_insert(), Gate::Readonly, "只读连接上不再新增暂存行");
+        assert!(grid.uncommitted());
+
+        // 查询结果在只读连接上同样不能解锁。
+        let mut query = SharedGrid::new();
+        query.target.engine = "mysql".into();
+        query.target.connection_id = "shop".into();
+        query.show_query_sheet("select note from orders", vec!["note".into()], vec![vec![Some("甲".into())]], false, Some(1));
+        query.set_connection_read_only(true);
+        assert!(!query.unlockable());
+        assert_eq!(query.begin_unlock(true), Err("grid.readonly.connection"));
+        assert_eq!(query.readonly_reason(), "grid.readonly.connection");
+
+        // 关闭开关后恢复可写。
+        grid.set_connection_read_only(false);
+        assert!(grid.writable());
+        assert_eq!(grid.readonly_reason(), "");
     }
 
     fn defaults_schema() -> TableSchema {

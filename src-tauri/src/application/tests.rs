@@ -7,7 +7,7 @@ use crate::connections::Service;
 use crate::connections::transaction::TransactionCoordinator;
 use crate::compare::{DataRequest, DataTableRequest, SideRequest, StructureRequest};
 use crate::connections::commands::ConnectionsState;
-use crate::connections::model::{ConnectionDraft, Engine as ConnEngine};
+use crate::connections::model::{ConnectionDraft, Engine as ConnEngine, SecretInput};
 use crate::ddl::{Action, StepStatus};
 use crate::ddl::model::{ColumnDraft, DefaultSpec};
 use crate::dump::dump::DumpRequest;
@@ -18,6 +18,7 @@ use crate::state::{AppState, Platform, SessionState, ShellSettings};
 use crate::grid::commands::{ChangeArg, CommitRequest, CountRequest, ExportRequest, FilterArg, PageRequest, TableRef, ValueArg};
 use crate::adapters::mongodb::docs;
 use crate::transaction::{ControlOutcome, ControlSql, StatementOutcome, TransactionEffect, TransactionState, UnknownReason};
+use crate::adapters::redis::keys::RedisMutation;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rillsql-app-{name}-{}", uuid::Uuid::new_v4()));
@@ -1046,4 +1047,307 @@ async fn superseded_compare_dump_and_migrate_drop_the_result_and_its_progress() 
     }
     assert_eq!(moved.load(std::sync::atomic::Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- R1 只读连接守卫
+
+/// 保存一条连接（不打开）。用于只读守卫：拦截发生在取会话之前，不需要真的连上。
+async fn save_connection(service: &Service, id: &str, engine: ConnEngine, read_only: bool) {
+    let mut draft = ConnectionDraft::blank(engine);
+    draft.id = Some(id.to_owned());
+    draft.name = id.to_owned();
+    draft.read_only = read_only;
+    match engine {
+        ConnEngine::Sqlite => draft.file_path = format!("{id}.sqlite"),
+        ConnEngine::Redis => {
+            draft.host = "127.0.0.1".into();
+            draft.database = "0".into();
+        }
+        ConnEngine::Mongodb => {
+            draft.host = "127.0.0.1".into();
+            draft.database = "admin".into();
+        }
+        other => {
+            draft.host = "db.example.test".into();
+            draft.username = "app".into();
+            draft.database = "app".into();
+            let _ = other;
+        }
+    }
+    service.save(draft, SecretInput::default()).await.expect("保存连接");
+}
+
+/// 建一个真实 SQLite 文件、保存并打开 `notes` 连接；`read_only` 写进连接配置。
+async fn open_notes(name: &str, setup: &[&str], read_only: bool) -> (std::path::PathBuf, Arc<Service>, std::path::PathBuf) {
+    let dir = temp_dir(name);
+    let database = dir.join("notes.sqlite");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(true))
+        .await
+        .unwrap();
+    for sql in setup {
+        sqlx::query(sqlx::AssertSqlSafe((*sql).to_owned())).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
+    let mut draft = ConnectionDraft::blank(ConnEngine::Sqlite);
+    draft.id = Some("notes".to_owned());
+    draft.name = "笔记".to_owned();
+    draft.file_path = database.display().to_string();
+    draft.read_only = read_only;
+    service.save(draft, SecretInput::default()).await.expect("保存连接");
+    let outcome = service.open("notes", SecretInput::default()).await.expect("打开连接");
+    assert!(outcome.connected, "测试连接没有打开");
+    (dir, service, database)
+}
+
+const READ_ONLY_SETUP: &[&str] = &["CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)", "INSERT INTO customers (id, name) VALUES (1, '甲')"];
+
+/// R1：只读连接上六个写入落点逐个被拦，服务器侧没有变化；读取照常。
+#[tokio::test]
+async fn a_read_only_connection_blocks_every_write_landing_point() {
+    let (dir, service, database) = open_notes("readonly-guard", READ_ONLY_SETUP, true).await;
+    let app = AppServices::new(Arc::clone(&service));
+    // 查询执行前的守卫读应用服务的同步快照：先读一次连接列表把快照填上。
+    assert!(!app.list_connections().await.expect("连接列表").is_empty());
+    assert_eq!(app.cached_read_only("notes"), Some(true));
+    let blocked = |message: String| {
+        assert!(message.contains("只读"), "拦截原因要写明连接为只读：{message}");
+        message
+    };
+
+    // 网格提交（含数据导入走的同一条路）。
+    blocked(err_text(crate::application::grid::commit(&service, &commit_request("notes", "customers"), true).await));
+    assert_eq!(name_on_disk(&database, 1).await, "甲", "服务器侧没有变化");
+    // 结构变更、库级管理、对象树危险操作与对象编辑器。
+    let request = crate::application::ddl::request("main".to_owned(), String::new(), "sqlite", Action::Vacuum).unwrap();
+    blocked(err_text(crate::application::ddl::execute_request(&service, "notes", &request, &["VACUUM;".to_owned()], true).await));
+    blocked(err_text(crate::application::ddl::execute_request_tracked(&service, "notes", &request, &["VACUUM;".to_owned()], true).await));
+
+    // 查询执行：整批预检，含一条写入就整批不发送，并指出第一条被拦语句的序号。
+    let batch = super::work::start_query(
+        &service,
+        &app.query,
+        &app.tasks,
+        "query-tab",
+        StartRequest { sql: "SELECT 1; UPDATE customers SET name = '丙'; SELECT 2".to_owned(), ..select_request() },
+    )
+    .await;
+    let message = blocked(err_text(batch));
+    assert!(message.contains("第 2 条"), "要指出第一条被拦语句：{message}");
+    assert_eq!(name_on_disk(&database, 1).await, "甲", "整批没有发送");
+
+    // 迁移目标端：源端只读不拦，目标端只读才拦。
+    save_connection(&service, "copy", ConnEngine::Sqlite, true).await;
+    let table = |id: &str| MigrateTableRef { connection_id: id.to_owned(), engine: "sqlite".to_owned(), database: "main".to_owned(), schema: String::new(), table: "customers".to_owned() };
+    let tasks = super::TaskBoard::new();
+    let token = tasks.begin("migrate");
+    blocked(err_text(super::work::migrate_data(&service, &tasks, "migrate", token, &MigrateRequest { id: "move".to_owned(), source: table("notes"), target: table("copy"), mapping: Vec::new(), options: None }, &|_| {}).await));
+
+    // 读取照常：SELECT、执行计划、网格读取与导出。
+    let read = super::work::start_query(&service, &app.query, &app.tasks, "query-read", select_request()).await.expect("只读连接上 SELECT 照常");
+    match read {
+        TaskOutcome::Current { value, .. } => assert!(value.statements.iter().any(|item| item.sql.contains("SELECT 1"))),
+        other => panic!("只读连接上的只读查询被拦：{other:?}"),
+    }
+    // 同一条连接一次只允许一个 run：等上一条跑完再发执行计划。
+    for _ in 0..200 {
+        if !app.query.is_connection_busy("notes") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let plan = super::work::start_query(
+        &service,
+        &app.query,
+        &app.tasks,
+        "query-plan",
+        StartRequest { sql: "EXPLAIN QUERY PLAN SELECT * FROM customers".to_owned(), ..select_request() },
+    )
+    .await
+    .expect("只读连接上执行计划照常");
+    assert!(matches!(plan, TaskOutcome::Current { .. }));
+    assert_eq!(name_of(&crate::application::grid::page(&service, &customers_page()).await.unwrap(), "1"), Some("甲".to_owned()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1：Redis 与 MongoDB 的写入口在只读连接上被拦；Redis 只读命令白名单之外的命令（含认不出的命令）一律拦截。
+#[tokio::test]
+async fn read_only_redis_and_mongo_writes_are_blocked_before_the_session() {
+    let dir = temp_dir("readonly-redis-mongo");
+    let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
+    save_connection(&service, "cache", ConnEngine::Redis, true).await;
+    save_connection(&service, "docs", ConnEngine::Mongodb, true).await;
+    save_connection(&service, "open-cache", ConnEngine::Redis, false).await;
+
+    let read_only = |message: String| assert!(message.contains("只读"), "拦截原因要写明连接为只读：{message}");
+    // Redis 的类型化写入口：连接没打开时照旧给「还没有打开」，不再往后发命令；
+    // 连接打开后由守卫拦下（白名单之外的命令含认不出的命令一律拦截，见下一条纯判定测试）。
+    for refused in [
+        redis::exec(&service, "cache", "SET".to_owned(), vec!["user:1".to_owned(), "x".to_owned()], true).await.unwrap_err(),
+        redis::mutate(&service, "cache", RedisMutation::SetString { key: "user:1".to_owned(), value: "x".to_owned() }, true).await.unwrap_err(),
+        redis::set_ttl(&service, "cache", "user:1".to_owned(), Some(60), true).await.unwrap_err(),
+        redis::delete_keys(&service, "cache", vec!["user:1".to_owned()], true).await.unwrap_err(),
+        redis::rename_key(&service, "cache", "user:1".to_owned(), "user:2".to_owned(), true).await.unwrap_err(),
+        redis::slowlog_reset(&service, "cache", String::new(), true).await.unwrap_err(),
+        redis::client_kill(&service, "cache", String::new(), "1".to_owned(), true).await.unwrap_err(),
+        redis::publish(&service, "cache", "channel".to_owned(), "payload".to_owned()).await.unwrap_err(),
+    ] {
+        assert!(refused.contains("还没有打开"), "{refused}");
+    }
+    let get = redis::exec(&service, "cache", "GET".to_owned(), vec!["user:1".to_owned()], false).await.unwrap_err();
+    assert!(get.contains("还没有打开"), "只读命令不在拦截范围：{get}");
+
+    // MongoDB：连接没打开之前就由守卫拦下，原因写明连接为只读。
+    read_only(crate::application::mongo::insert_document(&service, "docs", "shop", "customers", "{\"name\": \"甲\"}").await.unwrap_err());
+    read_only(crate::application::mongo::replace_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", "{\"name\": \"乙\"}").await.unwrap_err());
+    read_only(crate::application::mongo::delete_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", true).await.unwrap_err());
+
+    // 没开只读的连接行为不变。
+    let writable = redis::exec(&service, "open-cache", "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], true).await.unwrap_err();
+    assert!(writable.contains("还没有打开"), "{writable}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1：Redis 命令按已知状态判定——只读连接上只放行显式只读命令白名单，判定不出时一律拦截。
+#[test]
+fn read_only_redis_commands_are_judged_by_state() {
+    use crate::application::guard::{redis_command_refusal, State};
+    let args = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+    // 可写连接不受守卫影响。
+    assert!(redis_command_refusal(State::Writable, "SET", &args(&["a", "b"])).is_none());
+    // 只读连接：白名单内的读命令放行，其余（含现有分级默认 Readonly 的未知命令）拦截。
+    assert!(redis_command_refusal(State::ReadOnly, "GET", &args(&["a"])).is_none());
+    assert!(redis_command_refusal(State::ReadOnly, "CONFIG", &args(&["GET", "maxmemory"])).is_none());
+    for (word, list) in [("SET", vec!["a", "b"]), ("CONFIG", vec!["SET", "maxmemory", "1"]), ("SOMETHINGNEW", vec![])] {
+        let refusal = redis_command_refusal(State::ReadOnly, word, &args(&list)).expect("应当拦截");
+        assert!(refusal.message_in(crate::i18n::Locale::ZhCn).contains("只读"), "{word}");
+    }
+    // 判定不出是否只读：一律拦截。
+    assert!(redis_command_refusal(State::Undetermined, "GET", &args(&["a"])).is_some());
+}
+
+/// R1：守卫对配置库打不开、或配置库中不存在的连接 id 按无法判定拦截；只有确认存在的可写连接才放行。
+#[tokio::test]
+async fn an_unknown_connection_is_blocked_as_undetermined() {
+    let dir = temp_dir("readonly-unknown");
+    let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
+    save_connection(&service, "known", ConnEngine::Sqlite, false).await;
+
+    let unknown = err_text(crate::application::grid::commit(&service, &commit_request("unknown", "customers"), true).await);
+    assert!(unknown.contains("无法确认") && unknown.contains("只读"), "{unknown}");
+    let known = err_text(crate::application::grid::commit(&service, &commit_request("known", "customers"), true).await);
+    assert!(!known.contains("只读"), "确认存在的可写连接不受守卫影响：{known}");
+
+    // 配置库打不开：判定不出，同样拦截。
+    let blocked = dir.join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("connections.sqlite"), "not a database").unwrap();
+    let broken = Arc::new(Service::new_for_test(blocked.join("connections.sqlite")));
+    let refused = err_text(crate::application::grid::commit(&broken, &commit_request("known", "customers"), true).await);
+    assert!(refused.contains("无法确认"), "{refused}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&blocked);
+}
+
+/// R1：守卫给出的原因中英文都有，且带被拦的操作。
+#[test]
+fn guard_messages_follow_the_interface_language() {
+    use crate::application::guard::{Operation, ReadOnly, Reason};
+    let read_only = ReadOnly { operation: Operation::GridCommit, reason: Reason::ConnectionReadOnly };
+    let zh = read_only.message_in(crate::i18n::Locale::ZhCn);
+    let en = read_only.message_in(crate::i18n::Locale::En);
+    assert!(zh.contains("连接为只读") && zh.contains("提交表数据"), "{zh}");
+    assert!(en.contains("read-only") && en.contains("committing table data"), "{en}");
+    assert!(!crate::ddl::english::has_cjk(&en), "{en}");
+    let statement = ReadOnly { operation: Operation::Query, reason: Reason::Statement(3) }.message_in(crate::i18n::Locale::ZhCn);
+    assert!(statement.contains("第 3 条"), "{statement}");
+    let undetermined = ReadOnly { operation: Operation::Structure, reason: Reason::Undetermined }.message_in(crate::i18n::Locale::ZhCn);
+    assert!(undetermined.contains("无法确认") && undetermined.contains("结构变更"), "{undetermined}");
+    let redis = ReadOnly { operation: Operation::Redis, reason: Reason::RedisCommand("SET".to_owned()) }.message_in(crate::i18n::Locale::En);
+    assert!(redis.contains("SET") && !crate::ddl::english::has_cjk(&redis), "{redis}");
+}
+
+/// R1 防遗漏：必须调用守卫的写入入口清单。命中数只许增加——入口只增不减，
+/// 每个入口的函数体里至少要有一处守卫调用。
+const GUARDED_ENTRIES: &[(&str, &str, &str)] = &[
+    ("query/commands.rs", "start_workbench_run", "guard::run_refusal("),
+    ("query/commands.rs", "start_workbench_run", "guard::state_sync("),
+    ("application/grid.rs", "commit", "guard::ensure_writable("),
+    ("application/ddl.rs", "execute_request_tracked", "guard::ensure_writable("),
+    ("application/work.rs", "migrate_data", "guard::ensure_writable("),
+    ("application/redis.rs", "exec", "ensure_redis_command_writable("),
+    ("application/redis.rs", "mutate", "ensure_writable(service"),
+    ("application/redis.rs", "delete_keys", "ensure_writable(service"),
+    ("application/redis.rs", "rename_key", "ensure_writable(service"),
+    ("application/redis.rs", "batch", "ensure_writable(service"),
+    ("application/redis.rs", "slowlog_reset", "ensure_writable(service"),
+    ("application/redis.rs", "client_kill", "ensure_writable(service"),
+    ("application/redis.rs", "publish", "ensure_writable(service"),
+    ("application/mongo.rs", "replace_document", "ensure_writable(service"),
+    ("application/mongo.rs", "insert_document", "ensure_writable(service"),
+    ("application/mongo.rs", "delete_document", "ensure_writable(service"),
+];
+
+/// 入口清单的记录下限：清单变短说明有写入入口从守卫下溜走了。
+const GUARDED_ENTRY_MINIMUM: usize = 16;
+
+/// 取一个函数（`fn name(` 到与它同一缩进的收尾 `}`）的源码。
+fn function_body(source: &str, name: &str) -> String {
+    let source = source.replace("\r\n", "\n");
+    let at = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("源码里没有函数 {name}"));
+    let line = source[..at].rfind('\n').map_or(0, |end| end + 1);
+    let indent: String = source[line..at].chars().take_while(|ch| *ch == ' ').collect();
+    let close = format!("\n{indent}}}\n");
+    let end = source[at..].find(&close).unwrap_or_else(|| panic!("函数 {name} 没有找到收尾")) + at + close.len();
+    source[line..end].to_owned()
+}
+
+fn guard_problems(files: &[(String, String)], entries: &[(&str, &str, &str)], minimum: usize) -> Vec<String> {
+    let mut problems = Vec::new();
+    if entries.len() < minimum {
+        problems.push(format!("守卫入口清单由 {minimum} 条减到 {} 条：写入入口必须留在清单里", entries.len()));
+    }
+    for (file, function, needle) in entries {
+        let Some((_, source)) = files.iter().find(|(name, _)| name == file) else {
+            problems.push(format!("{file} 不存在，清单需要更新"));
+            continue;
+        };
+        if !function_body(source, function).contains(needle) {
+            problems.push(format!("{file}::{function} 没有调用守卫（找不到 `{needle}`）"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn every_write_entry_point_calls_the_read_only_guard() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files: Vec<(String, String)> = GUARDED_ENTRIES
+        .iter()
+        .map(|(file, _, _)| (*file).to_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|file| {
+            let source = std::fs::read_to_string(root.join(&file)).unwrap_or_else(|err| panic!("读不到 {file}：{err}"));
+            (file, source)
+        })
+        .collect();
+    let problems = guard_problems(&files, GUARDED_ENTRIES, GUARDED_ENTRY_MINIMUM);
+    assert!(problems.is_empty(), "只读守卫入口清单未通过：\n{}", problems.join("\n"));
+
+    // 棘轮自测：清单变短、或某个入口里的守卫调用被删掉，都必须被发现。
+    let mut shortened = GUARDED_ENTRIES.to_vec();
+    shortened.pop();
+    assert!(!guard_problems(&files, &shortened, GUARDED_ENTRY_MINIMUM).is_empty(), "清单变短没有被发现");
+    let mut stripped = files.clone();
+    if let Some((_, source)) = stripped.iter_mut().find(|(name, _)| name == "application/grid.rs") {
+        *source = source.replace("guard::ensure_writable(", "// guard removed");
+    }
+    assert!(
+        guard_problems(&stripped, GUARDED_ENTRIES, GUARDED_ENTRY_MINIMUM).iter().any(|problem| problem.contains("application/grid.rs::commit")),
+        "删掉守卫调用没有被发现"
+    );
 }

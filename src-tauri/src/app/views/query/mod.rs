@@ -2190,20 +2190,25 @@ impl QueryPane {
         let (snapshots, mut received) = tokio::sync::mpsc::channel::<Result<RunDto, String>>(1);
         let (answers, decisions) = tokio::sync::mpsc::unbounded_channel();
         self.batch_controls.insert(ticket.tab_id.clone(), BatchControl { ticket: ticket.clone(), answers, answered: None });
+        let request = crate::query::commands::StartRequest {
+            connection_id: prepared.connection_id.clone(),
+            connection_name: prepared.connection_name.clone(),
+            database: prepared.database.clone(),
+            engine: prepared.engine.clone(),
+            sql: prepared.sql.clone(),
+            limit: prepared.limit,
+            timeout_ms,
+        };
+        // R1：发起执行前先过只读守卫。状态取自 AppServices 的同步快照，界面任务里不再等数据库；
+        // 快照里没有这条连接时按无法判定处理，含写入的整批不会发出去。
+        let guarded = crate::query::commands::Guarded::State(crate::application::guard::state_for_run(&services.connections, &request.connection_id));
         runtime().spawn(async move {
             let started = match crate::query::commands::start_workbench_run(
                 &services.connections,
                 &services.query,
-                crate::query::commands::StartRequest {
-                    connection_id: prepared.connection_id.clone(),
-                    connection_name: prepared.connection_name.clone(),
-                    database: prepared.database.clone(),
-                    engine: prepared.engine.clone(),
-                    sql: prepared.sql.clone(),
-                    limit: prepared.limit,
-                    timeout_ms,
-                },
+                request,
                 Some(decisions),
+                guarded,
             )
             .await
             {

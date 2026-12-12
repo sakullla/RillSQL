@@ -103,6 +103,18 @@ impl Workbench {
         env_shown(env).then(|| kit::env_tag(&tone, label, p))
     }
 
+    /// 只读连接的标识小块（R1）：与环境标签并列；连接没有开只读时不画。
+    pub(super) fn read_only_pill(&self, id: &str, read_only: bool, p: &Palette) -> Option<AnyElement> {
+        read_only.then(|| {
+            div()
+                .id(SharedString::from(id.to_owned()))
+                .test_support()
+                .flex_none()
+                .child(kit::pill(self.t("ui.readonly.tag"), p.warn, p.warn_soft))
+                .into_any_element()
+        })
+    }
+
     /// 当前密度的尺寸指标；绘制只读这一处。
     pub(super) fn metrics(&self) -> kit::Metrics {
         self.model.shell.density.metrics()
@@ -132,6 +144,8 @@ impl Workbench {
     // ------------------------------------------------------------ 根
 
     pub(super) fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // 后端（只读守卫等）生成的提示按界面语言写：每帧把当前语言同步过去。
+        crate::i18n::set_interface_locale(self.model.locale());
         if self.seen_page != self.model.shell.page {
             let page = self.model.shell.page;
             self.seen_page = page;
@@ -389,8 +403,8 @@ impl Workbench {
                 cx.notify();
                 return;
             }
-            // 回车落在已登记的控件上就激活它；落在输入框上时交还给输入框。
-            if key == "enter" && self.modal_activate_focused(window, cx) {
+            // 回车或空格落在已登记的控件上就激活它；落在输入框上时交还给输入框。
+            if (key == "enter" || key == "space") && self.modal_activate_focused(window, cx) {
                 cx.notify();
                 return;
             }
@@ -724,7 +738,7 @@ impl Workbench {
     }
 
     /// 活动连接/数据库目标摘要（顶栏与状态栏共用同一份事实源）。
-    fn active_target_summary(&self) -> Option<(String, String, String, String, String, bool)> {
+    fn active_target_summary(&self) -> Option<(String, String, String, String, String, bool, bool)> {
         let tab_target = self.model.active_tab().filter(|tab| tab.connection_id.is_some()).map(|tab| {
             (
                 tab.connection_id.clone().unwrap_or_default(),
@@ -748,7 +762,8 @@ impl Workbench {
             .map(|row| row.saved.env.clone())
             .unwrap_or_default();
         let missing = self.model.connections.loaded && !self.model.connections.rows.iter().any(|row| row.saved.id == connection_id);
-        Some((connection_id, engine, name, database, env, missing))
+        let read_only = self.model.connections.rows.iter().any(|row| row.saved.id == connection_id && row.saved.read_only);
+        Some((connection_id, engine, name, database, env, missing, read_only))
     }
 
     // ------------------------------------------------------------ 顶栏
@@ -869,7 +884,7 @@ impl Workbench {
         };
 
         // 生产环境目标醒目紧凑提醒（普通环境的目标已在查询条与状态栏里，不重复占据顶栏）。
-        let top_target = self.active_target_summary().and_then(|(_, engine, name, database, env, missing)| {
+        let top_target = self.active_target_summary().and_then(|(_, engine, name, database, env, missing, _)| {
             let is_prod = super::danger::env_is_prod(&env, Some(&self.model.env_tags));
             if !is_prod {
                 return None;
@@ -1847,6 +1862,7 @@ impl Workbench {
             )
             .child(kit::engine_badge(row.saved.engine.as_str(), 18.))
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .children(self.read_only_pill(&format!("side-readonly-{id}"), row.saved.read_only, p))
             .when(status == LinkStatus::Connecting, |this| this.child(self.spinners.element(format!("conn-{}", row.saved.id), Size::XSmall, Some(p.text_muted), cx)))
             .when(supports_query, |this| {
                 this.child(explorer_hover_icon(
@@ -2986,13 +3002,14 @@ impl Workbench {
                 (dirty, dirty_tip)
             };
             let title = SharedString::from(tab.title.clone());
-            let (is_prod, env_resolved, context_hint) = tab
+            let (is_prod, env_resolved, context_hint, tab_read_only) = tab
                 .connection_id
                 .as_deref()
                 .map(|conn_id| {
                     let row = self.model.connections.rows.iter().find(|r| r.saved.id == conn_id);
                     let env = row.map(|r| r.saved.env.as_str()).unwrap_or("");
                     let prod = super::danger::env_is_prod(env, Some(&self.model.env_tags));
+                    let read_only = row.is_some_and(|r| r.saved.read_only);
                     let resolved = env_shown(env)
                         .then(|| env_tone(env, &self.model.env_tags))
                         .filter(|tone| !tone.trim().is_empty())
@@ -3016,9 +3033,9 @@ impl Workbench {
                             ctx = format!("{ctx} [{env_txt}]");
                         }
                     }
-                    (prod, resolved, (!ctx.is_empty()).then(|| SharedString::from(ctx)))
+                    (prod, resolved, (!ctx.is_empty()).then(|| SharedString::from(ctx)), read_only)
                 })
-                .unwrap_or((false, None, None));
+                .unwrap_or((false, None, None, false));
             let id = tab.id.clone();
             let close_id = tab.id.clone();
             let menu_id = tab.id.clone();
@@ -3039,6 +3056,7 @@ impl Workbench {
                     .spinner(spinner)
                     .pinned(tab.pinned.then(|| pinned_text.clone()))
                     .prod(is_prod)
+                    .read_only(tab_read_only)
                     .env(env_resolved)
                     .context(context_hint)
                     .preview(preview)
@@ -3356,7 +3374,7 @@ impl Workbench {
         // 目标：活动工作项自己的连接；没有工作项时（欢迎页、历史、设置）落到对象树里选中的连接，
         // 免得树上明明选着一条已连接的库，状态栏却说“未选择连接”。
         let target: AnyElement = match self.active_target_summary() {
-            Some((_, engine, name, database, env, missing)) => {
+            Some((_, engine, name, database, env, missing, read_only)) => {
                 let label = SharedString::from(if database.is_empty() { name } else { format!("{name} / {database}") });
                 let tone = env_tone(&env, &self.model.env_tags);
                 let env_bar_color = env_shown(&env).then(|| kit::env_tint(tone, &p)).flatten().map(|(fg, _)| fg);
@@ -3383,6 +3401,7 @@ impl Workbench {
                     .child(div().min_w_0().truncate().child(label))
                     .when(missing, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.warn)))
                     .children(self.env_pill(&env, &p))
+                    .children(self.read_only_pill("status-readonly", read_only, &p))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.perform("status-target", cx);
                         this.restore_focus(window, cx);
@@ -4631,6 +4650,7 @@ impl Workbench {
                             )
                             .children(file_issue),
                     )
+                    .child(self.read_only_switch(&draft, &p, cx))
                     .child(identity)
                     .into_any_element()
             })
@@ -4736,6 +4756,7 @@ impl Workbench {
                         &p,
                         cx,
                     ));
+                    section = section.child(self.read_only_switch(&draft, &p, cx));
                     section = section.child(self.modal_identity_section(&draft, &envs, &p, window, cx));
                     section.into_any_element()
                 }),
@@ -5160,6 +5181,13 @@ impl Workbench {
                 self.model.conn_touched();
             }
             conn_modal::ModalAction::Command(command) => {
+                // 只读开关直接落在草稿上：不经过命令分发，表单一关就没有别的入口能改它（R1）。
+                if command == conn_modal::READ_ONLY_TOGGLE {
+                    self.model.connections.toggle_read_only();
+                    self.model.conn_touched();
+                    cx.notify();
+                    return true;
+                }
                 self.perform(command, cx);
                 return true;
             }
@@ -5634,6 +5662,23 @@ impl Workbench {
 
     /// 模态里的开关：开关、名称和一句“现在这样意味着什么”。整行可点，也是 Tab 停靠点。
     #[allow(clippy::too_many_arguments)]
+    /// 连接表单「常规」区的只读开关（R1）：全部引擎都有，开启后这条连接的写入在发出前被拦截。
+    /// 与其它开关一样登记为模态 Tab 停靠点（`conn_modal::READ_ONLY_TOGGLE`），回车或空格切换。
+    fn read_only_switch(
+        &mut self,
+        draft: &crate::connections::model::ConnectionDraft,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = self.t("connections.editor.readOnly");
+        let detail = self.t("connections.editor.readOnlyHint");
+        let handle = self.modal_control(cx, conn_modal::READ_ONLY_TOGGLE, conn_modal::ModalAction::Command(conn_modal::READ_ONLY_TOGGLE));
+        self.switch_row(conn_modal::READ_ONLY_TOGGLE, Some(handle), draft.read_only, label, detail, p, cx, |this, cx| {
+            this.activate_modal_control(conn_modal::READ_ONLY_TOGGLE, cx);
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn modal_switch(
         &mut self,
         id: &'static str,
@@ -5645,13 +5690,31 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let handle = self.modal_control(cx, id, conn_modal::ModalAction::Command(command));
-        kit::interactive_states(div().id(id), p, false)
+        self.switch_row(id, Some(handle), on, label, detail, p, cx, move |this, cx| {
+            this.activate_modal_control(id, cx);
+        })
+    }
+
+    /// 一行开关的共用画法。`handle` 为 Some 时登记为 Tab 停靠点；`activate` 是点击后的动作。
+    #[allow(clippy::too_many_arguments)]
+    fn switch_row(
+        &mut self,
+        id: &str,
+        handle: Option<FocusHandle>,
+        on: bool,
+        label: SharedString,
+        detail: SharedString,
+        p: &Palette,
+        cx: &mut Context<Self>,
+        activate: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        kit::interactive_states(div().id(SharedString::from(id.to_owned())), p, false)
             .test_support()
             .role(gpui_kit::Role::Switch)
             .aria_label(label.clone())
             .aria_description(detail.clone())
             .aria_selected(on)
-            .track_focus(&handle)
+            .when_some(handle, |this, handle| this.track_focus(&handle))
             .w_full()
             .px(px(10.))
             .py(px(8.))
@@ -5668,9 +5731,7 @@ impl Workbench {
             .child(switch_visual(on, p))
             .child(div().flex_none().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).child(label))
             .child(div().min_w_0().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(detail))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.activate_modal_control(id, cx);
-            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| activate(this, cx)))
             .into_any_element()
     }
 

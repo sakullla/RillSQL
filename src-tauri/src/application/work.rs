@@ -123,6 +123,10 @@ pub async fn migrate_data(
     progress: &(dyn Fn(MigrateProgress) + Send + Sync),
 ) -> Result<TaskOutcome<MigrateDto>, String> {
     let source = service.catalog_session(&request.source.connection_id).ok_or_else(|| "源连接还没有打开，没有另开新的连接。".to_owned())?;
+    // R1：只读连接上不写迁移目标端。源连接只读不受影响：迁移只从源端读。
+    crate::application::guard::ensure_writable(service, &request.target.connection_id, crate::application::guard::Operation::Migrate)
+        .await
+        .map_err(|refusal| refusal.message())?;
     let target = service.catalog_session(&request.target.connection_id).ok_or_else(|| "目标连接还没有打开，没有另开新的连接。".to_owned())?;
     let dto = migrate::run_migrate(&source, &target, request, &|event| {
         if matches!(tasks.accept(owner, token, ()), TaskOutcome::Current { .. }) {

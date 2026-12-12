@@ -43,6 +43,8 @@ pub const BROWSE_SSH: &str = "conn-browse-ssh";
 pub const SSH_TOGGLE: &str = "conn-ssh-toggle";
 /// “保存密码”开关。
 pub const SAVE_PASSWORD: &str = "conn-save-password";
+/// “只读连接”开关（R1）。
+pub const READ_ONLY_TOGGLE: &str = "conn-read-only-toggle";
 /// 放弃修改确认条上的两个按钮：继续编辑 / 放弃修改。
 pub const DISCARD_KEEP: &str = "conn-discard-keep";
 pub const DISCARD_CONFIRM: &str = "conn-discard";
@@ -400,6 +402,7 @@ impl ConnectionModal {
         if file_based(draft.engine) {
             stops.push(ModalStop::Field(DraftField::File));
             stops.push(ModalStop::Control(BROWSE_FILE.to_owned()));
+            stops.push(ModalStop::Control(READ_ONLY_TOGGLE.to_owned()));
             stops.push(ModalStop::Field(DraftField::Name));
             for env in envs {
                 stops.push(ModalStop::Control(env_control_id(env)));
@@ -420,6 +423,8 @@ impl ConnectionModal {
                             FormField::SavePassword => ModalStop::Control(SAVE_PASSWORD.to_owned()),
                         });
                     }
+                    // 只读开关画在“保存密码”之后、身份区之前：停靠点顺序跟着绘制顺序走。
+                    stops.push(ModalStop::Control(READ_ONLY_TOGGLE.to_owned()));
                     stops.push(ModalStop::Field(DraftField::Name));
                     for env in envs {
                         stops.push(ModalStop::Control(env_control_id(env)));

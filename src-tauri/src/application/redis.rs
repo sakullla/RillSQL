@@ -59,6 +59,18 @@ fn handle(service: &Service, connection_id: &str) -> Result<(RedisHandle, Arc<Se
     service.redis_handle(connection_id).ok_or_else(|| NOT_OPEN.to_owned())
 }
 
+/// R1：类型化写入口在只读连接上一律拦截（这些入口本身就是写操作），不向 Redis 发送任何命令。
+///
+/// 连接没打开时本来就不会发出任何命令：先让既有的「还没有打开」原因生效，再过守卫。
+async fn ensure_writable(service: &Service, connection_id: &str) -> Result<(), String> {
+    if service.redis_handle(connection_id).is_none() {
+        return Ok(());
+    }
+    crate::application::guard::ensure_writable(service, connection_id, crate::application::guard::Operation::Redis)
+        .await
+        .map_err(|refusal| refusal.message())
+}
+
 /// 诊断目标：指定节点（集群），或全部节点（空串）。
 async fn targets(handle: &RedisHandle, health: &SessionHealth, node: &str) -> Result<Vec<NodeTarget>, String> {
     let outcome = if node.trim().is_empty() { handle.node_targets().await } else { handle.node_target(node).await.map(|target| vec![target]) };
@@ -104,6 +116,7 @@ pub async fn set_ttl(service: &Service, connection_id: &str, key: String, second
 /// 类型化写入口。未确认时在取会话之前拒绝，不会向 Redis 发送写命令。
 pub async fn mutate(service: &Service, connection_id: &str, mutation: RedisMutation, confirmed: bool) -> Result<i64, String> {
     keys::prepare_mutation(&mutation, confirmed)?;
+    ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
     let outcome = keys::apply_mutation(&mut handle.conn(), &mutation, confirmed).await;
     if let Err(keys::MutationFault::Io(err)) = &outcome {
@@ -134,6 +147,7 @@ pub async fn mutate_unchanged(
 
 pub async fn delete_keys(service: &Service, connection_id: &str, keys: Vec<String>, confirmed: bool) -> Result<DeleteOutcome, String> {
     keys::require_delete(&keys, confirmed)?;
+    ensure_writable(service, connection_id).await?;
     let deleted = with_redis(service, connection_id, move |mut conn, _| async move {
         keys::delete_keys(&mut conn, &keys).await
     })
@@ -143,6 +157,7 @@ pub async fn delete_keys(service: &Service, connection_id: &str, keys: Vec<Strin
 
 pub async fn rename_key(service: &Service, connection_id: &str, from: String, to: String, confirmed: bool) -> Result<RenameOutcome, String> {
     keys::require_rename(&from, &to, confirmed)?;
+    ensure_writable(service, connection_id).await?;
     with_redis(service, connection_id, move |mut conn, _| async move {
         keys::rename_key(&mut conn, &from, &to).await
     })
@@ -156,6 +171,13 @@ pub async fn exec(service: &Service, connection_id: &str, command: String, args:
         return Err("请输入要执行的命令。".to_owned());
     }
     exec::guard_invocation(&word, &args, confirmed)?;
+    // R1：只读连接上只放行显式只读命令白名单里的命令，其余（含认不出的命令）一律拦截。
+    // 连接没打开时先让既有的「还没有打开」原因生效。
+    if service.redis_handle(connection_id).is_some() {
+        crate::application::guard::ensure_redis_command_writable(service, connection_id, &word, &args)
+            .await
+            .map_err(|refusal| refusal.message())?;
+    }
     if service.redis_handle(connection_id).is_some_and(|(handle, _)| handle.is_cluster()) {
         let (command, expanded) = exec::expand_command(&word, &args);
         if let Some(message) = exec::crossslot_message(&command, &expanded) {
@@ -334,6 +356,7 @@ pub async fn batch(
 ) -> Result<BatchProgress, String> {
     let BatchRequest { db, keys, op } = request;
     batch::require_batch(&keys, op, confirmed)?;
+    ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
     let conn = handle.pinned(i64::from(db)).await.map_err(|err| {
         note_io(&health, &err);
@@ -352,6 +375,7 @@ pub async fn slowlog(service: &Service, connection_id: &str, node: String, count
 
 pub async fn slowlog_reset(service: &Service, connection_id: &str, node: String, confirmed: bool) -> Result<(), String> {
     exec::guard_invocation("SLOWLOG RESET", &[], confirmed)?;
+    ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
     let targets = targets(&handle, &health, &node).await?;
     diag::slowlog_reset(&targets).await.map_err(|err| crate::error_text::chain(&err))
@@ -373,6 +397,7 @@ pub async fn clients(service: &Service, connection_id: &str, node: String) -> Re
 
 pub async fn client_kill(service: &Service, connection_id: &str, node: String, client_id: String, confirmed: bool) -> Result<i64, String> {
     exec::guard_invocation("CLIENT KILL", &[], confirmed)?;
+    ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
     let targets = targets(&handle, &health, &node).await?;
     let target = targets.first().ok_or_else(|| "没有可操作的节点。".to_owned())?;
@@ -400,6 +425,7 @@ pub async fn big_keys(
 }
 
 pub async fn publish(service: &Service, connection_id: &str, channel: String, message: String) -> Result<i64, String> {
+    ensure_writable(service, connection_id).await?;
     with_redis(service, connection_id, move |mut conn, _| async move { diag::publish(&mut conn, &channel, &message).await }).await
 }
 

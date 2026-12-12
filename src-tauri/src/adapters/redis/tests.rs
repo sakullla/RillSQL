@@ -1,7 +1,10 @@
 //! Redis 专项模块的纯逻辑测试：SCAN/值读取/TTL 命令组装、RESP 结构化分类、危险命令确认语义。
 //! 不依赖 docker；真库全流程（含密码认证/SCAN 实际游标推进）由 docker 夹具人工/集成验证。
 
-use super::exec::{classify_reply, command_risk, expand_command, guard_command, guard_invocation, invocation_word, CommandRisk};
+use super::exec::{
+    classify_reply, command_risk, expand_command, guard_command, guard_invocation, invocation_word, read_only_console_script,
+    read_only_invocation, CommandRisk, BLOCKED_COMMANDS, DANGEROUS_COMMANDS, READ_ONLY_COMMANDS,
+};
 use super::keys::{
     page_command, prepare_mutation, scan_args, ttl_command, RedisInitialValue, RedisMutation, RedisValue,
 };
@@ -513,4 +516,75 @@ fn large_strings_read_a_prefix_and_writes_probe_the_current_value() {
     }
     assert_eq!(value_fingerprint(Some("x")), value_fingerprint(Some("x")));
     assert_ne!(value_fingerprint(Some("x")), value_fingerprint(Some("y")));
+}
+
+// ------------------------------------------------------------------ R1：只读连接的只读命令白名单
+
+/// 只读连接只放行显式只读命令；现有分级默认 Readonly 的未知命令不在白名单里，一律拦截。
+#[test]
+fn read_only_whitelist_is_explicit_and_never_overlaps_the_write_tables() {
+    for name in READ_ONLY_COMMANDS {
+        assert!(!DANGEROUS_COMMANDS.contains(name), "{name} 已在写删类清单里，不能进只读白名单");
+        assert!(!BLOCKED_COMMANDS.contains(name), "{name} 已被无条件禁用");
+        assert_eq!(command_risk(name), CommandRisk::Readonly, "{name} 的现有确认分级不变");
+    }
+    // 明确的读取命令放行（单词与双词写法都认）。
+    for (word, args) in [
+        ("GET", vec!["user:1"]),
+        ("get", vec!["user:1"]),
+        ("HGETALL", vec!["h"]),
+        ("ZRANGEBYSCORE", vec!["z", "0", "10"]),
+        ("SCAN", vec!["0"]),
+        ("INFO", vec!["keyspace"]),
+        ("JSON.GET", vec!["doc"]),
+        ("CONFIG", vec!["GET", "maxmemory"]),
+        ("CONFIG GET", vec!["maxmemory"]),
+        ("CLIENT", vec!["LIST"]),
+        ("MEMORY", vec!["USAGE", "user:1"]),
+        ("SLOWLOG", vec!["GET"]),
+        ("COMMAND", vec![]),
+        ("COMMAND", vec!["DOCS"]),
+    ] {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        assert!(read_only_invocation(word, &owned), "{word} {args:?} 应当放行");
+    }
+    // 写删类、禁用类与认不出的命令一律拦截：子命令不能靠第一个词混过去。
+    for (word, args) in [
+        ("SET", vec!["a", "b"]),
+        ("DEL", vec!["a"]),
+        ("GETDEL", vec!["a"]),
+        ("SORT", vec!["a"]),
+        ("SINTERCARD", vec!["2", "a", "b"]),
+        ("EXPIRETIME", vec!["a"]),
+        ("OBJECT", vec!["ENCODING", "a"]),
+        ("BITFIELD_RO", vec!["a"]),
+        ("CONFIG", vec!["SET", "maxmemory", "1"]),
+        ("CONFIG SET", vec!["maxmemory", "1"]),
+        ("CLIENT", vec!["KILL", "ID", "7"]),
+        ("MEMORY", vec!["PURGE"]),
+        ("SLOWLOG", vec!["RESET"]),
+        ("CLUSTER", vec!["FAILOVER"]),
+        ("SCRIPT", vec!["FLUSH"]),
+        ("ACL", vec!["SETUSER", "app"]),
+        ("XINFO", vec!["HELP"]),
+        ("FUNCTION", vec!["DELETE", "f"]),
+        ("ZUNION", vec!["2", "a", "b", "STORE", "dst"]),
+        ("KEYS", vec!["*"]),
+        ("SOMETHINGNEW", vec![]),
+        ("", vec![]),
+    ] {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        assert!(!read_only_invocation(word, &owned), "{word} {args:?} 应当按拦截处理");
+    }
+}
+
+/// 查询台脚本逐行判定：KEYS 在查询台被改写成游标 SCAN，属于读取；注释与空行不参与判定。
+#[test]
+fn console_script_is_judged_line_by_line() {
+    assert!(read_only_console_script("GET user:1\nHGETALL h\n# 注释\n\n-- 另一条注释\nINFO server").is_ok());
+    assert!(read_only_console_script("KEYS user:*").is_ok(), "查询台把 KEYS 改成 SCAN，是读取");
+    assert_eq!(read_only_console_script("GET user:1\nSET user:1 x").unwrap_err(), "SET");
+    assert_eq!(read_only_console_script("CONFIG SET maxmemory 1").unwrap_err(), "CONFIG");
+    assert_eq!(read_only_console_script("GET a\nBRANDNEW b").unwrap_err(), "BRANDNEW");
+    assert_eq!(read_only_console_script("GET \"two words\""), Ok(()), "引号里的空白不拆词");
 }

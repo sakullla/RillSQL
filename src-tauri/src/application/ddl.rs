@@ -98,6 +98,10 @@ pub(crate) async fn execute_request_tracked(
     confirmed: bool,
 ) -> Result<Executed, String> {
     require_execute(confirmed)?;
+    // R1：只读连接上不发出任何结构语句。结构变更、库级管理、对象树危险操作与对象编辑器都走这里。
+    crate::application::guard::ensure_writable(service, connection_id, crate::application::guard::Operation::Structure)
+        .await
+        .map_err(|refusal| refusal.message())?;
     let business = business(service, connection_id).await?;
     let receipt = crate::ddl::commands::execute_on(service, connection_id, &business.session, request, confirmed_sql, business.state()).await?;
     let (effect, implicit_commit) = match &business.coordinator {

@@ -65,6 +65,111 @@ pub fn command_risk(word: &str) -> CommandRisk {
     CommandRisk::Readonly
 }
 
+/// 只读连接上允许的命令（R1）。名字按 [`command_risk`] 同一规则规范化（大写、空格与连字符换成 `_`）。
+///
+/// 现有分级里没列出的命令默认 `Readonly`，只读连接不能沿用这个默认：认不出的命令可能写入。
+/// 这里只收明确只读的命令，白名单之外一律拦截；带 STORE 之类写入选项的命令不收
+/// （ZUNION/ZINTER/ZDIFF），现有确认分级里已列为写删类的命令也不收（由测试守住两表不相交）。
+pub const READ_ONLY_COMMANDS: &[&str] = &[
+    // 键与字符串读取
+    "GET", "MGET", "STRLEN", "GETRANGE", "SUBSTR", "EXISTS", "TYPE", "TTL", "PTTL", "RANDOMKEY", "DBSIZE", "SCAN",
+    "BITCOUNT", "BITPOS", "GETBIT",
+    // hash
+    "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HSTRLEN", "HRANDFIELD", "HSCAN",
+    // list
+    "LINDEX", "LLEN", "LPOS", "LRANGE",
+    // set
+    "SCARD", "SDIFF", "SINTER", "SUNION", "SISMEMBER", "SMISMEMBER", "SMEMBERS", "SRANDMEMBER", "SSCAN",
+    // zset（不带 STORE 选项的写法）
+    "ZCARD", "ZCOUNT", "ZLEXCOUNT", "ZMSCORE", "ZRANDMEMBER", "ZRANGE", "ZRANGEBYLEX", "ZRANGEBYSCORE", "ZRANK",
+    "ZREVRANGE", "ZREVRANGEBYLEX", "ZREVRANGEBYSCORE", "ZREVRANK", "ZSCAN", "ZSCORE", "ZINTERCARD",
+    // stream
+    "XLEN", "XRANGE", "XREVRANGE", "XINFO_STREAM", "XINFO_GROUPS", "XINFO_CONSUMERS",
+    // 地理与基数
+    "GEOHASH", "GEOPOS", "GEODIST", "GEOSEARCH", "PFCOUNT",
+    // RedisJSON 读取
+    "JSON.GET", "JSON.MGET", "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.ARRLEN", "JSON.STRLEN", "JSON.TYPE", "JSON.RESP",
+    // 连接、诊断与拓扑
+    "PING", "ECHO", "TIME", "INFO",
+    "COMMAND", "COMMAND_COUNT", "COMMAND_INFO", "COMMAND_DOCS", "COMMAND_GETKEYS", "COMMAND_LIST",
+    "CONFIG_GET", "CLIENT_LIST", "CLIENT_ID", "CLIENT_INFO", "CLIENT_GETNAME",
+    "MEMORY_USAGE", "MEMORY_STATS", "MEMORY_DOCTOR",
+    "SLOWLOG_GET", "SLOWLOG_LEN",
+    "CLUSTER_INFO", "CLUSTER_NODES", "CLUSTER_SLOTS", "CLUSTER_SHARDS", "CLUSTER_KEYSLOT", "CLUSTER_COUNTKEYSINSLOT",
+    "LATENCY_LATEST", "LATENCY_HISTORY", "LATENCY_DOCTOR", "LATENCY_GRAPH",
+    "ACL_LIST", "ACL_WHOAMI", "ACL_CAT", "ACL_GETUSER", "ACL_USERS",
+    "FUNCTION_LIST", "SCRIPT_EXISTS",
+];
+
+/// 子命令族：这些命令的写删与否取决于子命令，整条名字（`CONFIG GET`、`CLIENT KILL`）必须在白名单里，
+/// 不能只凭第一个词放行。
+const SUB_COMMAND_FAMILIES: &[&str] = &[
+    "CONFIG", "CLIENT", "MEMORY", "SLOWLOG", "CLUSTER", "LATENCY", "XINFO", "ACL", "FUNCTION", "SCRIPT", "COMMAND",
+];
+
+fn normalized_command(word: &str) -> String {
+    word.trim().to_ascii_uppercase().replace([' ', '-'], "_")
+}
+
+/// 这条调用是否落在只读白名单里。`word` 可以是单个命令，也可以是用户连着写出的双词命令（`CONFIG GET`）。
+pub fn read_only_invocation(word: &str, args: &[String]) -> bool {
+    let mut name = normalized_command(word);
+    if name.is_empty() {
+        return false;
+    }
+    let head = name.split('_').next().unwrap_or_default().to_owned();
+    if SUB_COMMAND_FAMILIES.contains(&head.as_str()) && !name.contains('_') {
+        if let Some(second) = args.first() {
+            name = format!("{name}_{}", normalized_command(second));
+        }
+    }
+    READ_ONLY_COMMANDS.contains(&name.as_str())
+}
+
+/// 查询台脚本是否整段只读：逐行按命令判定，返回第一条不可放行的命令。
+/// 查询台把 `KEYS` 改写成游标 `SCAN`，那是读取，不拦。
+pub fn read_only_console_script(script: &str) -> Result<(), String> {
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            continue;
+        }
+        let tokens = console_tokens(trimmed);
+        let Some(head) = tokens.first() else { continue };
+        if head.eq_ignore_ascii_case("KEYS") {
+            continue;
+        }
+        if !read_only_invocation(head, &tokens[1..]) {
+            return Err(normalized_command(head));
+        }
+    }
+    Ok(())
+}
+
+/// 查询台一行的词：与查询台执行时的切词一致（空白分隔，支持成对引号，行尾分号忽略）。
+fn console_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.trim().trim_end_matches(';').trim().chars() {
+        match quote {
+            Some(mark) if ch == mark => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// RESP 值的结构化分类：前端按 kind 分派文本/整数/表格渲染。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

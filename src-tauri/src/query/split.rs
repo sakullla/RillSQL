@@ -209,7 +209,8 @@ const CONTROL_NAME_POSITIONS: &[&str] = &["USE", "SAVEPOINT", "RELEASE", "TO", "
 
 /// 控制/会话语句里即使不在写入词与方言词表里也按写入处理的词：
 /// 服务端级设置、复制启停与账号口令都会改动服务器状态。
-const CONTROL_DENY_WORDS: &[&str] = &["GLOBAL", "PERSIST", "SLAVE", "REPLICA", "GROUP_REPLICATION", "PASSWORD"];
+/// `PERSIST_ONLY` 是 `PERSIST` 的同族写法（只写配置、不改运行时值），同样改服务器配置，按一个词拦截。
+const CONTROL_DENY_WORDS: &[&str] = &["GLOBAL", "PERSIST", "PERSIST_ONLY", "SLAVE", "REPLICA", "GROUP_REPLICATION", "PASSWORD"];
 
 /// 这个开头是守卫判定里的控制/会话语句（事务控制、USE、SET）。
 pub(crate) fn is_guarded_control_lead(lead: &str) -> bool {

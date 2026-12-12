@@ -52,6 +52,8 @@ pub struct TabSpec {
     pub dirty: bool,
     /// 是否关联生产环境连接：指示条与图标改用危险色，防止跨环境误操作。
     pub prod: bool,
+    /// 所属连接开了只读：标题后画一个只读小块（R1）。
+    pub read_only: bool,
     /// 连接环境语义标识（如 `prod` / `test` / `dev` / `info`）：工作区页签顶部呈现 2px 安全细色带。
     pub env: Option<SharedString>,
     /// 连接/库上下文说明（例如 `Atlas / orders · PROD`）：进入 tooltip，不占页签宽度。
@@ -79,6 +81,7 @@ impl TabSpec {
             running: false,
             dirty: false,
             prod: false,
+            read_only: false,
             env: None,
             context: None,
             status: None,
@@ -131,6 +134,12 @@ impl TabSpec {
         self
     }
 
+    /// 页签所属连接开了只读：标题后画一个只读小块，状态写进 tooltip（R1）。
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     /// 绑定连接环境语义标识（`prod`/`test`/`dev`/`info`），工作区页签据此绘制顶部安全细色带。
     pub fn env(mut self, env: Option<SharedString>) -> Self {
         self.env = env;
@@ -168,6 +177,9 @@ impl TabSpec {
     /// 完整标题：截断后仍可获取，连接上下文与未保存状态一并带上。
     fn hint(&self) -> SharedString {
         let mut parts = vec![self.title.to_string()];
+        if self.read_only {
+            parts.push(crate::i18n::text(crate::i18n::interface_locale(), "ui.readonly.tag"));
+        }
         if let Some(ctx) = self.context.as_ref().filter(|ctx| !ctx.is_empty()) {
             parts.push(ctx.to_string());
         }
@@ -281,6 +293,15 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
                 .when(spec.preview, |this| this.italic())
                 .test_support(),
         )
+        .when(spec.read_only, |this| {
+            this.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("{}-readonly", spec.id))))
+                    .test_support()
+                    .flex_none()
+                    .child(kit::pill(crate::i18n::text(crate::i18n::interface_locale(), "ui.readonly.tag"), p.warn, p.warn_soft)),
+            )
+        })
         .when(spec.pinned.is_some(), |this| {
             this.child(
                 div()

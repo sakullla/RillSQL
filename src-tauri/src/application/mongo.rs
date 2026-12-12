@@ -53,6 +53,13 @@ where
     outcome.map_err(|err| err.to_string())
 }
 
+/// R1：MongoDB 的增删改在只读连接上一律拦截。读入口不经过这里。
+async fn ensure_writable(service: &Service, connection_id: &str) -> Result<(), String> {
+    crate::application::guard::ensure_writable(service, connection_id, crate::application::guard::Operation::Mongo)
+        .await
+        .map_err(|refusal| refusal.message())
+}
+
 fn require_target(database: &str, collection: &str) -> Result<(String, String), String> {
     let database = database.trim();
     let collection = collection.trim();
@@ -120,6 +127,7 @@ pub async fn replace_document(service: &Service, connection_id: &str, database: 
     let (database, collection) = require_target(database, collection)?;
     let id = docs::parse_id(id_json)?;
     let replacement = docs::parse_document("文档", json)?;
+    ensure_writable(service, connection_id).await?;
     let outcome = with_mongo(service, connection_id, move |client, _| async move {
         client.database(&database).collection::<Document>(&collection).replace_one(docs::id_filter(id), replacement).await
     })
@@ -133,6 +141,7 @@ pub async fn replace_document(service: &Service, connection_id: &str, database: 
 pub async fn insert_document(service: &Service, connection_id: &str, database: &str, collection: &str, json: &str) -> Result<InsertOutcome, String> {
     let (database, collection) = require_target(database, collection)?;
     let document = docs::parse_document("文档", json)?;
+    ensure_writable(service, connection_id).await?;
     let inserted = with_mongo(service, connection_id, move |client, _| async move {
         client.database(&database).collection::<Document>(&collection).insert_one(document).await
     })
@@ -144,6 +153,7 @@ pub async fn delete_document(service: &Service, connection_id: &str, database: &
     let (database, collection) = require_target(database, collection)?;
     let id: Bson = docs::parse_id(id_json)?;
     docs::require_delete(confirmed)?;
+    ensure_writable(service, connection_id).await?;
     let outcome = with_mongo(service, connection_id, move |client, _| async move {
         client.database(&database).collection::<Document>(&collection).delete_one(docs::id_filter(id)).await
     })
