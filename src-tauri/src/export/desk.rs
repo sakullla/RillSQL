@@ -13,7 +13,9 @@ use crate::ddl::{Action, ColumnDraft, StepStatus, TableOptions};
 use crate::dropped::PREVIEW_LIMIT_BYTES;
 use crate::dump::dump::{DumpProgress, DumpRequest};
 use crate::grid::commands::{ChangeArg, CommitRequest, ExportRequest, TableRef, ValueArg};
+use crate::i18n::{fill, interface_locale, text};
 use crate::migrate::migrate::{MigrateProgress, MigrateRequest};
+use crate::transaction::TransactionState;
 
 use super::infer::CreateColumn;
 use super::parse::{parse_csv, parse_json, required_gaps, suggest_mapping, ParsedTable, TableField};
@@ -236,6 +238,7 @@ pub async fn preview_create_table(service: &Service, table: &TableRef, columns: 
 
 /// 建表成功后走既有写入：每列按草稿里的来源列映射到新表。
 /// 建表被拦下或任何一步没成功时不写任何行；建表成功但导入中断时保留既有部分成功语义。
+/// 结果提示如实反映事务状态：活动事务里的表与行尚未提交，隐式提交按结构页同一句警告给出。
 #[allow(clippy::too_many_arguments)]
 pub async fn create_table_and_import(
     service: &Service,
@@ -247,8 +250,9 @@ pub async fn create_table_and_import(
     confirmed_sql: &[String],
     confirmed: bool,
 ) -> Result<ImportReport, String> {
+    let locale = interface_locale();
     if !confirmed {
-        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: "未确认，没有建表，也没有写入任何行。".to_owned() });
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: text(locale, "export.create.unconfirmed") });
     }
     let request = create_request(table, columns)?;
     // 建表与结构页同一条执行通道：只读连接由守卫拦下，不会发出任何语句。
@@ -260,28 +264,51 @@ pub async fn create_table_and_import(
             .steps
             .iter()
             .filter(|step| step.status != StepStatus::Ok)
-            .map(|step| format!("{}：{}", step.label, step.message)),
+            .map(|step| fill(&text(locale, "export.create.stepFailed"), &[("label", &step.label), ("message", &step.message)])),
     );
     if !problems.is_empty() || receipt.steps.is_empty() {
-        let reason = if problems.is_empty() { "没有执行任何语句。".to_owned() } else { problems.join(" ") };
+        let reason = if problems.is_empty() { text(locale, "export.create.noStatement") } else { problems.join(" ") };
         // 建表是单条语句加可选的注释语句：后面的步骤失败时表可能已经建好，但仍然一行都不写。
         let created = receipt.steps.iter().any(|step| step.status == StepStatus::Ok);
-        let message = if created {
-            format!("建表没有全部成功：表可能已经创建，没有写入任何行。{reason}")
-        } else {
-            format!("建表失败，没有新增表，也没有写入任何行。{reason}")
-        };
-        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message });
+        let key = if created { "export.create.partialCreate" } else { "export.create.failed" };
+        return Ok(ImportReport {
+            wrote: false,
+            success: false,
+            applied: 0,
+            cancelled: false,
+            message: format!("{} {}", text(locale, key), reason),
+        });
     }
     let mapping: BTreeMap<String, String> = columns.iter().map(|column| (column.name.trim().to_owned(), column.source.clone())).collect();
     let mut report = write_import(service, table, preview, &mapping, true, Some((tasks, token))).await?;
-    let name = table.table.trim();
-    report.message = if report.success {
-        format!("已创建表 {name}，导入 {} 行。", report.applied)
+    let name = table.table.trim().to_owned();
+    let mut message = if report.success {
+        fill(&text(locale, "export.create.done"), &[("table", &name), ("rows", &report.applied.to_string())])
     } else {
-        format!("已创建表 {name}。{}", report.message)
+        fill(&text(locale, "export.create.donePartial"), &[("table", &name), ("detail", &report.message)])
     };
+    // 事务效果不能丢：隐式提交结束了用户事务并一并提交了此前的修改；活动事务里的表与行还没提交。
+    let active_after = service
+        .transaction_coordinator(&table.connection_id)
+        .and_then(|coordinator| coordinator.snapshot())
+        .is_some_and(|snapshot| snapshot.state == TransactionState::Active);
+    if let Some(key) = create_transaction_note(executed.implicit_commit, executed.applied_not_committed || active_after) {
+        message.push(' ');
+        message.push_str(&text(locale, key));
+    }
+    report.message = message;
     Ok(report)
+}
+
+/// 建表结果要带的事务说明（i18n 键）：隐式提交优先；否则活动事务里的修改尚未提交。
+pub(crate) fn create_transaction_note(implicit_commit: bool, not_committed: bool) -> Option<&'static str> {
+    if implicit_commit {
+        Some("export.create.implicitCommit")
+    } else if not_committed {
+        Some("export.create.notCommitted")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

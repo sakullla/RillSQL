@@ -164,11 +164,12 @@ impl ExchangeSource {
     }
 }
 
-/// 导入卡片里的文本框键：目标表名、各列的列名、生产环境确认。
+/// 导入卡片里的文本框键：目标表名、各列的列名与类型、生产环境确认。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ImportField {
     Table,
     Column(usize),
+    Type(usize),
     Confirm,
 }
 
@@ -189,6 +190,8 @@ struct CreateDraft {
     generation: u64,
     /// 正在建表并导入。
     running: bool,
+    /// 后台任务被取消过：之后不能再声称「没有建表也没有写入」。
+    stopped: bool,
 }
 
 pub struct ExchangePane {
@@ -619,13 +622,16 @@ impl ExchangePane {
         self.request_create_plan(cx);
     }
 
-    /// 按当前草稿读一次建表预览（计划与结构页同一条通道）。迟到的预览只在版本一致时写回。
+    /// 按当前草稿读一次建表预览（计划与结构页同一条通道）。迟到的预览只在草稿、来源与目标表
+    /// 都还是同一代时写回，否则旧表名的语句会显示在新草稿里。
     fn request_create_plan(&mut self, cx: &mut Context<Self>) {
         let Some(table) = self.import_target() else { return };
         let Some(draft) = self.create.as_mut() else { return };
         draft.loading = true;
         draft.generation = draft.generation.wrapping_add(1);
         let generation = draft.generation;
+        let import_generation = self.import_generation;
+        let source_generation = self.source_generation;
         let columns = draft.columns.clone();
         let connection_id = table.connection_id.clone();
         let services = Arc::clone(&self.services);
@@ -638,7 +644,7 @@ impl ExchangePane {
             });
             if let Ok(result) = rx.await {
                 cx.update(|cx| {
-                    // 生产判断由外壳按连接当前的标签现算：面板不自己猜环境。
+                    // 生产判断由外壳按连接此刻的标签现算：面板不自己猜环境。
                     let prod = view
                         .upgrade()
                         .and_then(|pane| pane.read(cx).owner.clone())
@@ -646,6 +652,9 @@ impl ExchangePane {
                         .is_some_and(|workbench| workbench.read(cx).model.connection_is_prod(&connection_id));
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            if this.import_generation != import_generation || this.source_generation != source_generation {
+                                return;
+                            }
                             if let Some(draft) = this.create.as_mut() {
                                 if draft.generation != generation {
                                     return;
@@ -669,10 +678,10 @@ impl ExchangePane {
         .detach();
     }
 
-    /// 建表并导入现在能不能执行：有可执行的预览、不在读取或执行中；生产环境还要输入新表名。
+    /// 建表并导入现在能不能执行：有可执行的预览、不在读取或执行中、没被取消过；生产环境还要输入新表名。
     fn create_ready(&self) -> bool {
         let Some(draft) = &self.create else { return false };
-        if draft.running || draft.loading || draft.problem.is_some() || draft.columns.is_empty() {
+        if draft.running || draft.loading || draft.stopped || draft.problem.is_some() || draft.columns.is_empty() {
             return false;
         }
         if !draft.plan.as_ref().is_some_and(|plan| plan.executable()) {
@@ -681,14 +690,65 @@ impl ExchangePane {
         !draft.prod || draft.typed.trim() == self.import_table.trim()
     }
 
-    /// 取消建表：不发出任何语句，也不写入任何行。
+    /// 取消建表：还没开始时不发出任何语句；已经在跑时真正取消后台任务（建表与逐行写入都停），
+    /// 提示如实说已完成的范围，不声称「没有建表也没有写入」。跑过之后再取消同样不能这么声称。
     fn cancel_create(&mut self) {
+        let running = self.create.as_ref().is_some_and(|draft| draft.running);
+        if running {
+            self.services.tasks.cancel_owner_tasks("import");
+            self.mark_cancelled("import");
+            if let Some(draft) = self.create.as_mut() {
+                draft.stopped = true;
+            }
+            return;
+        }
+        let stopped = self.create.as_ref().is_some_and(|draft| draft.stopped);
         self.create = None;
-        self.notice = i18n::text(self.locale, "export.create.cancelled");
+        self.notice = i18n::text(self.locale, if stopped { "export.create.cancelledAfterRun" } else { "export.create.cancelled" });
     }
 
     /// 建表并导入：先经既有 DDL 执行通道建表，成功后才走既有写入。
+    /// 执行前按连接此刻的标签重算一次生产状态：草稿生成之后标签可能改过。
     fn start_create(&mut self, cx: &mut Context<Self>) {
+        if self.log.tasks.iter().any(|task| task.kind == "import" && task.running_now()) {
+            self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
+            return;
+        }
+        let Some(table) = self.import_target() else {
+            self.notice = i18n::text(self.locale, "export.import.unconfirmed");
+            return;
+        };
+        if self.create.as_ref().is_none_or(|draft| draft.plan.as_ref().is_none_or(|plan| !plan.executable())) {
+            self.notice = i18n::text(self.locale, "export.create.notReady");
+            return;
+        }
+        let connection_id = table.connection_id.clone();
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.update(|cx| {
+                let prod = view
+                    .upgrade()
+                    .and_then(|pane| pane.read(cx).owner.clone())
+                    .and_then(|owner| owner.upgrade())
+                    .is_some_and(|workbench| workbench.read(cx).model.connection_is_prod(&connection_id));
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| this.begin_create(prod, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 执行前写回此刻的生产状态；生产环境没输入新表名就不执行。返回是否放行。
+    fn apply_prod_before_run(&mut self, prod: bool) -> bool {
+        if let Some(draft) = self.create.as_mut() {
+            draft.prod = prod;
+        }
+        self.create_ready()
+    }
+
+    /// 真正开始建表并导入：到这一步生产状态已经是此刻的，条件不满足就不发出任何语句。
+    fn begin_create(&mut self, prod: bool, cx: &mut Context<Self>) {
         if self.log.tasks.iter().any(|task| task.kind == "import" && task.running_now()) {
             self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
             return;
@@ -702,8 +762,9 @@ impl ExchangePane {
             self.notice = i18n::text(self.locale, "export.create.notReady");
             return;
         };
-        if !self.create_ready() {
+        if !self.apply_prod_before_run(prod) {
             self.notice = i18n::text(self.locale, "export.create.notReady");
+            cx.notify();
             return;
         }
         if let Some(running) = self.create.as_mut() {
@@ -776,11 +837,12 @@ impl ExchangePane {
         }
     }
 
-    /// 改某一列的类型：草稿变了就要重新读一次建表预览。
+    /// 改某一列的类型：草稿变了就要重新读一次建表预览。类型是用户自己选的了，默认类型的宽度提示不再适用。
     fn set_create_type(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
         if let Some(draft) = self.create.as_mut() {
             if let Some(column) = draft.columns.get_mut(index) {
                 column.type_name = value;
+                column.note = None;
             }
         }
         self.request_create_plan(cx);
@@ -2072,12 +2134,21 @@ impl Render for ExchangePane {
                                     cx,
                                     import_field_changed,
                                 );
+                                // 类型既可以从候选里选，也可以直接改写：候选表装不下这一列时要能改成更宽的类型。
+                                let type_state = self.import_fields.bind(
+                                    ImportField::Type(index),
+                                    &column.type_name,
+                                    kit::FieldSpec { placeholder: "", masked: false },
+                                    window,
+                                    cx,
+                                    import_field_changed,
+                                );
                                 let menu_entity = entity.clone();
                                 let pick_engine = engine.clone();
                                 let current = column.type_name.clone();
                                 let type_menu = kit::inline_menu_button(SharedString::from(format!("exchange-create-type-{index}")))
-                                    .label(SharedString::from(column.type_name.clone()))
                                     .icon(IconName::ChevronDown)
+                                    .tooltip(t("export.create.pickType"))
                                     .dropdown_menu(move |menu, _, _| {
                                         let mut menu = menu;
                                         for choice in crate::adapters::ddl::types_named(&pick_engine).type_choices() {
@@ -2105,21 +2176,34 @@ impl Render for ExchangePane {
                                     .on_click(move |_, _, cx| {
                                         null_entity.update(cx, |pane, cx| pane.toggle_create_nullable(index, cx));
                                     });
-                                list = list.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(Space::SM))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(kit::text_input(SharedString::from(format!("exchange-create-name-{index}")), &name_state, SharedString::from(column.name.clone()))),
-                                        )
-                                        .child(type_menu)
-                                        .child(nullable),
-                                );
+                                let row = div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(Space::SM))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(kit::text_input(SharedString::from(format!("exchange-create-name-{index}")), &name_state, SharedString::from(column.name.clone()))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(Space::XXS))
+                                            .child(kit::text_input(SharedString::from(format!("exchange-create-type-input-{index}")), &type_state, SharedString::from(column.type_name.clone())))
+                                            .child(type_menu),
+                                    )
+                                    .child(nullable);
+                                let mut cell = div().flex().flex_col().gap(px(Space::XXS)).min_w_0().child(row);
+                                // 默认类型装不下文件里的值：在这里说明，让用户在确认前看到并可改。
+                                if let Some(note) = column.note {
+                                    cell = cell.child(div().text_size(px(TypeScale::XS)).text_color(p.warn).child(t(note)));
+                                }
+                                list = list.child(cell);
                             }
                             create = create.child(div().flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(t("export.create.columns"), &p)).child(list));
                             if let Some(plan) = &draft.plan {
@@ -2411,6 +2495,7 @@ fn import_field_changed(pane: &mut ExchangePane, key: ImportField, text: String,
             }
             pane.request_create_plan(cx);
         }
+        ImportField::Type(index) => pane.set_create_type(index, text, cx),
         ImportField::Confirm => {
             if let Some(draft) = pane.create.as_mut() {
                 draft.typed = text;
@@ -2628,7 +2713,7 @@ mod tests {
 
     fn create_draft(prod: bool) -> CreateDraft {
         CreateDraft {
-            columns: vec![CreateColumn { name: "id".to_owned(), type_name: "INTEGER".to_owned(), nullable: false, source: "id".to_owned() }],
+            columns: vec![CreateColumn { name: "id".to_owned(), type_name: "INTEGER".to_owned(), nullable: false, source: "id".to_owned(), note: None }],
             plan: Some(crate::export::CreateTablePlan { sql: vec!["CREATE TABLE orders_new (id INTEGER);".to_owned()], ..Default::default() }),
             prod,
             ..CreateDraft::default()
@@ -2683,6 +2768,50 @@ mod tests {
         pane.create = Some(create_draft(true));
         pane.cancel_create();
         assert!(pane.create.is_none());
+    }
+
+    /// 执行前按连接此刻的标签重算生产状态：草稿生成后标签改成生产时，没输入新表名就不执行。
+    #[test]
+    fn production_is_recomputed_right_before_the_run() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        pane.import_table = "orders_new".to_owned();
+        pane.create = Some(create_draft(false));
+        assert!(pane.create_ready(), "草稿生成时按非生产处理");
+        assert!(!pane.apply_prod_before_run(true), "执行前重算成生产：没输入新表名不能执行");
+        assert!(pane.create.as_ref().is_some_and(|draft| draft.prod));
+        assert!(pane.apply_prod_before_run(false), "标签改回非生产后可以执行");
+    }
+
+    /// 建表与导入进行中点「取消建表」：真正取消后台任务，提示如实说已完成的范围，
+    /// 不声称「没有建表，也没有写入任何行」。
+    #[test]
+    fn cancelling_while_running_stops_the_background_task_and_stays_honest() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        pane.import_table = "orders_new".to_owned();
+        let mut draft = create_draft(false);
+        draft.running = true;
+        pane.create = Some(draft);
+        pane.log.push(TaskView::running("import", "import", i18n::text(Locale::ZhCn, "export.task.running")));
+        let token = pane.services.tasks.begin("import");
+        pane.cancel_create();
+        assert!(
+            matches!(pane.services.tasks.accept("import", token, ()), crate::application::TaskOutcome::Cancelled { .. }),
+            "后台任务必须真的被取消"
+        );
+        assert!(pane.create.is_some(), "运行中的草稿留到后台结果回来再收尾");
+        assert_ne!(pane.notice, i18n::text(Locale::ZhCn, "export.create.cancelled"), "运行中取消不能声称没有建表也没有写入：{}", pane.notice);
+        assert!(pane.notice.contains("已取消"), "{}", pane.notice);
+
+        // 后台结果回来之后再取消：同样不能说「没有建表也没有写入」。
+        if let Some(draft) = pane.create.as_mut() {
+            draft.running = false;
+        }
+        assert!(!pane.create_ready(), "被取消过的草稿不能直接再执行");
+        pane.cancel_create();
+        assert!(pane.create.is_none());
+        assert_ne!(pane.notice, i18n::text(Locale::ZhCn, "export.create.cancelled"), "跑过之后再取消也不能声称没有建表也没有写入：{}", pane.notice);
     }
 
     /// 全表导出必须带界面已应用的那份条件：否则导出的是整张表，而不是用户看到的那组行。

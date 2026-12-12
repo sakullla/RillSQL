@@ -1,10 +1,11 @@
 //! 导入建新表的列类型推断（R3）。
 //!
 //! 纯函数，不碰连接：扫描文件每一列的全部行，按值形状给出值家族，再从引擎的类型候选里
-//! 取一个与该家族一致的类型。推断结果只是草稿，用户在确认前可以改列名、类型与可空。
+//! 取一个与该家族一致、并且不窄于文件实际内容的类型。推断结果只是草稿，用户在确认前可以改
+//! 列名、类型与可空；默认类型装不下文件里的值时，草稿上带一条提示。
 
 use super::parse::ParsedTable;
-use crate::adapters::ddl::{type_base, types_named};
+use crate::adapters::ddl::{type_base, types_named, TypeRules};
 use crate::grid::{value_family, ValueFamily};
 
 /// 一列推断出的值家族。
@@ -26,15 +27,43 @@ pub struct InferredColumn {
     pub nullable: bool,
 }
 
+/// 一列在文件里的实际宽度：默认类型必须装得下它，否则会静默改值或中途报错。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColumnShape {
+    /// 最长值的字符数。
+    pub max_chars: usize,
+    /// 数值里整数部分最多的位数（不计前导零）。
+    pub int_digits: usize,
+    /// 数值里小数部分最多的位数。
+    pub scale: usize,
+    /// 有值带指数：宽度推不出来，只能要无界类型。
+    pub exponent: bool,
+}
+
 /// 建表草稿里的一列。名称、类型与可空都可以在确认前改；`source` 是它取自文件的哪一列，
-/// 建表后按它把文件列映射到新表的列。
+/// 建表后按它把文件列映射到新表的列；`note` 是默认类型可能丢数据时的提示（i18n 键）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateColumn {
     pub name: String,
     pub type_name: String,
     pub nullable: bool,
     pub source: String,
+    pub note: Option<&'static str>,
 }
+
+/// 默认类型，以及它在文件宽度下可能丢数据时的提示（i18n 键）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeChoice {
+    pub type_name: String,
+    pub warning: Option<&'static str>,
+}
+
+/// 引擎候选里没有装得下这一列的类型：值会被拒绝或截断。
+const TOO_NARROW: &str = "export.create.type.tooNarrow";
+/// 引擎候选里根本没有这一类类型。
+const NO_CANDIDATE: &str = "export.create.type.noCandidate";
+/// 类型写法长度的上限（与 DDL 校验同一个上限）：超过它生成的类型会被计划拦下。
+const TYPE_TEXT_LIMIT: usize = 80;
 
 /// 文件里没有可用的列名时的原因（i18n 键）；有可用列名时为 None。
 pub fn column_name_problem(table: &ParsedTable) -> Option<&'static str> {
@@ -74,6 +103,37 @@ pub fn infer_columns(table: &ParsedTable) -> Vec<InferredColumn> {
         .collect()
 }
 
+/// 扫描每列的全部行给出实际宽度：最长字符数，以及数值列的整数位、小数位与指数。
+pub fn column_shapes(table: &ParsedTable) -> Vec<ColumnShape> {
+    table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let mut shape = ColumnShape::default();
+            for row in &table.rows {
+                let Some(Some(text)) = row.get(index) else { continue };
+                let value = text.trim();
+                shape.max_chars = shape.max_chars.max(value.chars().count());
+                let body = value.strip_prefix('+').or_else(|| value.strip_prefix('-')).unwrap_or(value);
+                if body.contains(['e', 'E']) {
+                    shape.exponent = true;
+                }
+                let (head, tail) = match body.split_once('.') {
+                    Some((head, tail)) => (head, Some(tail)),
+                    None => (body, None),
+                };
+                let int_digits = head.trim_start_matches('0').chars().filter(char::is_ascii_digit).count();
+                shape.int_digits = shape.int_digits.max(int_digits);
+                if let Some(tail) = tail {
+                    shape.scale = shape.scale.max(tail.chars().filter(char::is_ascii_digit).count());
+                }
+            }
+            shape
+        })
+        .collect()
+}
+
 /// 推断家族对应到引擎候选类型里的哪一类值。
 fn wanted_family(family: InferredFamily) -> ValueFamily {
     match family {
@@ -86,36 +146,153 @@ fn wanted_family(family: InferredFamily) -> ValueFamily {
     }
 }
 
-/// 按引擎的类型候选给出这一列的类型：先取候选里值家族与推断家族一致的第一项；
-/// 小数再退到「数值类型」，布尔再退到方言自己的开关类型；都不匹配用新字段的默认类型。
-pub fn column_type_for(engine: &str, family: InferredFamily) -> String {
-    let types = types_named(engine);
-    let choices = types.type_choices();
-    if let Some(choice) = choices.iter().find(|choice| value_family(choice) == wanted_family(family)) {
-        return (*choice).to_owned();
+/// 类型写法里括号内的参数（小写、去空白）；没有括号时为 None。
+fn declared_args(choice: &str) -> Option<Vec<String>> {
+    let start = choice.find('(')?;
+    let end = choice.rfind(')')?;
+    if end <= start {
+        return None;
     }
-    if family == InferredFamily::Decimal {
-        if let Some(choice) = choices.iter().find(|choice| types.numeric_type(&type_base(choice))) {
-            return (*choice).to_owned();
-        }
-    }
-    if family == InferredFamily::Boolean {
-        if let Some(choice) = choices.iter().find(|choice| types.flag_type(choice)) {
-            return (*choice).to_owned();
-        }
-    }
-    types.default_column_type().to_owned()
+    Some(choice[start + 1..end].split(',').map(|part| part.trim().to_ascii_lowercase()).collect())
 }
 
-/// 推断出的建表草稿：每列的类型按引擎候选给出。
+/// 没有长度上限的文本类型（标准写法；`uuid`、`json` 这类没有括号但同样装不下长文本的不算）。
+const UNBOUNDED_TEXT: &[&str] = &["text", "longtext", "mediumtext", "clob", "nclob", "ntext", "string"];
+/// 没有精度上限的小数类型（`money` 这类固定精度的也不算）。
+const UNBOUNDED_DECIMAL: &[&str] = &["numeric", "decimal", "number"];
+
+fn has_max_argument(choice: &str) -> bool {
+    declared_args(choice).is_some_and(|args| args.iter().any(|arg| arg == "max"))
+}
+
+/// 文本类型没有长度上限：基名本身无界，或长度写成 `max`。
+fn is_unbounded_text(choice: &str) -> bool {
+    UNBOUNDED_TEXT.contains(&type_base(choice).as_str()) || has_max_argument(choice)
+}
+
+/// 小数类型没有精度上限：基名是可变精度类型且没有写精度。
+fn is_unbounded_decimal(choice: &str) -> bool {
+    UNBOUNDED_DECIMAL.contains(&type_base(choice).as_str()) && declared_args(choice).is_none()
+}
+
+fn declared_number(choice: &str, index: usize) -> Option<usize> {
+    declared_args(choice)?.get(index)?.parse::<usize>().ok()
+}
+
+fn exact(type_name: &str) -> TypeChoice {
+    TypeChoice { type_name: type_name.to_owned(), warning: None }
+}
+
+fn warned(type_name: &str, warning: &'static str) -> TypeChoice {
+    TypeChoice { type_name: type_name.to_owned(), warning: Some(warning) }
+}
+
+/// 文本列：优先无界类型；只有有界候选时取第一个装得下最长值的，装不下就取最宽的并提示。
+fn pick_text(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) -> TypeChoice {
+    if let Some(choice) = matching.iter().find(|choice| is_unbounded_text(choice)) {
+        return exact(choice);
+    }
+    let mut widest: Option<(&str, usize)> = None;
+    for choice in matching {
+        let length = declared_number(choice, 0).unwrap_or(0);
+        if length >= shape.max_chars {
+            return exact(choice);
+        }
+        if widest.is_none_or(|(_, best)| length > best) {
+            widest = Some((choice, length));
+        }
+    }
+    match widest {
+        Some((choice, _)) => warned(choice, TOO_NARROW),
+        None => warned(types.default_column_type(), NO_CANDIDATE),
+    }
+}
+
+/// 小数列：优先无界类型；有界候选够宽就用，否则按文件实际需要的整数位与小数位重新生成。
+fn pick_decimal(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) -> TypeChoice {
+    if let Some(choice) = matching.iter().find(|choice| is_unbounded_decimal(choice)) {
+        // 无界小数类型本身装得下任何位数；带指数的值只有它能保证不丢。
+        return exact(choice);
+    }
+    if !shape.exponent {
+        for choice in matching {
+            let precision = declared_number(choice, 0).unwrap_or(0);
+            let scale = declared_number(choice, 1).unwrap_or(0);
+            if precision.saturating_sub(scale) >= shape.int_digits && scale >= shape.scale {
+                return exact(choice);
+            }
+        }
+        if let Some(choice) = matching.first() {
+            let scale = shape.scale;
+            let precision = (shape.int_digits + shape.scale).max(1);
+            let widened = format!("{}({precision},{scale})", type_base(choice));
+            if widened.len() <= TYPE_TEXT_LIMIT {
+                return exact(&widened);
+            }
+        }
+    }
+    // 带指数的值推不出宽度，或生成的写法超长：取最宽的候选并提示用户确认前改类型。
+    let widest = matching.iter().max_by_key(|choice| declared_number(choice, 0).unwrap_or(0));
+    match widest {
+        Some(choice) => warned(choice, TOO_NARROW),
+        None => match types.type_choices().iter().find(|choice| types.numeric_type(&type_base(choice))) {
+            Some(choice) => warned(choice, TOO_NARROW),
+            None => warned(types.default_column_type(), NO_CANDIDATE),
+        },
+    }
+}
+
+/// 整数列：优先方言自己的宽整数类型（主键 id 的类型），避免窄候选装不下文件里的值。
+fn pick_integer(types: &dyn TypeRules, matching: &[&str], shape: ColumnShape) -> TypeChoice {
+    let wide = types.id_column_type();
+    if value_family(wide) == ValueFamily::Integer {
+        // 64 位整数也只装得下 18 位十进制；超过就得在预览里提醒。
+        return if shape.int_digits > 18 { warned(wide, TOO_NARROW) } else { exact(wide) };
+    }
+    match matching.first() {
+        Some(choice) if shape.int_digits <= 9 => exact(choice),
+        Some(choice) => warned(choice, TOO_NARROW),
+        None => warned(types.default_column_type(), NO_CANDIDATE),
+    }
+}
+
+/// 按引擎的类型候选与文件实际宽度给出这一列的默认类型。
+pub fn column_type_for(engine: &str, family: InferredFamily, shape: ColumnShape) -> TypeChoice {
+    let types = types_named(engine);
+    let wanted = wanted_family(family);
+    let matching: Vec<&str> = types.type_choices().iter().copied().filter(|choice| value_family(choice) == wanted).collect();
+    match family {
+        InferredFamily::Text => return pick_text(types, &matching, shape),
+        InferredFamily::Decimal => return pick_decimal(types, &matching, shape),
+        InferredFamily::Integer => return pick_integer(types, &matching, shape),
+        _ => {}
+    }
+    if let Some(choice) = matching.first() {
+        return exact(choice);
+    }
+    if family == InferredFamily::Boolean {
+        if let Some(choice) = types.type_choices().iter().find(|choice| types.flag_type(choice)) {
+            return exact(choice);
+        }
+    }
+    warned(types.default_column_type(), NO_CANDIDATE)
+}
+
+/// 推断出的建表草稿：每列的类型按引擎候选与文件宽度给出，装不下时带提示。
 pub fn create_columns(engine: &str, table: &ParsedTable) -> Vec<CreateColumn> {
+    let shapes = column_shapes(table);
     infer_columns(table)
         .into_iter()
-        .map(|column| CreateColumn {
-            name: column.name.trim().to_owned(),
-            type_name: column_type_for(engine, column.family),
-            nullable: column.nullable,
-            source: column.name.clone(),
+        .zip(shapes)
+        .map(|(column, shape)| {
+            let choice = column_type_for(engine, column.family, shape);
+            CreateColumn {
+                name: column.name.trim().to_owned(),
+                type_name: choice.type_name,
+                nullable: column.nullable,
+                source: column.name.clone(),
+                note: choice.warning,
+            }
         })
         .collect()
 }
@@ -187,7 +364,18 @@ fn is_boolean(text: &str) -> bool {
     text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false")
 }
 
-/// `YYYY-MM-DD`，月与日要在各自的取值范围里。
+/// 当月天数（按公历闰年规则）。
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// `YYYY-MM-DD`，并且是日历上真实存在的日期（`2026-02-31` 不算）。
 fn is_date(text: &str) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
     if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
@@ -196,9 +384,10 @@ fn is_date(text: &str) -> bool {
     if !parts.iter().all(|part| part.chars().all(|ch| ch.is_ascii_digit())) {
         return false;
     }
+    let year = parts[0].parse::<u32>().unwrap_or(0);
     let month = parts[1].parse::<u32>().unwrap_or(0);
     let day = parts[2].parse::<u32>().unwrap_or(0);
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month)
 }
 
 /// `YYYY-MM-DD[T ]HH:MM[:SS]`。
@@ -274,10 +463,25 @@ mod tests {
         assert!(!is_decimal("") && !is_decimal(".") && !is_decimal("NaN") && !is_decimal("inf") && !is_decimal("1e"));
         assert!(is_boolean("true") && is_boolean("FALSE"));
         assert!(!is_boolean("1") && !is_boolean("yes"));
-        assert!(is_date("2026-01-02"));
+        assert!(is_date("2026-01-02") && is_date("2024-02-29"));
         assert!(!is_date("2026-1-2") && !is_date("2026-13-01") && !is_date("20260102"));
+        assert!(!is_date("2026-02-31") && !is_date("2026-02-29") && !is_date("2026-04-31"), "日历上不存在的日期不算日期");
         assert!(is_timestamp("2026-01-02 03:04") && is_timestamp("2026-01-02T03:04:05"));
         assert!(!is_timestamp("2026-01-02") && !is_timestamp("2026-01-02 03") && !is_timestamp("2026-01-02 24:00"));
+        assert!(!is_timestamp("2026-02-31 03:04"), "非法日期的时间戳也不算时间戳");
+    }
+
+    #[test]
+    fn shapes_measure_the_widest_value_in_the_column() {
+        let parsed = table(
+            &["amount", "note"],
+            &[&[Some("123456789.123456"), Some("甲")], &[Some("-1.5"), Some("一二三四五")], &[None, None]],
+        );
+        let shapes = column_shapes(&parsed);
+        assert_eq!(shapes[0], ColumnShape { max_chars: 16, int_digits: 9, scale: 6, exponent: false });
+        assert_eq!(shapes[1], ColumnShape { max_chars: 5, int_digits: 0, scale: 0, exponent: false });
+        let exponent = column_shapes(&table(&["n"], &[&[Some("1e30")]]));
+        assert!(exponent[0].exponent);
     }
 
     #[test]
@@ -286,5 +490,52 @@ mod tests {
         assert_eq!(column_name_problem(&table(&["a", " "], &[])), Some("export.create.blankColumn"));
         assert_eq!(column_name_problem(&table(&["a", "A"], &[])), Some("export.create.duplicateColumn"));
         assert_eq!(column_name_problem(&table(&["a", "b"], &[])), None);
+    }
+
+    /// 默认类型必须装得下文件里的值：文本不截断、小数不四舍五入、整数不溢出。
+    #[test]
+    fn default_types_never_narrower_than_the_file() {
+        let long = "x".repeat(1000);
+        let parsed = table(
+            &["amount", "note", "id"],
+            &[&[Some("123456789.123456"), Some(long.as_str()), Some("123456789012345678")]],
+        );
+        let shapes = column_shapes(&parsed);
+        for engine in crate::adapters::registry::ENGINES {
+            let id = crate::adapters::adapter(engine).meta().id();
+            let types = types_named(id);
+            // 文本：默认类型要么无界或声明的长度不小于最长值，要么在草稿上带提示。
+            let text = column_type_for(id, InferredFamily::Text, shapes[1]);
+            let declared = declared_number(&text.type_name, 0).unwrap_or(0);
+            let text_fits = is_unbounded_text(&text.type_name) || declared >= shapes[1].max_chars;
+            assert!(text_fits || text.warning.is_some(), "{id} 文本默认类型 {} 装不下 {} 且没有提示", text.type_name, shapes[1].max_chars);
+            // 小数：整数位与小数位都装得下，否则带提示。
+            let decimal = column_type_for(id, InferredFamily::Decimal, shapes[0]);
+            let precision = declared_number(&decimal.type_name, 0).unwrap_or(0);
+            let scale = declared_number(&decimal.type_name, 1).unwrap_or(0);
+            let decimal_fits = is_unbounded_decimal(&decimal.type_name) || (precision.saturating_sub(scale) >= shapes[0].int_digits && scale >= shapes[0].scale);
+            assert!(decimal_fits || decimal.warning.is_some(), "{id} 小数默认类型 {} 装不下 {:?} 且没有提示", decimal.type_name, shapes[0]);
+            // 整数：默认类型是方言自己的宽整数类型。
+            let integer = column_type_for(id, InferredFamily::Integer, shapes[2]);
+            assert_eq!(integer.type_name, types.id_column_type(), "{id}");
+            assert_eq!(integer.warning, None, "{id} 的宽整数类型装得下 18 位");
+        }
+    }
+
+    /// 候选表里只有有界类型时，装不下的值要在草稿上带提示，而不是静默截断。
+    #[test]
+    fn a_column_wider_than_every_candidate_carries_a_note() {
+        let long = "x".repeat(5000);
+        let parsed = table(&["note"], &[&[Some(long.as_str())]]);
+        let columns = create_columns("sqlserver", &parsed);
+        assert_eq!(columns[0].note, Some(TOO_NARROW));
+        // 小数位超过候选的精度：按文件实际位数重新生成，不四舍五入。
+        let wide = table(&["amount"], &[&[Some("1.005")]]);
+        let decimal = create_columns("mysql", &wide);
+        assert_eq!(decimal[0].type_name, "decimal(4,3)", "{:?}", decimal[0]);
+        assert_eq!(decimal[0].note, None);
+        // 带指数的值推不出宽度：没有无界候选时也要提示。
+        let exponent = table(&["amount"], &[&[Some("1e30")]]);
+        assert_eq!(create_columns("mysql", &exponent)[0].note, Some(TOO_NARROW));
     }
 }

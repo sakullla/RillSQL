@@ -13,8 +13,7 @@ pub use desk::{
 };
 #[cfg(test)]
 pub use desk::export_loaded;
-#[allow(unused_imports)]
-pub use infer::{column_name_problem, column_type_for, create_columns, infer_columns, CreateColumn, InferredColumn, InferredFamily};
+pub use infer::{column_name_problem, create_columns, CreateColumn};
 pub use parse::{suggest_mapping, TableField};
 pub use parse::ParsedTable;
 pub use tasks::{prefer_cancel, Phase, TaskLog, TaskView};

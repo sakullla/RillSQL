@@ -763,20 +763,26 @@ fn benchmark_loaded_export_memory() {
 /// 五种关系型引擎上，每个推断家族都映射到候选表里可用的类型；数值与日期列按对应类型比较或排序。
 #[test]
 fn every_relational_engine_maps_each_inferred_family_to_a_usable_type() {
+    use super::infer::ColumnShape;
     use crate::grid::{value_family, ValueFamily};
     let engines: Vec<_> = crate::adapters::registry::ENGINES
         .into_iter()
         .filter(|engine| crate::adapters::adapter(*engine).capabilities().relational)
         .collect();
     assert_eq!(engines.len(), 5, "导入建表只支持五种关系型引擎：{engines:?}");
+    // 一列普通宽度的值：默认类型必须装得下它。
+    let shape = ColumnShape { max_chars: 10, int_digits: 3, scale: 2, exponent: false };
     for engine in engines {
         let id = crate::adapters::adapter(engine).meta().id();
         let types = crate::adapters::ddl::types_named(id);
+        let chosen = |family| column_type_for(id, family, shape).type_name;
         for family in [InferredFamily::Integer, InferredFamily::Decimal, InferredFamily::Boolean, InferredFamily::Date, InferredFamily::Timestamp, InferredFamily::Text] {
-            let chosen = column_type_for(id, family);
-            assert!(!chosen.trim().is_empty(), "{id} {family:?}");
-            let known = types.type_choices().contains(&chosen.as_str()) || chosen == types.default_column_type();
-            assert!(known, "{id} {family:?} 选到了候选表之外的类型 {chosen}");
+            let name = chosen(family);
+            assert!(!name.trim().is_empty(), "{id} {family:?}");
+            // 选中的类型要么就是候选，要么是候选基名按文件宽度重新生成的写法，要么是默认类型。
+            let base = crate::adapters::ddl::type_base(&name);
+            let known = types.type_choices().iter().any(|candidate| crate::adapters::ddl::type_base(candidate) == base) || name == types.default_column_type();
+            assert!(known, "{id} {family:?} 选到了候选表之外的类型 {name}");
         }
         // 数值与文本列在五种引擎上都有候选，映射出来的类型必须就是那个家族。
         for (family, wanted) in [
@@ -784,24 +790,33 @@ fn every_relational_engine_maps_each_inferred_family_to_a_usable_type() {
             (InferredFamily::Decimal, ValueFamily::Decimal),
             (InferredFamily::Text, ValueFamily::Text),
         ] {
-            assert_eq!(value_family(&column_type_for(id, family)), wanted, "{id} {family:?}");
+            assert_eq!(value_family(&chosen(family)), wanted, "{id} {family:?}");
         }
         // 日期与时间戳：有候选就必须是那个家族，没有候选（如单文件引擎）就回落到默认类型。
         for (family, wanted) in [(InferredFamily::Date, ValueFamily::Date), (InferredFamily::Timestamp, ValueFamily::Datetime)] {
-            let chosen = column_type_for(id, family);
+            let name = chosen(family);
             let has_candidate = types.type_choices().iter().any(|choice| value_family(choice) == wanted);
             if has_candidate {
-                assert_eq!(value_family(&chosen), wanted, "{id} {family:?}");
+                assert_eq!(value_family(&name), wanted, "{id} {family:?}");
             } else {
-                assert_eq!(chosen, types.default_column_type(), "{id} {family:?} 没有候选时回落到默认类型");
+                assert_eq!(name, types.default_column_type(), "{id} {family:?} 没有候选时回落到默认类型");
             }
         }
-        let boolean = column_type_for(id, InferredFamily::Boolean);
+        let boolean = chosen(InferredFamily::Boolean);
         assert!(
             value_family(&boolean) == ValueFamily::Bool || types.flag_type(&boolean) || boolean == types.default_column_type(),
             "{id} 的布尔列类型 {boolean} 既不是布尔类型，也不是方言的开关类型或默认类型"
         );
     }
+}
+
+/// 建表结果的事务说明：隐式提交优先给结构页同一句警告，否则活动事务里说明尚未提交。
+#[test]
+fn the_create_result_names_the_transaction_state() {
+    assert_eq!(super::desk::create_transaction_note(true, false), Some("export.create.implicitCommit"));
+    assert_eq!(super::desk::create_transaction_note(true, true), Some("export.create.implicitCommit"));
+    assert_eq!(super::desk::create_transaction_note(false, true), Some("export.create.notCommitted"));
+    assert_eq!(super::desk::create_transaction_note(false, false), None);
 }
 
 /// 目标表填一个不存在的表名：推断出的列建表成功后走既有写入，行数与文件一致，数值列按数值比较。
@@ -898,4 +913,98 @@ fn a_json_array_without_objects_has_no_usable_column_names() {
     assert!(parsed.columns.is_empty());
     assert_eq!(super::infer::column_name_problem(&parsed), Some("export.create.noColumns"));
     assert_eq!(super::infer::column_name_problem(&parse_csv("id,note\n1,甲\n", ',').unwrap()), None);
+}
+
+/// JSON（对象数组）与 XLSX 同样走通建表导入。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn json_and_xlsx_files_also_create_the_table_and_import() {
+    let _guard = workbook_test_lock();
+    let dir = temp_dir("create-formats");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let tasks = TaskBoard::new();
+
+    let json = dir.join("customers.json");
+    fs::write(&json, "[{\"id\":\"1\",\"name\":\"甲\"},{\"id\":\"2\",\"name\":\"乙\"}]").unwrap();
+    let preview = open_import(&json.display().to_string(), ImportEntry::Dialog).await.unwrap();
+    assert_eq!(preview.format, "json");
+    let table = people_table("shop", "customers");
+    let columns = create_columns("sqlite", &preview.table);
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(plan.executable(), "{plan:?}");
+    let token = tasks.begin("import");
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(report.success, "{}", report.message);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM customers").await, 2);
+    assert_eq!(scalar_text(&file, "SELECT name FROM customers WHERE id = 2").await, "乙");
+
+    let xlsx = dir.join("orders.xlsx");
+    fs::write(&xlsx, write_xlsx(&["id".to_owned(), "total".to_owned()], &[vec![Some("1".to_owned()), Some("9.5".to_owned())], vec![Some("2".to_owned()), Some("10.5".to_owned())]]).unwrap()).unwrap();
+    let preview = open_import(&xlsx.display().to_string(), ImportEntry::Dialog).await.unwrap();
+    assert_eq!(preview.format, "xlsx");
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(plan.executable(), "{plan:?}");
+    let token = tasks.begin("import");
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(report.success, "{}", report.message);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM orders").await, 2);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM orders WHERE total > 9.5").await, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 服务器拒绝建表（同名索引占住了名字，本地计划不拦）：不新增表，也不写入任何行。
+#[tokio::test]
+async fn a_create_table_the_server_rejects_writes_no_row() {
+    let dir = temp_dir("create-server-rejected");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)", "CREATE INDEX orders ON existing (id)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,note\n1,甲\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(plan.executable(), "本地计划只认表与视图，同名索引要到服务器才拒绝：{plan:?}");
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("import");
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(!report.wrote && !report.success && report.applied == 0, "{}", report.message);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'orders'").await, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 连接上有活动事务时，建表与写入都还在当前事务里：结果必须说明尚未提交。
+#[tokio::test]
+async fn an_active_transaction_reports_that_the_table_and_rows_are_not_committed() {
+    use crate::transaction::{ControlOutcome, ControlSql, TransactionState};
+    let dir = temp_dir("create-transaction");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let coordinator = service.transaction_coordinator("shop").expect("事务协调器");
+    let command = coordinator.begin(None).expect("开始事务");
+    if let ControlSql::Statement(sql) = &command.sql {
+        let query = service.query_session("shop").await.unwrap().expect("业务会话");
+        query.session.grid_execute(sql).await.expect("执行 BEGIN");
+    }
+    coordinator.acknowledge(&command.statement, ControlOutcome::Confirmed).unwrap();
+
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,note\n1,甲\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("import");
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(report.success, "{}", report.message);
+    assert!(report.message.contains("尚未提交"), "活动事务里的结果必须说明尚未提交：{}", report.message);
+    assert_eq!(coordinator.snapshot().map(|snapshot| snapshot.state), Some(TransactionState::Active), "建表与写入不能结束用户事务");
+    let _ = fs::remove_dir_all(&dir);
 }
