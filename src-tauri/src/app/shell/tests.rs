@@ -17307,7 +17307,9 @@ fn rebinding_block_comment_drops_its_fixed_alias(cx: &mut gpui_kit::TestAppConte
 }
 
 /// R5：改绑后命令面板、应用内菜单与快捷键帮助面板都显示新组合键。
-/// 写的是进程内绑定表（条目选 `reveal-active-tab`，没有别的用例断言它的组合键或按它的键），用完恢复默认。
+/// 用的是进程内绑定表，但只改内存（`use_memory_only`）：这份表的数据目录由最先创建 `StateStore` 的用例决定，
+/// 并行的用例可能已经把它删掉，写盘会偶发失败；守卫离开作用域（含 panic 展开）时把覆盖层恢复原状，
+/// 用例中途失败也不会在全局表里留下覆盖层。
 #[gpui_kit::test]
 fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-shell-display-{}", uuid::Uuid::new_v4()));
@@ -17315,9 +17317,7 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     let (window, view) = open_workbench(cx, services_at(&dir), false);
     let mac = cfg!(target_os = "macos");
     let store = crate::state::keybindings::global().expect("应用启动后绑定表已安装");
-    if let Some(parent) = store.path().parent() {
-        std::fs::create_dir_all(parent).expect("数据目录可用");
-    }
+    let _memory_only = store.use_memory_only(crate::app::keymap::Overrides::default());
     let factory = if mac { "Mod+Alt+L" } else { "Alt+Shift+L" };
     assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "改绑前是出厂组合键");
 
@@ -17331,7 +17331,7 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     })
     .unwrap();
 
-    store.set("reveal-active-tab", "Mod+Alt+E").expect("改绑写盘");
+    store.set("reveal-active-tab", "Mod+Alt+E").expect("改绑");
     // 注册表读点：命令表、应用内菜单与帮助面板都从这里取组合键。
     assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some("Mod+Alt+E"));
     assert_eq!(crate::app::Shell::command("reveal-active-tab").and_then(|command| command.chord()), Some("Mod+Alt+E"));
@@ -17359,7 +17359,7 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     })
     .unwrap();
 
-    // 单项恢复默认与另一条目的改绑冲突：那条改绑被撤销，设置页说明是哪一条。
+    // 单项恢复默认与另一条命令的改绑冲突：拒绝并说明是哪一条，两条绑定都不变。
     store.set("quick-open", factory).expect("占用刚让出的出厂组合键");
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -17368,17 +17368,31 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
             view.perform("keybinding-reset-reveal-active-tab", cx);
         })
     });
-    cx.update(|cx| assert_eq!(view.read(cx).model.keybindings.revoked, ["quick-open"], "面板记下被撤销的那一条"));
+    cx.update(|cx| {
+        let problem = view.read(cx).model.keybindings.problem.clone();
+        assert_eq!(problem, Some(crate::state::KeybindingProblem::RestoreOccupied("quick-open".into())), "恢复被拒绝并说明占用方");
+        assert!(view.read(cx).model.keybindings.notice.is_none(), "被拒绝的恢复不算成功");
+    });
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let revoked = window.try_find("settings-keybinding-revoked").expect("设置页提示被撤销的改绑");
-        assert!(revoked.label().unwrap_or_default().contains("快速打开"), "提示里写明是哪一条命令");
+        assert!(window.try_find("settings-keybinding-problem").is_some(), "设置页显示拒绝原因");
     })
     .unwrap();
-    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some("Mod+P"), "被撤销的那条回到自己的出厂组合键");
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some("Mod+Alt+E"), "被拒绝的恢复不改这一条");
+    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some(factory), "被拒绝的恢复也不动占用方");
+
+    // 先把占用方恢复默认，再恢复这一条就能成功。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("keybinding-reset-quick-open", cx);
+            view.perform("keybinding-reset-reveal-active-tab", cx);
+        })
+    });
+    cx.update(|cx| assert!(view.read(cx).model.keybindings.problem.is_none(), "占用方恢复默认后可以恢复"));
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "恢复默认后回到出厂组合键");
+    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some("Mod+P"), "占用方回到自己的出厂组合键");
 
     store.reset_all().expect("恢复默认");
-    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "恢复默认后回到出厂组合键");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

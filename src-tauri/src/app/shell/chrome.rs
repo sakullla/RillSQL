@@ -8067,20 +8067,6 @@ impl Workbench {
                 KeybindingNotice::ResetAll => "ui.settings.keyResetAllDone",
             })
         });
-        // 单项恢复默认时占着同一组合键的改绑被撤销：把条目名称列出来，而不是只说“已恢复”。
-        let revoked = if panel.revoked.is_empty() {
-            None
-        } else {
-            let names: Vec<String> = panel
-                .revoked
-                .iter()
-                .map(|id| match crate::app::keymap::shortcut(id) {
-                    Some(shortcut) => self.model.text(shortcut.label_key),
-                    None => id.clone(),
-                })
-                .collect();
-            Some(SharedString::from(i18n::fill(&self.model.text("ui.settings.keyRevoked"), &[("value", &names.join(", "))])))
-        };
         let draft_id = panel.draft_id().map(str::to_owned);
 
         let mut list = div().flex().flex_col();
@@ -8263,17 +8249,6 @@ impl Workbench {
             _ => div().into_any_element(),
         };
         column = column.child(status);
-        if let Some(message) = revoked {
-            column = column.child(
-                div()
-                    .id("settings-keybinding-revoked")
-                    .test_support()
-                    .aria_label(message.clone())
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.warn)
-                    .child(message),
-            );
-        }
         column.into_any_element()
     }
 

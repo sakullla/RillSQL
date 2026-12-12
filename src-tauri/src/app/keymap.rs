@@ -492,6 +492,35 @@ pub fn apply_with(cx: &mut gpui_kit::App, overrides: Option<&Overrides>) {
     cx.bind_keys(added);
 }
 
+/// 一条快捷键当前真正注册出去的按键串（只有真正生成绑定的按键才算占用）。
+fn bound_keys(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> BTreeSet<String> {
+    pairs_of_with(shortcut, mac, overrides).into_iter().map(|(key, _)| key).collect()
+}
+
+/// 把 `id` 恢复成出厂组合键之后，哪一条快捷键的当前生效绑定占着同一个按键：
+/// 返回 `(条目 id, 是否可重绑)`；没有冲突时为 None。只看真正注册出去的绑定，
+/// 只展示且不绑定任何按键的条目（它们的组合键只是面板上的展示）不算占用。
+pub fn restore_conflict(id: &str, mac: bool, overrides: &Overrides) -> Option<(&'static str, bool)> {
+    restore_conflict_in(SHORTCUTS, id, mac, overrides)
+}
+
+/// 同 [`restore_conflict`]，指定快捷键表（测试用合成条目核对只展示但确实绑定按键的条目）。
+pub fn restore_conflict_in(shortcuts: &[Shortcut], id: &str, mac: bool, overrides: &Overrides) -> Option<(&'static str, bool)> {
+    let target = shortcuts.iter().find(|shortcut| shortcut.id == id)?;
+    let factory: BTreeSet<String> = binding_pairs_with(target, target.factory_chord_for(mac), mac, false).into_iter().map(|(key, _)| key).collect();
+    if factory.is_empty() {
+        return None;
+    }
+    shortcuts
+        .iter()
+        .filter(|other| other.id != id)
+        .find(|other| {
+            let taken = bound_keys(other, mac, Some(overrides));
+            factory.iter().any(|key| taken.contains(key))
+        })
+        .map(|other| (other.id, other.rebindable()))
+}
+
 /// 条目出厂绑定实际占着的按键串（当前平台）。
 pub fn factory_keys(id: &str, mac: bool) -> BTreeSet<String> {
     let Some(shortcut) = shortcut(id) else {
@@ -1150,6 +1179,32 @@ mod tests {
                 assert_eq!(again, parsed, "{spelling} 往返成 {back} 后不是同一个按键");
             }
         }
+    }
+
+    /// R5：单项恢复默认的占用判定只看真正注册出去的绑定：只展示且不绑定任何按键的条目不算占用，
+    /// 另一条命令的改绑或确实绑定按键的只展示条目占着出厂键时拒绝并说明对象。
+    #[test]
+    fn restore_conflict_counts_only_bindings_that_are_actually_registered() {
+        let empty = Overrides::default();
+        // 出厂状态下任何可重绑条目都能恢复默认：注册表里没有两条绑定占着同一个按键。
+        for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
+            for mac in [true, false] {
+                assert_eq!(restore_conflict(shortcut.id, mac, &empty), None, "{} 的出厂组合键在出厂状态下被别的条目占着（mac={mac}）", shortcut.id);
+            }
+        }
+        // 另一条命令的改绑占着出厂键：拒绝并说明是哪一条命令。
+        let mut taken = Overrides::default();
+        taken.set("quick-open", "Mod+K", false);
+        assert_eq!(restore_conflict("command-palette", false, &taken), Some(("quick-open", true)));
+        // 占用方恢复默认之后不再冲突。
+        taken.remove("quick-open", false);
+        assert_eq!(restore_conflict("command-palette", false, &taken), None);
+        // 合成表：只展示但确实绑定按键的条目（nth-tab 的固定 Alt+1…9）占着出厂键时同样拒绝，分类为只展示。
+        let synthetic = [
+            Shortcut::new("probe", "global", "Alt+1", "shell.shortcuts.nthTab").binds(&[|key: &'static str, _: bool| Some(KeyBinding::new(key, CommandPalette, None))]),
+            Shortcut::new("nth-tab", "global", "Alt+1…9", "shell.shortcuts.nthTab"),
+        ];
+        assert_eq!(restore_conflict_in(&synthetic, "probe", false, &empty), Some(("nth-tab", false)));
     }
 
     /// R5：录入的组合键先归一成注册表写法；认不出的修饰键、按键名与空串都算无法解析。

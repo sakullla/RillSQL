@@ -246,8 +246,6 @@ pub struct KeybindingPanel {
     pub draft: Option<KeybindingDraft>,
     pub problem: Option<crate::state::KeybindingProblem>,
     pub notice: Option<KeybindingNotice>,
-    /// 上一次单项恢复默认时因为占用同一组合键而被撤销改绑的条目 id。
-    pub revoked: Vec<String>,
 }
 
 impl KeybindingPanel {
@@ -256,7 +254,6 @@ impl KeybindingPanel {
         self.draft = Some(KeybindingDraft { id: id.to_owned(), chord: chord.to_owned() });
         self.problem = None;
         self.notice = None;
-        self.revoked.clear();
     }
 
     /// 放弃草稿；已生效的绑定不受影响。
@@ -264,7 +261,6 @@ impl KeybindingPanel {
         self.draft = None;
         self.problem = None;
         self.notice = None;
-        self.revoked.clear();
     }
 
     pub fn set_chord(&mut self, value: String) {
@@ -273,7 +269,6 @@ impl KeybindingPanel {
         }
         self.problem = None;
         self.notice = None;
-        self.revoked.clear();
     }
 
     pub fn chord(&self) -> String {
@@ -302,7 +297,6 @@ impl KeybindingPanel {
         let result = store.set(&draft.id, &draft.chord);
         self.problem = result.clone().err();
         self.notice = result.is_ok().then_some(KeybindingNotice::Saved);
-        self.revoked.clear();
         if result.is_ok() {
             // 保存成功后回到列表：不再留草稿，避免把已生效的组合键再存一次。
             self.draft = None;
@@ -311,12 +305,12 @@ impl KeybindingPanel {
     }
 
     /// 单项恢复默认；正在录入的就是它时同时放弃草稿。
-    /// 恢复默认随时可用：别的条目占着这条的出厂组合键时，它的改绑被撤销并记在 `revoked` 里供界面提示。
-    pub fn reset(&mut self, store: &crate::state::KeybindingStore, id: &str) -> Result<Vec<String>, crate::state::KeybindingProblem> {
+    /// 出厂组合键已被另一条命令占用时拒绝并把原因留在面板里，两条绑定都不变；
+    /// 全部恢复默认不受影响。
+    pub fn reset(&mut self, store: &crate::state::KeybindingStore, id: &str) -> Result<(), crate::state::KeybindingProblem> {
         let result = store.reset(id);
         self.problem = result.clone().err();
         self.notice = result.is_ok().then_some(KeybindingNotice::Reset);
-        self.revoked = result.clone().unwrap_or_default();
         if result.is_ok() && self.draft_id() == Some(id) {
             self.draft = None;
         }
@@ -328,7 +322,6 @@ impl KeybindingPanel {
         let result = store.reset_all();
         self.problem = result.clone().err();
         self.notice = result.is_ok().then_some(KeybindingNotice::ResetAll);
-        self.revoked.clear();
         if result.is_ok() {
             self.draft = None;
         }
@@ -1038,9 +1031,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R5：单项恢复默认时占着同一组合键的改绑被撤销，面板记下是哪一条，界面据此提示。
+    /// R5：单项恢复默认时出厂组合键被另一条命令占用则拒绝，面板把原因留下，两条绑定都不变；
+    /// 占用它的改绑恢复默认之后再恢复这一条就能成功。
     #[test]
-    fn keybinding_panel_reports_the_revoked_rebind_when_restoring_defaults() {
+    fn keybinding_panel_rejects_a_restore_whose_factory_chord_is_taken() {
         let dir = std::env::temp_dir().join(format!("rillsql-keybinding-revoke-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::state::KeybindingStore::new(&dir);
@@ -1049,21 +1043,20 @@ mod tests {
         store.set("quick-open", "Mod+K").unwrap();
 
         let mut panel = KeybindingPanel::default();
-        assert!(panel.revoked.is_empty());
-        let revoked = panel.reset(&store, "command-palette").expect("恢复默认随时可用");
-        assert_eq!(revoked, ["quick-open"]);
-        assert_eq!(panel.revoked, ["quick-open"], "界面据此说明哪一条的改绑被撤销");
-        assert_eq!(panel.notice, Some(KeybindingNotice::Reset));
-        assert!(panel.problem.is_none());
-        assert_eq!(store.overrides().chord("quick-open", mac), None, "被撤销的那条回到出厂组合键");
-        assert_eq!(store.overrides().chord("command-palette", mac), None);
+        let problem = panel.reset(&store, "command-palette").expect_err("出厂组合键被占用");
+        assert_eq!(problem, crate::state::KeybindingProblem::RestoreOccupied("quick-open".into()));
+        assert_eq!(problem.conflicting_id(), Some("quick-open"));
+        assert_eq!(panel.problem.as_ref(), Some(&problem), "原因留在面板里给界面显示");
+        assert!(panel.notice.is_none());
+        assert_eq!(store.overrides().chord("command-palette", mac), Some("Mod+Alt+K"), "被拒绝的恢复不改任何绑定");
+        assert_eq!(store.overrides().chord("quick-open", mac), Some("Mod+K"));
 
-        // 没有冲突时不提示撤销；打开草稿或再录入时提示清掉。
-        store.set("command-palette", "Mod+Alt+K").unwrap();
-        panel.reset(&store, "command-palette").unwrap();
-        assert!(panel.revoked.is_empty());
-        panel.open("command-palette", "Mod+Alt+K");
-        assert!(panel.revoked.is_empty());
+        // 先把占用它的改绑恢复默认，再恢复这一条就能成功。
+        panel.reset(&store, "quick-open").expect("占用方恢复默认");
+        assert_eq!(panel.notice, Some(KeybindingNotice::Reset));
+        panel.reset(&store, "command-palette").expect("出厂组合键空出来了");
+        assert!(panel.problem.is_none());
+        assert!(store.overrides().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -42,6 +42,8 @@ pub enum KeybindingProblem {
     ConflictCommand(String),
     /// 与一个只展示条目的组合键相同。
     ConflictDisplay(String),
+    /// 单项恢复默认被拒绝：这条命令的出厂组合键已被另一条命令占用。
+    RestoreOccupied(String),
     /// 与输入框内建的按键相同。
     ConflictInput(String),
     /// 进程内没有绑定表（没有数据目录）；只出现在不经过应用启动的调用方。
@@ -60,6 +62,7 @@ impl KeybindingProblem {
             KeybindingProblem::PlainKey(_) => "ui.settings.keyPlain",
             KeybindingProblem::ConflictCommand(_) => "ui.settings.keyConflictCommand",
             KeybindingProblem::ConflictDisplay(_) => "ui.settings.keyConflictDisplay",
+            KeybindingProblem::RestoreOccupied(_) => "ui.settings.keyRestoreOccupied",
             KeybindingProblem::ConflictInput(_) => "ui.settings.keyConflictInput",
             KeybindingProblem::Unavailable => "ui.settings.keyUnavailable",
             KeybindingProblem::Write(_) => "ui.settings.keyWriteFailed",
@@ -73,7 +76,8 @@ impl KeybindingProblem {
             KeybindingProblem::Unknown(id)
             | KeybindingProblem::DisplayOnly(id)
             | KeybindingProblem::ConflictCommand(id)
-            | KeybindingProblem::ConflictDisplay(id) => id,
+            | KeybindingProblem::ConflictDisplay(id)
+            | KeybindingProblem::RestoreOccupied(id) => id,
             KeybindingProblem::Unparsable(chord) | KeybindingProblem::PlainKey(chord) | KeybindingProblem::ConflictInput(chord) => chord,
             KeybindingProblem::Unavailable | KeybindingProblem::Write(_) => "",
         }
@@ -82,7 +86,7 @@ impl KeybindingProblem {
     /// 冲突对象在注册表里的条目 id（界面按它取条目名称）；不是冲突时为 None。
     pub fn conflicting_id(&self) -> Option<&str> {
         match self {
-            KeybindingProblem::ConflictCommand(id) | KeybindingProblem::ConflictDisplay(id) => Some(id),
+            KeybindingProblem::ConflictCommand(id) | KeybindingProblem::ConflictDisplay(id) | KeybindingProblem::RestoreOccupied(id) => Some(id),
             _ => None,
         }
     }
@@ -115,6 +119,8 @@ struct Inner {
     loaded: bool,
     overrides: Arc<Overrides>,
     revision: u64,
+    /// 测试用：之后的保存与恢复只改内存、不写盘。
+    memory_only: bool,
 }
 
 /// 进程内共享的快捷键覆盖层。克隆的 `StateStore` 共用同一份。
@@ -183,39 +189,30 @@ impl KeybindingStore {
     }
 
     /// 单项恢复默认；本来就没有覆盖时不写盘。
-    /// 恢复默认随时可用：出厂组合键若被另一条目的改绑占着，就撤销那条改绑（它回到自己的出厂组合键），
-    /// 返回被撤销改绑的条目 id，界面据此提示。两条命令不会同键共存。
-    pub fn reset(&self, id: &str) -> Result<Vec<String>, KeybindingProblem> {
+    /// 这条命令的出厂组合键若已被另一条命令的改绑占用，就拒绝并说明是哪一条命令：
+    /// 否则同一个按键上会并存两条生效绑定，后注册的那条赢，另一条静默失效。
+    /// 全部恢复默认不受影响：它清空整张覆盖层，不会制造这种并存。
+    pub fn reset(&self, id: &str) -> Result<(), KeybindingProblem> {
         self.reset_for(id, cfg!(target_os = "macos"))
     }
 
     /// 同 [`Self::reset`]，指定平台。
-    pub fn reset_for(&self, id: &str, mac: bool) -> Result<Vec<String>, KeybindingProblem> {
+    pub fn reset_for(&self, id: &str, mac: bool) -> Result<(), KeybindingProblem> {
         self.ensure_loaded();
         let mut inner = self.lock();
         if keymap::shortcut(id).is_none() {
             return Err(KeybindingProblem::Unknown(id.to_owned()));
         }
         if inner.overrides.chord(id, mac).is_none() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut next = (*inner.overrides).clone();
         next.remove(id, mac);
-        let factory = keymap::factory_keys(id, mac);
-        let occupying: Vec<String> = next
-            .table(mac)
-            .iter()
-            .filter(|(_, chord)| {
-                let keys = keymap::keystrokes(chord, mac);
-                !keys.is_empty() && keys.iter().any(|key| factory.contains(key))
-            })
-            .map(|(other, _)| other.clone())
-            .collect();
-        for other in &occupying {
-            next.remove(other, mac);
+        if let Some((other, rebindable)) = keymap::restore_conflict(id, mac, &next) {
+            let problem = if rebindable { KeybindingProblem::RestoreOccupied(other.to_owned()) } else { KeybindingProblem::ConflictDisplay(other.to_owned()) };
+            return Err(problem);
         }
-        self.commit(&mut inner, next)?;
-        Ok(occupying)
+        self.commit(&mut inner, next)
     }
 
     /// 全部恢复默认：两个平台的覆盖都清空。
@@ -229,10 +226,25 @@ impl KeybindingStore {
     }
 
     fn commit(&self, inner: &mut Inner, next: Overrides) -> Result<(), KeybindingProblem> {
-        write_overrides(&self.path, &next)?;
+        if !inner.memory_only {
+            write_overrides(&self.path, &next)?;
+        }
         inner.overrides = Arc::new(next);
         inner.revision = inner.revision.wrapping_add(1);
         Ok(())
+    }
+
+    /// 测试用：换成只改内存的绑定表（之后的保存与恢复不写盘、不依赖数据目录），
+    /// 并把内存里的覆盖层换成给定的一份。返回的守卫在离开作用域（含 panic 展开）时恢复原状，
+    /// 用例中途失败也不会在进程内的绑定表里留下覆盖层。
+    #[cfg(test)]
+    pub fn use_memory_only(&self, overrides: Overrides) -> MemoryOnlyGuard<'_> {
+        self.ensure_loaded();
+        let mut inner = self.lock();
+        let previous = (Arc::clone(&inner.overrides), inner.memory_only);
+        inner.overrides = Arc::new(overrides);
+        inner.memory_only = true;
+        MemoryOnlyGuard { store: self, previous }
     }
 }
 
@@ -266,6 +278,22 @@ fn write_overrides(path: &Path, overrides: &Overrides) -> Result<(), KeybindingP
     let mut bytes = serde_json::to_vec_pretty(&file).map_err(|err| KeybindingProblem::Write(err.to_string()))?;
     bytes.push(b'\n');
     write_atomic(path, &bytes).map_err(KeybindingProblem::Write)
+}
+
+/// [`KeybindingStore::use_memory_only`] 的守卫：离开作用域时把覆盖层与「只改内存」开关恢复原状。
+#[cfg(test)]
+pub struct MemoryOnlyGuard<'a> {
+    store: &'a KeybindingStore,
+    previous: (Arc<Overrides>, bool),
+}
+
+#[cfg(test)]
+impl Drop for MemoryOnlyGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.store.lock();
+        inner.overrides = Arc::clone(&self.previous.0);
+        inner.memory_only = self.previous.1;
+    }
 }
 
 static GLOBAL: OnceLock<Arc<KeybindingStore>> = OnceLock::new();
@@ -361,29 +389,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R5：单项恢复默认随时可用——出厂组合键被另一条目的改绑占着时，撤销那条改绑并报告是哪一条。
+    /// R5：单项恢复默认——出厂组合键空着时照常恢复；被另一条命令的改绑占用时拒绝并说明是哪一条，
+    /// 两条覆盖都不变；占用方恢复默认之后再恢复这一条就能成功。
     #[test]
-    fn single_reset_revokes_another_entry_that_occupied_the_factory_chord() {
-        let dir = temp_dir("revoke");
+    fn single_reset_restores_a_free_factory_chord_and_rejects_an_occupied_one() {
+        let dir = temp_dir("restore");
         let store = KeybindingStore::new(&dir);
+        // 出厂组合键空着：照常恢复。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        store.reset_for("command-palette", false).unwrap();
+        assert!(store.overrides().is_empty());
+
         // 命令面板让出出厂键 K，快速打开随后占用 K（校验只比对当前覆盖层，此时 K 已空出来）。
         store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
         store.set_for("quick-open", "Mod+K", false).unwrap();
-        assert_eq!(store.overrides().table(false).len(), 2);
-        let revoked = store.reset_for("command-palette", false).unwrap();
-        assert_eq!(revoked, ["quick-open"], "占用同一组合键的改绑被撤销");
-        assert!(store.overrides().is_empty(), "被撤销的那条回到自己的出厂组合键");
-        assert!(KeybindingStore::new(&dir).overrides().is_empty(), "撤销也落了盘");
+        let before = std::fs::read(store.path()).unwrap();
+        let problem = store.reset_for("command-palette", false).expect_err("出厂组合键被占用");
+        assert_eq!(problem, KeybindingProblem::RestoreOccupied("quick-open".into()));
+        assert_eq!(problem.conflicting_id(), Some("quick-open"));
+        assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+Alt+K"), "被拒绝的恢复不改覆盖层");
+        assert_eq!(store.overrides().chord("quick-open", false), Some("Mod+K"));
+        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的恢复不改文件");
 
-        // 没有冲突时不撤销任何东西。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        assert!(store.reset_for("command-palette", false).unwrap().is_empty());
+        // 先把占用它的改绑恢复默认，再恢复这一条就能成功。
+        store.reset_for("quick-open", false).unwrap();
+        store.reset_for("command-palette", false).unwrap();
+        assert!(store.overrides().is_empty());
+        assert!(KeybindingStore::new(&dir).overrides().is_empty(), "恢复结果落了盘");
 
         // 两个平台各自独立。
         store.set_for("command-palette", "Mod+Alt+K", true).unwrap();
         store.set_for("quick-open", "Mod+K", true).unwrap();
-        assert_eq!(store.reset_for("command-palette", true).unwrap(), ["quick-open"]);
-        assert!(store.overrides().is_empty());
+        assert_eq!(store.reset_for("command-palette", true).unwrap_err(), KeybindingProblem::RestoreOccupied("quick-open".into()));
+        assert_eq!(store.overrides().table(true).len(), 2, "被拒绝的恢复不动任何一个平台");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
