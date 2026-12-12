@@ -9,11 +9,13 @@ use crate::application::tasks::{TaskBoard, TaskOutcome, TaskToken};
 use crate::application::work::{dump_database, migrate_data};
 use crate::application::{cancel_dump, cancel_migrate};
 use crate::connections::Service;
+use crate::ddl::{Action, ColumnDraft, StepStatus, TableOptions};
 use crate::dropped::PREVIEW_LIMIT_BYTES;
 use crate::dump::dump::{DumpProgress, DumpRequest};
 use crate::grid::commands::{ChangeArg, CommitRequest, ExportRequest, TableRef, ValueArg};
 use crate::migrate::migrate::{MigrateProgress, MigrateRequest};
 
+use super::infer::CreateColumn;
 use super::parse::{parse_csv, parse_json, required_gaps, suggest_mapping, ParsedTable, TableField};
 use super::tasks::{prefer_cancel, Phase, TaskView};
 use super::write::LoadedExport;
@@ -185,6 +187,101 @@ async fn write_import(
 #[allow(dead_code)]
 pub fn mapping_for(schema_fields: &[TableField], preview: &ParsedTable) -> BTreeMap<String, String> {
     suggest_mapping(schema_fields, &preview.columns)
+}
+
+/// 建表预览：将要执行的语句、被拦下的原因与风险。执行前用户看到的就是这份。
+#[derive(Clone, Debug, Default)]
+pub struct CreateTablePlan {
+    pub sql: Vec<String>,
+    /// (level, text)，level 为 danger / warn / info。
+    pub risks: Vec<(String, String)>,
+    pub blocked: Vec<String>,
+}
+
+impl CreateTablePlan {
+    /// 有可执行的语句且没有被拦下。
+    pub fn executable(&self) -> bool {
+        self.blocked.is_empty() && !self.sql.is_empty()
+    }
+}
+
+fn create_request(table: &TableRef, columns: &[CreateColumn]) -> Result<crate::ddl::Request, String> {
+    let drafts = columns
+        .iter()
+        .map(|column| ColumnDraft {
+            name: column.name.trim().to_owned(),
+            type_name: column.type_name.trim().to_owned(),
+            nullable: column.nullable,
+            ..ColumnDraft::default()
+        })
+        .collect::<Vec<_>>();
+    crate::application::ddl::request(
+        table.database.clone(),
+        table.schema.clone(),
+        &table.engine,
+        Action::CreateTable { name: table.table.trim().to_owned(), columns: drafts, options: TableOptions::default() },
+    )
+}
+
+/// 目标表不存在时的建表预览：与结构页同一条计划通道（`ddl::plan`），表已存在、名字非法等都被拦下。
+pub async fn preview_create_table(service: &Service, table: &TableRef, columns: &[CreateColumn]) -> Result<CreateTablePlan, String> {
+    let request = create_request(table, columns)?;
+    let plan = crate::application::ddl::preview_request(service, &table.connection_id, &request).await?;
+    Ok(CreateTablePlan {
+        sql: plan.steps.iter().map(|step| step.sql.clone()).collect(),
+        risks: plan.risks.iter().map(|risk| (risk.level.clone(), risk.text.clone())).collect(),
+        blocked: plan.blocked.clone(),
+    })
+}
+
+/// 建表成功后走既有写入：每列按草稿里的来源列映射到新表。
+/// 建表被拦下或任何一步没成功时不写任何行；建表成功但导入中断时保留既有部分成功语义。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_table_and_import(
+    service: &Service,
+    tasks: &TaskBoard,
+    token: TaskToken,
+    table: &TableRef,
+    preview: &ParsedTable,
+    columns: &[CreateColumn],
+    confirmed_sql: &[String],
+    confirmed: bool,
+) -> Result<ImportReport, String> {
+    if !confirmed {
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message: "未确认，没有建表，也没有写入任何行。".to_owned() });
+    }
+    let request = create_request(table, columns)?;
+    // 建表与结构页同一条执行通道：只读连接由守卫拦下，不会发出任何语句。
+    let executed = crate::application::ddl::execute_request_tracked(service, &table.connection_id, &request, confirmed_sql, true).await?;
+    let receipt = &executed.receipt;
+    let mut problems = receipt.blocked.clone();
+    problems.extend(
+        receipt
+            .steps
+            .iter()
+            .filter(|step| step.status != StepStatus::Ok)
+            .map(|step| format!("{}：{}", step.label, step.message)),
+    );
+    if !problems.is_empty() || receipt.steps.is_empty() {
+        let reason = if problems.is_empty() { "没有执行任何语句。".to_owned() } else { problems.join(" ") };
+        // 建表是单条语句加可选的注释语句：后面的步骤失败时表可能已经建好，但仍然一行都不写。
+        let created = receipt.steps.iter().any(|step| step.status == StepStatus::Ok);
+        let message = if created {
+            format!("建表没有全部成功：表可能已经创建，没有写入任何行。{reason}")
+        } else {
+            format!("建表失败，没有新增表，也没有写入任何行。{reason}")
+        };
+        return Ok(ImportReport { wrote: false, success: false, applied: 0, cancelled: false, message });
+    }
+    let mapping: BTreeMap<String, String> = columns.iter().map(|column| (column.name.trim().to_owned(), column.source.clone())).collect();
+    let mut report = write_import(service, table, preview, &mapping, true, Some((tasks, token))).await?;
+    let name = table.table.trim();
+    report.message = if report.success {
+        format!("已创建表 {name}，导入 {} 行。", report.applied)
+    } else {
+        format!("已创建表 {name}。{}", report.message)
+    };
+    Ok(report)
 }
 
 #[cfg(test)]

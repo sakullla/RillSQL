@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,8 +18,8 @@ use crate::ui::kit::{self, Palette, Radius, Space, TypeScale};
 
 use crate::application::AppServices;
 use crate::export::{
-    commit_import_guarded, export_full, open_import, prefer_cancel, watch_dump, watch_migrate, CancelPoint, ImportEntry, ImportPreview, LoadedExport, Phase, TaskLog,
-    TaskView,
+    commit_import_guarded, export_full, open_import, prefer_cancel, watch_dump, watch_migrate, CancelPoint, CreateColumn, ImportEntry, ImportPreview, LoadedExport,
+    Phase, TaskLog, TaskView,
 };
 use crate::grid::commands::{ExportRequest, TableRef};
 use crate::i18n::{self, Locale};
@@ -163,6 +164,33 @@ impl ExchangeSource {
     }
 }
 
+/// 导入卡片里的文本框键：目标表名、各列的列名、生产环境确认。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ImportField {
+    Table,
+    Column(usize),
+    Confirm,
+}
+
+/// 目标表不存在时的建表草稿与预览。确认前可以改列名、类型与可空；预览走既有 DDL 计划。
+#[derive(Clone, Debug, Default)]
+struct CreateDraft {
+    columns: Vec<CreateColumn>,
+    plan: Option<crate::export::CreateTablePlan>,
+    /// 正在读建表预览。
+    loading: bool,
+    /// 这条连接按生产处理：执行前必须输入新表名。
+    prod: bool,
+    /// 生产环境确认输入的新表名。
+    typed: String,
+    /// 不建表的原因（i18n 键）：文件没有可用列名等。
+    problem: Option<&'static str>,
+    /// 建表预览的版本；迟到的预览结果只在版本一致时写回。
+    generation: u64,
+    /// 正在建表并导入。
+    running: bool,
+}
+
 pub struct ExchangePane {
     services: Arc<AppServices>,
     locale: Locale,
@@ -191,6 +219,14 @@ pub struct ExchangePane {
     loaded_control: Option<(String, Arc<crate::export::ExportControl>)>,
     dump_request: Option<DumpRequest>,
     migrate_request: Option<MigrateRequest>,
+    /// 导入目标表名（可改）；默认取当前表名。
+    import_table: String,
+    /// 导入卡片里的文本框；值的唯一来源仍是面板自己的状态。
+    import_fields: kit::Fields<ImportField>,
+    /// 目标表不存在时的建表草稿；目标表已存在时为 None（走字段映射）。
+    create: Option<CreateDraft>,
+    /// 导入目标检查的版本；表名或来源变了之后，迟到的读取结果不写回。
+    import_generation: u64,
     /// 上一次成功选择的保存目录；下次导出从这里开始。
     last_dir: Option<PathBuf>,
     pub notice: String,
@@ -244,6 +280,10 @@ impl ExchangePane {
             loaded_control: None,
             dump_request: None,
             migrate_request: None,
+            import_table: String::new(),
+            import_fields: kit::Fields::default(),
+            create: None,
+            import_generation: 0,
             last_dir: None,
             notice: String::new(),
             owner: None,
@@ -298,8 +338,39 @@ impl ExchangePane {
             self.row_limit = None;
             self.full_acknowledged = false;
             self.full_confirm = false;
+            self.reset_import_target(source.table.as_ref().map(|table| table.table.as_str()));
         }
         self.source = source;
+    }
+
+    /// 目标表名回到来源的默认（当前表名），并作废上一次的建表草稿与读取结果。
+    fn reset_import_target(&mut self, table_name: Option<&str>) {
+        self.import_table = table_name.unwrap_or_default().to_owned();
+        self.create = None;
+        self.import_generation = self.import_generation.wrapping_add(1);
+    }
+
+    /// 导入写到哪里：表工作项取它的库与模式，查询工作项取页签目标库与引擎默认模式；表名取输入框。
+    fn import_target(&self) -> Option<TableRef> {
+        let name = self.import_table.trim();
+        if name.is_empty() {
+            return None;
+        }
+        match self.source.kind {
+            ExchangeSourceKind::Table => self.source.table.as_ref().map(|table| TableRef { table: name.to_owned(), ..copy_table(table) }),
+            ExchangeSourceKind::Query => {
+                let query = self.source.query.as_ref()?;
+                let engine = crate::connections::model::Engine::parse(&query.engine).ok()?;
+                Some(TableRef {
+                    connection_id: query.connection_id.clone(),
+                    database: query.database.clone(),
+                    schema: crate::adapters::catalog_of(engine).default_schema().unwrap_or_default().to_owned(),
+                    table: name.to_owned(),
+                    engine: query.engine.clone(),
+                    include_foreign_keys: false,
+                })
+            }
+        }
     }
 
     pub fn source(&self) -> &ExchangeSource {
@@ -312,8 +383,7 @@ impl ExchangePane {
 
     pub fn ensure_mapping(&mut self, cx: &mut Context<Self>) {
         if self.preview.is_some()
-            && self.source.kind == ExchangeSourceKind::Table
-            && self.source.table.is_some()
+            && self.import_target().is_some()
             && self.mapping.is_empty()
             && !self.mapping_edited
             && !self.mapping_attempted
@@ -323,10 +393,23 @@ impl ExchangePane {
         }
     }
 
+    /// 表名改了之后重新检查目标：映射与建表草稿都作废，按新表名再读一次。
+    fn retarget_import(&mut self, cx: &mut Context<Self>) {
+        self.import_generation = self.import_generation.wrapping_add(1);
+        self.mapping.clear();
+        self.mapping_edited = false;
+        self.mapping_attempted = false;
+        self.confirmed = false;
+        self.create = None;
+        self.ensure_mapping(cx);
+    }
+
     pub fn command(&mut self, id: &str, cx: &mut Context<Self>) {
         match id {
             "exchange-cancel-import" => self.cancel_import(),
             "exchange-confirm" => self.confirm(cx),
+            "exchange-create-cancel" => self.cancel_create(),
+            "exchange-create-run" => self.start_create(cx),
             "exchange-pick" => self.pick(cx),
             "exchange-export-loaded" => self.prompt_save(SaveKind::Loaded, cx),
             "exchange-export-full" => self.prompt_save(SaveKind::Full, cx),
@@ -350,6 +433,11 @@ impl ExchangePane {
                 self.apply_range(other.trim_start_matches("exchange-range:"));
             }
             other if other.starts_with("exchange-map:") => self.edit_mapping(other),
+            other if other.starts_with("exchange-create-null:") => {
+                if let Ok(index) = other.trim_start_matches("exchange-create-null:").parse::<usize>() {
+                    self.toggle_create_nullable(index, cx);
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -389,12 +477,15 @@ impl ExchangePane {
                                     this.mapping_edited = false;
                                     this.mapping_attempted = false;
                                     this.confirmed = false;
+                                    let default_table = this.source.table.as_ref().map(|table| table.table.clone());
+                                    this.reset_import_target(default_table.as_deref());
                                     this.preview = Some(preview);
                                     this.ensure_mapping(cx);
                                 }
                                 Err(message) => {
                                     this.preview = None;
                                     this.confirmed = false;
+                                    this.create = None;
                                     this.notice = message;
                                 }
                             }
@@ -467,22 +558,24 @@ impl ExchangePane {
     }
 
     fn queue_mapping(&mut self, cx: &mut Context<Self>) {
-        let (Some(preview), Some(table)) = (self.preview.clone(), self.source.table.as_ref().map(copy_table)) else { return };
+        let (Some(preview), Some(table)) = (self.preview.clone(), self.import_target()) else { return };
         let generation = self.source_generation;
+        let import_generation = self.import_generation;
         let services = Arc::clone(&self.services);
         let view = cx.entity().downgrade();
+        let target = table.clone();
         cx.spawn(async move |_, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             crate::app::views::grid::runtime_for_views().spawn(async move {
-                let result = crate::application::grid::describe(&services.connections, &table).await;
+                let result = crate::application::grid::describe(&services.connections, &target).await;
                 let _ = tx.send(result);
             });
             if let Ok(result) = rx.await {
                 cx.update(|cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
-                            // 来源已经切换：旧目标的映射不能写回新来源。
-                            if generation != this.source_generation {
+                            // 来源或目标表已经换了：旧目标的映射与建表草稿都不能写回新目标。
+                            if generation != this.source_generation || import_generation != this.import_generation {
                                 return;
                             }
                             match result {
@@ -493,9 +586,11 @@ impl ExchangePane {
                                         .map(|column| crate::export::TableField { name: column.name.clone(), nullable: column.nullable, auto: column.auto })
                                         .collect::<Vec<_>>();
                                     let mapped = crate::export::suggest_mapping(&fields, &preview.table.columns);
+                                    // 目标表存在：回到字段映射，不出现建表入口。
+                                    this.create = None;
                                     let _ = this.apply_mapping(generation, mapped);
                                 }
-                                Err(message) => this.notice = message,
+                                Err(message) => this.enter_create(&preview, &table, message, cx),
                             }
                             cx.notify();
                         });
@@ -504,6 +599,201 @@ impl ExchangePane {
             }
         })
         .detach();
+    }
+
+    /// 目标表读不到时进入「新建表并导入」：按文件全部行推断列类型，再读一次建表预览。
+    /// 没有结构编辑的引擎（Redis、MongoDB）没有建表入口；文件没有可用列名时不建表并说明原因。
+    fn enter_create(&mut self, preview: &ImportPreview, table: &TableRef, reason: String, cx: &mut Context<Self>) {
+        if crate::adapters::ddl::ddl_named(&table.engine).is_none() {
+            self.create = None;
+            self.notice = reason;
+            return;
+        }
+        if let Some(problem) = crate::export::column_name_problem(&preview.table) {
+            self.create = Some(CreateDraft { problem: Some(problem), ..CreateDraft::default() });
+            self.notice = i18n::text(self.locale, problem);
+            return;
+        }
+        self.create = Some(CreateDraft { columns: crate::export::create_columns(&table.engine, &preview.table), ..CreateDraft::default() });
+        self.notice = i18n::text(self.locale, "export.create.notice");
+        self.request_create_plan(cx);
+    }
+
+    /// 按当前草稿读一次建表预览（计划与结构页同一条通道）。迟到的预览只在版本一致时写回。
+    fn request_create_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(table) = self.import_target() else { return };
+        let Some(draft) = self.create.as_mut() else { return };
+        draft.loading = true;
+        draft.generation = draft.generation.wrapping_add(1);
+        let generation = draft.generation;
+        let columns = draft.columns.clone();
+        let connection_id = table.connection_id.clone();
+        let services = Arc::clone(&self.services);
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            crate::app::views::grid::runtime_for_views().spawn(async move {
+                let result = crate::export::preview_create_table(&services.connections, &table, &columns).await;
+                let _ = tx.send(result);
+            });
+            if let Ok(result) = rx.await {
+                cx.update(|cx| {
+                    // 生产判断由外壳按连接当前的标签现算：面板不自己猜环境。
+                    let prod = view
+                        .upgrade()
+                        .and_then(|pane| pane.read(cx).owner.clone())
+                        .and_then(|owner| owner.upgrade())
+                        .is_some_and(|workbench| workbench.read(cx).model.connection_is_prod(&connection_id));
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if let Some(draft) = this.create.as_mut() {
+                                if draft.generation != generation {
+                                    return;
+                                }
+                                draft.loading = false;
+                                draft.prod = prod;
+                                match result {
+                                    Ok(plan) => draft.plan = Some(plan),
+                                    Err(message) => {
+                                        draft.plan = None;
+                                        this.notice = message;
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 建表并导入现在能不能执行：有可执行的预览、不在读取或执行中；生产环境还要输入新表名。
+    fn create_ready(&self) -> bool {
+        let Some(draft) = &self.create else { return false };
+        if draft.running || draft.loading || draft.problem.is_some() || draft.columns.is_empty() {
+            return false;
+        }
+        if !draft.plan.as_ref().is_some_and(|plan| plan.executable()) {
+            return false;
+        }
+        !draft.prod || draft.typed.trim() == self.import_table.trim()
+    }
+
+    /// 取消建表：不发出任何语句，也不写入任何行。
+    fn cancel_create(&mut self) {
+        self.create = None;
+        self.notice = i18n::text(self.locale, "export.create.cancelled");
+    }
+
+    /// 建表并导入：先经既有 DDL 执行通道建表，成功后才走既有写入。
+    fn start_create(&mut self, cx: &mut Context<Self>) {
+        if self.log.tasks.iter().any(|task| task.kind == "import" && task.running_now()) {
+            self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
+            return;
+        }
+        let (Some(preview), Some(table)) = (self.preview.clone(), self.import_target()) else {
+            self.notice = i18n::text(self.locale, "export.import.unconfirmed");
+            return;
+        };
+        let Some(draft) = self.create.clone() else { return };
+        let Some(plan) = draft.plan.clone().filter(|plan| plan.executable()) else {
+            self.notice = i18n::text(self.locale, "export.create.notReady");
+            return;
+        };
+        if !self.create_ready() {
+            self.notice = i18n::text(self.locale, "export.create.notReady");
+            return;
+        }
+        if let Some(running) = self.create.as_mut() {
+            running.running = true;
+        }
+        let token = self.services.tasks.begin("import");
+        let services = Arc::clone(&self.services);
+        let view = cx.entity().downgrade();
+        self.log.push(TaskView::running("import", "import", i18n::text(self.locale, "export.task.running")));
+        cx.spawn(async move |_, cx| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            crate::app::views::grid::runtime_for_views().spawn(async move {
+                let result = crate::export::create_table_and_import(&services.connections, &services.tasks, token, &table, &preview.table, &draft.columns, &plan.sql, true).await;
+                let _ = tx.send(result);
+            });
+            let settled = rx.await;
+            cx.update(|cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.finish_import(settled, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 导入任务结束：取消优先于迟到成功；建表失败与部分成功都如实报告。
+    fn finish_import(&mut self, settled: Result<Result<crate::export::ImportReport, String>, tokio::sync::oneshot::error::RecvError>, cx: &mut Context<Self>) {
+        if let Some(draft) = self.create.as_mut() {
+            draft.running = false;
+        }
+        let created = matches!(settled, Ok(Ok(ref report)) if report.success) && self.create.is_some();
+        let task = match settled {
+            Ok(Ok(report)) if report.cancelled => TaskView::finish("import", "import", Phase::Cancelled, report.applied as u64, report.message, None),
+            Ok(Ok(report)) if report.success => TaskView::finish("import", "import", Phase::Done, report.applied as u64, report.message, None),
+            Ok(Ok(report)) if report.applied == 0 && !report.wrote => TaskView::finish("import", "import", Phase::Blocked, 0, report.message, None),
+            Ok(Ok(report)) => TaskView::finish("import", "import", Phase::Partial, report.applied as u64, report.message, None),
+            Ok(Err(message)) => TaskView::finish("import", "import", Phase::Failed, 0, message, None),
+            Err(_) => TaskView::finish("import", "import", Phase::Failed, 0, i18n::text(self.locale, "ui.exchange.noTaskResult"), None),
+        };
+        let cancelled = self.log.tasks.iter().any(|item| item.id == "import" && item.phase == Phase::Cancelled);
+        let task = prefer_cancel(task, cancelled);
+        self.notice = task.detail.clone();
+        self.log.push(task);
+        if created {
+            // 表已经建好：回到字段映射，不再留着会撞上「表已存在」的建表草稿。
+            self.create = None;
+            self.mapping.clear();
+            self.mapping_edited = false;
+            self.mapping_attempted = false;
+            self.ensure_mapping(cx);
+        }
+        cx.notify();
+    }
+
+    /// 导入目标的引擎 id：类型下拉的候选按它取。
+    fn import_engine(&self) -> String {
+        match self.source.kind {
+            ExchangeSourceKind::Table => self.source.table.as_ref().map(|table| table.engine.clone()).unwrap_or_default(),
+            ExchangeSourceKind::Query => self.source.query.as_ref().map(|query| query.engine.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// 导入来源能不能给出连接与库：有当前表，或有可重新执行的查询结果。
+    fn import_base_available(&self) -> bool {
+        match self.source.kind {
+            ExchangeSourceKind::Table => self.source.table.is_some(),
+            ExchangeSourceKind::Query => self.source.query.is_some(),
+        }
+    }
+
+    /// 改某一列的类型：草稿变了就要重新读一次建表预览。
+    fn set_create_type(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
+        if let Some(draft) = self.create.as_mut() {
+            if let Some(column) = draft.columns.get_mut(index) {
+                column.type_name = value;
+            }
+        }
+        self.request_create_plan(cx);
+    }
+
+    /// 改某一列的可空：同样要重新读一次建表预览。
+    fn toggle_create_nullable(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(draft) = self.create.as_mut() {
+            if let Some(column) = draft.columns.get_mut(index) {
+                column.nullable = !column.nullable;
+            }
+        }
+        self.request_create_plan(cx);
     }
 
     /// 迟到的映射结果只有在来源版本仍一致时才应用。
@@ -530,7 +820,7 @@ impl ExchangePane {
             self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
             return;
         }
-        let (Some(preview), Some(table)) = (self.preview.clone(), self.source.table.as_ref().map(copy_table)) else {
+        let (Some(preview), Some(table)) = (self.preview.clone(), self.import_target()) else {
             self.notice = i18n::text(self.locale, "export.import.unconfirmed");
             return;
         };
@@ -556,25 +846,7 @@ impl ExchangePane {
             let settled = rx.await;
             cx.update(|cx| {
                 if let Some(view) = view.upgrade() {
-                    view.update(cx, |this, cx| {
-                        let task = match settled {
-                            Ok(Ok(report)) if report.cancelled => {
-                                TaskView::finish("import", "import", Phase::Cancelled, report.applied as u64, report.message, None)
-                            }
-                            Ok(Ok(report)) if report.success => TaskView::finish("import", "import", Phase::Done, report.applied as u64, report.message, None),
-                            Ok(Ok(report)) if report.applied == 0 && !report.wrote => {
-                                TaskView::finish("import", "import", Phase::Blocked, 0, report.message, None)
-                            }
-                            Ok(Ok(report)) => TaskView::finish("import", "import", Phase::Partial, report.applied as u64, report.message, None),
-                            Ok(Err(message)) => TaskView::finish("import", "import", Phase::Failed, 0, message, None),
-                            Err(_) => TaskView::finish("import", "import", Phase::Failed, 0, i18n::text(this.locale, "ui.exchange.noTaskResult"), None),
-                        };
-                        let cancelled = this.log.tasks.iter().any(|item| item.id == "import" && item.phase == Phase::Cancelled);
-                        let task = prefer_cancel(task, cancelled);
-                        this.notice = task.detail.clone();
-                        this.log.push(task);
-                        cx.notify();
-                    });
+                    view.update(cx, |this, cx| this.finish_import(settled, cx));
                 }
             });
         })
@@ -1350,6 +1622,30 @@ impl ExchangePane {
             } else {
                 lines.push(i18n::text(self.locale, "export.preview.noWrite"));
             }
+            // 导入目标表名可改；目标表不存在时列出推断出的列与将执行的建表语句。
+            lines.push(i18n::fill(&i18n::text(self.locale, "ui.exchange.line.importTable"), &[("table", self.import_table.trim())]));
+            if let Some(draft) = &self.create {
+                if let Some(problem) = draft.problem {
+                    lines.push(i18n::text(self.locale, problem));
+                } else {
+                    lines.push(i18n::fill(&i18n::text(self.locale, "ui.exchange.line.createTable"), &[("table", self.import_table.trim())]));
+                }
+                for column in &draft.columns {
+                    let nullable = if column.nullable { i18n::text(self.locale, "ui.exchange.line.nullable") } else { String::new() };
+                    lines.push(i18n::fill(
+                        &i18n::text(self.locale, "ui.exchange.line.createColumn"),
+                        &[("name", &column.name), ("type", &column.type_name), ("nullable", &nullable)],
+                    ));
+                }
+                if let Some(plan) = &draft.plan {
+                    for reason in &plan.blocked {
+                        lines.push(reason.clone());
+                    }
+                    for sql in &plan.sql {
+                        lines.push(sql.clone());
+                    }
+                }
+            }
         }
         if self.log.tasks.is_empty() {
             lines.push(i18n::text(self.locale, "export.task.empty"));
@@ -1684,7 +1980,7 @@ impl Render for ExchangePane {
             .min_w(px(0.))
             .max_w_full()
             .gap(px(metrics.section_gap()));
-        if self.source.kind.is_query() {
+        if !self.import_base_available() {
             let action = {
                 let entity = entity.clone();
                 kit::secondary_button("exchange-import-use-table", Some(IconName::Table), t("ui.exchange.useTable"), move |_, _, cx: &mut gpui_kit::App| {
@@ -1707,7 +2003,8 @@ impl Render for ExchangePane {
                     .child(action.small()),
             );
         } else {
-        match &self.preview {
+        let preview = self.preview.as_ref().map(|preview| (preview.path.clone(), preview.format.clone(), preview.table.rows.len(), preview.truncated));
+        match preview {
             None => {
                 import = import.child(
                     div()
@@ -1725,7 +2022,7 @@ impl Render for ExchangePane {
                         .child(kit::secondary_button("exchange-exchange-pick", Some(IconName::FolderOpen), t("export.import.choose"), act("exchange-pick"))),
                 );
             }
-            Some(preview) => {
+            Some((path, format, rows, truncated)) => {
                 import = import
                     .child(
                         div()
@@ -1733,44 +2030,186 @@ impl Render for ExchangePane {
                             .items_center()
                             .gap(px(8.))
                             .child(kit::icon(IconName::FileText, 16., p.accent))
-                            .child(div().flex_1().min_w(px(0.)).truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(preview.path.clone())))
-                            .child(kit::pill(SharedString::from(format!("{} · {} {}", preview.format, preview.table.rows.len(), i18n::text(locale, "ui.grid.rows"))), p.accent_text, p.accent_soft)),
+                            .child(div().flex_1().min_w(px(0.)).truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(path)))
+                            .child(kit::pill(SharedString::from(format!("{} · {} {}", format, rows, i18n::text(locale, "ui.grid.rows"))), p.accent_text, p.accent_soft)),
                     )
-                    .child(kit::muted(t(if preview.truncated { "export.preview.truncated" } else { "export.preview.noWrite" }), &p));
-                let mut mapping = div().flex().flex_col().gap(px(2.));
-                if self.mapping.is_empty() {
-                    mapping = mapping.child(kit::muted(t("export.map.empty"), &p));
-                }
-                for (field, source) in &self.mapping {
-                    mapping = mapping.child(
-                        div()
+                    .child(kit::muted(t(if truncated { "export.preview.truncated" } else { "export.preview.noWrite" }), &p));
+                // 目标表名：默认当前表名，可改；改完重新检查目标表是否已存在。
+                let table_state = self.import_fields.bind(
+                    ImportField::Table,
+                    &self.import_table,
+                    kit::FieldSpec { placeholder: &i18n::text(locale, "export.import.tablePlaceholder"), masked: false },
+                    window,
+                    cx,
+                    import_field_changed,
+                );
+                import = import.child(kit::form_row(t("export.import.table"), kit::text_input("exchange-import-table", &table_state, t("export.import.table")), &p));
+                let draft = self.create.clone();
+                let ready = self.create_ready();
+                let engine = self.import_engine();
+                match draft {
+                    // 目标表不存在：展示推断出的列（可改）与将执行的建表语句，确认后才建表并导入。
+                    Some(draft) => {
+                        let mut create = div()
+                            .id("exchange-create")
+                            .test_support()
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(Radius::CONTROL))
-                            .bg(p.chrome)
-                            .text_size(px(TypeScale::SM))
-                            .child(div().flex_1().min_w(px(0.)).truncate().child(SharedString::from(source.clone())))
-                            .child(kit::icon(IconName::ArrowRight, 12., p.text_faint))
-                            .child(div().flex_1().min_w(px(0.)).truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(field.clone()))),
-                    );
+                            .flex_col()
+                            .gap(px(Space::SM))
+                            .min_w_0()
+                            .max_w_full();
+                        if let Some(problem) = draft.problem {
+                            create = create.child(kit::muted(t(problem), &p));
+                        } else {
+                            create = create.child(kit::muted(t("export.create.hint"), &p));
+                            let mut list = div().flex().flex_col().gap(px(Space::XS));
+                            for (index, column) in draft.columns.iter().enumerate() {
+                                let name_state = self.import_fields.bind(
+                                    ImportField::Column(index),
+                                    &column.name,
+                                    kit::FieldSpec { placeholder: "", masked: false },
+                                    window,
+                                    cx,
+                                    import_field_changed,
+                                );
+                                let menu_entity = entity.clone();
+                                let pick_engine = engine.clone();
+                                let current = column.type_name.clone();
+                                let type_menu = kit::inline_menu_button(SharedString::from(format!("exchange-create-type-{index}")))
+                                    .label(SharedString::from(column.type_name.clone()))
+                                    .icon(IconName::ChevronDown)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let mut menu = menu;
+                                        for choice in crate::adapters::ddl::types_named(&pick_engine).type_choices() {
+                                            let menu_entity = menu_entity.clone();
+                                            let value = (*choice).to_owned();
+                                            let checked = choice.eq_ignore_ascii_case(current.trim());
+                                            menu = menu.item(PopupMenuItem::new(*choice).checked(checked).on_click(move |_, _, cx| {
+                                                menu_entity.update(cx, |pane, cx| pane.set_create_type(index, value.clone(), cx));
+                                            }));
+                                        }
+                                        menu
+                                    });
+                                let null_entity = entity.clone();
+                                let nullable = kit::interactive_states(div().id(SharedString::from(format!("exchange-create-null-{index}"))), &p, false)
+                                    .test_support()
+                                    .role(gpui_kit::Role::Switch)
+                                    .aria_label(t("export.create.nullable"))
+                                    .aria_selected(column.nullable)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(Space::XS))
+                                    .text_size(px(TypeScale::XS))
+                                    .child(kit::switch_visual(column.nullable, &p))
+                                    .child(t("export.create.nullable"))
+                                    .on_click(move |_, _, cx| {
+                                        null_entity.update(cx, |pane, cx| pane.toggle_create_nullable(index, cx));
+                                    });
+                                list = list.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(Space::SM))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(kit::text_input(SharedString::from(format!("exchange-create-name-{index}")), &name_state, SharedString::from(column.name.clone()))),
+                                        )
+                                        .child(type_menu)
+                                        .child(nullable),
+                                );
+                            }
+                            create = create.child(div().flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(t("export.create.columns"), &p)).child(list));
+                            if let Some(plan) = &draft.plan {
+                                if !plan.blocked.is_empty() {
+                                    for reason in &plan.blocked {
+                                        create = create.child(div().text_size(px(TypeScale::XS)).text_color(p.danger).child(SharedString::from(reason.clone())));
+                                    }
+                                } else {
+                                    create = create.child(kit::eyebrow(t("export.create.sql"), &p));
+                                    for (index, statement) in plan.sql.iter().enumerate() {
+                                        create = create.child(
+                                            div()
+                                                .id(SharedString::from(format!("exchange-create-sql-{index}")))
+                                                .test_support()
+                                                .text_size(px(TypeScale::XS))
+                                                .text_color(p.text_faint)
+                                                .child(SharedString::from(statement.clone())),
+                                        );
+                                    }
+                                    for (_, text) in &plan.risks {
+                                        create = create.child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(text.clone())));
+                                    }
+                                }
+                            }
+                            if draft.prod {
+                                let confirm_state = self.import_fields.bind(
+                                    ImportField::Confirm,
+                                    &draft.typed,
+                                    kit::FieldSpec { placeholder: &i18n::text(locale, "export.create.confirmPlaceholder"), masked: false },
+                                    window,
+                                    cx,
+                                    import_field_changed,
+                                );
+                                create = create.child(kit::form_row(
+                                    t("export.create.confirm"),
+                                    kit::text_input("exchange-create-confirm", &confirm_state, t("export.create.confirm")),
+                                    &p,
+                                ));
+                            }
+                        }
+                        create = create.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .min_w_0()
+                                .gap(px(Space::SM))
+                                .child(kit::tool_button("exchange-exchange-create-cancel", None, t("export.create.cancel"), act("exchange-create-cancel")))
+                                .child(kit::primary_button("exchange-exchange-create-run", Some(IconName::Check), t("export.create.run"), act("exchange-create-run")).disabled(!ready)),
+                        );
+                        import = import.child(create);
+                    }
+                    // 目标表已存在：仍是字段映射流程，不出现建表入口。
+                    None => {
+                        let mut mapping = div().flex().flex_col().gap(px(2.));
+                        if self.mapping.is_empty() {
+                            mapping = mapping.child(kit::muted(t("export.map.empty"), &p));
+                        }
+                        for (field, source) in &self.mapping {
+                            mapping = mapping.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(p.chrome)
+                                    .text_size(px(TypeScale::SM))
+                                    .child(div().flex_1().min_w(px(0.)).truncate().child(SharedString::from(source.clone())))
+                                    .child(kit::icon(IconName::ArrowRight, 12., p.text_faint))
+                                    .child(div().flex_1().min_w(px(0.)).truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(field.clone()))),
+                            );
+                        }
+                        import = import
+                            .child(div().flex().flex_col().gap(px(6.)).child(kit::eyebrow(t("export.map.title"), &p)).child(mapping))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    // 窄面板里三个动作换行而不是挤出面板（R4：窄宽主操作仍可达）。
+                                    .min_w(px(0.))
+                                    .gap(px(8.))
+                                    .child(kit::tool_button("exchange-exchange-cancel-import", None, t("export.import.cancel"), act("exchange-cancel-import")))
+                                    .child(kit::secondary_button("exchange-exchange-pick", Some(IconName::FolderOpen), t("export.import.choose"), act("exchange-pick")))
+                                    .child(kit::primary_button("exchange-exchange-confirm", Some(IconName::Check), t("export.import.confirm"), act("exchange-confirm"))),
+                            );
+                    }
                 }
-                import = import
-                    .child(div().flex().flex_col().gap(px(6.)).child(kit::eyebrow(t("export.map.title"), &p)).child(mapping))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            // 窄面板里三个动作换行而不是挤出面板（R4：窄宽主操作仍可达）。
-                            .min_w(px(0.))
-                            .gap(px(8.))
-                            .child(kit::tool_button("exchange-exchange-cancel-import", None, t("export.import.cancel"), act("exchange-cancel-import")))
-                            .child(kit::secondary_button("exchange-exchange-pick", Some(IconName::FolderOpen), t("export.import.choose"), act("exchange-pick")))
-                            .child(kit::primary_button("exchange-exchange-confirm", Some(IconName::Check), t("export.import.confirm"), act("exchange-confirm"))),
-                    );
             }
         }
         }
@@ -1954,6 +2393,29 @@ fn block_unmapped(edited: bool, mapping: &BTreeMap<String, String>) -> Option<&'
         Some("export.import.gaps")
     } else {
         Some("ui.exchange.noMapping")
+    }
+}
+
+/// 导入卡片里文本框的值写回面板状态：表名换了要重新检查目标，列名换了要重新读建表预览。
+fn import_field_changed(pane: &mut ExchangePane, key: ImportField, text: String, cx: &mut Context<ExchangePane>) {
+    match key {
+        ImportField::Table => {
+            pane.import_table = text;
+            pane.retarget_import(cx);
+        }
+        ImportField::Column(index) => {
+            if let Some(draft) = pane.create.as_mut() {
+                if let Some(column) = draft.columns.get_mut(index) {
+                    column.name = text;
+                }
+            }
+            pane.request_create_plan(cx);
+        }
+        ImportField::Confirm => {
+            if let Some(draft) = pane.create.as_mut() {
+                draft.typed = text;
+            }
+        }
     }
 }
 
@@ -2162,6 +2624,65 @@ mod tests {
         let fresh: BTreeMap<String, String> = [("total".to_owned(), "total".to_owned())].into_iter().collect();
         assert!(pane.apply_mapping_for(current, fresh.clone()));
         assert_eq!(pane.mapping(), &fresh);
+    }
+
+    fn create_draft(prod: bool) -> CreateDraft {
+        CreateDraft {
+            columns: vec![CreateColumn { name: "id".to_owned(), type_name: "INTEGER".to_owned(), nullable: false, source: "id".to_owned() }],
+            plan: Some(crate::export::CreateTablePlan { sql: vec!["CREATE TABLE orders_new (id INTEGER);".to_owned()], ..Default::default() }),
+            prod,
+            ..CreateDraft::default()
+        }
+    }
+
+    /// 导入目标表名可改；表工作项取它的库与模式，查询工作项取页签目标库与引擎默认模式。
+    #[test]
+    fn import_target_follows_the_work_item_and_the_typed_table_name() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        let target = pane.import_target().expect("表工作项的导入目标");
+        assert_eq!((target.connection_id.as_str(), target.database.as_str(), target.schema.as_str(), target.table.as_str()), ("notes", "main", "", "orders"));
+        pane.import_table = "  orders_new ".to_owned();
+        assert_eq!(pane.import_target().expect("改过的表名").table, "orders_new");
+        pane.import_table = String::new();
+        assert!(pane.import_target().is_none(), "没有表名就没有导入目标");
+
+        pane.bind_source(query_source_with("SELECT id FROM orders", true));
+        pane.import_table = "orders_new".to_owned();
+        let target = pane.import_target().expect("查询工作项的导入目标");
+        assert_eq!((target.connection_id.as_str(), target.database.as_str(), target.table.as_str()), ("notes", "main", "orders_new"));
+        // 没有可重新执行的语句时给不出连接与库：导入区只说明原因，不出现建表入口。
+        pane.bind_source(query_source(false));
+        assert!(!pane.import_base_available());
+        assert!(pane.import_target().is_none());
+    }
+
+    /// 生产环境上必须输入新表名才能执行建表；取消后不建表。
+    #[test]
+    fn creating_a_table_on_production_needs_the_typed_new_name() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        pane.import_table = "orders_new".to_owned();
+        pane.create = Some(create_draft(false));
+        assert!(pane.create_ready(), "非生产环境有可执行预览就能建表");
+
+        pane.create = Some(create_draft(true));
+        assert!(!pane.create_ready(), "生产环境没输入新表名不能执行");
+        pane.create.as_mut().expect("建表草稿").typed = "orders".to_owned();
+        assert!(!pane.create_ready(), "输入的名字必须和新表名一致");
+        pane.create.as_mut().expect("建表草稿").typed = "orders_new".to_owned();
+        assert!(pane.create_ready());
+
+        // 没有可执行的预览（被拦下）时不能执行。
+        let mut blocked = create_draft(false);
+        blocked.plan = Some(crate::export::CreateTablePlan { blocked: vec!["表 orders_new 已经存在。".to_owned()], ..Default::default() });
+        pane.create = Some(blocked);
+        assert!(!pane.create_ready());
+
+        // 取消：不留下建表草稿。
+        pane.create = Some(create_draft(true));
+        pane.cancel_create();
+        assert!(pane.create.is_none());
     }
 
     /// 全表导出必须带界面已应用的那份条件：否则导出的是整张表，而不是用户看到的那组行。

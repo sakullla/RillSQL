@@ -11,8 +11,11 @@ use crate::i18n::{self, Locale};
 use crate::migrate::migrate::{MigrateRequest, MigrateTableRef};
 use crate::query::split_sql;
 
-use super::desk::{commit_import, export_full, mapping_for, open_import, stage_loaded, watch_dump, watch_migrate, CancelPoint, ImportEntry};
-use super::parse::{parse_csv, required_gaps, TableField};
+use super::desk::{
+    commit_import, create_table_and_import, export_full, mapping_for, open_import, preview_create_table, stage_loaded, watch_dump, watch_migrate, CancelPoint, ImportEntry,
+};
+use super::infer::{column_type_for, create_columns, InferredFamily};
+use super::parse::{parse_csv, parse_json, required_gaps, TableField};
 use super::tasks::Phase;
 use super::xlsx::{chart_first_zip, read_xlsx, second_sheet_fixture, workbook_initializations, workbook_test_lock, write_typed, write_xlsx, TypedCell};
 
@@ -37,6 +40,21 @@ async fn sqlite_file(path: &Path, statements: &[&str]) {
 async fn open_service(dir: &Path, id: &str, file: &Path) -> Arc<Service> {
     let service = Arc::new(Service::new_for_test(dir.join(format!("{id}-connections.sqlite"))));
     service.open_sqlite_for_test(id, id, file).await.unwrap();
+    service
+}
+
+/// 保存并打开一条只读连接：守卫读的是配置库里的只读开关。
+async fn open_read_only_service(dir: &Path, id: &str, file: &Path) -> Arc<Service> {
+    use crate::connections::model::{ConnectionDraft, Engine, SecretInput};
+    let service = Arc::new(Service::new_for_test(dir.join(format!("{id}-connections.sqlite"))));
+    let mut draft = ConnectionDraft::blank(Engine::Sqlite);
+    draft.id = Some(id.to_owned());
+    draft.name = id.to_owned();
+    draft.file_path = file.display().to_string();
+    draft.read_only = true;
+    service.save(draft, SecretInput::default()).await.unwrap();
+    let outcome = service.open(id, SecretInput::default()).await.unwrap();
+    assert!(outcome.connected, "测试连接没有打开");
     service
 }
 
@@ -738,4 +756,146 @@ fn benchmark_loaded_export_memory() {
     drop(file);
     eprintln!("export-benchmark rows=100000 columns=4 elapsed_us={} bytes={bytes} checksum={checksum:016x}", elapsed.as_micros());
     std::fs::remove_file(path).unwrap();
+}
+
+// ---------------------------------------------------------------- R3 导入时建新表
+
+/// 五种关系型引擎上，每个推断家族都映射到候选表里可用的类型；数值与日期列按对应类型比较或排序。
+#[test]
+fn every_relational_engine_maps_each_inferred_family_to_a_usable_type() {
+    use crate::grid::{value_family, ValueFamily};
+    let engines: Vec<_> = crate::adapters::registry::ENGINES
+        .into_iter()
+        .filter(|engine| crate::adapters::adapter(*engine).capabilities().relational)
+        .collect();
+    assert_eq!(engines.len(), 5, "导入建表只支持五种关系型引擎：{engines:?}");
+    for engine in engines {
+        let id = crate::adapters::adapter(engine).meta().id();
+        let types = crate::adapters::ddl::types_named(id);
+        for family in [InferredFamily::Integer, InferredFamily::Decimal, InferredFamily::Boolean, InferredFamily::Date, InferredFamily::Timestamp, InferredFamily::Text] {
+            let chosen = column_type_for(id, family);
+            assert!(!chosen.trim().is_empty(), "{id} {family:?}");
+            let known = types.type_choices().contains(&chosen.as_str()) || chosen == types.default_column_type();
+            assert!(known, "{id} {family:?} 选到了候选表之外的类型 {chosen}");
+        }
+        // 数值与文本列在五种引擎上都有候选，映射出来的类型必须就是那个家族。
+        for (family, wanted) in [
+            (InferredFamily::Integer, ValueFamily::Integer),
+            (InferredFamily::Decimal, ValueFamily::Decimal),
+            (InferredFamily::Text, ValueFamily::Text),
+        ] {
+            assert_eq!(value_family(&column_type_for(id, family)), wanted, "{id} {family:?}");
+        }
+        // 日期与时间戳：有候选就必须是那个家族，没有候选（如单文件引擎）就回落到默认类型。
+        for (family, wanted) in [(InferredFamily::Date, ValueFamily::Date), (InferredFamily::Timestamp, ValueFamily::Datetime)] {
+            let chosen = column_type_for(id, family);
+            let has_candidate = types.type_choices().iter().any(|choice| value_family(choice) == wanted);
+            if has_candidate {
+                assert_eq!(value_family(&chosen), wanted, "{id} {family:?}");
+            } else {
+                assert_eq!(chosen, types.default_column_type(), "{id} {family:?} 没有候选时回落到默认类型");
+            }
+        }
+        let boolean = column_type_for(id, InferredFamily::Boolean);
+        assert!(
+            value_family(&boolean) == ValueFamily::Bool || types.flag_type(&boolean) || boolean == types.default_column_type(),
+            "{id} 的布尔列类型 {boolean} 既不是布尔类型，也不是方言的开关类型或默认类型"
+        );
+    }
+}
+
+/// 目标表填一个不存在的表名：推断出的列建表成功后走既有写入，行数与文件一致，数值列按数值比较。
+#[tokio::test]
+async fn creating_the_missing_table_then_importing_writes_every_row() {
+    use crate::grid::{value_family, ValueFamily};
+    let dir = temp_dir("create-import");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,total,day,at,flag,note\n1,9.5,2026-01-02,2026-01-02 03:04,true,甲\n2,10.5,2026-01-03,2026-01-03T04:05:06,false,\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+    assert_eq!(value_family(&columns[0].type_name), ValueFamily::Integer, "整数列");
+    assert_eq!(value_family(&columns[1].type_name), ValueFamily::Decimal, "小数列");
+    assert!(!columns[0].nullable && columns[5].nullable, "含空值的列可空：{columns:?}");
+
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(plan.executable(), "{plan:?}");
+    assert!(plan.sql.iter().any(|sql| sql.to_uppercase().contains("CREATE TABLE")), "{plan:?}");
+
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("import");
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(report.success, "{}", report.message);
+    assert_eq!(report.applied, 2, "{}", report.message);
+    assert!(report.message.contains("已创建表 orders"), "{}", report.message);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM orders").await, 2);
+    // 小数列按数值比较：10.5 > 9.5 成立；按文本比较则不成立。
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM orders WHERE total > 9.5").await, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 列名非法或表已存在：不新增表，也不写入任何行。
+#[tokio::test]
+async fn a_rejected_create_table_adds_no_table_and_writes_no_row() {
+    let dir = temp_dir("create-rejected");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,note\n1,甲\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let mut columns = create_columns("sqlite", &preview.table);
+    columns[1].name = String::new();
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(!plan.executable() && !plan.blocked.is_empty(), "{plan:?}");
+
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("import");
+    let report = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await.unwrap();
+    assert!(!report.wrote && !report.success && report.applied == 0, "{}", report.message);
+    assert!(report.message.contains("没有写入任何行"), "{}", report.message);
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'orders'").await, 0);
+
+    // 表已存在：计划被拦下，不会覆盖已有表（界面此时走字段映射，不出现建表入口）。
+    let existing = people_table("shop", "existing");
+    let blocked = preview_create_table(&service, &existing, &create_columns("sqlite", &preview.table)).await.unwrap();
+    assert!(!blocked.executable(), "{blocked:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 只读连接：预览是读取照常，建表被守卫拦下，服务器侧没有新表。
+#[tokio::test]
+async fn a_read_only_connection_never_creates_the_table() {
+    let dir = temp_dir("create-readonly");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_read_only_service(&dir, "shop", &file).await;
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,note\n1,甲\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(plan.executable(), "预览只是读取：{plan:?}");
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("import");
+    let Err(message) = create_table_and_import(&service, &tasks, token, &table, &preview.table, &columns, &plan.sql, true).await else {
+        panic!("只读连接上不应建表");
+    };
+    assert!(message.contains("只读"), "拦截原因要写明连接为只读：{message}");
+    assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'orders'").await, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 文件没有可用列名（JSON 空数组）时不建表并说明原因。
+#[test]
+fn a_json_array_without_objects_has_no_usable_column_names() {
+    let parsed = parse_json("[]").unwrap();
+    assert!(parsed.columns.is_empty());
+    assert_eq!(super::infer::column_name_problem(&parsed), Some("export.create.noColumns"));
+    assert_eq!(super::infer::column_name_problem(&parse_csv("id,note\n1,甲\n", ',').unwrap()), None);
 }
