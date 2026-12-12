@@ -4,6 +4,7 @@ mod atomic;
 mod column_layout;
 mod compat;
 mod document;
+pub(crate) mod keybindings;
 mod legacy;
 mod leveldb;
 pub(crate) mod snippets;
@@ -18,6 +19,8 @@ pub use column_layout::{ColumnLayout, ColumnLayoutKey, ColumnLayoutStore};
 pub use document::{parse_stored, to_bytes, AppState, SessionState, SessionTab, ShellSettings, StateError, APP_STATE_FILE};
 use legacy::import_legacy;
 pub use legacy::{ImportReport, Platform};
+#[allow(unused_imports)]
+pub use keybindings::{KeybindingProblem, KeybindingStore, KEYBINDINGS_FILE};
 #[allow(unused_imports)]
 pub use snippets::{Snippet, SnippetProblem, SnippetStore, SNIPPETS_FILE};
 #[allow(unused_imports)]
@@ -35,6 +38,8 @@ pub struct StateStore {
     ui_prefs: Arc<UiPrefsStore>,
     /// 用户 SQL 片段（R4）：进程内唯一一份，补全与设置页共用；见 `snippets::install_global`。
     snippets: Arc<SnippetStore>,
+    /// 用户快捷键覆盖层（R5）：进程内唯一一份，注册表与设置页共用；见 `keybindings::install_global`。
+    keybindings: Arc<KeybindingStore>,
 }
 
 impl StateStore {
@@ -45,6 +50,7 @@ impl StateStore {
             column_layouts: Arc::new(ColumnLayoutStore::new(dir)),
             ui_prefs: Arc::new(UiPrefsStore::new(dir)),
             snippets: snippets::install_global(dir),
+            keybindings: keybindings::install_global(dir),
         }
     }
 
@@ -58,6 +64,10 @@ impl StateStore {
 
     pub fn snippets(&self) -> &Arc<SnippetStore> {
         &self.snippets
+    }
+
+    pub fn keybindings(&self) -> &Arc<KeybindingStore> {
+        &self.keybindings
     }
 
     pub fn path(&self) -> &Path {

@@ -96,6 +96,8 @@ pub fn run() {
         gpui_kit::init(cx);
         bind_keys(cx);
         let root = open_workbench_window(cx);
+        // 数据目录（快捷键覆盖层）随工作台的服务一起就绪：再应用一次，让已保存的改绑生效。
+        bind_keys(cx);
         if dialog {
             // 原生文件对话框冒烟：走唯一的“打开文件”入口。
             root.update(cx, |view, cx| view.perform("open-file", cx));
@@ -203,8 +205,10 @@ fn window_options(cx: &App) -> WindowOptions {
 }
 
 /// 全局按键绑定全部来自快捷键注册表（`keymap::SHORTCUTS`），这里不另外手写。
+/// 启动时先按出厂绑定注册一遍；数据目录就绪（覆盖层已安装）之后再调用一次，
+/// 让已保存的改绑生效。保存与恢复默认后由设置页再调用一次。
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys(keymap::key_bindings());
+    keymap::apply(cx);
 }
 
 /// gpui-base 在 macOS 编辑器里把 ⌘⇧F 绑成“替换”，盖住了格式化 SQL。

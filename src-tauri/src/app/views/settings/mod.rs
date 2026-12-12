@@ -36,7 +36,7 @@ pub enum SettingsSection {
     Appearance,
     /// 数据读取：每页行数、预览上限、对象分页、NULL 文本与查询超时。
     Data,
-    /// 编辑器：SQL 片段管理（R4）；快捷键管理（R5）后续也挂在这个分区。
+    /// 编辑器：SQL 片段管理（R4）与快捷键管理（R5）。
     Editor,
     /// 本地数据：更新检查与本机状态说明。
     Local,
@@ -185,6 +185,109 @@ impl SnippetPanel {
         self.problem = result.clone().err();
         self.notice = result.is_ok().then_some(SnippetNotice::Deleted);
         if result.is_ok() && self.draft.as_ref().is_some_and(|draft| draft.original.as_deref() == Some(name)) {
+            self.draft = None;
+        }
+        result
+    }
+}
+
+/// 快捷键管理面板正在录入的那一条：条目 id 与草稿组合键（注册表写法）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeybindingDraft {
+    pub id: String,
+    pub chord: String,
+}
+
+/// 快捷键管理面板上一次成功的结果；界面据此显示“已保存”或“已恢复默认”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeybindingNotice {
+    Saved,
+    Reset,
+    ResetAll,
+}
+
+/// 快捷键管理面板的状态：正在录入的草稿与上一次保存或恢复默认的结果。
+/// 校验或写盘失败时原因留在这里，界面就地显示，原有绑定不受影响。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeybindingPanel {
+    pub draft: Option<KeybindingDraft>,
+    pub problem: Option<crate::state::KeybindingProblem>,
+    pub notice: Option<KeybindingNotice>,
+}
+
+impl KeybindingPanel {
+    /// 开始给一条可重绑的条目录入新组合键；`chord` 是它当前生效的组合键。
+    pub fn open(&mut self, id: &str, chord: &str) {
+        self.draft = Some(KeybindingDraft { id: id.to_owned(), chord: chord.to_owned() });
+        self.problem = None;
+        self.notice = None;
+    }
+
+    /// 放弃草稿；已生效的绑定不受影响。
+    pub fn cancel(&mut self) {
+        self.draft = None;
+        self.problem = None;
+        self.notice = None;
+    }
+
+    pub fn set_chord(&mut self, value: String) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.chord = value;
+        }
+        self.problem = None;
+        self.notice = None;
+    }
+
+    pub fn chord(&self) -> String {
+        self.draft.as_ref().map(|draft| draft.chord.clone()).unwrap_or_default()
+    }
+
+    pub fn draft_id(&self) -> Option<&str> {
+        self.draft.as_ref().map(|draft| draft.id.as_str())
+    }
+
+    /// 录入时的即时校验：不写盘，只回原因；没在录入或还没输入时为 None。
+    pub fn live_problem(&self, store: &crate::state::KeybindingStore) -> Option<crate::state::KeybindingProblem> {
+        let draft = self.draft.as_ref()?;
+        if draft.chord.trim().is_empty() {
+            return None;
+        }
+        let current = store.overrides();
+        crate::app::keymap::validate_override(&draft.id, &draft.chord, cfg!(target_os = "macos"), &current).err().map(Into::into)
+    }
+
+    /// 保存草稿：校验与写盘都通过才算成功；失败时草稿保留，用户可以改了再存。
+    pub fn save(&mut self, store: &crate::state::KeybindingStore) -> Result<(), crate::state::KeybindingProblem> {
+        let Some(draft) = self.draft.clone() else {
+            return Ok(());
+        };
+        let result = store.set(&draft.id, &draft.chord);
+        self.problem = result.clone().err();
+        self.notice = result.is_ok().then_some(KeybindingNotice::Saved);
+        if result.is_ok() {
+            // 保存成功后回到列表：不再留草稿，避免把已生效的组合键再存一次。
+            self.draft = None;
+        }
+        result
+    }
+
+    /// 单项恢复默认；正在录入的就是它时同时放弃草稿。
+    pub fn reset(&mut self, store: &crate::state::KeybindingStore, id: &str) -> Result<(), crate::state::KeybindingProblem> {
+        let result = store.reset(id);
+        self.problem = result.clone().err();
+        self.notice = result.is_ok().then_some(KeybindingNotice::Reset);
+        if result.is_ok() && self.draft_id() == Some(id) {
+            self.draft = None;
+        }
+        result
+    }
+
+    /// 全部恢复默认。
+    pub fn reset_all(&mut self, store: &crate::state::KeybindingStore) -> Result<(), crate::state::KeybindingProblem> {
+        let result = store.reset_all();
+        self.problem = result.clone().err();
+        self.notice = result.is_ok().then_some(KeybindingNotice::ResetAll);
+        if result.is_ok() {
             self.draft = None;
         }
         result
@@ -804,6 +907,59 @@ mod tests {
         assert_eq!(panel.notice, Some(SnippetNotice::Deleted));
         assert!(panel.draft.is_none(), "删掉的正是正在编辑的那条时草稿一并放弃");
         assert_eq!(store.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R5：快捷键面板录入时即时校验；保存被拒绝时草稿与原因都留着，保存成功后回到列表；
+    /// 单项与全部恢复默认随时可用。
+    #[test]
+    fn keybinding_panel_validates_live_and_keeps_the_reason_when_saving_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("rillsql-keybinding-panel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::state::KeybindingStore::new(&dir);
+        let mac = cfg!(target_os = "macos");
+
+        let mut panel = KeybindingPanel::default();
+        assert!(panel.draft.is_none(), "没有打开表单时不带草稿");
+        assert!(panel.live_problem(&store).is_none());
+        panel.open("run-selection", "Mod+Enter");
+        assert_eq!(panel.chord(), "Mod+Enter");
+        assert_eq!(panel.draft_id(), Some("run-selection"));
+        assert!(panel.live_problem(&store).is_none(), "写回当前组合键不报错");
+
+        panel.set_chord("Mod+K".into());
+        let problem = panel.live_problem(&store).expect("与命令面板冲突");
+        assert_eq!(problem, crate::state::KeybindingProblem::ConflictCommand("command-palette".into()));
+        assert_eq!(problem.conflicting_id(), Some("command-palette"));
+        let rejected = panel.save(&store).expect_err("保存被拒绝");
+        assert_eq!(rejected, problem);
+        assert_eq!(panel.problem.as_ref(), Some(&rejected), "原因留在这里给界面显示");
+        assert!(panel.notice.is_none());
+        assert!(panel.draft.is_some(), "被拒绝时草稿保留，可以改了再存");
+        assert!(store.overrides().is_empty(), "被拒绝的保存不改覆盖层");
+
+        panel.set_chord("mod+alt+r".into());
+        assert!(panel.live_problem(&store).is_none());
+        panel.save(&store).expect("未被占用的组合键可以保存");
+        assert_eq!(panel.notice, Some(KeybindingNotice::Saved));
+        assert!(panel.draft.is_none(), "保存成功后回到列表");
+        assert_eq!(store.overrides().chord("run-selection", mac), Some("Mod+Alt+R"));
+
+        // 单项恢复默认；正在录入的就是它时草稿一并放弃。
+        panel.open("run-selection", "Mod+Alt+R");
+        panel.reset(&store, "run-selection").unwrap();
+        assert_eq!(panel.notice, Some(KeybindingNotice::Reset));
+        assert!(panel.draft.is_none());
+        assert!(store.overrides().is_empty());
+
+        // 全部恢复默认。
+        panel.open("run-selection", "Mod+Enter");
+        panel.set_chord("Mod+Alt+R".into());
+        panel.save(&store).unwrap();
+        assert_eq!(store.overrides().chord("run-selection", mac), Some("Mod+Alt+R"));
+        panel.reset_all(&store).unwrap();
+        assert_eq!(panel.notice, Some(KeybindingNotice::ResetAll));
+        assert!(store.overrides().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

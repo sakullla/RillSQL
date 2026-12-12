@@ -3748,7 +3748,11 @@ impl QueryPane {
             .into_any_element()
         } else if running {
             kit::danger_button("query-act-request-cancel", Some(IconName::Square), t("ui.query.stop"), pane_act("request-cancel", entity))
-                .tooltip(SharedString::from(format!("{} · {}", i18n::text(locale, "ui.query.stop"), kit::shortcut("Ctrl+."))))
+                .tooltip(SharedString::from(format!(
+                    "{} · {}",
+                    i18n::text(locale, "ui.query.stop"),
+                    kit::shortcut(crate::app::keymap::command_chord("request-cancel").unwrap_or("Mod+."))
+                )))
                 .into_any_element()
         } else {
             let (label, tip) = if selected {
@@ -3757,7 +3761,10 @@ impl QueryPane {
                 (t("ui.query.run"), i18n::text(locale, "query.editor.menu.runCurrent"))
             };
             kit::primary_button("query-act-execute-query", Some(IconName::Play), label, pane_act("execute-query", entity))
-                .tooltip(SharedString::from(format!("{tip} · {}", kit::shortcut("Ctrl+Enter"))))
+                .tooltip(SharedString::from(format!(
+                    "{tip} · {}",
+                    kit::shortcut(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"))
+                )))
                 .into_any_element()
         };
         let run_slot = div()
@@ -4001,10 +4008,15 @@ impl QueryPane {
                         entity.update(cx, |pane, cx| pane.command(id, cx));
                     })
                 };
-                menu.item(item("run-current", IconName::CornerDownLeft, "query.editor.menu.runCurrent", Some("Ctrl+Shift+Enter")))
-                    .item(item("run-script", IconName::ListOrdered, "query.run.runScript", Some("Ctrl+Alt+Enter")))
+                menu.item(item("run-current", IconName::CornerDownLeft, "query.editor.menu.runCurrent", crate::app::keymap::command_chord("run-current")))
+                    .item(item("run-script", IconName::ListOrdered, "query.run.runScript", crate::app::keymap::command_chord("run-script")))
                     .separator()
-                    .item(item("autocomplete", IconName::Sparkles, "shell.shortcuts.autocomplete", Some(kit::AUTOCOMPLETE_CHORD)))
+                    .item(item(
+                        "autocomplete",
+                        IconName::Sparkles,
+                        "shell.shortcuts.autocomplete",
+                        crate::app::keymap::command_chord("autocomplete").or(Some(kit::AUTOCOMPLETE_CHORD)),
+                    ))
                     .item(item("expand-star", IconName::Columns3, "query.complete.expandStar", None))
                     .item(item("toggle-outline", IconName::ListOrdered, "query.outline.heading", None))
                     .separator()
@@ -4932,9 +4944,9 @@ impl QueryPane {
                             .flex()
                             .flex_col()
                             .gap(px(Space::SM))
-                            .child(hint("query.empty.run", "Ctrl+Enter"))
-                            .child(hint("query.empty.runCurrent", "Ctrl+Shift+Enter"))
-                            .child(hint("query.empty.runAll", "Ctrl+Alt+Enter")),
+                            .child(hint("query.empty.run", crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter")))
+                            .child(hint("query.empty.runCurrent", crate::app::keymap::command_chord("run-current").unwrap_or("Mod+Shift+Enter")))
+                            .child(hint("query.empty.runAll", crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter"))),
                     ),
                 )
                 .into_any_element();

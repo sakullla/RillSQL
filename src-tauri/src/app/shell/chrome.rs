@@ -154,6 +154,10 @@ impl Workbench {
     pub(super) fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 后端（只读守卫等）生成的提示按界面语言写：每帧把当前语言同步过去。
         crate::i18n::set_interface_locale(self.model.locale());
+        // R5：设置页保存或恢复默认了快捷键：重新注册按键绑定，新组合键立即生效、旧组合键不再触发。
+        if std::mem::take(&mut self.model.keybindings_dirty) {
+            crate::app::keymap::apply(cx);
+        }
         self.sync_read_only_panes(cx);
         if self.seen_page != self.model.shell.page {
             let page = self.model.shell.page;
@@ -933,11 +937,13 @@ impl Workbench {
         });
 
         // 命令面板触发器：宽屏紧凑胶囊（带标题与快捷键），窄屏退化为搜索图标按钮，给页签条留出空间。
+        // 组合键读注册表（R5）：改绑后这里显示新组合键。
+        let palette_chord = kit::shortcut(crate::app::keymap::command_chord("command-palette").unwrap_or("Mod+K"));
         let search_trigger: AnyElement = if compact_search {
             kit::icon_button(
                 "top-search",
                 IconName::Search,
-                SharedString::from(format!("{} ({})", self.t("shell.palette.title"), kit::shortcut("Ctrl+K"))),
+                SharedString::from(format!("{} ({})", self.t("shell.palette.title"), palette_chord)),
                 act("command-palette", cx),
             )
             .into_any_element()
@@ -959,7 +965,7 @@ impl Workbench {
                 .hover(|style| style.bg(p.raised).border_color(p.line))
                 .child(kit::icon(IconName::Search, kit::IconSize::INLINE, p.text_faint))
                 .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(self.t("shell.palette.title")))
-                .child(kit::kbd(kit::shortcut("Ctrl+K"), &p))
+                .child(kit::kbd(palette_chord, &p))
                 .on_click(act("command-palette", cx))
                 .into_any_element()
         };
@@ -3807,7 +3813,7 @@ impl Workbench {
                 IconName::SquareTerminal,
                 self.t("shell.command.newQuery"),
                 self.t("ui.welcome.newQueryDesc"),
-                Some("Ctrl+T"),
+                crate::app::keymap::command_chord("new-query"),
                 "new-query",
                 cx,
             ));
@@ -4177,7 +4183,7 @@ impl Workbench {
                                             .text_color(p.text_muted)
                                             .child(kit::icon(IconName::Search, kit::IconSize::INLINE, p.text_faint))
                                             .child(self.t("shell.palette.title"))
-                                            .child(kit::kbd(kit::shortcut("Ctrl+K"), &p))
+                                            .child(kit::kbd(kit::shortcut(crate::app::keymap::command_chord("command-palette").unwrap_or("Mod+K")), &p))
                                             .on_click(act("command-palette", cx)),
                                     )
                                     .child(
@@ -5019,7 +5025,8 @@ impl Workbench {
                 &p,
                 cx,
             );
-            let chord = if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+Enter" };
+            // 「保存并连接」沿用「运行选区」的组合键：读注册表，重绑后提示跟着变。
+            let chord = crate::app::keymap::display_chord(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"));
             let save_connect = self.modal_button_with(
                 "conn-save-connect",
                 None,
@@ -5030,7 +5037,7 @@ impl Workbench {
                     (true, true) => ModalBusy::Working,
                     (true, false) => ModalBusy::Blocked,
                 },
-                Some(SharedString::from(i18n::fill(&self.model.text("ui.conn.saveConnectTip"), &[("chord", chord)]))),
+                Some(SharedString::from(i18n::fill(&self.model.text("ui.conn.saveConnectTip"), &[("chord", &chord)]))),
                 conn_modal::ModalAction::Command("conn-save-connect"),
                 &p,
                 cx,
@@ -6998,7 +7005,11 @@ impl Workbench {
         // 只构建当前分区的表单：另一个分区的控件不进元素树，Tab 也不会走到看不见的控件上。
         let section = self.model.settings_section;
         let section_body = match section {
-            SettingsSection::Editor => self.snippet_settings(&p, &m, window, cx),
+            SettingsSection::Editor => {
+                let snippets = self.snippet_settings(&p, &m, window, cx);
+                let shortcuts = self.shortcut_settings(&p, &m, window, cx);
+                div().flex().flex_col().gap(px(m.section_gap())).child(snippets).child(shortcuts).into_any_element()
+            }
             SettingsSection::Appearance => stack_frame(|| {
                 let theme_seg = seg(
                     self,
@@ -7628,7 +7639,7 @@ impl Workbench {
 
     /// 设置页「编辑器」分区：SQL 片段管理（R4）。
     /// 列表给出每条片段的名称、触发前缀与正文，右侧是编辑与删除；表单保存即写盘，
-    /// 校验或写盘失败时原因就地显示，原有片段不受影响。快捷键管理（R5）后续也挂在这个分区。
+    /// 校验或写盘失败时原因就地显示，原有片段不受影响。快捷键管理（R5）并列挂在同一个分区。
     fn snippet_settings(&mut self, p: &Palette, m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::app::views::settings::SnippetNotice;
         let panel = self.model.snippets.clone();
@@ -7803,6 +7814,222 @@ impl Workbench {
             _ => div().into_any_element(),
         };
         column.child(status).into_any_element()
+    }
+
+    /// 设置页「编辑器」分区：快捷键管理（R5）。
+    /// 按分组列出全部条目：可重绑的给出当前组合键与「改绑」「恢复默认」，只展示的标明原因。
+    /// 录入时即时校验，保存或恢复默认后下一帧重新注册按键绑定，新组合键立即生效。
+    fn shortcut_settings(&mut self, p: &Palette, m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::app::keymap;
+        use crate::app::views::settings::KeybindingNotice;
+        let mac = cfg!(target_os = "macos");
+        let panel = self.model.keybindings.clone();
+        let store = crate::state::keybindings::global();
+        // 状态文字先取好：下面绑定输入框要独占 self。
+        let problem = panel.problem.as_ref().map(|problem| self.keybinding_problem_text(problem));
+        let live = store.and_then(|store| panel.live_problem(store)).map(|problem| self.keybinding_problem_text(&problem));
+        let notice = panel.notice.map(|notice| {
+            self.t(match notice {
+                KeybindingNotice::Saved => "ui.settings.keySaved",
+                KeybindingNotice::Reset => "ui.settings.keyResetDone",
+                KeybindingNotice::ResetAll => "ui.settings.keyResetAllDone",
+            })
+        });
+        let draft_id = panel.draft_id().map(str::to_owned);
+
+        let mut list = div().flex().flex_col();
+        for group in keymap::GROUPS {
+            list = list.child(
+                div()
+                    .px(px(Space::MD))
+                    .pt(px(Space::SM))
+                    .pb(px(Space::XXS))
+                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t(&format!("ui.help.{group}")))),
+            );
+            for shortcut in keymap::SHORTCUTS.iter().filter(|shortcut| shortcut.group == group) {
+                let id = shortcut.id;
+                let shown = keymap::display_chord_for(shortcut.chord_for(mac), mac);
+                let rebindable = shortcut.rebindable();
+                let editing = draft_id.as_deref() == Some(id);
+                let mut row = div()
+                    .id(SharedString::from(format!("keybinding-row-{id}")))
+                    .test_support()
+                    .role(gpui_kit::Role::ListItem)
+                    .aria_label(SharedString::from(id))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(Space::MD))
+                    .px(px(Space::MD))
+                    .py(px(m.row_pad_y))
+                    .border_b_1()
+                    .border_color(p.line_soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(kit::ControlSize::PICKER_MIN_W))
+                            .flex()
+                            .flex_col()
+                            .gap(px(Space::XXS))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(self.t(shortcut.label_key)))
+                            .when(!rebindable, |this| {
+                                this.child(div().text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t(keymap::display_only_reason(shortcut))))
+                            }),
+                    )
+                    .child(kit::kbd(shown, p));
+                if rebindable {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::XS))
+                            .child(
+                                kit::tool_button(
+                                    SharedString::from(format!("keybinding-edit-{id}")),
+                                    Some(IconName::Pencil),
+                                    self.t("ui.settings.keyRebind"),
+                                    act(format!("keybinding-edit-{id}"), cx),
+                                )
+                                .xsmall(),
+                            )
+                            .child(
+                                kit::tool_button(
+                                    SharedString::from(format!("keybinding-reset-{id}")),
+                                    Some(IconName::RotateCcw),
+                                    self.t("ui.settings.keyReset"),
+                                    act(format!("keybinding-reset-{id}"), cx),
+                                )
+                                .xsmall(),
+                            ),
+                    );
+                } else {
+                    row = row.child(kit::chip(self.t("ui.settings.keyNotRebindable"), kit::ChipTone::Neutral, m, p));
+                }
+                list = list.child(row);
+                if editing {
+                    let placeholder = self.model.text("ui.settings.keyChordPlaceholder");
+                    let input = self.input_for(DraftField::KeybindingChord, &placeholder, false, window, cx);
+                    let mut draft = div()
+                        .id(SharedString::from(format!("keybinding-draft-{id}")))
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .gap(px(Space::SM))
+                        .px(px(Space::MD))
+                        .py(px(Space::SM))
+                        .bg(p.sunken)
+                        .border_b_1()
+                        .border_color(p.line_soft)
+                        .child(kit::form_row(self.t("ui.settings.keyChord"), input, p))
+                        .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("ui.settings.keyChordHint")))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(Space::SM))
+                                .child(kit::primary_button("keybinding-save", Some(IconName::Check), self.t("ui.settings.keySave"), act("keybinding-save", cx)))
+                                .child(kit::tool_button("keybinding-cancel", None, self.t("ui.settings.keyCancel"), act("keybinding-cancel", cx))),
+                        );
+                    if let Some((message, detail)) = live.clone() {
+                        let mut line = div()
+                            .id("settings-keybinding-live")
+                            .test_support()
+                            .flex()
+                            .flex_col()
+                            .gap(px(Space::XXS))
+                            .text_size(px(TypeScale::SM))
+                            .text_color(p.danger)
+                            .child(message);
+                        if !detail.is_empty() {
+                            line = line.child(div().text_color(p.text_muted).child(detail));
+                        }
+                        draft = draft.child(line);
+                    }
+                    list = list.child(draft);
+                }
+            }
+        }
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(Space::SM))
+            .child(
+                div()
+                    .id("settings-group-shortcuts")
+                    .test_support()
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(self.t("ui.settings.shortcuts"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::SM))
+                    .child(kit::eyebrow(self.t("ui.settings.shortcuts"), p))
+                    .child(kit::card(p).flex().flex_col().child(list))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(Space::MD))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(kit::ControlSize::PICKER_MIN_W))
+                                    .text_size(px(TypeScale::SM))
+                                    .text_color(p.text_muted)
+                                    .child(self.t("ui.settings.shortcutsHint")),
+                            )
+                            .child(
+                                kit::secondary_button(
+                                    "keybinding-reset-all",
+                                    Some(IconName::RotateCcw),
+                                    self.t("ui.settings.keyResetAll"),
+                                    act("keybinding-reset-all", cx),
+                                ),
+                            ),
+                    ),
+            );
+        let status: AnyElement = match (problem, notice) {
+            (Some((message, detail)), _) => {
+                let mut line = div()
+                    .id("settings-keybinding-problem")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.danger)
+                    .child(message);
+                if !detail.is_empty() {
+                    line = line.child(div().text_color(p.text_muted).child(detail));
+                }
+                line.into_any_element()
+            }
+            (None, Some(message)) => div()
+                .id("settings-keybinding-notice")
+                .test_support()
+                .text_size(px(TypeScale::SM))
+                .text_color(p.text_muted)
+                .child(message)
+                .into_any_element(),
+            _ => div().into_any_element(),
+        };
+        column = column.child(status);
+        column.into_any_element()
+    }
+
+    /// 快捷键被拒绝的原因文字：冲突对象在注册表里时换成条目名称，而不是内部 id。
+    fn keybinding_problem_text(&self, problem: &crate::state::KeybindingProblem) -> (SharedString, SharedString) {
+        let value = match crate::app::keymap::shortcut(problem.value()) {
+            Some(shortcut) => self.model.text(shortcut.label_key),
+            None => problem.value().to_owned(),
+        };
+        (
+            SharedString::from(i18n::fill(&self.model.text(problem.label_key()), &[("value", &value)])),
+            SharedString::from(problem.detail().to_owned()),
+        )
     }
 
     /// 软件更新卡片：当前版本、检查状态、主操作；有新版本时给下载进度与更新说明；

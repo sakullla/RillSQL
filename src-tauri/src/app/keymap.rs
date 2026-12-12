@@ -3,9 +3,16 @@
 //!
 //! 组合键用平台无关的记法：`Mod+` 在 macOS 是 ⌘、其它平台是 Ctrl；`Control+` 在任何平台都是真正的 Control 键。
 //! 多个按法用 ` / ` 分隔。
+//!
+//! R5：用户可以把 `bind` 非空的条目改绑到别的组合键。覆盖层（`keybindings.json`）由 `state::keybindings` 持有，
+//! 这里每次读表都取当前覆盖层；运行时用 [`apply`] 重新注册：新绑定后注册、旧的出厂按键注册 `Unbind` 动作，
+//! 不用 `clear_key_bindings`（那会把输入框内建绑定一起清掉）。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use gpui_kit::component::input;
-use gpui_kit::KeyBinding;
+use gpui_kit::{KeyBinding, Unbind};
 
 use super::{
     CloseTab, CommandPalette, CommitEdit, Dismiss, ExecuteCurrent, ExecuteQuery, ExecuteScript, ExplainSql, FocusExplorerSearch, FormatSql, NewQuery,
@@ -59,15 +66,93 @@ impl Shortcut {
         self
     }
 
-    /// 指定平台的组合键。
-    pub fn chord_for(&self, mac: bool) -> &'static str {
+    /// 指定平台的出厂组合键（不受用户覆盖层影响）。
+    pub fn factory_chord_for(&self, mac: bool) -> &'static str {
         if mac { self.mac } else { self.other }
+    }
+
+    /// 指定平台上当前生效的组合键：用户改绑过就是新组合键，否则是出厂组合键。
+    pub fn chord_for(&self, mac: bool) -> &'static str {
+        chord_with(self, mac, global_overrides().as_deref())
     }
 
     /// 当前平台的组合键（平台无关记法）。
     pub fn chord(&self) -> &'static str {
         self.chord_for(cfg!(target_os = "macos"))
     }
+
+    /// 这条快捷键能否改绑：只有由本表注册按键绑定的条目可以。
+    pub fn rebindable(&self) -> bool {
+        !self.bind.is_empty()
+    }
+}
+
+/// 用户的快捷键覆盖层（R5）：两个平台各一张 `条目 id → 组合键` 表，只记录与出厂绑定不同的条目。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub mac: BTreeMap<String, String>,
+    pub other: BTreeMap<String, String>,
+}
+
+impl Overrides {
+    pub fn table(&self, mac: bool) -> &BTreeMap<String, String> {
+        if mac { &self.mac } else { &self.other }
+    }
+
+    fn table_mut(&mut self, mac: bool) -> &mut BTreeMap<String, String> {
+        if mac { &mut self.mac } else { &mut self.other }
+    }
+
+    pub fn chord(&self, id: &str, mac: bool) -> Option<&str> {
+        self.table(mac).get(id).map(String::as_str)
+    }
+
+    pub fn set(&mut self, id: &str, chord: &str, mac: bool) {
+        self.table_mut(mac).insert(id.to_owned(), chord.to_owned());
+    }
+
+    pub fn remove(&mut self, id: &str, mac: bool) {
+        self.table_mut(mac).remove(id);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mac.is_empty() && self.other.is_empty()
+    }
+}
+
+/// 进程内的覆盖层；应用启动时由 `StateStore::new` 安装，纯逻辑测试里为 None（按出厂绑定）。
+pub fn global_overrides() -> Option<std::sync::Arc<Overrides>> {
+    crate::state::keybindings::global().map(|store| store.overrides())
+}
+
+/// 一条快捷键在指定平台、给定覆盖层下的生效组合键。覆盖的组合键做成 `&'static str`（去重后常驻），
+/// 这样命令面板、菜单与面板这些读点不用跟着改返回类型。
+pub fn chord_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> &'static str {
+    match overrides.and_then(|overrides| overrides.chord(shortcut.id, mac)) {
+        Some(chord) => intern(chord.to_owned()),
+        None => shortcut.factory_chord_for(mac),
+    }
+}
+
+/// 只展示条目不可重绑的原因文案键：按键由组件或输入框自己处理，改绑会抢走它们。
+pub fn display_only_reason(shortcut: &Shortcut) -> &'static str {
+    match shortcut.group {
+        "editor" => "ui.settings.keyOnlyInput",
+        "table" => "ui.settings.keyOnlyTable",
+        "explorer" => "ui.settings.keyOnlyExplorer",
+        "keyspace" => "ui.settings.keyOnlyKeyspace",
+        _ => "ui.settings.keyOnlyShell",
+    }
+}
+
+/// 归一后的组合键与条目的出厂组合键是不是同一组按键（`Ctrl+` 与 `Control+` 是同一种写法）。
+pub fn is_factory_chord(id: &str, chord: &str, mac: bool) -> bool {
+    let Some(shortcut) = shortcut(id) else {
+        return false;
+    };
+    let factory = keystrokes(shortcut.factory_chord_for(mac), mac);
+    let given = keystrokes(chord, mac);
+    !given.is_empty() && factory.len() == given.len() && given.iter().all(|key| factory.contains(key))
 }
 
 /// 不带上下文的全局绑定。
@@ -230,23 +315,42 @@ fn intern(key: String) -> &'static str {
     leaked
 }
 
-/// 一条快捷键在指定平台上生成的全部绑定。
+/// 一条快捷键在指定平台上生成的全部绑定（按当前生效的组合键）。
 pub fn bindings_of(shortcut: &Shortcut, mac: bool) -> Vec<KeyBinding> {
+    bindings_of_with(shortcut, mac, global_overrides().as_deref())
+}
+
+/// 同 [`bindings_of`]，指定覆盖层（测试与校验用，不读进程内的表）。
+pub fn bindings_of_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> Vec<KeyBinding> {
+    binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac).into_iter().map(|(_, binding)| binding).collect()
+}
+
+/// 一条快捷键按给定组合键生成的 `(按键串, 绑定)` 对；按键串用于比较冲突与注册 `Unbind`。
+fn binding_pairs_with(shortcut: &Shortcut, chord: &str, mac: bool) -> Vec<(String, KeyBinding)> {
+    // Alt+1…9 由外壳按固定按键注册，条目只用于展示，不跟着组合键走。
     if shortcut.id == "nth-tab" {
         return vec![
-            KeyBinding::new("alt-1", SelectTab1, None),
-            KeyBinding::new("alt-2", SelectTab2, None),
-            KeyBinding::new("alt-3", SelectTab3, None),
-            KeyBinding::new("alt-4", SelectTab4, None),
-            KeyBinding::new("alt-5", SelectTab5, None),
-            KeyBinding::new("alt-6", SelectTab6, None),
-            KeyBinding::new("alt-7", SelectTab7, None),
-            KeyBinding::new("alt-8", SelectTab8, None),
-            KeyBinding::new("alt-9", SelectTab9, None),
+            ("alt-1".to_owned(), KeyBinding::new("alt-1", SelectTab1, None)),
+            ("alt-2".to_owned(), KeyBinding::new("alt-2", SelectTab2, None)),
+            ("alt-3".to_owned(), KeyBinding::new("alt-3", SelectTab3, None)),
+            ("alt-4".to_owned(), KeyBinding::new("alt-4", SelectTab4, None)),
+            ("alt-5".to_owned(), KeyBinding::new("alt-5", SelectTab5, None)),
+            ("alt-6".to_owned(), KeyBinding::new("alt-6", SelectTab6, None)),
+            ("alt-7".to_owned(), KeyBinding::new("alt-7", SelectTab7, None)),
+            ("alt-8".to_owned(), KeyBinding::new("alt-8", SelectTab8, None)),
+            ("alt-9".to_owned(), KeyBinding::new("alt-9", SelectTab9, None)),
         ];
     }
-    let keys: Vec<&'static str> = keystrokes(shortcut.chord_for(mac), mac).into_iter().map(intern).collect();
-    shortcut.bind.iter().flat_map(|bind| keys.iter().filter_map(move |key| bind(key, mac))).collect()
+    let mut pairs = Vec::new();
+    for key in keystrokes(chord, mac) {
+        let interned = intern(key.clone());
+        for bind in shortcut.bind {
+            if let Some(binding) = bind(interned, mac) {
+                pairs.push((key.clone(), binding));
+            }
+        }
+    }
+    pairs
 }
 
 /// 指定平台上应用注册的全部按键绑定。
@@ -257,6 +361,320 @@ pub fn key_bindings_for(mac: bool) -> Vec<KeyBinding> {
 /// 当前平台的全部按键绑定：`bind_keys` 只注册这些。
 pub fn key_bindings() -> Vec<KeyBinding> {
     key_bindings_for(cfg!(target_os = "macos"))
+}
+
+/// 一条快捷键上一次注册过的 `(按键串, 动作名)`。
+type AppliedPairs = BTreeSet<(String, &'static str)>;
+
+/// 上一次 [`apply`] 为每条快捷键注册过的 `(按键串, 动作名)`；下一次据此把不再生效的按键解绑。
+static APPLIED: Mutex<Option<BTreeMap<&'static str, AppliedPairs>>> = Mutex::new(None);
+
+/// 把注册表注册成进程内的按键绑定：先注册每条快捷键当前生效的绑定，再为不再生效的按键
+/// （被改绑替换掉的出厂按键、上一次生效的旧组合键）注册 `Unbind` 动作。保存、恢复默认与启动都走这里。
+///
+/// 不用 `clear_key_bindings`：它会把输入框内建绑定一起清掉。同一个按键与动作名的绑定，
+/// 后注册的 `Unbind` 会让先注册的绑定失效，所以旧组合键不再触发原来的命令。
+pub fn apply(cx: &mut gpui_kit::App) {
+    apply_with(cx, global_overrides().as_deref());
+}
+
+/// 同 [`apply`]，指定覆盖层（测试与校验用，不读进程内的表）。
+pub fn apply_with(cx: &mut gpui_kit::App, overrides: Option<&Overrides>) {
+    let mac = cfg!(target_os = "macos");
+    let mut live = Vec::new();
+    let mut next: BTreeMap<&'static str, AppliedPairs> = BTreeMap::new();
+    let mut stale: Vec<(String, &'static str)> = Vec::new();
+    for shortcut in SHORTCUTS {
+        let pairs = binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac);
+        let live_keys: BTreeSet<&String> = pairs.iter().map(|(key, _)| key).collect();
+        let recorded = next.entry(shortcut.id).or_default();
+        for (key, binding) in &pairs {
+            recorded.insert((key.clone(), binding.action().name()));
+        }
+        // 出厂按键里没有继续生效的：解绑，把按键交还给输入框与组件自己的处理。
+        for (key, binding) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac) {
+            if !live_keys.contains(&&key) {
+                stale.push((key, binding.action().name()));
+            }
+        }
+        live.extend(pairs.into_iter().map(|(_, binding)| binding));
+    }
+    let mut applied = APPLIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = applied.take() {
+        for (id, pairs) in previous {
+            let current = next.get(id);
+            for pair in pairs {
+                if !current.is_some_and(|current| current.contains(&pair)) {
+                    stale.push(pair);
+                }
+            }
+        }
+    }
+    // 这一次仍然生效的按键与动作不做解绑：同一次调用里新注册的真实绑定优先。
+    let live_pairs: AppliedPairs = next.values().flat_map(|pairs| pairs.iter().cloned()).collect();
+    stale.retain(|pair| !live_pairs.contains(pair));
+    *applied = Some(next);
+    drop(applied);
+    cx.bind_keys(live);
+    cx.bind_keys(stale.into_iter().map(|(key, action)| KeyBinding::new(intern(key), Unbind(action.into()), None)));
+}
+
+/// 输入框内建的按键（gpui-base 0.9.0 `src/input/base/state.rs` 的 `init`，以上下文 `"Input"` 一次注册）。
+/// 改绑到这里的按键会让输入框没法正常输入或移动光标，保存时一律拒绝。两个平台的写法都列出来：
+/// 覆盖层按平台存，某个平台的组合键不能撞上那个平台上输入框自己用的按键。
+pub const INPUT_KEYS: &[&str] = &[
+    "backspace",
+    "shift-backspace",
+    "ctrl-backspace",
+    "delete",
+    "shift-delete",
+    "cmd-backspace",
+    "cmd-delete",
+    "alt-backspace",
+    "alt-delete",
+    "ctrl-delete",
+    "enter",
+    "shift-enter",
+    "cmd-enter",
+    "ctrl-enter",
+    "escape",
+    "up",
+    "down",
+    "left",
+    "right",
+    "pageup",
+    "pagedown",
+    "tab",
+    "shift-tab",
+    "cmd-]",
+    "ctrl-]",
+    "cmd-[",
+    "ctrl-[",
+    "shift-left",
+    "shift-right",
+    "shift-up",
+    "shift-down",
+    "shift-alt-left",
+    "shift-alt-right",
+    "cmd-alt-up",
+    "cmd-alt-down",
+    "ctrl-alt-up",
+    "ctrl-alt-down",
+    "shift-alt-up",
+    "shift-alt-down",
+    "home",
+    "end",
+    "ctrl-home",
+    "ctrl-end",
+    "ctrl-shift-home",
+    "ctrl-shift-end",
+    "shift-home",
+    "shift-end",
+    "ctrl-shift-a",
+    "ctrl-shift-e",
+    "shift-cmd-left",
+    "shift-cmd-right",
+    "alt-shift-left",
+    "ctrl-shift-left",
+    "alt-shift-right",
+    "ctrl-shift-right",
+    "ctrl-cmd-space",
+    "cmd-a",
+    "ctrl-a",
+    "cmd-c",
+    "ctrl-c",
+    "cmd-x",
+    "ctrl-x",
+    "cmd-v",
+    "ctrl-v",
+    "cmd-left",
+    "ctrl-e",
+    "cmd-right",
+    "cmd-z",
+    "cmd-shift-z",
+    "cmd-up",
+    "cmd-down",
+    "alt-left",
+    "alt-right",
+    "ctrl-left",
+    "ctrl-right",
+    "cmd-shift-up",
+    "cmd-shift-down",
+    "ctrl-z",
+    "ctrl-y",
+    "cmd-.",
+    "ctrl-.",
+    "cmd-f",
+    "ctrl-f",
+    "cmd-shift-f",
+    "ctrl-h",
+];
+
+/// 改绑被拒绝的原因；`state::keybindings` 把它换成持久化层的 `KeybindingProblem`，界面按变体给中英文说明。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChordProblem {
+    /// 注册表里没有这个条目。
+    Unknown(String),
+    /// 这条只展示、不可重绑。
+    DisplayOnly(String),
+    /// 组合键无法解析。
+    Unparsable(String),
+    /// 不含修饰键的普通字符键（功能键除外）：会抢走文本输入。
+    PlainKey(String),
+    /// 与另一个可重绑命令的组合键相同。
+    Command(String),
+    /// 与一个只展示条目的组合键相同。
+    Display(String),
+    /// 与输入框内建的按键相同。
+    Input(String),
+}
+
+/// 修饰键与按键名按注册表的写法归一：修饰键大小写无关，按键名写成 `Esc` / `Enter` / `F6` / `A` 这种形式。
+fn canonical_token(token: &str) -> Option<String> {
+    let lowered = token.to_ascii_lowercase();
+    if let Some(modifier) = match lowered.as_str() {
+        "mod" => Some("Mod"),
+        "ctrl" | "control" => Some("Ctrl"),
+        "alt" | "option" => Some("Alt"),
+        "shift" => Some("Shift"),
+        "cmd" | "command" | "super" => Some("Cmd"),
+        _ => None,
+    } {
+        return Some(modifier.to_owned());
+    }
+    let named = match lowered.as_str() {
+        "esc" | "escape" => "Esc",
+        "enter" | "return" => "Enter",
+        "space" => "Space",
+        "tab" => "Tab",
+        "delete" | "del" => "Delete",
+        "backspace" => "Backspace",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.to_owned());
+    }
+    if token.chars().count() == 1 {
+        // 字母键统一成大写（注册表里写 A、F6）；符号与中文按键名不能改大小写。
+        return Some(token.to_ascii_uppercase());
+    }
+    if !token.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut chars = lowered.chars();
+    let first = chars.next()?;
+    Some(first.to_ascii_uppercase().to_string() + chars.as_str())
+}
+
+/// 把用户录入的组合键归一成注册表写法（`Mod+Shift+Enter` / `Ctrl+Y / Ctrl+Shift+Z`）；
+/// 任何一个按法认不出修饰键、认不出按键名，或生成不出按键串时返回 None。
+pub fn normalize_chord(input: &str) -> Option<String> {
+    let mut variants = Vec::new();
+    for variant in input.trim().split(" / ") {
+        let variant = variant.trim();
+        if variant.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = variant.split('+').collect();
+        let (key, modifiers) = parts.split_last()?;
+        let mut out = Vec::new();
+        for modifier in modifiers {
+            let token = canonical_token(modifier.trim())?;
+            if !matches!(token.as_str(), "Mod" | "Ctrl" | "Alt" | "Shift" | "Cmd") {
+                return None;
+            }
+            out.push(token);
+        }
+        let key = canonical_token(key.trim())?;
+        if matches!(key.as_str(), "Mod" | "Ctrl" | "Alt" | "Shift" | "Cmd") {
+            return None;
+        }
+        out.push(key);
+        variants.push(out.join("+"));
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    Some(variants.join(" / "))
+}
+
+/// 单个字符以外、能按得出来的命名键。gpui 的解析器对最后一个分段不做校验（`ctrl-alt-nope` 也能解析成功），
+/// 但这样的按键永远按不出来，所以认不出的名字按「无法解析」拒绝。
+const NAMED_KEYS: &[&str] = &[
+    "escape", "enter", "tab", "space", "backspace", "delete", "insert", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "f1", "f2", "f3", "f4",
+    "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+];
+
+fn known_key(keystroke: &gpui_kit::Keystroke) -> bool {
+    let key = keystroke.key.as_str();
+    key.chars().count() == 1 || NAMED_KEYS.contains(&key)
+}
+
+/// 不含修饰键的普通字符键：绑上去输入框就输不出这个字符（功能键与命名键不算）。
+fn is_plain_character(keystroke: &gpui_kit::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return false;
+    }
+    let key = keystroke.key.as_str();
+    key.chars().count() == 1 || key == "space"
+}
+
+/// 一条快捷键当前占着的按键串：生效组合键生成的绑定，加上组合键本身的各个按法。
+fn occupied_keys(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> BTreeSet<String> {
+    let chord = chord_with(shortcut, mac, overrides);
+    let mut keys: BTreeSet<String> = keystrokes(chord, mac).into_iter().collect();
+    keys.extend(binding_pairs_with(shortcut, chord, mac).into_iter().map(|(key, _)| key));
+    keys
+}
+
+/// 校验把 `id` 改绑到 `chord`（在 `mac` 平台上）；通过时返回归一后的组合键。
+/// 拒绝时说明对象：另一个可重绑命令、只展示条目、输入框内建按键，或不含修饰键的普通字符键。
+/// 这条条目自己的出厂按键与当前生效按键不算冲突：写回同一个组合键等于没有改动。
+pub fn validate_override(id: &str, chord: &str, mac: bool, current: &Overrides) -> Result<String, ChordProblem> {
+    let Some(shortcut) = shortcut(id) else {
+        return Err(ChordProblem::Unknown(id.to_owned()));
+    };
+    if !shortcut.rebindable() {
+        return Err(ChordProblem::DisplayOnly(id.to_owned()));
+    }
+    let normalized = normalize_chord(chord).ok_or_else(|| ChordProblem::Unparsable(chord.trim().to_owned()))?;
+    let keys = keystrokes(&normalized, mac);
+    if keys.is_empty() {
+        return Err(ChordProblem::Unparsable(normalized));
+    }
+    let mut parsed = Vec::new();
+    for key in &keys {
+        let keystroke = gpui_kit::Keystroke::parse(intern(key.clone())).map_err(|_| ChordProblem::Unparsable(normalized.clone()))?;
+        if !known_key(&keystroke) {
+            return Err(ChordProblem::Unparsable(normalized.clone()));
+        }
+        parsed.push(keystroke);
+    }
+    // 这条条目自己的出厂按键与当前生效按键不算冲突：写回同一个组合键等于没有改动，
+    // 出厂绑定里本来就有与输入框内建重叠的按键（例如 Mod+Enter），不能因此把恢复默认也拒掉。
+    let factory = occupied_keys(shortcut, mac, None);
+    let own = occupied_keys(shortcut, mac, Some(current));
+    if keys.iter().all(|key| factory.contains(key) || own.contains(key)) {
+        return Ok(normalized);
+    }
+    if parsed.iter().any(is_plain_character) {
+        return Err(ChordProblem::PlainKey(normalized.clone()));
+    }
+    for other in SHORTCUTS.iter().filter(|other| other.id != id) {
+        let taken = occupied_keys(other, mac, Some(current));
+        if keys.iter().any(|key| taken.contains(key)) {
+            return Err(if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) });
+        }
+    }
+    for key in &keys {
+        if INPUT_KEYS.contains(&key.as_str()) {
+            return Err(ChordProblem::Input(key.clone()));
+        }
+    }
+    Ok(normalized)
 }
 
 /// 组合键的显示：macOS 用 ⌃⌥⇧⌘ 符号，其它平台写 Ctrl/Alt/Shift。
@@ -540,5 +958,104 @@ mod tests {
         assert_eq!(command_chord("settings"), Some("Mod+,"));
         assert_eq!(command_chord("help"), Some("?"));
         assert_eq!(command_chord("history"), None);
+    }
+
+    /// R5：覆盖层只改写生效组合键与它生成的绑定；出厂组合键与只展示条目不受影响。
+    #[test]
+    fn overrides_replace_the_effective_chord_and_leave_the_factory_one_alone() {
+        let mut overrides = Overrides::default();
+        overrides.set("run-selection", "Mod+Alt+R", false);
+        let run = shortcut("run-selection").unwrap();
+        assert_eq!(chord_with(run, false, Some(&overrides)), "Mod+Alt+R");
+        assert_eq!(chord_with(run, true, Some(&overrides)), "Mod+Enter", "另一个平台仍是出厂组合键");
+        assert_eq!(run.factory_chord_for(false), "Mod+Enter");
+        assert_eq!(keystrokes(chord_with(run, false, Some(&overrides)), false), ["ctrl-alt-r"]);
+        assert_eq!(bindings_of_with(run, false, Some(&overrides)).len(), 1, "覆盖后的组合键照常生成绑定");
+        assert_eq!(bindings_of_with(run, false, None).len(), 1);
+        // 只展示条目与面板里的条目 id 不变。
+        let undo = shortcut("undo").unwrap();
+        assert_eq!(chord_with(undo, false, Some(&overrides)), "Mod+Z");
+        assert!(!undo.rebindable());
+        assert!(run.rebindable());
+    }
+
+    /// R5：录入的组合键先归一成注册表写法；认不出的修饰键、按键名与空串都算无法解析。
+    #[test]
+    fn typed_chords_are_normalized_before_they_are_stored() {
+        assert_eq!(normalize_chord("ctrl+alt+r").as_deref(), Some("Ctrl+Alt+R"));
+        assert_eq!(normalize_chord("  mod + shift + enter ").as_deref(), Some("Mod+Shift+Enter"));
+        assert_eq!(normalize_chord("esc").as_deref(), Some("Esc"));
+        assert_eq!(normalize_chord("f6").as_deref(), Some("F6"));
+        assert_eq!(normalize_chord("mod+/").as_deref(), Some("Mod+/"));
+        assert_eq!(normalize_chord("ctrl+y / ctrl+shift+z").as_deref(), Some("Ctrl+Y / Ctrl+Shift+Z"));
+        assert_eq!(normalize_chord(""), None);
+        assert_eq!(normalize_chord("Hyper+R"), None);
+        assert_eq!(normalize_chord("Ctrl+"), None);
+        assert_eq!(normalize_chord("Ctrl+Shift"), None, "修饰键自己不能当按键");
+    }
+
+    /// R5：三类冲突与无修饰键的普通字符键都被拒绝并说明对象；条目自己的出厂组合键不算冲突。
+    #[test]
+    fn conflicts_are_rejected_and_name_the_other_entry() {
+        let empty = Overrides::default();
+        for mac in [true, false] {
+            // 与另一个可重绑命令相同。
+            assert_eq!(validate_override("run-current", "Mod+K", mac, &empty), Err(ChordProblem::Command("command-palette".into())));
+            // 与只展示条目相同。
+            assert_eq!(validate_override("run-current", "Mod+Z", mac, &empty), Err(ChordProblem::Display("undo".into())));
+            assert_eq!(validate_override("run-current", "Mod+A", mac, &empty), Err(ChordProblem::Display("select-all-cells".into())));
+            // 与输入框内建按键相同。
+            assert_eq!(validate_override("run-current", "Backspace", mac, &empty), Err(ChordProblem::Input("backspace".into())));
+            assert_eq!(validate_override("run-current", "Mod+.", mac, &empty), Err(ChordProblem::Command("request-cancel".into())), "与其它命令的冲突先于输入框内建报告");
+            // 不含修饰键的普通字符键（功能键除外）。
+            assert_eq!(validate_override("run-current", "k", mac, &empty), Err(ChordProblem::PlainKey("K".into())));
+            assert_eq!(validate_override("run-current", "Shift+/", mac, &empty), Err(ChordProblem::PlainKey("Shift+/".into())), "只带 Shift 仍然会抢走输入");
+            assert_eq!(validate_override("run-current", "Space", mac, &empty), Err(ChordProblem::PlainKey("Space".into())));
+            // 无法解析、未知条目、只展示条目。
+            assert_eq!(validate_override("run-current", "Hyper+R", mac, &empty), Err(ChordProblem::Unparsable("Hyper+R".into())));
+            assert_eq!(validate_override("nope", "Mod+Alt+R", mac, &empty), Err(ChordProblem::Unknown("nope".into())));
+            assert_eq!(validate_override("undo", "Mod+Alt+R", mac, &empty), Err(ChordProblem::DisplayOnly("undo".into())));
+            // 未被占用的组合键通过，并按注册表写法存。
+            assert_eq!(validate_override("run-current", "ctrl+alt+r", mac, &empty), Ok("Ctrl+Alt+R".to_owned()));
+            assert_eq!(validate_override("run-current", "F8", mac, &empty), Ok("F8".to_owned()), "功能键不算普通字符键");
+            // 写回自己的出厂组合键不是冲突（出厂绑定本来就与输入框内建重叠）。
+            assert_eq!(validate_override("run-selection", "Mod+Enter", mac, &empty), Ok("Mod+Enter".to_owned()));
+        }
+        // 已经改绑过的条目：别的命令不能再占用它的新按键，写回它当前的组合键不算冲突。
+        let mut used = Overrides::default();
+        used.set("run-selection", "Mod+Alt+R", false);
+        assert_eq!(validate_override("run-current", "Mod+Alt+R", false, &used), Err(ChordProblem::Command("run-selection".into())));
+        assert_eq!(validate_override("run-selection", "mod+alt+r", false, &used), Ok("Mod+Alt+R".to_owned()));
+    }
+
+    /// R5：每条可重绑条目都接受自己的出厂组合键——恢复默认永远走得通，不会被自己的历史绑定卡住；
+    /// 归一后的写法与出厂组合键是同一组按键（`Ctrl+` 与 `Control+` 等价），不留下多余的覆盖。
+    #[test]
+    fn every_rebindable_entry_accepts_its_own_factory_chord() {
+        for mac in [true, false] {
+            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
+                let factory = shortcut.factory_chord_for(mac);
+                let normalized = validate_override(shortcut.id, factory, mac, &Overrides::default())
+                    .unwrap_or_else(|problem| panic!("{} 的出厂组合键 {factory} 被拒：{problem:?}", shortcut.id));
+                assert!(is_factory_chord(shortcut.id, &normalized, mac), "{} 归一成 {normalized}，与出厂 {factory} 不是同一组按键", shortcut.id);
+            }
+        }
+    }
+
+    /// R5：只展示条目都有原因文案，四个分组与外壳各有一条。
+    #[test]
+    fn every_display_only_entry_has_a_reason() {
+        for shortcut in SHORTCUTS.iter().filter(|shortcut| !shortcut.rebindable()) {
+            let reason = display_only_reason(shortcut);
+            for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
+                assert!(crate::i18n::static_text(locale, reason).is_some(), "{} 缺原因文案", shortcut.id);
+            }
+            assert_eq!(display_only_reason(shortcut), display_only_reason(shortcut));
+        }
+        assert_eq!(display_only_reason(shortcut("undo").unwrap()), "ui.settings.keyOnlyInput");
+        assert_eq!(display_only_reason(shortcut("move-cells").unwrap()), "ui.settings.keyOnlyTable");
+        assert_eq!(display_only_reason(shortcut("explorer-move").unwrap()), "ui.settings.keyOnlyExplorer");
+        assert_eq!(display_only_reason(shortcut("keyspace-filter").unwrap()), "ui.settings.keyOnlyKeyspace");
+        assert_eq!(display_only_reason(shortcut("nth-tab").unwrap()), "ui.settings.keyOnlyShell");
     }
 }

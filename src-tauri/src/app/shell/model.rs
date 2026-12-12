@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::app::views::connections::{blank_draft, draft_fingerprint, draft_is_untouched, ConnectionPage, Secrets};
 use crate::app::views::history::{HistoryPage, HistorySection, LoadPlan};
-use crate::app::views::settings::{SaveState, SettingsForm, SettingsSection, SnippetField, SnippetPanel};
+use crate::app::views::settings::{KeybindingPanel, SaveState, SettingsForm, SettingsSection, SnippetField, SnippetPanel};
 use crate::app::views::welcome::{WelcomePage, WelcomeWorkTab};
 use crate::app::model::ObjectTarget;
 use crate::app::{AppPage, CommandSpec, Density, Effect, FocusTarget, Locale, Shell, ThemePreference, COMMANDS};
@@ -331,6 +331,8 @@ pub enum DraftField {
     SnippetPrefix,
     /// 设置页“编辑器”分区：片段正文。
     SnippetBody,
+    /// 设置页“编辑器”分区：正在录入的快捷键组合键。
+    KeybindingChord,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -703,6 +705,10 @@ pub struct WorkbenchModel {
     pub settings_save: SaveState,
     /// 设置页「编辑器」分区的片段管理：正在编辑的草稿与上一次保存或删除的结果。
     pub snippets: SnippetPanel,
+    /// 设置页「编辑器」分区的快捷键管理（R5）：正在录入的草稿与上一次保存或恢复默认的结果。
+    pub keybindings: KeybindingPanel,
+    /// 快捷键覆盖层变了（保存、恢复默认）：下一帧重新注册按键绑定，让新组合键立即生效。
+    pub keybindings_dirty: bool,
     /// 应用内更新：检查、下载、安装与待重启。
     pub update: super::update::UpdateState,
     /// 这份安装能否原地更新；启动时判定一次。
@@ -927,6 +933,8 @@ impl WorkbenchModel {
             settings_section: SettingsSection::Appearance,
             settings_save: SaveState::Idle,
             snippets: SnippetPanel::default(),
+            keybindings: KeybindingPanel::default(),
+            keybindings_dirty: false,
             update: super::update::UpdateState::default(),
             update_route: super::update::startup_route(),
             update_job: None,
@@ -1289,12 +1297,53 @@ impl WorkbenchModel {
         true
     }
 
+    /// 设置页「编辑器」分区的快捷键管理（R5）：改绑、单项恢复默认、全部恢复默认与取消。
+    /// 校验与写盘都通过才算成功；成功后置位 `keybindings_dirty`，视图下一帧重新注册按键绑定。
+    fn keybinding_command(&mut self, id: &str) -> bool {
+        let Some(store) = crate::state::keybindings::global() else {
+            self.keybindings.problem = Some(crate::state::KeybindingProblem::Unavailable);
+            return true;
+        };
+        match id {
+            "keybinding-cancel" => {
+                self.keybindings.cancel();
+                return true;
+            }
+            "keybinding-save" => {
+                self.keybindings_dirty = self.keybindings.save(store).is_ok();
+                return true;
+            }
+            "keybinding-reset-all" => {
+                self.keybindings_dirty = self.keybindings.reset_all(store).is_ok();
+                return true;
+            }
+            _ => {}
+        }
+        let editing = id.starts_with("keybinding-edit-");
+        let Some(target) = id.strip_prefix("keybinding-edit-").or_else(|| id.strip_prefix("keybinding-reset-")) else {
+            return false;
+        };
+        let Some(shortcut) = crate::app::keymap::shortcut(target) else {
+            self.keybindings.problem = Some(crate::state::KeybindingProblem::Unknown(target.to_owned()));
+            return true;
+        };
+        if editing {
+            self.keybindings.open(target, shortcut.chord());
+        } else {
+            self.keybindings_dirty = self.keybindings.reset(store, target).is_ok();
+        }
+        true
+    }
+
     fn local(&mut self, id: &str) -> bool {
         if self.transaction_local(id) {
             return true;
         }
         if id.starts_with("snippet-") {
             return self.snippet_command(id);
+        }
+        if id.starts_with("keybinding-") {
+            return self.keybinding_command(id);
         }
         if id == "help-group-all" {
             self.help_group = None;
@@ -7454,6 +7503,7 @@ impl WorkbenchModel {
             DraftField::SnippetName => self.snippets.set(SnippetField::Name, value),
             DraftField::SnippetPrefix => self.snippets.set(SnippetField::Prefix, value),
             DraftField::SnippetBody => self.snippets.set(SnippetField::Body, value),
+            DraftField::KeybindingChord => self.keybindings.set_chord(value),
             other => {
                 if other == DraftField::Host && value.contains("://") && value.trim().len() > 6 {
                     let trimmed = value.trim().to_owned();
@@ -7525,6 +7575,7 @@ impl WorkbenchModel {
             DraftField::SnippetName => self.snippets.value(SnippetField::Name),
             DraftField::SnippetPrefix => self.snippets.value(SnippetField::Prefix),
             DraftField::SnippetBody => self.snippets.value(SnippetField::Body),
+            DraftField::KeybindingChord => self.keybindings.chord(),
             other => self.connections.editor.as_ref().map(|draft| field_slot_ref(draft, other).to_owned()).unwrap_or_default(),
         }
     }

@@ -16694,3 +16694,91 @@ fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppCo
     assert!(!table_read_only(cx), "关闭只读后已打开的页签恢复可写");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// R5：设置页「编辑器」分区列出全部快捷键，区分可重绑与只展示；录入草稿可以取消。
+/// 这里不写进程内的绑定表（它由最先启动的那个测试的数据目录决定），保存与恢复默认的落盘在
+/// `state::keybindings` 与 `app::views::settings` 的用例里覆盖。
+#[gpui_kit::test]
+fn settings_editor_section_lists_shortcuts_and_opens_a_rebind_draft(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-shortcuts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-group-snippets").is_some(), "片段管理仍在编辑器分区");
+        assert!(window.try_find("settings-group-shortcuts").is_some(), "快捷键管理与片段并列");
+        assert!(window.try_find("keybinding-row-command-palette").is_some(), "可重绑条目列出");
+        assert!(window.try_find("keybinding-edit-command-palette").is_some(), "可重绑条目有改绑入口");
+        assert!(window.try_find("keybinding-row-undo").is_some(), "只展示条目也列出");
+        assert!(window.try_find("keybinding-edit-undo").is_none(), "只展示条目没有改绑入口");
+        assert!(window.try_find("keybinding-reset-all").is_some(), "全部恢复默认随时可用");
+        assert!(window.try_find("keybinding-draft-command-palette").is_none(), "没在录入时不画表单");
+    })
+    .unwrap();
+
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("keybinding-edit-command-palette", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("keybinding-draft-command-palette").is_some(), "录入表单打开");
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).model.keybindings.chord(), "Mod+K", "草稿从当前生效的组合键开始");
+        view.update(cx, |view, cx| view.perform("keybinding-cancel", cx));
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("keybinding-draft-command-palette").is_none(), "取消后表单收起");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R5：改绑后新组合键执行该命令，原组合键不再触发；恢复默认后回到出厂绑定。
+#[gpui_kit::test]
+fn rebinding_applies_immediately_and_the_old_chord_stops_firing(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-rebind-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, _view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let (old_key, new_key) = if mac { ("cmd-k", "cmd-alt-p") } else { ("ctrl-k", "ctrl-alt-p") };
+    let mut overrides = crate::app::keymap::Overrides::default();
+    overrides.set("command-palette", "Mod+Alt+P", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&overrides)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let resolve = |key: &'static str, window: &gpui_kit::Window, cx: &gpui_kit::App| {
+            let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+            let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&[keystroke], &window.context_stack());
+            bindings.first().map(|binding| binding.action().boxed_clone())
+        };
+        let new = resolve(new_key, window, cx).expect("新组合键已绑定");
+        assert!(new.partial_eq(&crate::app::CommandPalette), "新组合键解析成了 {}", new.name());
+        let old = resolve(old_key, window, cx);
+        assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::CommandPalette)), "原组合键仍触发命令面板");
+    })
+    .unwrap();
+
+    // 恢复默认：出厂组合键重新生效，新组合键不再触发。
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let resolve = |key: &'static str, window: &gpui_kit::Window, cx: &gpui_kit::App| {
+            let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+            let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&[keystroke], &window.context_stack());
+            bindings.first().map(|binding| binding.action().boxed_clone())
+        };
+        let old = resolve(old_key, window, cx).expect("出厂组合键已恢复");
+        assert!(old.partial_eq(&crate::app::CommandPalette), "出厂组合键解析成了 {}", old.name());
+        let new = resolve(new_key, window, cx);
+        assert!(new.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::CommandPalette)), "改绑的组合键仍触发命令面板");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
