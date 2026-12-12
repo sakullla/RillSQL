@@ -24,10 +24,11 @@ pub enum Attached {
 }
 
 /// 会返回行的语句（按首个关键字判断），执行器据此决定收行集还是只拿受影响行数。
+/// `ANALYZE` 开头包含实际执行分析（`ANALYZE FORMAT=JSON …`、`ANALYZE TABLE …`），它们都带回行集。
 pub(crate) fn looks_like_rows(sql: &str) -> bool {
     matches!(
         split::first_keyword(sql).as_str(),
-        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "PRAGMA" | "VALUES" | "TABLE" | "DESC" | "DESCRIBE"
+        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "ANALYZE" | "PRAGMA" | "VALUES" | "TABLE" | "DESC" | "DESCRIBE"
     )
 }
 

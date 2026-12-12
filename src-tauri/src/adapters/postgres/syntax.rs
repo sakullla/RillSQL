@@ -75,6 +75,15 @@ impl SqlSyntax for PostgresSyntax {
         }
     }
 
+    /// 实际执行分析：JSON 格式带回 `Actual Total Time` / `Actual Rows` / `Actual Loops`。
+    fn supports_explain_analyze(&self, _server_version: Option<&str>) -> bool {
+        true
+    }
+
+    fn explain_analyze_for(&self, body: &str, _server_version: Option<&str>) -> Option<String> {
+        Some(format!("EXPLAIN (ANALYZE, FORMAT JSON) {body}"))
+    }
+
     fn parse_plan(&self, _sql: &str, explained: bool, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<Vec<PlanNode>> {
         if !explained {
             return None;

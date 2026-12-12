@@ -120,7 +120,15 @@ fn classify(engine: &str, text: &str) -> Vec<Consequence> {
     // 按内层语句的后果算。
     if matches!(lead.as_str(), "EXPLAIN" | "WITH" | "ANALYZE" | "ANALYSE") {
         return match inner_write(engine, text) {
-            Some((inner, at)) => classify_at(engine, &inner, &text[at..]),
+            Some((inner, at)) => {
+                let out = classify_at(engine, &inner, &text[at..]);
+                if out.is_empty() {
+                    // 内层语句会真实执行，但按开头关键字分不出后果（建表并写入、把结果写进新表或文件）。
+                    inner_execution_consequences(engine, &inner, &text[at..])
+                } else {
+                    out
+                }
+            }
             None => Vec::new(),
         };
     }
@@ -416,7 +424,9 @@ fn read_only_procedure(name: &str) -> bool {
 }
 
 /// 内层写语句：EXPLAIN ANALYZE DELETE ...、EXPLAIN (ANALYZE, FORMAT JSON) UPDATE ...、
-/// ANALYZE FORMAT=JSON DELETE ...（MariaDB）、WITH x AS (DELETE ...) SELECT ...
+/// ANALYZE FORMAT=JSON DELETE ...（MariaDB）、WITH x AS (DELETE ...) SELECT ...。
+/// 除增删改之外，还覆盖会真实执行的内层写法：CREATE（建表并写入）、SELECT … INTO（写进新表或文件）
+/// 与 EXEC / EXECUTE（存储过程）；`INSERT INTO` 的 INTO 排在 INSERT 之后，不会被单独当成内层开头。
 fn inner_write(engine: &str, text: &str) -> Option<(String, usize)> {
     let code = split::all_code_words(engine, text);
     let lead = code.first()?.0.clone();
@@ -424,8 +434,24 @@ fn inner_write(engine: &str, text: &str) -> Option<(String, usize)> {
         return None;
     }
     code.iter()
-        .find(|(word, _, _)| matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE"))
+        .find(|(word, _, _)| {
+            matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "CREATE" | "INTO" | "EXEC" | "EXECUTE")
+        })
         .map(|(word, _, start)| (word.clone(), *start))
+}
+
+/// 内层语句会真实执行、但按开头关键字分不出后果的写法：`CREATE TABLE … AS SELECT`（建表并写入）
+/// 与 `SELECT … INTO`（把结果写进新表或文件）。两者都按「大量重写」确认。
+fn inner_execution_consequences(engine: &str, lead: &str, inner: &str) -> Vec<Consequence> {
+    let words = Words::of(engine, inner);
+    match lead {
+        "CREATE" if words.has("TABLE") && words.has("AS") && words.has("SELECT") => {
+            let index = words.index_of("TABLE").unwrap_or(0);
+            vec![consequence(RiskKind::MassRewrite, object_after(inner, &words, index, OBJECT_PREFIX_SKIP))]
+        }
+        "INTO" => vec![consequence(RiskKind::MassRewrite, object_after(inner, &words, 0, OBJECT_PREFIX_SKIP))],
+        _ => Vec::new(),
+    }
 }
 
 /// 跳过这些前缀词后再读对象名（IF EXISTS / ONLY / CONCURRENTLY ...）。
@@ -759,6 +785,24 @@ mod tests {
         // 统计信息维护不是实际执行分析：行为与本轮之前一致，不产生后果。
         assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
         assert_eq!(risky("postgres", "ANALYZE orders"), 0);
+    }
+
+    /// 实际执行分析会真的执行内层语句：建表并写入（CTAS）、把结果写进新表或文件（SELECT … INTO）
+    /// 与存储过程（EXECUTE）同样要按后果确认；内层只读查询仍然直通。
+    #[test]
+    fn actual_analysis_of_creating_and_select_into_statements_needs_confirmation() {
+        assert_eq!(
+            kinds("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"),
+            vec![RiskKind::MassRewrite]
+        );
+        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE SELECT * INTO archive FROM orders"), vec![RiskKind::MassRewrite]);
+        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE EXECUTE refresh_orders()"), vec![RiskKind::ServerState]);
+        assert_eq!(kinds("mariadb", "ANALYZE FORMAT=JSON SELECT * INTO OUTFILE '/tmp/orders.csv' FROM orders"), vec![RiskKind::MassRewrite]);
+        // 内层只读查询没有后果。
+        assert_eq!(risky("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"), 0);
+        assert_eq!(risky("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"), 0);
+        // 不带 ANALYZE 的 EXPLAIN 不执行内层语句，行为与本轮之前一致。
+        assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"), 0);
     }
 
     /// 控制/会话语句后面还接着别的语句（T-SQL 批次首尾相接）、复制启停与服务端级设置之前都直通：

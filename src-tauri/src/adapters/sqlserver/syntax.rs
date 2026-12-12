@@ -82,6 +82,11 @@ impl SqlSyntax for SqlserverSyntax {
         super::exec::showplan_batch(body)
     }
 
+    /// 实际执行计划要另一套批次与解析（ADR-6），本轮不支持：给出明确提示，不发送语句。
+    fn explain_analyze_unsupported_key(&self, _server_version: Option<&str>) -> &'static str {
+        "query.plan.sqlserverAnalyze"
+    }
+
     fn parse_plan(&self, _sql: &str, _explained: bool, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<Vec<PlanNode>> {
         let column = |name: &str| columns.iter().position(|column| column.eq_ignore_ascii_case(name));
         if column("NodeId").is_none() || column("PhysicalOp").is_none() {

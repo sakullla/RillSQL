@@ -505,16 +505,51 @@ pub(crate) fn arrow_tree(text: &str, node_of: fn(&str) -> PlanNode) -> Vec<PlanN
     roots
 }
 
-/// `head  (cost=… rows=… width=…)` → (head, 括号里的统计)；没有统计时第二项为空。
-pub(crate) fn split_stats(line: &str) -> (String, String) {
+/// `head  (cost=… rows=… width=…) (actual time=… rows=… loops=…)` → (head, 各个括号组)。
+/// 预估组与实际组分开返回：文本格式的实际执行分析行尾有两组括号，早先只取最后一组，
+/// 会把实际组当成预估代价。没有统计括号时第二项为空。
+pub(crate) fn split_stats(line: &str) -> (String, Vec<String>) {
     let line = line.trim();
-    if let Some(open) = line.rfind("  (") {
-        let stats = line[open + 3..].trim_end_matches(')').to_owned();
-        if stats.contains('=') {
-            return (line[..open].trim().to_owned(), stats);
+    let mut split_at = None;
+    for (idx, _) in line.match_indices("  (") {
+        let rest = &line[idx + 3..];
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("cost=") || lower.starts_with("actual ") || lower.starts_with("rows=") {
+            split_at = Some(idx);
+            break;
         }
     }
-    (line.to_owned(), String::new())
+    let Some(idx) = split_at else {
+        return (line.to_owned(), Vec::new());
+    };
+    let head = line[..idx].trim().to_owned();
+    let tail = &line[idx + 2..];
+    let mut groups = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (pos, ch) in tail.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(pos + 1);
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(from) = start.take() {
+                        let content = tail[from..pos].trim();
+                        if !content.is_empty() {
+                            groups.push(content.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (head, groups)
 }
 
 /// 在 “cost=0.35 rows=1 width=4” 里取一个键的值（遇到第一个括号或空白结束）。
@@ -655,6 +690,49 @@ mod tests {
         assert_eq!(scan.object.as_deref(), Some("orders o"));
         assert_eq!(scan.issues, vec![Issue::FullScan]);
         assert_eq!(plan.roots[0].children[1].children[0].rows, Some(1200.));
+    }
+
+    /// PostgreSQL 实际执行分析：JSON 映射 Actual Total Time / Actual Rows / Actual Loops；
+    /// 文本格式把代价组与实际组分开取（行尾两组括号），不再把实际组当成预估。
+    #[test]
+    fn postgres_analyze_parses_actual_metrics_next_to_estimates() {
+        let json = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1800,
+            "Actual Total Time": 12.5, "Actual Rows": 1700, "Actual Loops": 3,
+            "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 55.0, "Plan Rows": 5000,
+                       "Actual Total Time": 4.25, "Actual Rows": 4990, "Actual Loops": 1}]}}]"#;
+        let plan = parse("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) select", &columns(&["QUERY PLAN"]), &rows(&[&[json]])).expect("plan");
+        assert_eq!(plan.total_cost(), Some(90.0));
+        assert_eq!(plan.total_actual_time_ms(), Some(12.5));
+        assert_eq!(plan.result_rows(), Some(1800.));
+        assert_eq!(plan.result_actual_rows(), Some(1700.));
+        let lines = plan.lines();
+        assert_eq!(lines[0].node.loops, Some(3));
+        let scan = lines[1].node;
+        assert_eq!(scan.cost, Some(55.0));
+        assert_eq!(scan.rows, Some(5000.));
+        assert_eq!(scan.actual_time_ms, Some(4.25));
+        assert_eq!(scan.actual_rows, Some(4990.));
+        assert_eq!(scan.loops, Some(1));
+
+        let text = [
+            "Hash Join  (cost=30.50..90.00 rows=1800 width=40) (actual time=0.110..12.500 rows=1700 loops=1)",
+            "  ->  Seq Scan on orders  (cost=0.00..55.00 rows=5000 width=20) (actual time=0.010..4.250 rows=4990 loops=1)",
+        ];
+        let data: Vec<Vec<Option<String>>> = text.iter().map(|line| vec![Some((*line).to_owned())]).collect();
+        let plan = parse("postgres", "EXPLAIN (ANALYZE) select", &columns(&["QUERY PLAN"]), &data).expect("plan");
+        let root = &plan.roots[0];
+        assert_eq!(root.cost, Some(90.0), "代价取自预估组");
+        assert_eq!(root.rows, Some(1800.), "预估行数取自预估组");
+        assert_eq!(root.actual_time_ms, Some(12.5));
+        assert_eq!(root.actual_rows, Some(1700.));
+        assert_eq!(root.loops, Some(1));
+        assert!(root.props.iter().any(|(key, _)| key == "estimate") && root.props.iter().any(|(key, _)| key == "actual"));
+        let scan = &root.children[0];
+        assert_eq!(scan.cost, Some(55.0));
+        assert_eq!(scan.rows, Some(5000.));
+        assert_eq!(scan.actual_time_ms, Some(4.25));
+        assert_eq!(scan.actual_rows, Some(4990.));
+        assert_eq!(scan.loops, Some(1));
     }
 
     #[test]

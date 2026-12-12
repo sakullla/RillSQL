@@ -540,6 +540,38 @@ fn grid_projection_follows_the_dialect() {
     assert_eq!(sql_syntax(Engine::Mariadb).explain("SELECT 1"), "EXPLAIN FORMAT=JSON SELECT 1");
 }
 
+/// A4：实际执行分析的语句与支持判定由各方言给出；不支持的方言不给出语句，只给出各自的提示键。
+#[test]
+fn explain_analyze_statements_come_from_each_dialect() {
+    use super::query::sql_syntax;
+    let postgres = sql_syntax(Engine::Postgres);
+    assert!(postgres.supports_explain_analyze(None), "版本未知不影响 PostgreSQL 的实际执行分析");
+    assert_eq!(postgres.explain_analyze_for("SELECT 1", None).as_deref(), Some("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"));
+
+    let mysql = sql_syntax(Engine::Mysql);
+    assert!(!mysql.supports_explain_analyze(None), "版本未知按不支持处理，不发送语句");
+    assert!(!mysql.supports_explain_analyze(Some("8.0.17")));
+    assert!(mysql.supports_explain_analyze(Some("8.0.18")));
+    assert_eq!(mysql.explain_analyze_for("SELECT 1", Some("8.0.18")).as_deref(), Some("EXPLAIN ANALYZE SELECT 1"));
+    assert!(mysql.explain_analyze_for("SELECT 1", None).is_none());
+
+    let mariadb = sql_syntax(Engine::Mariadb);
+    assert!(mariadb.supports_explain_analyze(None));
+    assert_eq!(mariadb.explain_analyze_for("SELECT 1", None).as_deref(), Some("ANALYZE FORMAT=JSON SELECT 1"));
+
+    for engine in [Engine::Sqlserver, Engine::Sqlite] {
+        let syntax = sql_syntax(engine);
+        assert!(!syntax.supports_explain_analyze(Some("16.0")), "{engine:?} 不支持实际执行分析");
+        assert!(syntax.explain_analyze_for("SELECT 1", Some("16.0")).is_none(), "{engine:?} 不给出实际分析语句");
+        assert!(!syntax.explain_analyze_unsupported_key(Some("16.0")).is_empty(), "{engine:?} 给出不支持的提示键");
+    }
+    // 手写语句的放行判定保持原样：MySQL 家族按语句形态与版本。
+    assert!(sql_syntax(Engine::Mysql).allows_explain_analyze(Some("EXPLAIN"), Some("ANALYZE"), Some("8.0.18")));
+    assert!(!sql_syntax(Engine::Mysql).allows_explain_analyze(Some("EXPLAIN"), Some("ANALYZE"), Some("8.0.17")));
+    assert!(sql_syntax(Engine::Mariadb).allows_explain_analyze(Some("ANALYZE"), Some("FORMAT"), None));
+    assert!(!sql_syntax(Engine::Mariadb).allows_explain_analyze(Some("ANALYZE"), Some("TABLE"), None));
+}
+
 // ---------------------------------------------------------------- A5：对比/导出/迁移方言
 
 #[test]

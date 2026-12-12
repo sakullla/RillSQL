@@ -57,6 +57,11 @@ impl SqlSyntax for SqliteSyntax {
         format!("EXPLAIN QUERY PLAN {body}")
     }
 
+    /// SQLite 只有 `EXPLAIN QUERY PLAN`，没有实际执行分析（ADR-6）：给出明确提示，不发送语句。
+    fn explain_analyze_unsupported_key(&self, _server_version: Option<&str>) -> &'static str {
+        "query.plan.sqliteAnalyze"
+    }
+
     fn parse_plan(&self, sql: &str, _explained: bool, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<Vec<PlanNode>> {
         super::plan::parse_plan(sql, columns, rows)
     }

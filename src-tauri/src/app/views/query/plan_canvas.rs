@@ -140,14 +140,7 @@ fn text_width(text: &str, size: f32) -> f32 {
 /// 按目标语言的 i18n 行数模板计算 JOIN 胶囊宽度：避免写死中文模板导致英文下截断或过宽。
 pub fn pill_width_for(node: &PlanNode, locale: Locale) -> f32 {
     let title = text_width(&node.title(), TypeScale::SM);
-    let rows = node
-        .actual_rows
-        .or(node.rows)
-        .map(|rows| {
-            let label = i18n::fill(&i18n::text(locale, "query.plan.estRows"), &[("rows", &plan_view::rows_text(rows))]);
-            text_width(&label, TypeScale::XS) + Space::XS
-        })
-        .unwrap_or(0.);
+    let rows = rows_badge(node, locale).map(|label| text_width(&label, TypeScale::XS) + Space::XS).unwrap_or(0.);
     let chrome = CARD_PAD * 1.5 * 2. + 14. + Space::XS + 4.;
     (chrome + title + rows).ceil().clamp(PILL_W, NODE_W)
 }
@@ -528,10 +521,10 @@ impl CardStyle {
     }
 }
 
-/// JOIN 节点：紧凑胶囊，连接方式加产出行数。
+/// JOIN 节点：紧凑胶囊，连接方式加产出行数（与卡片徽标同一份文案，实际执行分析时并列预估）。
 fn join_pill(node: &PlanNode, style: &CardStyle, locale: Locale, p: &Palette) -> AnyElement {
     let (text_sm, text_xs) = (style.text_sm, style.text_xs);
-    let rows = node.actual_rows.or(node.rows).map(|rows| i18n::fill(&i18n::text(locale, "query.plan.estRows"), &[("rows", &plan_view::rows_text(rows))]));
+    let rows = rows_badge(node, locale);
     div()
         .size_full()
         .px(px(style.pad * 1.5))
@@ -564,11 +557,15 @@ pub(super) fn count_text(value: f64) -> String {
     format!("{}{}", text.trim_end_matches('0').trim_end_matches('.'), UNITS[at].1)
 }
 
-/// 卡片右上角的行数：有实际行数时显示实际行数；否则显示预估扫描行数，过滤率低于 100% 时
-/// 追加过滤率和产出行数（≈ 行数 × 过滤率 / 100），如 “1.2K 行 · 10% → 120”。
+/// 卡片右上角的行数：实际执行分析带回实际行数时与预估并列（“实际 / 预估”），不做差值阈值；
+/// 只有预估时显示预估扫描行数，过滤率低于 100% 时追加过滤率和产出行数（≈ 行数 × 过滤率 / 100），如 “1.2K 行 · 10% → 120”。
 pub(super) fn rows_badge(node: &PlanNode, locale: Locale) -> Option<String> {
     if let Some(actual) = node.actual_rows {
-        return Some(i18n::fill(&i18n::text(locale, "query.plan.actualRowsSummary"), &[("rows", &count_text(actual))]));
+        let actual_text = i18n::fill(&i18n::text(locale, "query.plan.actualRowsSummary"), &[("rows", &count_text(actual))]);
+        return Some(match node.rows {
+            Some(rows) => i18n::fill(&i18n::text(locale, "query.plan.actualAndEstRows"), &[("actual", &count_text(actual)), ("rows", &count_text(rows))]),
+            None => actual_text,
+        });
     }
     let rows = node.rows?;
     match node.filtered.filter(|filtered| *filtered < 100.) {
@@ -1122,7 +1119,7 @@ mod tests {
         assert_eq!(tree.lines()[2].node.title(), "orders o", "表节点标题是表名加别名");
     }
 
-    /// 卡片右上角：扫描行数紧凑显示；过滤率低于 100% 时追加过滤率与产出行数；有实际行数时只显示实际行数。
+    /// 卡片右上角：扫描行数紧凑显示；过滤率低于 100% 时追加过滤率与产出行数；有实际行数时与预估并列。
     #[test]
     fn rows_badge_shows_filtered_output_compactly() {
         assert_eq!(count_text(999.), "999");
@@ -1142,7 +1139,10 @@ mod tests {
         assert_eq!(rows_badge(&scan(5000., Some(100.)), Locale::ZhCn).as_deref(), Some("预估 5K 行"), "过滤率 100% 不追加");
         assert_eq!(rows_badge(&scan(5000., None), Locale::ZhCn).as_deref(), Some("预估 5K 行"));
         let analyzed = PlanNode { actual_rows: Some(42.), ..scan(5000., Some(10.)) };
-        assert_eq!(rows_badge(&analyzed, Locale::ZhCn).as_deref(), Some("实际 42 行"));
+        assert_eq!(rows_badge(&analyzed, Locale::ZhCn).as_deref(), Some("实际 42 行 / 预估 5K 行"), "实际与预估并列");
+        assert_eq!(rows_badge(&analyzed, Locale::En).as_deref(), Some("42 actual / ~5K est. rows"));
+        let only_actual = PlanNode { actual_rows: Some(42.), ..Default::default() };
+        assert_eq!(rows_badge(&only_actual, Locale::ZhCn).as_deref(), Some("实际 42 行"), "没有预估行数时只显示实际");
         assert_eq!(rows_badge(&PlanNode::default(), Locale::ZhCn), None);
     }
 

@@ -42,6 +42,10 @@ fn pg_json_node(value: &Value) -> PlanNode {
     node.detail = [index, condition].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     node.cost = value.get("Total Cost").and_then(Value::as_f64);
     node.rows = value.get("Plan Rows").and_then(Value::as_f64);
+    // 实际执行分析（EXPLAIN (ANALYZE, …)）带回的三个实际指标，与预估值并列显示。
+    node.actual_time_ms = value.get("Actual Total Time").and_then(Value::as_f64);
+    node.actual_rows = value.get("Actual Rows").and_then(Value::as_f64);
+    node.loops = value.get("Actual Loops").and_then(Value::as_u64);
     if let Some(map) = value.as_object() {
         for (key, item) in map {
             if key != "Plans" {
@@ -60,9 +64,10 @@ fn pg_json_node(value: &Value) -> PlanNode {
     node
 }
 
-/// PostgreSQL 文本计划的一行：`Seq Scan on t  (cost=0.00..35.50 rows=2550 width=4)`。
+/// PostgreSQL 文本计划的一行：`Seq Scan on t  (cost=0.00..35.50 rows=2550 width=4)`；
+/// 实际执行分析时行尾多一组实际指标：`(actual time=0.010..0.020 rows=2550 loops=1)`。
 fn pg_text_node(line: &str) -> PlanNode {
-    let (head, stats) = split_stats(line);
+    let (head, groups) = split_stats(line);
     let mut node = PlanNode::new(head.split(" on ").next().unwrap_or(&head).trim().to_owned());
     if let Some((_, object)) = head.split_once(" on ") {
         let object = object.trim();
@@ -73,14 +78,27 @@ fn pg_text_node(line: &str) -> PlanNode {
         node.object = Some(object);
         node.detail = index;
     }
-    node.cost = stat(&stats, "cost").and_then(|cost| cost.rsplit("..").next().and_then(number));
-    node.rows = stat(&stats, "rows").and_then(|rows| number(&rows));
+    for group in &groups {
+        if group.to_ascii_lowercase().starts_with("actual ") {
+            if let Some(time) = stat(group, "time").and_then(|time| time.rsplit("..").next().and_then(number)) {
+                node.actual_time_ms = Some(time);
+            }
+            if let Some(rows) = stat(group, "rows").and_then(|rows| number(&rows)) {
+                node.actual_rows = Some(rows);
+            }
+            if let Some(loops) = stat(group, "loops").and_then(|loops| loops.trim().parse::<u64>().ok()) {
+                node.loops = Some(loops);
+            }
+            node.props.push(("actual".into(), group.clone()));
+        } else {
+            node.cost = stat(group, "cost").and_then(|cost| cost.rsplit("..").next().and_then(number));
+            node.rows = stat(group, "rows").and_then(|rows| number(&rows));
+            node.props.push(("estimate".into(), group.clone()));
+        }
+    }
     if node.op.starts_with("Using ") {
         // “Index Scan using idx on t” 的另一种写法：操作在前、索引在后。
         node.op = head.clone();
-    }
-    if !stats.is_empty() {
-        node.props.push(("estimate".into(), stats));
     }
     if node.op == "Seq Scan" && node.rows.unwrap_or(0.) >= 10_000. {
         node.issues.push(Issue::FullScan);

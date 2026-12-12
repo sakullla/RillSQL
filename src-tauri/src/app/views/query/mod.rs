@@ -33,7 +33,7 @@ use crate::app::model::ObjectTarget;
 use crate::app::Density;
 use crate::application::AppServices;
 use crate::i18n::{self, Locale};
-use crate::query::assist::{self, LintFinding, RunScope, TreeObject};
+use crate::query::assist::{self, ExplainMode, LintFinding, RunScope, TreeObject};
 use crate::query::commands::{AWAITING_DECISION, BatchAnswer, BatchDecision, RunDto};
 use crate::query::desk::{self, BeginRun, Desk, DraftLink, DraftSync, ErrorMark, PreparedRun, ResultView, Target, Ticket};
 use crate::query::exec::AutoRewrite;
@@ -1592,7 +1592,8 @@ impl QueryPane {
                 }
             }
             "autocomplete" => self.complete(cx),
-            "explain" => self.explain(cx),
+            "explain" => self.explain(ExplainMode::Estimate, cx),
+            "explain-analyze" => self.explain(ExplainMode::Analyze, cx),
             "expand-star" => self.expand(cx),
             "toggle-side" => {
                 self.update_side(|state, narrow| state.open = Some(!state.is_open(narrow)));
@@ -2603,12 +2604,23 @@ impl QueryPane {
         plan_view::PlanMode::resolve(self.plan_mode, self.plan_len)
     }
 
-    fn explain(&mut self, cx: &mut Context<Self>) {
+    /// 计划入口：预估只看不执行；实际执行分析由适配器给出实际分析语句。
+    /// 实际执行分析会真实执行语句：只读连接（以及判定不出是否只读的连接）上一律在本地拒绝，
+    /// 不生成也不发送任何语句；可写连接上有后果的语句在发送前走现有风险确认。
+    fn explain(&mut self, mode: ExplainMode, cx: &mut Context<Self>) {
         if let Some(connection_id) = self.desk.target().map(|target| target.connection_id) {
             let version = self.services.connections.server_version(&connection_id);
             self.desk.set_server_version(&connection_id, version);
+            if mode == ExplainMode::Analyze {
+                let state = crate::application::guard::state_sync(&self.services.connections, &connection_id);
+                if let Some(reason) = analyze_read_only_refusal(state, self.locale) {
+                    self.desk.set_active_note(&reason);
+                    cx.notify();
+                    return;
+                }
+            }
         }
-        match self.desk.explain_active() {
+        match self.desk.explain_active(mode) {
             Ok(sql) => {
                 // 新的计划从第一个节点开始看；视图选择（画布 / 列表 / 原始）在会话里保留。
                 self.plan_selected = 0;
@@ -3790,15 +3802,8 @@ impl QueryPane {
                 .tooltip(format_tip)
                 .into_any_element()
         };
-        let explain_btn: AnyElement = if compact_tools {
-            kit::icon_button("query-act-explain", IconName::ChartNetwork, t("query.editor.menu.plan"), pane_act("explain", entity))
-                .tooltip(explain_tip)
-                .into_any_element()
-        } else {
-            kit::tool_button("query-act-explain", Some(IconName::ChartNetwork), t("query.editor.menu.plan"), pane_act("explain", entity))
-                .tooltip(explain_tip)
-                .into_any_element()
-        };
+        // 计划入口是一个带菜单的按钮：预估（Mod+Shift+E 仍是预估）与实际执行分析。
+        let explain_btn: AnyElement = self.render_explain_menu(compact_tools, explain_tip, entity);
         div()
             .id("query-toolbar")
             .test_support()
@@ -3941,6 +3946,37 @@ impl QueryPane {
             group = group.child(commit_btn);
         }
         Some(group.into_any_element())
+    }
+
+    /// 计划入口按钮：点开是「预估执行计划 / 实际执行分析」两项菜单。
+    /// 快捷键 Mod+Shift+E 仍触发预估；实际执行分析会真的执行语句（写语句先过风险确认，只读连接被守卫拦截）。
+    #[inline(never)]
+    fn render_explain_menu(&self, compact: bool, tip: SharedString, entity: &Entity<QueryPane>) -> AnyElement {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let menu_entity = entity.clone();
+        let chord = crate::app::keymap::command_chord("explain").map(|chord| SharedString::from(kit::shortcut(chord)));
+        let button = kit::menu_button("query-act-explain").icon(IconName::ChartNetwork);
+        let button = if compact { button } else { button.label(i18n::text(locale, "query.editor.menu.plan")) };
+        button
+            .tooltip(tip)
+            .accessibility_label(t("query.editor.menu.plan"))
+            .dropdown_menu(move |menu, _, _| {
+                let item = |id: &'static str, icon_name: IconName, key: &'static str, hint: Option<SharedString>| {
+                    let entity = menu_entity.clone();
+                    let label = SharedString::from(i18n::text(locale, key));
+                    PopupMenuItem::element(move |_, cx| {
+                        let p = Palette::of(cx);
+                        kit::popup_menu_row(Some(icon_name), label.clone(), hint.clone(), false, &p)
+                    })
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |pane, cx| pane.command(id, cx));
+                    })
+                };
+                menu.item(item("explain", IconName::ChartNetwork, "query.editor.menu.planEstimate", chord.clone()))
+                    .item(item("explain-analyze", IconName::Gauge, "query.editor.menu.planAnalyze", None))
+            })
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -5631,6 +5667,16 @@ impl QueryPane {
 /// 非查询工作项激活时的统一说明。
 pub const NOT_ACTIVE_QUERY: &str = "当前工作项不是查询标签；切回查询标签后再执行、格式化或取消。";
 
+/// 「实际执行分析」在只读连接上一律拦截（R6）：实际分析会真实执行语句，所以连接只读或判定不出是否只读时
+/// 在生成并发送语句之前就本地拒绝；可写连接返回 None，行为不变（有后果的语句仍走现有风险确认）。
+fn analyze_read_only_refusal(state: crate::application::guard::State, locale: Locale) -> Option<String> {
+    match state {
+        crate::application::guard::State::Writable => None,
+        crate::application::guard::State::ReadOnly => Some(i18n::text(locale, "query.plan.analyzeReadOnly")),
+        crate::application::guard::State::Undetermined => Some(i18n::text(locale, "query.plan.analyzeReadOnlyUnknown")),
+    }
+}
+
 /// 会真正发出执行请求的命令：工具条「运行」、更多菜单的当前语句/整条脚本、大纲里的单条执行。
 /// 这些命令在面板和外壳之间只有一份按需连接判断。
 pub fn runs_query(id: &str) -> bool {
@@ -5650,6 +5696,7 @@ pub fn requires_active_query(id: &str) -> bool {
             | "format"
             | "autocomplete"
             | "explain"
+            | "explain-analyze"
             | "expand-star"
             | "confirm-variables"
             | "cancel-variables"
@@ -8965,6 +9012,78 @@ mod tests {
         assert_eq!(plan_view::step(9, 3, "up"), Some(1), "旧选中越界时按末节点起步");
         assert_eq!(plan_view::step(1, 3, "end"), Some(2));
         assert_eq!(plan_view::step(2, 3, "home"), Some(0));
+    }
+
+    /// 「实际执行分析」在只读连接上一律拦截（R6）：连接只读或判定不出时本地拒绝；可写连接照常生成实际分析语句。
+    #[test]
+    fn analyze_read_only_refusal_depends_only_on_the_connection_state() {
+        use crate::application::guard::State;
+        assert_eq!(analyze_read_only_refusal(State::Writable, Locale::ZhCn), None);
+        assert_eq!(analyze_read_only_refusal(State::Writable, Locale::En), None);
+        assert_eq!(analyze_read_only_refusal(State::ReadOnly, Locale::ZhCn).as_deref(), Some(i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnly").as_str()));
+        assert_eq!(analyze_read_only_refusal(State::ReadOnly, Locale::En).as_deref(), Some(i18n::text(Locale::En, "query.plan.analyzeReadOnly").as_str()));
+        assert_eq!(
+            analyze_read_only_refusal(State::Undetermined, Locale::ZhCn).as_deref(),
+            Some(i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnlyUnknown").as_str())
+        );
+        assert_eq!(
+            analyze_read_only_refusal(State::Undetermined, Locale::En).as_deref(),
+            Some(i18n::text(Locale::En, "query.plan.analyzeReadOnlyUnknown").as_str())
+        );
+    }
+
+    /// 只读连接上对 SELECT 与 DML 选择实际执行分析都被拒绝且不发送任何语句；可写连接上 SELECT 的实际分析不受影响。
+    #[gpui_kit::test]
+    fn analyze_is_refused_on_a_read_only_connection_without_sending_anything(cx: &mut TestAppContext) {
+        use crate::connections::model::{ConnectionDraft, SecretInput};
+        let dir = std::env::temp_dir().join(format!("rillsql-t8-analyze-{}", uuid::Uuid::new_v4()));
+        let (window, pane) = open_in(cx, &dir, 1100., 720.);
+        let services = cx.update(|cx| Arc::clone(&pane.read(cx).services));
+        // 配置库里存一条只读连接与一条可写连接（不打开会话：拒绝发生在生成并发送语句之前）。
+        runtime().block_on(async {
+            for (id, read_only) in [("ro", true), ("rw", false)] {
+                let mut draft = ConnectionDraft::blank(crate::connections::model::Engine::Sqlite);
+                draft.id = Some(id.to_owned());
+                draft.name = id.to_owned();
+                draft.file_path = dir.join(format!("{id}.sqlite")).to_string_lossy().into_owned();
+                draft.read_only = read_only;
+                services.connections.save(draft, SecretInput::default()).await.expect("保存连接");
+            }
+        });
+        let tab = |connection: &str, draft: &str| TabSnap {
+            id: "q".into(),
+            draft: draft.into(),
+            connection_id: Some(connection.to_owned()),
+            connection_name: Some(connection.to_owned()),
+            database: Some("shop".into()),
+            engine: Some("postgres".into()),
+        };
+        cx.update_window(window, |_, window, cx| {
+            // 只读连接：只读查询与有后果的语句都在本地拒绝，不发起执行。
+            for draft in ["SELECT * FROM orders", "UPDATE orders SET total = 0 WHERE id = 1"] {
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(std::slice::from_ref(&tab("ro", draft)), Some("q"), Locale::ZhCn, window, cx);
+                    pane.explain(ExplainMode::Analyze, cx);
+                });
+                let pane = pane.read(cx);
+                assert_eq!(pane.desk.active_note(), i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnly"), "{draft}");
+                assert!(!pane.desk.active_running(), "{draft} 不应发起执行");
+                assert!(pane.desk.results().is_empty(), "{draft} 不应产生结果");
+            }
+            // 可写连接：只读查询的实际分析不受影响，照常生成实际分析语句。
+            let writable = crate::application::guard::state_sync(&services.connections, "rw");
+            assert!(analyze_read_only_refusal(writable, Locale::ZhCn).is_none(), "可写连接不受只读拦截：{writable:?}");
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&tab("rw", "SELECT * FROM orders")), Some("q"), Locale::ZhCn, window, cx);
+                assert_eq!(
+                    pane.desk.explain_active(ExplainMode::Analyze),
+                    Ok("EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders".to_owned()),
+                    "可写连接上只读查询的实际分析照常生成"
+                );
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui_kit::test]

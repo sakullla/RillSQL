@@ -121,6 +121,27 @@ impl SqlSyntax for MysqlSyntax {
         }
     }
 
+    /// MySQL 8.0.18 起才有 `EXPLAIN ANALYZE`（TREE 格式带实际指标）；MariaDB 用 `ANALYZE FORMAT=JSON`。
+    /// 版本未知时按不支持处理，不发送会真实执行却拿不到指标的语句。
+    fn supports_explain_analyze(&self, server_version: Option<&str>) -> bool {
+        if self.mariadb {
+            true
+        } else {
+            server_version.and_then(version_triple).is_some_and(|version| version >= (8, 0, 18))
+        }
+    }
+
+    fn explain_analyze_for(&self, body: &str, server_version: Option<&str>) -> Option<String> {
+        if !self.supports_explain_analyze(server_version) {
+            return None;
+        }
+        Some(if self.mariadb { format!("ANALYZE FORMAT=JSON {body}") } else { format!("EXPLAIN ANALYZE {body}") })
+    }
+
+    fn explain_analyze_unsupported_key(&self, _server_version: Option<&str>) -> &'static str {
+        "query.plan.analyzeVersion"
+    }
+
     fn parse_plan(&self, _sql: &str, explained: bool, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<Vec<PlanNode>> {
         if !explained {
             return None;

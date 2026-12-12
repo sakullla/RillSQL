@@ -3121,6 +3121,7 @@ fn single_table_proof_reads_quoted_names_and_dialect_strings() {
 /// 不能看计划的语句在本地拒绝，不发送；版本只更新绑定同一连接的标签。
 #[test]
 fn explain_uses_the_target_server_version_and_refuses_ddl_locally() {
+    use crate::query::assist::ExplainMode;
     use crate::query::desk::{Desk, Target};
     let target = |connection: &str| Target {
         connection_id: connection.to_owned(),
@@ -3135,33 +3136,33 @@ fn explain_uses_the_target_server_version_and_refuses_ddl_locally() {
     desk.import_tab("a", "SELECT * FROM orders", Some(target("m8")));
     desk.import_tab("b", "SELECT * FROM orders", Some(target("m5")));
     desk.focus_tab(Some("a"));
-    assert_eq!(desk.explain_active().unwrap(), "EXPLAIN SELECT * FROM orders", "版本未知时用传统格式");
+    assert_eq!(desk.explain_active(ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT * FROM orders", "版本未知时用传统格式");
     desk.set_server_version("m8", Some("8.0.36".to_owned()));
     desk.set_server_version("m5", Some("5.7.44-log".to_owned()));
     assert_eq!(desk.target().and_then(|target| target.server_version).as_deref(), Some("8.0.36"));
-    assert_eq!(desk.explain_active().unwrap(), "EXPLAIN FORMAT=TREE SELECT * FROM orders");
+    assert_eq!(desk.explain_active(ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT * FROM orders");
     desk.focus_tab(Some("b"));
-    assert_eq!(desk.explain_active().unwrap(), "EXPLAIN SELECT * FROM orders", "5.7 没有 TREE 格式");
+    assert_eq!(desk.explain_active(ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT * FROM orders", "5.7 没有 TREE 格式");
     desk.set_server_version("m5", Some("8.0.15".to_owned()));
-    assert_eq!(desk.explain_active().unwrap(), "EXPLAIN SELECT * FROM orders", "8.0.15 仍是传统格式");
+    assert_eq!(desk.explain_active(ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT * FROM orders", "8.0.15 仍是传统格式");
     desk.set_server_version("m5", Some("8.0.16".to_owned()));
-    assert_eq!(desk.explain_active().unwrap(), "EXPLAIN FORMAT=TREE SELECT * FROM orders");
+    assert_eq!(desk.explain_active(ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT * FROM orders");
     for ddl in ["CREATE TABLE t (id int)", "ALTER TABLE t ADD c int", "DROP TABLE t", "TRUNCATE TABLE t", "GRANT ALL ON *.* TO u", "SET NAMES utf8mb4"] {
         desk.set_draft(ddl);
-        let reason = desk.explain_active().expect_err(ddl);
+        let reason = desk.explain_active(ExplainMode::Estimate).expect_err(ddl);
         assert!(reason.contains(&split::first_keyword(ddl)), "{ddl}: {reason}");
     }
     // MySQL 家族：DESC/DESCRIBE 跟着语句时就是 EXPLAIN，改写成 EXPLAIN 原样发送，不再包一层；
     // DESC 表名是查看表结构，本地拒绝并说明。
     desk.set_draft("DESC SELECT * FROM orders");
-    assert_eq!(desk.explain_active().unwrap(), "EXPLAIN SELECT * FROM orders");
+    assert_eq!(desk.explain_active(ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT * FROM orders");
     desk.set_draft("DESC orders");
-    let reason = desk.explain_active().expect_err("DESC 表名");
+    let reason = desk.explain_active(ExplainMode::Estimate).expect_err("DESC 表名");
     assert!(reason.contains("DESC SELECT"), "{reason}");
     // CTAS 和 DECLARE 在 MySQL 不能 EXPLAIN，本地拒绝，不发送。
     for refused in ["CREATE TABLE t AS SELECT * FROM orders", "DECLARE c CURSOR FOR SELECT 1"] {
         desk.set_draft(refused);
-        assert!(desk.explain_active().is_err(), "{refused}");
+        assert!(desk.explain_active(ExplainMode::Estimate).is_err(), "{refused}");
     }
 }
 

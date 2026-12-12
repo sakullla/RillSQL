@@ -470,6 +470,23 @@ pub trait SqlSyntax: Sync {
         false
     }
 
+    /// 本方言在给定服务器版本下是否支持「实际执行分析」（真的执行内层语句并带回实际指标）。
+    /// 版本未知时按不支持处理：宁可给出明确提示，也不发送一条会真实执行却拿不到指标的语句。
+    fn supports_explain_analyze(&self, _server_version: Option<&str>) -> bool {
+        false
+    }
+
+    /// 把一条（已去掉末尾分号、非 EXPLAIN 的）语句包成实际执行分析的语句；不支持时返回 None。
+    /// 返回的语句会真的执行内层语句：调用方必须先经过风险确认与只读守卫。
+    fn explain_analyze_for(&self, _body: &str, _server_version: Option<&str>) -> Option<String> {
+        None
+    }
+
+    /// 实际执行分析不被支持时的提示键（i18n），由各方言给出各自的原因。
+    fn explain_analyze_unsupported_key(&self, _server_version: Option<&str>) -> &'static str {
+        "query.plan.analyzeUnsupported"
+    }
+
     /// 解析执行计划结果；`explained` 表示语句以 EXPLAIN / SET SHOWPLAN 开头。认不出返回 None。
     fn parse_plan(&self, _sql: &str, _explained: bool, _columns: &[String], _rows: &[Vec<Option<String>>]) -> Option<Vec<PlanNode>> {
         None

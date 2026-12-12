@@ -654,13 +654,44 @@ fn explain_synonym_rest<'a>(engine: &str, statement: &'a str) -> Option<&'a str>
     statement.get(*end..)
 }
 
+/// 计划入口的两种模式：只看预估计划，或实际执行内层语句并带回实际指标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExplainMode {
+    /// 预估：不执行内层语句，行为与本轮之前一致。
+    #[default]
+    Estimate,
+    /// 实际执行分析：适配器给出实际分析语句，语句会真的执行（写语句先过风险确认与只读守卫）。
+    Analyze,
+}
+
 /// 按服务器版本把语句包成只看执行计划的语句；`server_version` 未知时由方言选择保守格式。
 /// `DESC SELECT …` 这类同义写法改成 `EXPLAIN SELECT …` 原样发送，不再包一层 EXPLAIN。
-pub fn explain_sql_for(engine: &str, statement: &str, server_version: Option<&str>) -> Result<String, String> {
+///
+/// [`ExplainMode::Analyze`] 生成实际执行分析的语句：引擎或版本不支持时在本地拒绝并说明原因，
+/// 不发送任何语句；不可看计划的语句（DDL、事务与会话控制等）的既有拒绝先于一切判定生效。
+pub fn explain_sql_for(engine: &str, statement: &str, server_version: Option<&str>, mode: ExplainMode) -> Result<String, String> {
     let body = checked_explain_body(engine, statement, server_version)?;
     let Some(syntax) = crate::adapters::query::syntax_named(engine) else {
         return Err(key_text("query.errors.unknownDialect"));
     };
+    if mode == ExplainMode::Analyze {
+        if !syntax.supports_explain_analyze(server_version) {
+            return Err(key_text(syntax.explain_analyze_unsupported_key(server_version)));
+        }
+        // EXPLAIN 同义词（DESC SELECT …）后面就是内层语句，直接对内层语句做实际执行分析。
+        let inner = match explain_synonym_rest(engine, body) {
+            Some(rest) => rest.trim_start(),
+            None => body,
+        };
+        if matches!(split::first_keyword(inner).as_str(), "EXPLAIN" | "ANALYZE" | "ANALYSE") {
+            // 手写的计划语句不改写：带 ANALYZE 的本身就是实际执行分析，原样发送；
+            // 不带 ANALYZE 的改写不了它的选项，本地拒绝而不是发送一条预估计划。
+            return if has_any_analyze(inner, engine) { Ok(inner.to_owned()) } else { Err(key_text("query.plan.analyzeNeedsPlainStatement")) };
+        }
+        return syntax
+            .explain_analyze_for(inner, server_version)
+            .ok_or_else(|| key_text(syntax.explain_analyze_unsupported_key(server_version)));
+    }
     if let Some(rest) = explain_synonym_rest(engine, body) {
         return Ok(format!("EXPLAIN {}", rest.trim_start()));
     }
@@ -675,16 +706,28 @@ fn checked_explain_body<'a>(engine: &str, statement: &'a str, server_version: Op
     if body.is_empty() {
         return Err(key_text("query.plan.empty"));
     }
-    if has_analyze(body, engine) && !allows_dialect_explain_analyze(engine, body, server_version) {
-        return Err(key_text("query.plan.noAnalyze"));
-    }
     if let Some(reason) = unexplainable(engine, body) {
         return Err(reason);
+    }
+    if has_analyze(body, engine) && !allows_dialect_explain_analyze(engine, body, server_version) {
+        return Err(key_text(analyze_refusal_key(engine, server_version)));
     }
     Ok(body)
 }
 
+/// 手写带 ANALYZE 的语句被拒时的提示键：引擎或版本不支持实际执行分析时给出各自的原因，
+/// 支持但写法不是计划语句（例如 `ANALYZE TABLE`）时沿用原有说明。
+fn analyze_refusal_key(engine: &str, server_version: Option<&str>) -> &'static str {
+    match crate::adapters::query::syntax_named(engine) {
+        Some(syntax) if syntax.supports_explain_analyze(server_version) => "query.plan.noAnalyze",
+        Some(syntax) => syntax.explain_analyze_unsupported_key(server_version),
+        None => "query.plan.analyzeUnsupported",
+    }
+}
+
 /// 由对应方言适配器决定是否放行带 ANALYZE 的执行计划语句。
+/// 适配器按语句形态放行（`EXPLAIN ANALYZE …`、`ANALYZE FORMAT=JSON …`，排除 `ANALYZE TABLE`）；
+/// 形态之外的手写 `EXPLAIN ANALYZE` 按引擎是否支持实际执行分析判定。
 fn allows_dialect_explain_analyze(engine: &str, body: &str, server_version: Option<&str>) -> bool {
     let Some(syntax) = crate::adapters::query::syntax_named(engine) else {
         return false;
@@ -692,7 +735,11 @@ fn allows_dialect_explain_analyze(engine: &str, body: &str, server_version: Opti
     let (words, _) = split::top_level_words(engine, body);
     let first = words.first().map(|(word, _, _)| word.as_str());
     let second = words.get(1).map(|(word, _, _)| word.as_str());
-    syntax.allows_explain_analyze(first, second, server_version)
+    if syntax.allows_explain_analyze(first, second, server_version) {
+        return true;
+    }
+    // 手写的 EXPLAIN ANALYZE（选项在括号里的写法顶层词取不到）：按引擎支持判定放行。
+    first == Some("EXPLAIN") && syntax.supports_explain_analyze(server_version)
 }
 
 pub fn sql_save_name() -> String {
@@ -845,6 +892,11 @@ pub(crate) fn dialect_words(engine: &str) -> &'static [&'static str] {
 fn has_analyze(sql: &str, engine: &str) -> bool {
     let (words, _) = split::top_level_words(engine, sql);
     words.iter().any(|(word, _, _)| word == "ANALYZE" || word == "ANALYSE")
+}
+
+/// 任意层级的代码词里有没有 ANALYZE（`EXPLAIN (ANALYZE, FORMAT JSON) …` 的选项在括号里）。
+fn has_any_analyze(sql: &str, engine: &str) -> bool {
+    split::all_code_words(engine, sql).iter().any(|(word, _, _)| word == "ANALYZE" || word == "ANALYSE")
 }
 
 struct Spot {
@@ -1808,9 +1860,9 @@ mod tests {
         assert_eq!(expand_star("sqlite", "SELECT *, COUNT(*) FROM t", &sources, true).sql, "SELECT id, name, COUNT(*) FROM t");
         assert_eq!(expand_star("sqlite", "SELECT COUNT(*) FROM t", &sources, true).sql, "SELECT COUNT(*) FROM t");
         assert_eq!(expand_star("sqlite", "SELECT * FROM t", &[], true).sql, "SELECT * FROM t");
-        let plan = explain_sql_for("sqlite", "SELECT * FROM t", None).unwrap();
+        let plan = explain_sql_for("sqlite", "SELECT * FROM t", None, ExplainMode::Estimate).unwrap();
         assert!(plan.starts_with("EXPLAIN QUERY PLAN"));
-        assert!(explain_sql_for("sqlite", "EXPLAIN ANALYZE SELECT 1", None).is_err());
+        assert!(explain_sql_for("sqlite", "EXPLAIN ANALYZE SELECT 1", None, ExplainMode::Estimate).is_err());
         let lint = lint_sql("select 'abc", "sqlite");
         assert_eq!(lint[0].message_key, "query.split.quoteUnclosed");
     }
@@ -1828,7 +1880,7 @@ mod tests {
         ] {
             let reason = plan_statement(sql, 0, sql.len(), 0, "mysql").expect_err(sql);
             assert!(reason.contains(&split::first_keyword(sql)), "{sql}: {reason}");
-            assert!(explain_sql_for("mysql", sql, Some("8.0.36")).is_err(), "{sql}");
+            assert!(explain_sql_for("mysql", sql, Some("8.0.36"), ExplainMode::Estimate).is_err(), "{sql}");
         }
         for sql in ["SELECT 1", "with x as (select 1) select * from x", "update t set a = 1", "delete from t", "insert into t values (1)"] {
             assert!(plan_statement(sql, 0, 0, 0, "mysql").is_ok(), "{sql}");
@@ -1840,18 +1892,18 @@ mod tests {
     #[test]
     fn explain_sql_is_engine_aware_for_describe_ctas_and_declare() {
         for (engine, version) in [("mysql", Some("8.0.36")), ("mysql", Some("5.7.44-log")), ("mysql", None), ("mariadb", Some("10.11.6-MariaDB"))] {
-            assert_eq!(explain_sql_for(engine, "DESC SELECT * FROM t", version).unwrap(), "EXPLAIN SELECT * FROM t", "{engine} {version:?}");
-            assert_eq!(explain_sql_for(engine, "describe update t set a = 1;", version).unwrap(), "EXPLAIN update t set a = 1");
-            assert_eq!(explain_sql_for(engine, "/* c */ DESC FORMAT=JSON SELECT 1", version).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
-            assert_eq!(explain_sql_for(engine, "DESC (SELECT 1) UNION (SELECT 2)", version).unwrap(), "EXPLAIN (SELECT 1) UNION (SELECT 2)");
+            assert_eq!(explain_sql_for(engine, "DESC SELECT * FROM t", version, ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT * FROM t", "{engine} {version:?}");
+            assert_eq!(explain_sql_for(engine, "describe update t set a = 1;", version, ExplainMode::Estimate).unwrap(), "EXPLAIN update t set a = 1");
+            assert_eq!(explain_sql_for(engine, "/* c */ DESC FORMAT=JSON SELECT 1", version, ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
+            assert_eq!(explain_sql_for(engine, "DESC (SELECT 1) UNION (SELECT 2)", version, ExplainMode::Estimate).unwrap(), "EXPLAIN (SELECT 1) UNION (SELECT 2)");
             for sql in ["DESC orders", "describe shop.orders", "DESC orders id"] {
-                let reason = explain_sql_for(engine, sql, version).expect_err(sql);
+                let reason = explain_sql_for(engine, sql, version, ExplainMode::Estimate).expect_err(sql);
                 assert!(reason.contains("SELECT"), "{engine} {sql}: {reason}");
                 assert!(plan_statement(sql, 0, 0, 0, engine).is_err(), "{engine} {sql}");
             }
-            assert!(explain_sql_for(engine, "DESC ANALYZE SELECT 1", version).is_err());
+            assert!(explain_sql_for(engine, "DESC ANALYZE SELECT 1", version, ExplainMode::Estimate).is_err());
             for sql in ["CREATE TABLE t2 AS SELECT * FROM t", "CREATE TABLE t2 SELECT * FROM t", "DECLARE c CURSOR FOR SELECT 1"] {
-                assert!(explain_sql_for(engine, sql, version).is_err(), "{engine} {sql}");
+                assert!(explain_sql_for(engine, sql, version, ExplainMode::Estimate).is_err(), "{engine} {sql}");
             }
         }
         for sql in [
@@ -1861,35 +1913,75 @@ mod tests {
             "DESC SELECT 1",
             "DESC t",
         ] {
-            assert!(explain_sql_for("postgres", sql, None).is_err(), "postgres {sql}");
+            assert!(explain_sql_for("postgres", sql, None, ExplainMode::Estimate).is_err(), "postgres {sql}");
             assert!(plan_statement(sql, 0, 0, 0, "postgres").is_err(), "postgres {sql}");
         }
-        assert_eq!(explain_sql_for("postgres", "SELECT 1", None).unwrap(), "EXPLAIN (FORMAT JSON) SELECT 1");
-        assert!(explain_sql_for("sqlite", "DESC SELECT 1", None).is_err());
+        assert_eq!(explain_sql_for("postgres", "SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN (FORMAT JSON) SELECT 1");
+        assert!(explain_sql_for("sqlite", "DESC SELECT 1", None, ExplainMode::Estimate).is_err());
     }
 
     #[test]
     fn mysql_explain_format_follows_server_version() {
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.16")).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.4.3")).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("9.1.0")).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1;", Some("8.0.15")).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("5.7.44-log")).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", None).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("未知版本")).unwrap(), "EXPLAIN SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.16"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.4.3"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("9.1.0"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1;", Some("8.0.15"), ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("5.7.44-log"), ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("未知版本"), ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
         assert_eq!(
-            explain_sql_for("mysql", "SELECT 1", Some("8.0.36 · 服务器横幅是 MariaDB，这条连接仍保持为 MySQL")).unwrap(),
+            explain_sql_for("mysql", "SELECT 1", Some("8.0.36 · 服务器横幅是 MariaDB，这条连接仍保持为 MySQL"), ExplainMode::Estimate).unwrap(),
             "EXPLAIN FORMAT=TREE SELECT 1"
         );
-        assert_eq!(explain_sql_for("mariadb", "SELECT 1", Some("10.11.6-MariaDB")).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
-        assert_eq!(explain_sql_for("mariadb", "SELECT 1", None).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.18")).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.4.3")).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.17")).is_err());
-        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("5.7.44")).is_err());
-        assert_eq!(explain_sql_for("mariadb", "ANALYZE FORMAT=JSON SELECT 1", Some("10.11.6-MariaDB")).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
-        assert!(explain_sql_for("mariadb", "ANALYZE TABLE orders", Some("10.11.6-MariaDB")).is_err());
-        assert!(explain_sql_for("sqlite", "SELECT 1", Some("3.45")).unwrap().starts_with("EXPLAIN QUERY PLAN"));
+        assert_eq!(explain_sql_for("mariadb", "SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
+        assert_eq!(explain_sql_for("mariadb", "SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.18"), ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.4.3"), ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.17"), ExplainMode::Estimate).is_err());
+        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("5.7.44"), ExplainMode::Estimate).is_err());
+        assert_eq!(explain_sql_for("mariadb", "ANALYZE FORMAT=JSON SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Estimate).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
+        assert!(explain_sql_for("mariadb", "ANALYZE TABLE orders", Some("10.11.6-MariaDB"), ExplainMode::Estimate).is_err());
+        assert!(explain_sql_for("sqlite", "SELECT 1", Some("3.45"), ExplainMode::Estimate).unwrap().starts_with("EXPLAIN QUERY PLAN"));
+    }
+
+    /// 实际执行分析：语句由适配器给出；不支持的引擎、版本与未知版本在本地拒绝，不发送任何语句；
+    /// 不可看计划的语句（DDL 等）的既有拒绝仍然先于实际分析判定生效。
+    #[test]
+    fn analyze_mode_uses_the_dialect_statement_and_refuses_unsupported_engines() {
+        assert_eq!(
+            explain_sql_for("postgres", "SELECT * FROM orders", None, ExplainMode::Analyze).unwrap(),
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"
+        );
+        assert_eq!(
+            explain_sql_for("postgres", "UPDATE orders SET total = 0 WHERE id = 1", None, ExplainMode::Analyze).unwrap(),
+            "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0 WHERE id = 1"
+        );
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.18"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.4.3"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert_eq!(explain_sql_for("mariadb", "SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Analyze).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
+        assert_eq!(explain_sql_for("mariadb", "SELECT 1", None, ExplainMode::Analyze).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
+        // MySQL < 8.0.18 与版本未知：明确提示，不发送。
+        for version in [Some("8.0.17"), Some("5.7.44"), None, Some("未知版本")] {
+            let reason = explain_sql_for("mysql", "SELECT 1", version, ExplainMode::Analyze).expect_err("不支持的版本");
+            assert!(!reason.is_empty(), "{version:?}");
+        }
+        // SQL Server 与 SQLite 不支持实际执行分析。
+        assert!(explain_sql_for("sqlserver", "SELECT 1", Some("16.0"), ExplainMode::Analyze).is_err());
+        assert!(explain_sql_for("sqlite", "SELECT 1", Some("3.45"), ExplainMode::Analyze).is_err());
+        // DDL 等不可看计划的语句：既有拒绝先于实际分析判定。
+        for sql in ["CREATE TABLE t2 AS SELECT * FROM t", "DROP TABLE orders", "SET @a = 1"] {
+            assert!(explain_sql_for("postgres", sql, None, ExplainMode::Analyze).is_err(), "{sql}");
+            assert!(explain_sql_for("mysql", sql, Some("8.0.36"), ExplainMode::Analyze).is_err(), "{sql}");
+        }
+        // 手写的实际执行分析语句原样发送；手写的不带 ANALYZE 的 EXPLAIN 不改写、本地拒绝。
+        assert_eq!(explain_sql_for("postgres", "EXPLAIN ANALYZE SELECT 1", None, ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
+        assert_eq!(
+            explain_sql_for("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", None, ExplainMode::Analyze).unwrap(),
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"
+        );
+        assert!(explain_sql_for("postgres", "EXPLAIN SELECT 1", None, ExplainMode::Analyze).is_err());
+        // EXPLAIN 同义词（DESC SELECT …）对内层语句做实际执行分析。
+        assert_eq!(explain_sql_for("mysql", "DESC SELECT 1", Some("8.0.36"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
     }
 
     #[test]

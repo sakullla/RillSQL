@@ -435,6 +435,8 @@ dict! {
     "query.editor.menu.runCurrent" => "执行当前语句", "Run current statement";
     "query.editor.menu.format" => "格式化", "Format";
     "query.editor.menu.plan" => "执行计划", "Execution plan";
+    "query.editor.menu.planEstimate" => "预估执行计划", "Estimated plan";
+    "query.editor.menu.planAnalyze" => "实际执行分析", "Analyze by executing";
     "query.editor.menu.copy" => "复制", "Copy";
     "query.editor.menu.clear" => "清空编辑器", "Clear editor";
     "catalog.tree.menuLabel" => "对象操作", "Object actions";
@@ -793,6 +795,12 @@ dict! {
     "query.plan.noAnalyze" => "计划不使用 ANALYZE，没有发送这条语句。", "Plans do not use ANALYZE; the statement was not sent.";
     "query.plan.sqliteAnalyze" => "SQLite 不支持实际执行并分析，没有发送会修改数据的语句。", "SQLite cannot analyze by executing; no statement that could change data was sent.";
     "query.plan.sqlserverAnalyze" => "SQL Server 的计划不实际执行语句，没有发送会修改数据的语句。", "SQL Server plans do not execute the statement; no statement that could change data was sent.";
+    "query.plan.analyzeUnsupported" => "当前引擎不支持实际执行分析，没有发送这条语句。", "This engine cannot analyze by executing; the statement was not sent.";
+    "query.plan.analyzeVersion" => "实际执行分析需要 MySQL 8.0.18 及以上，当前版本或版本未知，没有发送这条语句。", "Analyzing by executing needs MySQL 8.0.18 or later; the version is older or unknown, so the statement was not sent.";
+    "query.plan.analyzeNeedsPlainStatement" => "这条语句已经是 EXPLAIN 语句，没有发送。请对内层语句使用「实际执行分析」，或直接在语句里写明 ANALYZE。", "This statement is already an EXPLAIN; it was not sent. Use Analyze by executing on the inner statement, or write ANALYZE in the statement itself.";
+    "query.plan.analyzeReadOnly" => "连接为只读：实际执行分析会真实执行语句，没有发送这条语句。", "This connection is read-only: analyzing by executing would run the statement, so nothing was sent.";
+    "query.plan.analyzeReadOnlyUnknown" => "无法判定这条连接是否只读：实际执行分析没有发送这条语句。", "Could not determine whether this connection is read-only; nothing was sent for analyzing by executing.";
+    "query.plan.actualAndEstRows" => "实际 {actual} 行 / 预估 {rows} 行", "{actual} actual / ~{rows} est. rows";
     "query.split.quoteUnclosed" => "引号没有闭合。", "A quote is unclosed.";
     "query.split.blockCommentUnclosed" => "块注释没有闭合。", "A block comment is unclosed.";
     "query.split.dollarUnclosed" => "dollar-quote 没有闭合。", "A dollar quote is unclosed.";

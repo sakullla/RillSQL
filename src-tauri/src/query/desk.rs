@@ -1241,14 +1241,16 @@ impl Desk {
         }
     }
 
-    pub fn explain_active(&mut self) -> Result<String, String> {
+    /// 当前语句的执行计划语句：`mode` 为实际执行分析时由适配器给出实际分析语句，
+    /// 不支持的引擎与版本在这里就拒绝，不发送任何语句。
+    pub fn explain_active(&mut self, mode: assist::ExplainMode) -> Result<String, String> {
         let Some(tab) = self.active_tab() else {
             return Err(assist_text("query.errors.needTarget"));
         };
         let engine = tab.target.as_ref().map(|target| target.engine.as_str()).unwrap_or("");
         let (statement, _, _) = assist::plan_statement(&tab.draft, tab.selection.0, tab.selection.1, tab.head, engine)?;
         let version = tab.target.as_ref().and_then(|target| target.server_version.as_deref());
-        let sql = assist::explain_sql_for(engine, &statement, version)?;
+        let sql = assist::explain_sql_for(engine, &statement, version, mode)?;
         if self.active_tab().map(|tab| tab.draft.as_str()) != Some(tab.draft.as_str()) {
             return Err(assist_text("query.errors.unknownDialect"));
         }
