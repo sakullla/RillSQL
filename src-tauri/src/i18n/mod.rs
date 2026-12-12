@@ -1981,6 +1981,7 @@ dict! {
     "ui.settings.snippetNamePlaceholder" => "片段名称", "Snippet name";
     "ui.settings.snippetPrefixPlaceholder" => "输入这个前缀时补全出现", "Completions show when this prefix is typed";
     "ui.settings.snippetBodyPlaceholder" => "选中后插入的 SQL", "SQL inserted when picked";
+    "ui.settings.snippetBodyHint" => "可以写多行 SQL；换行会原样保存，选中后整段插入光标处。", "Multi-line SQL is supported; line breaks are saved as typed and the whole body is inserted at the cursor.";
     "ui.settings.snippetNone" => "还没有自定义片段", "No custom snippets yet";
     "ui.settings.snippetNoneHint" => "新增一个片段，输入它的前缀时补全列表就会出现它。", "Add one and it appears in completions as soon as you type its prefix.";
     "ui.settings.snippetBuiltinNote" => "内置片段始终可用，不能在这里修改。", "Built-in snippets stay available and cannot be changed here.";
@@ -1997,8 +1998,8 @@ dict! {
     "ui.settings.snippetWriteFailed" => "片段没有保存，原有片段不受影响。", "The snippet was not saved; existing snippets are unchanged.";
     "ui.settings.snippetDeleteConfirmTitle" => "删除片段", "Delete snippet";
     "ui.settings.snippetDeleteConfirmBody" => "删除后无法恢复。确认删除片段「{name}」？", "This cannot be undone. Delete the snippet \"{name}\"?";
-    "ui.settings.snippetBackupPending" => "片段文件无法读取，已按空列表处理；下次保存前会先把原文件另存一份备份。", "The snippet file could not be read and is treated as empty; the original file is backed up before the next save.";
-    "ui.settings.snippetBackup" => "原片段文件无法读取，覆盖前已另存备份：{value}", "The previous snippet file could not be read and was backed up before being replaced: {value}";
+    "ui.settings.snippetBackupPending" => "片段文件无法读取，或其中有条目被丢弃；下次保存或删除前会先把原文件另存一份备份。", "The snippet file could not be read, or some of its entries were dropped; the original file is backed up before the next save or delete.";
+    "ui.settings.snippetBackup" => "原片段文件无法读取或有条目被丢弃，覆盖前已另存备份：{value}", "The previous snippet file could not be read or had dropped entries, and was backed up before being replaced: {value}";
     // R5：设置页「编辑器」分区的快捷键管理。条目与组合键是用户数据，不翻译。
     "ui.settings.shortcuts" => "快捷键", "Keyboard shortcuts";
     "ui.settings.shortcutsHint" => "改绑后立即生效并同步到命令面板、菜单与快捷键面板；重启后仍然生效。", "A new shortcut applies immediately and shows up in the command palette, menus and the shortcuts panel; it survives a restart.";

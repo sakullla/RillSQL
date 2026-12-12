@@ -3,7 +3,7 @@
 
 use gpui_kit::component::input::Input;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Size, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -7761,7 +7761,7 @@ impl Workbench {
     /// 列表给出每条片段的名称、触发前缀与正文，右侧是编辑与删除；表单保存即写盘，
     /// 校验或写盘失败时原因就地显示，原有片段不受影响。快捷键管理（R5）并列挂在同一个分区。
     fn snippet_settings(&mut self, p: &Palette, m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use crate::app::views::settings::SnippetNotice;
+        use crate::app::views::settings::{SnippetField, SnippetNotice};
         let panel = self.model.snippets.clone();
         let listed = crate::state::snippets::global().map(|store| store.list()).unwrap_or_default();
         // 状态文字先取好：下面绑定输入框要独占 self。
@@ -7786,6 +7786,8 @@ impl Workbench {
             let name = snippet.name.clone();
             let edit = format!("snippet-edit-{name}");
             let delete = format!("snippet-delete-{name}");
+            // 多行正文在列表里只预览第一行非空内容：行里不放换行，行高不会被撑开。
+            let preview = snippet.body.lines().find(|line| !line.trim().is_empty()).unwrap_or("").to_owned();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("snippet-row-{name}")))
@@ -7814,7 +7816,7 @@ impl Workbench {
                                     .text_color(p.text_faint)
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .truncate()
-                                    .child(SharedString::from(snippet.body.clone())),
+                                    .child(SharedString::from(preview)),
                             ),
                     )
                     .child(kit::chip(SharedString::from(snippet.prefix.clone()), kit::ChipTone::Neutral, m, p))
@@ -7875,7 +7877,27 @@ impl Workbench {
             let body_placeholder = self.model.text("ui.settings.snippetBodyPlaceholder");
             let name_input = self.input_for(DraftField::SnippetName, &name_placeholder, false, window, cx);
             let prefix_input = self.input_for(DraftField::SnippetPrefix, &prefix_placeholder, false, window, cx);
-            let body_input = self.input_for(DraftField::SnippetBody, &body_placeholder, false, window, cx);
+            // 正文是多行 SQL 编辑器：实体与订阅常驻外壳，这里只把模型里的正文同步进去。
+            let body_value = self.model.snippets.value(SnippetField::Body);
+            let body_editor = self.snippet_body_editor(&body_placeholder, window, cx);
+            kit::sync_editor(&body_editor, &mut self.snippet_body_sync, &body_value, window, cx);
+            let body_input = div()
+                .flex()
+                .flex_col()
+                .gap(px(Space::XXS))
+                .child(
+                    div()
+                        .id("settings-snippet-body")
+                        .test_support()
+                        .h(px(Space::XXL * 8.))
+                        .overflow_hidden()
+                        .child(
+                            Editor::new(&body_editor)
+                                .h(gpui_kit::relative(1.))
+                                .aria_label(self.t("ui.settings.snippetBody")),
+                        ),
+                )
+                .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("ui.settings.snippetBodyHint")));
             let title = if draft.original.is_some() { self.t("ui.settings.snippetEditing") } else { self.t("ui.settings.snippetCreating") };
             column = column.child(
                 div()
@@ -7953,6 +7975,40 @@ impl Workbench {
             None => div().into_any_element(),
         };
         column.child(backup_line).child(status).into_any_element()
+    }
+
+    /// 片段表单的多行 SQL 正文编辑器（R4）：实体与订阅常驻外壳，输入时把正文逐字写回模型，
+    /// 换行与缩进都不动。语言切换后占位符跟着更新；正文本身是用户数据，不翻译。
+    fn snippet_body_editor(&mut self, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+        use crate::app::views::settings::SnippetField;
+        if let Some(editor) = self.snippet_body_editor.as_ref().map(|(editor, _)| editor.clone()) {
+            if self.snippet_body_placeholder != placeholder {
+                self.snippet_body_placeholder = placeholder.to_owned();
+                let placeholder = SharedString::from(placeholder.to_owned());
+                editor.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+            }
+            return editor;
+        }
+        let initial = self.model.snippets.value(SnippetField::Body);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .soft_wrap(true)
+                .placeholder(SharedString::from(placeholder.to_owned()))
+                .default_value(initial.clone())
+        });
+        self.snippet_body_sync = initial;
+        self.snippet_body_placeholder = placeholder.to_owned();
+        let subscription = cx.subscribe(&editor, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = state.read(cx).value().to_string();
+                this.model.set_field(DraftField::SnippetBody, text);
+                cx.notify();
+            }
+        });
+        self.snippet_body_editor = Some((editor.clone(), subscription));
+        editor
     }
 
     /// 设置页「编辑器」分区：快捷键管理（R5）。

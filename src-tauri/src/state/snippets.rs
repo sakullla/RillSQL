@@ -1,7 +1,8 @@
 //! 用户自定义 SQL 片段（R4）：名称、触发前缀与正文，单独存放在 `sql-snippets.json`，
 //! 与 `app-state.json` 同目录。片段是用户数据，不参与中英文翻译，也不含任何连接或行数据。
 //! 读盘只在第一次访问时发生：文件不存在、损坏或版本不认识时按空列表处理，原文件不动。
-//! 损坏或版本不符的原文件在第一次被覆盖之前先另存一份备份，备份路径留在 `backup()` 里给界面显示。
+//! 读不懂（损坏、版本不符、结构不对）以及有条目被丢弃（类型不符或语义非法）的原文件，
+//! 在第一次被覆盖之前先另存一份备份，备份路径留在 `backup()` 里给界面显示。
 //! 保存与删除先写盘再改内存：写失败时内存与文件都不变，界面可以把原因显示出来并让用户重试。
 
 use std::path::{Path, PathBuf};
@@ -95,9 +96,10 @@ struct Inner {
     loaded: bool,
     snippets: Vec<Snippet>,
     revision: u64,
-    /// 读盘时原文件读不懂（损坏、版本不符、结构不对）：下一次写盘前先把原文件另存一份备份。
+    /// 读盘时原文件读不懂（损坏、版本不符、结构不对），或有条目被丢弃（类型不符、语义非法）：
+    /// 下一次写盘前先把原文件另存一份备份。
     backup_pending: bool,
-    /// 本进程已经为读不懂的原文件另存过的备份文件；界面把路径显示给用户。
+    /// 本进程已经为这样的原文件另存过的备份文件；界面把路径显示给用户。
     backup: Option<PathBuf>,
 }
 
@@ -130,9 +132,14 @@ impl SnippetStore {
         let mut inner = self.lock();
         if !inner.loaded {
             inner.loaded = true;
-            inner.backup_pending = matches!(loaded, Loaded::Unreadable);
+            // 读不懂、或者有条目被丢掉：被丢掉的那几条只存在于原文件里，覆盖之前都要先留底。
+            inner.backup_pending = match &loaded {
+                Loaded::Unreadable => true,
+                Loaded::Usable { dropped, .. } => *dropped > 0,
+                Loaded::Missing => false,
+            };
             inner.snippets = match loaded {
-                Loaded::Usable(snippets) => snippets,
+                Loaded::Usable { snippets, .. } => snippets,
                 Loaded::Missing | Loaded::Unreadable => Vec::new(),
             };
         }
@@ -150,14 +157,14 @@ impl SnippetStore {
         self.lock().revision
     }
 
-    /// 原文件读不懂、还没备份：下一次保存会先把原文件另存一份备份再覆盖。
-    /// 正常文件（可解析、版本相符）与不存在的文件都不需要备份。
+    /// 原文件读不懂或有条目被丢弃、还没备份：下一次写盘（保存或删除）会先把原文件另存一份备份再覆盖。
+    /// 正常文件（可解析、版本相符、没有条目被丢弃）与不存在的文件都不需要备份。
     pub fn backup_pending(&self) -> bool {
         self.ensure_loaded();
         self.lock().backup_pending
     }
 
-    /// 本进程里为读不懂的原文件另存的备份文件；没有备份过时为 `None`。
+    /// 本进程里为读不懂或有条目被丢弃的原文件另存的备份文件；没有备份过时为 `None`。
     pub fn backup(&self) -> Option<PathBuf> {
         self.ensure_loaded();
         self.lock().backup.clone()
@@ -221,11 +228,12 @@ impl SnippetStore {
         Ok(())
     }
 
-    /// 写盘：读不懂的原文件先另存一份备份再覆盖；备份或写盘失败时原文件与内存都不变。
-    /// 备份成功之后原文件内容已经留底，之后的保存不再重复备份。
+    /// 写盘（保存与删除都走这里）：原文件读不懂或有条目被丢弃时，先把原文件另存一份备份再覆盖；
+    /// 备份或写盘失败时原文件与内存都不变。备份成功之后原文件内容已经留底，之后的写盘不再重复备份。
+    /// 删除要删的那条必须先在内存里找到才会走到这里：读不懂的文件按空列表读，删除直接报找不到，不会备份。
     fn commit(&self, inner: &mut Inner, next: &[Snippet]) -> Result<(), SnippetProblem> {
         if inner.backup_pending {
-            let backup = backup_unreadable(&self.path)?;
+            let backup = backup_original(&self.path)?;
             inner.backup_pending = false;
             if backup.is_some() {
                 inner.backup = backup;
@@ -240,20 +248,22 @@ fn same_key(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
 }
 
-/// 读盘结果：只有「读不懂」才需要在覆盖前备份原文件。
+/// 读盘结果：只有「读不懂」或「有条目被丢弃」才需要在覆盖前备份原文件。
 #[derive(Debug, PartialEq, Eq)]
 enum Loaded {
     /// 文件不存在：没有可备份的原文件。
     Missing,
-    /// 版本相符；逐条反序列化后留下的片段（类型不符与语义非法的条目已丢掉）。
-    Usable(Vec<Snippet>),
+    /// 版本相符；逐条反序列化后留下的片段，以及被丢掉的条数（类型不符与语义非法的条目）。
+    /// 被丢掉的条目只存在于原文件里，下一次覆盖前要先留底。
+    Usable { snippets: Vec<Snippet>, dropped: usize },
     /// 解析失败、版本不符或结构不对：按空列表读，原文件不动，首次覆盖前先备份。
     Unreadable,
 }
 
 /// 读盘：解析失败、版本不符或 `snippets` 不是数组时按空列表处理，原文件不动；
 /// 逐条反序列化——单条字段类型不符（例如 `name` 是数字）只丢那一条，其余合法片段照常可用；
-/// 语义非法（空字段、重名、前缀撞内置）仍只丢那一条。
+/// 语义非法（空字段、重名、前缀撞内置）仍只丢那一条。被丢掉的条数随结果一起交回去，
+/// 只要有一条被丢掉，覆盖这份文件之前就要先另存备份。
 fn read_file(path: &Path) -> Loaded {
     let Ok(bytes) = std::fs::read(path) else {
         return Loaded::Missing;
@@ -276,30 +286,35 @@ fn read_file(path: &Path) -> Loaded {
         },
     };
     let mut kept: Vec<Snippet> = Vec::new();
+    let mut dropped = 0usize;
     for entry in entries {
         // 类型不符的条目只丢这一条，不牵连其余片段。
         let Ok(snippet) = serde_json::from_value::<Snippet>(entry.clone()) else {
+            dropped += 1;
             continue;
         };
         let name = snippet.name.trim();
         let prefix = snippet.prefix.trim();
         if name.is_empty() || prefix.is_empty() || snippet.body.trim().is_empty() {
+            dropped += 1;
             continue;
         }
         if kept.iter().any(|have| same_key(&have.name, name) || same_key(&have.prefix, prefix)) {
+            dropped += 1;
             continue;
         }
         if crate::query::complete::builtin_snippets().iter().any(|(label, _)| same_key(label, prefix)) {
+            dropped += 1;
             continue;
         }
         kept.push(Snippet { name: name.to_owned(), prefix: prefix.to_owned(), body: snippet.body });
     }
-    Loaded::Usable(kept)
+    Loaded::Usable { snippets: kept, dropped }
 }
 
-/// 覆盖读不懂的原文件之前把它另存一份：备份名不与已有文件重名，旧备份不会被新内容冲掉。
+/// 覆盖读不懂或有条目被丢弃的原文件之前把它另存一份：备份名不与已有文件重名，旧备份不会被新内容冲掉。
 /// 原文件已经读不到（例如被外部删掉）时没有可留底的内容，返回 `None`。
-fn backup_unreadable(path: &Path) -> Result<Option<PathBuf>, SnippetProblem> {
+fn backup_original(path: &Path) -> Result<Option<PathBuf>, SnippetProblem> {
     let Ok(bytes) = std::fs::read(path) else {
         return Ok(None);
     };
@@ -440,7 +455,7 @@ mod tests {
         .unwrap();
         let mixed = SnippetStore::new(&dir);
         assert_eq!(mixed.list(), vec![Snippet { name: "ok".into(), prefix: "p".into(), body: "SELECT 1".into() }]);
-        assert!(!mixed.backup_pending(), "能解析、版本相符的文件不需要备份");
+        assert!(mixed.backup_pending(), "有几条被丢掉：覆盖这份文件之前要先备份");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -470,7 +485,8 @@ mod tests {
             ],
             "类型不符的条目被丢掉，其余合法片段照常可用"
         );
-        assert!(!store.backup_pending(), "版本相符、只是个别条目类型不符的文件不算坏文件");
+        assert!(store.backup_pending(), "版本相符，但有条目被丢掉：覆盖前要先备份原文件");
+        assert!(store.backup().is_none(), "还没覆盖，所以还没有备份");
 
         // 缺字段按空值处理（语义非法），与类型不符一样只丢那一条。
         std::fs::write(&path, br#"{"version":1,"snippets":[{"prefix":"a","body":"x"},{"name":"keep","prefix":"b","body":"SELECT 1"}]}"#).unwrap();
@@ -540,7 +556,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R4：没有文件时第一次保存不产生备份；写盘失败时既不备份也不改内存。
+    /// R4：有条目被丢弃（类型不符或语义非法）的文件，第一次被覆盖之前也要先另存备份：
+    /// 被丢掉的那几条只存在于原文件里，覆盖之后就没有了。保存与删除都算覆盖。
+    #[test]
+    fn a_file_with_dropped_entries_is_backed_up_before_the_first_overwrite() {
+        let dir = temp_dir("dropped-backup");
+        let path = dir.join(SNIPPETS_FILE);
+        let original = br#"{"version":1,"snippets":[
+            {"name":7,"prefix":"num","body":"SELECT 1"},
+            {"name":"ok","prefix":"p","body":"SELECT 2"},
+            {"name":"","prefix":"blank","body":"SELECT 3"}
+        ]}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = SnippetStore::new(&dir);
+        assert_eq!(store.list().len(), 1, "合法的那条照常可用");
+        assert!(store.backup_pending(), "有条目被丢弃：覆盖前要先备份原文件");
+        assert!(store.backup().is_none(), "还没覆盖，所以还没有备份");
+        assert_eq!(std::fs::read(&path).unwrap(), original, "读盘不动原文件");
+
+        store.upsert(None, "fresh", "f", "SELECT 4").unwrap();
+        let backup = store.backup().expect("覆盖前已经另存备份");
+        assert_eq!(std::fs::read(&backup).unwrap(), original, "备份里是原文件内容，被丢掉的条目都还在");
+        assert!(!store.backup_pending(), "备份已经留底");
+        assert_eq!(store.list().len(), 2);
+
+        // 再保存一次不再重复备份，旧备份不被新内容冲掉。
+        store.upsert(None, "again", "g", "SELECT 5").unwrap();
+        assert_eq!(store.backup(), Some(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+        // 删除也是覆盖：删掉剩下的那条之前同样先备份。
+        let deleting = temp_dir("dropped-backup-delete");
+        std::fs::write(deleting.join(SNIPPETS_FILE), original).unwrap();
+        let store = SnippetStore::new(&deleting);
+        assert!(store.backup_pending());
+        store.remove("ok").unwrap();
+        let backup = store.backup().expect("删除覆盖之前也先备份");
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(store.list().is_empty());
+        let _ = std::fs::remove_dir_all(&deleting);
+
+        // 没有条目被丢弃的正常文件：覆盖前不需要备份。
+        let clean = temp_dir("no-dropped");
+        let store = SnippetStore::new(&clean);
+        store.upsert(None, "n", "p", "SELECT 1").unwrap();
+        let reopened = SnippetStore::new(&clean);
+        assert!(!reopened.backup_pending(), "正常文件不需要备份");
+        reopened.upsert(None, "m", "q", "SELECT 2").unwrap();
+        assert!(reopened.backup().is_none());
+        let _ = std::fs::remove_dir_all(&clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4：没有文件时第一次保存不产生备份；写盘失败时内存与数据目录都不变，也没有备份。
     #[test]
     fn a_missing_file_and_a_failed_write_leave_no_backup() {
         let dir = temp_dir("no-backup");
@@ -550,6 +618,42 @@ mod tests {
         store.upsert(None, "n", "p", "SELECT 1").unwrap();
         assert!(store.backup().is_none(), "正常保存不产生备份");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "数据目录里只有片段文件");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 写盘失败：片段路径被一个同名目录占住，替换文件那一步过不去。
+        let blocked = temp_dir("write-failure");
+        std::fs::create_dir_all(blocked.join(SNIPPETS_FILE)).unwrap();
+        let store = SnippetStore::new(&blocked);
+        assert!(store.list().is_empty(), "读不到文件时按空列表");
+        assert!(!store.backup_pending(), "没有可备份的原文件");
+        let problem = store.upsert(None, "n", "p", "SELECT 1").expect_err("写盘失败");
+        assert!(matches!(problem, SnippetProblem::Write(_)), "{problem:?}");
+        assert!(store.list().is_empty(), "写盘失败时内存不变");
+        assert_eq!(store.revision(), 0, "写盘失败不推进代次");
+        assert!(store.backup().is_none(), "写盘失败不产生备份");
+        assert_eq!(std::fs::read_dir(&blocked).unwrap().count(), 1, "数据目录里只有那个占位的目录，没有残留临时文件");
+        let _ = std::fs::remove_dir_all(&blocked);
+    }
+
+    /// R4：多行正文逐字保留（含换行、行首缩进与结尾换行），编辑时按原样回显，重启后仍在。
+    #[test]
+    fn a_multi_line_body_is_kept_verbatim() {
+        let dir = temp_dir("multi-line");
+        let store = SnippetStore::new(&dir);
+        let body = "SELECT id,\n       name\nFROM orders\nWHERE id = 1;\n";
+        store.upsert(None, "多行", "ml", body).unwrap();
+        assert_eq!(store.list()[0].body, body, "保存后正文逐字保留");
+
+        // 编辑这条：换行与缩进都不动。
+        store.upsert(Some("多行"), "多行", "ml", body).unwrap();
+        assert_eq!(store.list()[0].body, body, "编辑后正文按原样回显");
+
+        let reopened = SnippetStore::new(&dir);
+        assert_eq!(reopened.list()[0].body, body, "重启后换行仍在");
+
+        // 只有空白（哪怕有换行）的正文仍然被拒绝，原有片段不动。
+        assert_eq!(store.upsert(None, "空白", "ws", "\n  \n\t"), Err(SnippetProblem::EmptyBody));
+        assert_eq!(store.list().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

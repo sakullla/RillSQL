@@ -130,7 +130,7 @@ pub struct SnippetPanel {
     pub notice: Option<SnippetNotice>,
     /// 等待确认删除的片段名称：点删除只是进入确认，确认后才写盘删除。
     pub pending_delete: Option<String>,
-    /// 上一次保存时为读不懂的原片段文件另存的备份路径；界面把它显示给用户。
+    /// 上一次保存或删除时为读不懂、或有条目被丢弃的原片段文件另存的备份路径；界面把它显示给用户。
     pub backup: Option<String>,
 }
 
@@ -179,7 +179,7 @@ impl SnippetPanel {
         if result.is_ok() {
             // 保存成功后回到列表：新增与编辑都不留草稿，避免把已存内容再存一次。
             self.draft = None;
-            // 读不懂的原文件被覆盖之前另存了备份：位置留在这里，界面显示给用户。
+            // 读不懂或有条目被丢弃的原文件被覆盖之前另存了备份：位置留在这里，界面显示给用户。
             self.backup = store.backup().map(|path| path.display().to_string());
         }
         result
@@ -204,6 +204,8 @@ impl SnippetPanel {
         };
         let result = self.delete(store, &name);
         if result.is_ok() {
+            // 删除也是覆盖：有条目被丢弃的原文件可能在这一步第一次被覆盖，备份位置要跟着刷新。
+            // 之前保存时已经留过底的话，这里读到的还是同一份备份。
             self.backup = store.backup().map(|path| path.display().to_string());
         }
         result

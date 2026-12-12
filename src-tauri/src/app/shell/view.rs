@@ -172,6 +172,12 @@ pub struct Workbench {
     admin_link: Option<(String, bool)>,
     /// 历史预览的只读 SQL 编辑器，按条目 id 与原文重建。
     pub(super) history_editor: Option<(String, Entity<gpui_kit::component::input::EditorState>)>,
+    /// 设置页片段表单的多行 SQL 正文编辑器（R4）：实体与订阅常驻外壳，输入时把正文逐字写回模型。
+    pub(super) snippet_body_editor: Option<(Entity<gpui_kit::component::input::EditorState>, gpui_kit::Subscription)>,
+    /// 上次把模型里的片段正文推给编辑器时的值；只有模型自己变了才回推，免得冲掉刚打的字。
+    pub(super) snippet_body_sync: String,
+    /// 上次给正文编辑器设的占位符；语言切换后要更新。
+    pub(super) snippet_body_placeholder: String,
     /// 页签、资源树行、状态栏等位置的转圈：每个位置一个隔离实体，动画帧不通知工作台。
     pub(super) spinners: crate::ui::loading::SpinnerPool,
     /// 页签条的缓存视图：编辑器光标闪烁、转圈动画只把工作台标脏，不通知它；
@@ -522,6 +528,9 @@ impl Workbench {
             seen_page: AppPage::Workspace,
             admin_link: None,
             history_editor: None,
+            snippet_body_editor: None,
+            snippet_body_sync: String::new(),
+            snippet_body_placeholder: String::new(),
             spinners: crate::ui::loading::SpinnerPool::new(),
             tab_strip_host: cx.new(|_| TabStripHost { workbench: weak_self }),
             tab_picker: None,

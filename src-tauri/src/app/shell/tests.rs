@@ -17523,3 +17523,209 @@ fn real_key_presses_follow_the_rebinding(cx: &mut gpui_kit::TestAppContext) {
     press(cx, "escape");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R4：设置页片段表单的正文是多行 SQL 编辑器：换行逐字进模型，编辑已有片段时按原样回显。
+#[gpui_kit::test]
+fn snippet_form_body_is_a_multi_line_editor_that_keeps_line_breaks(cx: &mut gpui_kit::TestAppContext) {
+    use crate::app::views::settings::SnippetField;
+    use gpui_kit::EntityInputHandler as _;
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-body-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let body_editor = |cx: &gpui_kit::App| view.read(cx).snippet_body_editor.as_ref().map(|(editor, _)| editor.clone());
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            view.perform("snippet-new", cx);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-snippet-body").is_some(), "正文是多行编辑区");
+        assert!(window.try_find("field-SnippetBody").is_none(), "正文不再绑定单行输入框");
+        let editor = body_editor(cx).expect("表单打开后正文编辑器已创建");
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.replace_text_in_range(None, "SELECT 1", window, cx);
+        });
+        window.render_frame(cx);
+        // 回车在正文里是换行，不提交表单。
+        window.press("enter", cx);
+        editor.update(cx, |state, cx| state.replace_text_in_range(None, "FROM orders;", window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let typed = cx.update(|cx| view.read(cx).model.snippets.value(SnippetField::Body));
+    assert_eq!(typed, "SELECT 1\nFROM orders;", "正文含换行逐字进了模型");
+
+    // 取消后编辑一条已有多行片段：正文按原样回显。
+    let stored = "SELECT id,\n  name\nFROM orders;\n";
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("snippet-cancel", cx);
+            view.model.snippets.open_edit(&crate::state::Snippet { name: "多行".into(), prefix: "ml".into(), body: stored.into() });
+            cx.notify();
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = body_editor(cx).expect("编辑表单打开后正文编辑器还在");
+        assert_eq!(editor.read(cx).value().to_string(), stored, "编辑已有片段时正文按原样回显，含换行");
+        assert_eq!(view.read(cx).model.snippets.value(SnippetField::Body), stored, "模型里的正文没有被改写");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R4：片段删除确认层的命令路由——点删除只进确认；Esc、点遮罩与取消按钮都只是取消，片段表不动；
+/// 没有待确认的片段时，确认命令什么都不做。
+#[gpui_kit::test]
+fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-delete-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let listed = |cx: &mut gpui_kit::TestAppContext| cx.update(|_| crate::state::snippets::global().map(|store| store.list()));
+    let pending = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).model.snippets.pending_delete.clone());
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            view.model.snippets.ask_delete("演示片段");
+        })
+    });
+    let before = listed(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("snippet-delete-confirm").is_some(), "确认层画出来");
+        // Esc 就是取消。
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("snippet-delete-confirm").is_none(), "取消后确认层收起");
+    })
+    .unwrap();
+    assert!(pending(cx).is_none(), "Esc 取消确认");
+    assert_eq!(listed(cx), before, "取消不触碰片段表");
+
+    // 点遮罩也是取消。
+    cx.update(|cx| view.update(cx, |view, cx| {
+        view.model.snippets.ask_delete("演示片段");
+        cx.notify();
+    }));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 遮罩铺满整个工作台：从工作台左上角点下去，命中的是遮罩而不是居中的对话框。
+        window.click_at("workbench", gpui_kit::point(gpui_kit::px(2.), gpui_kit::px(2.)), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(pending(cx).is_none(), "点遮罩取消确认");
+    assert_eq!(listed(cx), before, "点遮罩不触碰片段表");
+
+    // 取消按钮同理。
+    cx.update(|cx| view.update(cx, |view, cx| {
+        view.model.snippets.ask_delete("演示片段");
+        cx.notify();
+    }));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cmd-snippet-delete-cancel", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(pending(cx).is_none(), "取消按钮取消确认");
+    assert_eq!(listed(cx), before, "取消按钮不触碰片段表");
+
+    // 没有待确认的片段时，确认命令什么都不做，也不改片段表。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-confirm-delete", cx)));
+    assert!(pending(cx).is_none());
+    assert_eq!(listed(cx), before, "没有待确认的片段时确认命令不写盘");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1：关掉导入结果面板之后，收到一条内容逐字相同的新导入报告，面板仍然要重新出现；
+/// 状态栏的单行摘要不变。
+#[gpui_kit::test]
+fn a_dismissed_import_report_panel_returns_for_an_identical_new_report(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-import-report-again-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    let (window, view) = open_workbench(cx, Arc::clone(&services), false);
+    let skipped = "跳过的连接: 引擎不支持";
+    let note = "shop：本机已有连接是只读，导入后保持只读。";
+    let report = |model: &mut WorkbenchModel, services: &AppServices| {
+        let token = model.prepare_list_token(&services.tasks);
+        apply_done(
+            model,
+            services,
+            "connections",
+            jobs::JobDone::Imported(
+                token,
+                Ok((crate::app::views::connections::ConnectionSnapshot::default(), 1, vec![skipped.to_owned()], vec![note.to_owned()])),
+            ),
+        );
+    };
+    cx.update(|cx| view.update(cx, |view, _| report(&mut view.model, &services)));
+    let summary = cx.update(|cx| {
+        let model = &view.read(cx).model;
+        (model.notice_key, model.notice_detail.clone())
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("import-report").is_some(), "第一条导入报告到达，面板出现");
+        view.update(cx, |view, cx| view.perform("import-report-close", cx));
+        window.render_frame(cx);
+        assert!(window.try_find("import-report").is_none(), "关掉后本次报告不再画面板");
+        // 同一份连接文件再导入一次：通知内容逐字相同，面板仍然要重新出现。
+        view.update(cx, |view, _| report(&mut view.model, &services));
+        window.render_frame(cx);
+        assert!(window.try_find("import-report").is_some(), "内容相同的新报告到达，面板重新出现");
+        assert_eq!(window.try_find("import-report-skipped-0").expect("跳过清单逐行画出来").label(), Some(skipped));
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| {
+            let model = &view.read(cx).model;
+            (model.notice_key, model.notice_detail.clone())
+        }),
+        summary,
+        "状态栏的单行摘要不因面板复位而改变"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R4：多行正文经补全管线后原样作为插入文本，插入编辑器后换行不丢；片段只插入、不执行。
+#[gpui_kit::test]
+fn a_multi_line_snippet_body_is_inserted_verbatim(cx: &mut gpui_kit::TestAppContext) {
+    let body = "SELECT id,\n  name\nFROM orders;\n";
+    let user = [crate::state::Snippet { name: "多行".into(), prefix: "ml".into(), body: body.into() }];
+    let scope = crate::query::assist::CompletionScope { engine: "postgres".into(), provider: true, ..Default::default() };
+    let planned = crate::query::complete::plan_with_snippets(&scope, "ml", 2, crate::i18n::Locale::ZhCn, false, &user);
+    let mine = planned.candidates.iter().find(|item| item.label == "ml").expect("用户片段候选");
+    assert_eq!(mine.insert, body, "补全候选带的是逐字正文，换行不丢");
+    assert_eq!(mine.kind, "snippet", "片段只作为补全候选，不带执行通道");
+
+    cx.update(gpui_kit::init);
+    let (window, editor) = cx.update(|cx| {
+        let bounds = gpui_kit::Bounds {
+            origin: gpui_kit::Point::default(),
+            size: gpui_kit::size(gpui_kit::px(800.), gpui_kit::px(480.)),
+        };
+        gpui_kit::open_window(
+            gpui_kit::WindowOptions { window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            |window, cx| cx.new(|cx| crate::ui::SqlEditor::new(window, cx)),
+        )
+        .expect("editor window")
+    });
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_sql("ml", window, cx);
+            editor.select_range(2..2, cx);
+            let version = editor.version();
+            assert!(editor.apply_completion_insert(version, "ml", body, window, cx));
+        });
+        assert_eq!(editor.read(cx).value(cx), body, "插入后正文逐字保留，含换行");
+    })
+    .unwrap();
+}

@@ -433,6 +433,9 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
                 model.import_notes = skipped.clone();
                 // 「保持只读」等说明单独归类：不放在跳过清单里，免得被读成这条连接被跳过。
                 model.import_notices = notes.clone();
+                // 每一条新的导入报告都算新报告：之前被用户关掉的面板重新出现，哪怕内容与上一条逐字相同
+                // （同一份连接文件连续导入两次）。状态栏的单行摘要仍按内容决定，不受这里影响。
+                model.import_report_dismissed = false;
                 model.enqueue(PendingJob::RefreshGroups);
                 model.bundle_unlock = None;
                 model.bundle_passphrase.clear();
