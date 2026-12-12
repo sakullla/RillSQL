@@ -553,6 +553,217 @@ async fn query_full_export_matches_the_loaded_export_on_the_same_data() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 同名列会被 `read_xlsx` 拒绝（导入侧不允许重复列名），这里直接按读回的单元格矩阵比较两条通道。
+/// 行按表头宽度补齐或截断，与 `read_xlsx` 的对齐方式相同。
+fn read_xlsx_cells(bytes: &[u8]) -> Vec<Vec<Option<String>>> {
+    use calamine::{Data, Reader, Xlsx};
+    let mut book = Xlsx::new(std::io::Cursor::new(bytes)).expect("xlsx 应可读");
+    let name = book.sheet_names().first().cloned().expect("xlsx 应有第一张表");
+    let range = book.worksheet_range(&name).expect("第一张表应是表");
+    let mut matrix: Vec<Vec<Option<String>>> = range
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|cell| match cell {
+                    Data::Empty => None,
+                    Data::String(text) if text.is_empty() => None,
+                    Data::String(text) => Some(text.clone()),
+                    other => Some(format!("{other:?}")),
+                })
+                .collect()
+        })
+        .collect();
+    let width = matrix.first().map_or(0, Vec::len);
+    for row in &mut matrix {
+        row.resize(width, None);
+        row.truncate(width);
+    }
+    matrix
+}
+
+/// 一份「同一数据、两条通道」的对照：查询结果全量导出重新执行 `statement`，
+/// 「导出已读取的行」直接写给定的列名与行。
+struct ParityCase {
+    tag: &'static str,
+    statement: &'static str,
+    table: &'static str,
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+}
+
+/// 五种格式下两条通道写出同一份文件：文本格式逐字节比较，xlsx 按读回的单元格比较。
+async fn assert_export_channels_agree(service: &Arc<Service>, tasks: &TaskBoard, query: &crate::query::QueryState, dir: &Path, case: ParityCase) {
+    for format in ["csv", "json", "markdown", "insert", "xlsx"] {
+        let full_path = dir.join(format!("{}-full.{format}", case.tag));
+        let loaded_path = dir.join(format!("{}-loaded.{format}", case.tag));
+        // 与面板的 query_full_request 同一份规则：除 JSON 外都写 UTF-8 BOM。
+        let mut request = export_request(&format!("{}-full", case.tag), "query", &full_path, format, 0, false, case.statement, true);
+        // INSERT 格式写的是这张表的名字：两条通道必须写同一张表。
+        request.table.table = case.table.to_owned();
+        request.bom = format != "json";
+        let task = export_full(service, tasks, query, &request, false).await.unwrap();
+        assert_eq!(task.phase, Phase::Done, "{format} {}", task.detail);
+        assert_eq!(task.done_rows, case.rows.len() as u64, "{format} {}", task.detail);
+
+        let loaded = super::export_loaded(&stage_loaded(
+            &format!("{}-loaded", case.tag),
+            format,
+            &loaded_path,
+            case.columns.clone(),
+            case.rows.clone(),
+            false,
+            case.table,
+        ));
+        assert!(loaded.success, "{format} {}", loaded.detail);
+
+        let full = fs::read(&full_path).unwrap();
+        let loaded = fs::read(&loaded_path).unwrap();
+        if format == "xlsx" {
+            // 工作簿是压缩包：按读回来的单元格比较内容。
+            assert_eq!(read_xlsx_cells(&full), read_xlsx_cells(&loaded), "{format} 两条通道写出的工作簿内容必须一致");
+        } else {
+            assert_eq!(full, loaded, "{format} 两条通道写出的文件必须逐字节一致");
+        }
+    }
+}
+
+/// T14：两列同名且取值不同时，JSON 取最后一列、键按首次出现的顺序，其余格式保留全部列；
+/// 两条导出通道写出的文件仍然一致。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn query_full_export_matches_the_loaded_export_on_duplicate_column_names() {
+    let _guard = workbook_test_lock();
+    let dir = temp_dir("parity-dup");
+    let file = dir.join("items.sqlite");
+    sqlite_file(&file, &["CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)", "INSERT INTO items (id, note) VALUES (1, NULL), (2, '乙'), (3, '丙')"]).await;
+    let service = open_service(&dir, "items", &file).await;
+    let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+
+    assert_export_channels_agree(
+        &service,
+        &tasks,
+        &query,
+        &dir,
+        ParityCase {
+            tag: "dup",
+            statement: "SELECT id AS same, note AS same, note FROM items ORDER BY id",
+            table: "items",
+            columns: vec!["same".to_owned(), "same".to_owned(), "note".to_owned()],
+            rows: vec![
+                vec![Some("1".to_owned()), None, None],
+                vec![Some("2".to_owned()), Some("乙".to_owned()), Some("乙".to_owned())],
+                vec![Some("3".to_owned()), Some("丙".to_owned()), Some("丙".to_owned())],
+            ],
+        },
+    )
+    .await;
+
+    // 规则本身也被钉住：JSON 的同名列取最后一列（note），键按首次出现的顺序。
+    let json = fs::read_to_string(dir.join("dup-full.json")).unwrap();
+    assert_eq!(json, "[{\"same\":null,\"note\":null},{\"same\":\"乙\",\"note\":\"乙\"},{\"same\":\"丙\",\"note\":\"丙\"}]");
+    let csv = fs::read_to_string(dir.join("dup-full.csv")).unwrap();
+    assert_eq!(csv.strip_prefix('\u{feff}').unwrap_or(&csv), "\"same\",\"same\",\"note\"\r\n\"1\",NULL,NULL\r\n\"2\",\"乙\",\"乙\"\r\n\"3\",\"丙\",\"丙\"");
+    // xlsx 保留全部三列（含同名列）。
+    let sheet = read_xlsx_cells(&fs::read(dir.join("dup-full.xlsx")).unwrap());
+    assert_eq!(sheet.first().map(|row| row.iter().map(|cell| cell.clone().unwrap_or_default()).collect::<Vec<_>>()), Some(vec!["same".to_owned(), "same".to_owned(), "note".to_owned()]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// T14：某一行比列名少几个单元格时，缺格写成 NULL 标记（xlsx 不写单元格）；
+/// 两条导出通道写出的文件仍然一致。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn query_full_export_matches_the_loaded_export_on_rows_shorter_than_the_columns() {
+    let _guard = workbook_test_lock();
+    let dir = temp_dir("parity-short");
+    let file = dir.join("gaps.sqlite");
+    sqlite_file(
+        &file,
+        &[
+            "CREATE TABLE gaps (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)",
+            "INSERT INTO gaps (id, a, b, c) VALUES (1, '甲', NULL, NULL), (2, '乙', '丙', NULL), (3, NULL, NULL, NULL), (4, '丁', '戊', '己')",
+        ],
+    )
+    .await;
+    let service = open_service(&dir, "items", &file).await;
+    let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+
+    assert_export_channels_agree(
+        &service,
+        &tasks,
+        &query,
+        &dir,
+        ParityCase {
+            tag: "short",
+            statement: "SELECT id, a, b, c FROM gaps ORDER BY id",
+            table: "gaps",
+            columns: vec!["id".to_owned(), "a".to_owned(), "b".to_owned(), "c".to_owned()],
+            rows: vec![
+                // 缺两格、缺一格、缺三格、完整：缺的格子在服务器那一侧都是 NULL。
+                vec![Some("1".to_owned()), Some("甲".to_owned())],
+                vec![Some("2".to_owned()), Some("乙".to_owned()), Some("丙".to_owned())],
+                vec![Some("3".to_owned())],
+                vec![Some("4".to_owned()), Some("丁".to_owned()), Some("戊".to_owned()), Some("己".to_owned())],
+            ],
+        },
+    )
+    .await;
+
+    // 规则本身也被钉住：缺格按列数取值并写成 NULL 标记，而不是少写一列。
+    let csv = fs::read_to_string(dir.join("short-full.csv")).unwrap();
+    assert_eq!(
+        csv.strip_prefix('\u{feff}').unwrap_or(&csv),
+        "\"id\",\"a\",\"b\",\"c\"\r\n\"1\",\"甲\",NULL,NULL\r\n\"2\",\"乙\",\"丙\",NULL\r\n\"3\",NULL,NULL,NULL\r\n\"4\",\"丁\",\"戊\",\"己\""
+    );
+    let json = fs::read_to_string(dir.join("short-full.json")).unwrap();
+    assert_eq!(
+        json,
+        "[{\"id\":\"1\",\"a\":\"甲\",\"b\":null,\"c\":null},{\"id\":\"2\",\"a\":\"乙\",\"b\":\"丙\",\"c\":null},{\"id\":\"3\",\"a\":null,\"b\":null,\"c\":null},{\"id\":\"4\",\"a\":\"丁\",\"b\":\"戊\",\"c\":\"己\"}]"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// T14：同名列与缺格同时出现时，两条规则叠在一起仍然一致。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn query_full_export_matches_the_loaded_export_on_duplicate_columns_with_short_rows() {
+    let _guard = workbook_test_lock();
+    let dir = temp_dir("parity-both");
+    let file = dir.join("items.sqlite");
+    sqlite_file(&file, &["CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)", "INSERT INTO items (id, note) VALUES (1, NULL), (2, '乙'), (3, NULL)"]).await;
+    let service = open_service(&dir, "items", &file).await;
+    let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+
+    assert_export_channels_agree(
+        &service,
+        &tasks,
+        &query,
+        &dir,
+        ParityCase {
+            tag: "both",
+            statement: "SELECT id AS same, note AS same FROM items ORDER BY id",
+            table: "items",
+            columns: vec!["same".to_owned(), "same".to_owned()],
+            rows: vec![
+                vec![Some("1".to_owned())],
+                vec![Some("2".to_owned()), Some("乙".to_owned())],
+                vec![Some("3".to_owned())],
+            ],
+        },
+    )
+    .await;
+
+    // JSON 的同名列取最后一列，缺格的那一列取不到值，写成 null。
+    let json = fs::read_to_string(dir.join("both-full.json")).unwrap();
+    assert_eq!(json, "[{\"same\":null},{\"same\":\"乙\"},{\"same\":null}]");
+    let csv = fs::read_to_string(dir.join("both-full.csv")).unwrap();
+    assert_eq!(csv.strip_prefix('\u{feff}').unwrap_or(&csv), "\"same\",\"same\"\r\n\"1\",NULL\r\n\"2\",\"乙\"\r\n\"3\",NULL");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// 会话当前库漂移时，查询结果全量导出仍在产生该结果的来源库上重新执行。
 /// 默认 #[ignore]：需要 `docker compose -f docker/compose.yaml up -d mysql`（127.0.0.1:3306）。
 #[tokio::test]
