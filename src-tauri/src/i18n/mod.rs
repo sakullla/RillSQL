@@ -37,6 +37,11 @@ pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
 /// 后端生成的提示因此和界面语言一致。测试与后台任务默认中文。
 /// 只是给提示选语言，不影响任何视图自己的文案。
 pub fn interface_locale() -> Locale {
+    // 测试构建里当前线程接管了界面语言就先读线程内的值（见 `ThreadInterfaceLocaleGuard`）。
+    #[cfg(test)]
+    if let ThreadInterfaceLocale::Active(locale) = THREAD_INTERFACE_LOCALE.with(|slot| slot.get()) {
+        return locale;
+    }
     match INTERFACE_LOCALE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => Locale::En,
         _ => Locale::ZhCn,
@@ -44,12 +49,17 @@ pub fn interface_locale() -> Locale {
 }
 
 pub fn set_interface_locale(locale: Locale) {
-    // 只在测试构建里存在钉住：产品代码不受影响。
+    // 测试构建里当前线程接管了界面语言就只写线程内的值：这一帧渲染英文界面不会让别的线程读到英文。
     #[cfg(test)]
-    {
-        if PINNED_INTERFACE_LOCALE.load(std::sync::atomic::Ordering::Relaxed) != u8::MAX {
+    match THREAD_INTERFACE_LOCALE.with(|slot| slot.get()) {
+        ThreadInterfaceLocale::Active(_) => {
+            THREAD_INTERFACE_LOCALE.with(|slot| slot.set(ThreadInterfaceLocale::Active(locale)));
             return;
         }
+        // 守卫已交还：测试体返回之后还可能有延迟渲染（窗口拆卸、后台回执），这一帧的语言直接丢弃，
+        // 既不写进程级值也不留在线程里，别的用例读到的仍是默认值。
+        ThreadInterfaceLocale::Released => return,
+        ThreadInterfaceLocale::Idle => {}
     }
     let value = match locale {
         Locale::En => 1,
@@ -58,23 +68,48 @@ pub fn set_interface_locale(locale: Locale) {
     INTERFACE_LOCALE.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 把进程级界面语言钉在 `locale`（`None` 取消钉住）；钉住期间外壳渲染不再改它。
-/// 只在测试构建里存在：并行跑的用例用它把「只检查英文界面排版」的渲染与后端文案的语言隔开，
-/// 否则另一条用例渲染英文界面的那一帧会把后端文案的语言带给并行的守卫用例。
+static INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+// 测试用：当前线程对界面语言的接管状态。只在测试构建里存在。
 #[cfg(test)]
-pub fn pin_interface_locale(locale: Option<Locale>) {
-    let value = match locale {
-        None => u8::MAX,
-        Some(Locale::En) => 1,
-        Some(Locale::ZhCn) => 0,
-    };
-    PINNED_INTERFACE_LOCALE.store(value, std::sync::atomic::Ordering::Relaxed);
+#[derive(Clone, Copy)]
+enum ThreadInterfaceLocale {
+    /// 没有接管：读写都走进程级值。
+    Idle,
+    /// 接管中：读写都走线程内的值。
+    Active(Locale),
+    /// 守卫已交还：之后的写入直接丢弃（见 `set_interface_locale`）。
+    Released,
 }
 
-static INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// 钉住的界面语言；`u8::MAX` 表示没有钉住。只在测试构建里存在。
 #[cfg(test)]
-static PINNED_INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+thread_local! {
+    static THREAD_INTERFACE_LOCALE: std::cell::Cell<ThreadInterfaceLocale> = const { std::cell::Cell::new(ThreadInterfaceLocale::Idle) };
+}
+
+/// 测试用：让当前线程接管界面语言，作用域结束（含 panic）时交还。
+///
+/// 接管期间外壳渲染（`set_interface_locale`）只写线程内的值，`interface_locale()` 也先读线程内的值；
+/// 别的线程继续看到进程级默认值，并行跑的用例不会因为这里渲染英文界面而读到英文的后端文案。
+/// 交还之后线程上的写入直接丢弃：测试体返回后还会有延迟渲染，那一帧不能再把语言带出去。
+/// 产品构建里没有它，外壳发布界面语言的行为不变。
+#[cfg(test)]
+pub struct ThreadInterfaceLocaleGuard(());
+
+#[cfg(test)]
+impl ThreadInterfaceLocaleGuard {
+    pub fn new() -> Self {
+        THREAD_INTERFACE_LOCALE.with(|slot| slot.set(ThreadInterfaceLocale::Active(Locale::ZhCn)));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ThreadInterfaceLocaleGuard {
+    fn drop(&mut self) {
+        THREAD_INTERFACE_LOCALE.with(|slot| slot.set(ThreadInterfaceLocale::Released));
+    }
+}
 
 macro_rules! dict {
     ($($key:literal => $zh:literal, $en:literal;)*) => {

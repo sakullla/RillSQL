@@ -31,39 +31,45 @@ fn request_of(model: &mut WorkbenchModel, token: crate::application::tasks::Task
 }
 
 /// 渲染外壳会把模型语言写进进程级的 `i18n::INTERFACE_LOCALE`（`chrome.rs` 的 `render_root`）。
-/// 英文渲染的用例结束后要把它恢复成默认中文：守卫等后端文案按这个值取语言，
-/// 并行跑的中文断言用例（例如 `-- read_only` 里的拦截原因）会读到英文提示而失败。
-/// 守卫在 panic 时也会恢复；英文段结束得早就再显式调一次 `restore`，把窗口收得更小。
-struct InterfaceLocaleGuard {
-    pinned: bool,
+/// 渲染英文界面的用例用这个守卫让当前线程接管界面语言：这一帧只写线程内的值，
+/// 并行跑的守卫用例（后端文案按进程级值取语言）不会被带成英文。守卫在作用域结束（含 panic）时交还。
+type InterfaceLocaleGuard = crate::i18n::ThreadInterfaceLocaleGuard;
+
+/// 片段表是进程内唯一一份，列表高度跟着它变：写它的用例串行跑，
+/// 免得一条用例正在点击表单按钮时，另一条用例改写片段表把按钮位置挪走。
+static SNIPPET_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 往进程内唯一的片段表里放一条临时片段：名称与前缀都带 uuid，不会和别的用例撞上。
+/// 作用域结束（含 panic）时把自己那条删掉，免得留在全局表里影响并行的用例。
+struct TempSnippet {
+    store: std::sync::Arc<crate::state::SnippetStore>,
+    name: String,
+    prefix: String,
 }
 
-impl InterfaceLocaleGuard {
-    /// 需要后端文案跟着界面语言走的用例（确认层、定义查看器的错误来自后端）：不钉住，
-    /// 用完（含 panic）把进程级界面语言恢复成默认中文。
-    fn new() -> Self {
-        Self { pinned: false }
+impl TempSnippet {
+    /// 只占名字与前缀；片段本身由用例通过界面写进去（保存路径）。
+    fn new(dir: &std::path::Path, tag: &str) -> Self {
+        let store = crate::state::snippets::install_global(dir);
+        let id = uuid::Uuid::new_v4();
+        Self { store, name: format!("t10-{tag}-{id}"), prefix: format!("t10{tag}{}", id.simple()) }
     }
 
-    /// 只检查英文界面排版的用例：把进程级界面语言钉在默认中文，渲染外壳时不再改它，
-    /// 并行的守卫用例永远读不到英文；用完（含 panic）取消钉住并恢复成默认中文。
-    fn pinned() -> Self {
-        crate::i18n::pin_interface_locale(Some(crate::i18n::Locale::ZhCn));
-        Self { pinned: true }
+    /// 直接写一条进去（删除路径）。
+    fn seeded(dir: &std::path::Path, tag: &str) -> Self {
+        let this = Self::new(dir, tag);
+        this.store.upsert(None, &this.name, &this.prefix, "SELECT 1").expect("写一条片段");
+        this
     }
 
-    /// 立刻把进程级界面语言恢复成默认中文（模型语言不动，下一次渲染会重新发布）。
-    fn restore(&self) {
-        crate::i18n::set_interface_locale(crate::i18n::Locale::ZhCn);
+    fn listed(&self) -> bool {
+        crate::state::snippets::global().is_some_and(|store| store.list().iter().any(|item| item.name == self.name))
     }
 }
 
-impl Drop for InterfaceLocaleGuard {
+impl Drop for TempSnippet {
     fn drop(&mut self) {
-        if self.pinned {
-            crate::i18n::pin_interface_locale(None);
-        }
-        self.restore();
+        let _ = self.store.remove(&self.name);
     }
 }
 
@@ -1785,8 +1791,6 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
                 cx.update(|cx| view.update(cx, |view, _| view.model.shell.sidebar_open = true));
             }
         }
-        // 这一档可能刚用英文渲染过：先把进程级界面语言收回默认中文，别留给并行的用例。
-        _interface_locale.restore();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -11433,8 +11437,6 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
             })
             .unwrap();
         assert_eq!(rendered.0, Some(true), "{width}: 键盘切换后的当前页签表达选中");
-        // 这一档可能刚用英文渲染过：先把进程级界面语言收回默认中文，别留给并行的用例。
-        _interface_locale.restore();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -16929,9 +16931,8 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
 /// 连接名拿到的宽度与同名的可写连接行只差这个徽标本身。
 #[gpui_kit::test]
 fn explorer_read_only_marker_does_not_take_width_from_the_connection_name(cx: &mut gpui_kit::TestAppContext) {
-    // 这个用例只看英文界面下的排版：把进程级界面语言钉在默认中文，渲染外壳时不再改它，
-    // 并行跑的守卫用例不会因为这里渲染英文而读到英文拦截原因。用例结束（含 panic）时取消钉住。
-    let _interface_locale = InterfaceLocaleGuard::pinned();
+    // 这个用例只看英文界面下的排版：让当前线程接管界面语言，渲染英文界面不会把后端文案的语言带给并行的用例。
+    let _interface_locale = InterfaceLocaleGuard::new();
     let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-width-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let services = services_at(&dir);
@@ -17732,19 +17733,16 @@ fn snippet_form_body_is_a_multi_line_editor_that_keeps_line_breaks(cx: &mut gpui
 }
 
 /// R4：片段删除确认层的命令路由——点删除只进确认；Esc、点遮罩与取消按钮都只是取消，片段表不动；
-/// 没有待确认的片段时，确认命令什么都不做。
+/// 三条取消路径关闭确认层后，键盘焦点都落在「新增片段」按钮上；没有待确认的片段时，确认命令什么都不做。
 #[gpui_kit::test]
 fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: &mut gpui_kit::TestAppContext) {
+    let _snippet_store = SNIPPET_STORE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-delete-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
-    // 片段表是进程内唯一一份，别的用例也会往里写：只盯住本用例自己那一条。
-    let store = crate::state::snippets::install_global(&dir);
-    let name = format!("t10-cancel-{}", uuid::Uuid::new_v4());
-    store.upsert(None, &name, "t10cancel", "SELECT 1").expect("写一条片段");
-    let kept = |cx: &mut gpui_kit::TestAppContext| {
-        cx.update(|_| crate::state::snippets::global().is_some_and(|store| store.list().iter().any(|item| item.name == name)))
-    };
+    // 片段表是进程内唯一一份，别的用例也会往里写：只盯住本用例自己那一条，结束时（含 panic）删掉。
+    let snippet = TempSnippet::seeded(&dir, "cancel");
+    let name = snippet.name.clone();
     let pending = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).model.snippets.pending_delete.clone());
     let ask = |cx: &mut gpui_kit::TestAppContext| {
         cx.update(|cx| {
@@ -17754,6 +17752,15 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
                 view.perform(&format!("snippet-delete-{name}"), cx);
             })
         });
+    };
+    // 关闭确认层后焦点必须回到列表区的「新增片段」按钮，而不是跟着消失的按钮一起落到界外。
+    let assert_focus_on_new = |cx: &mut gpui_kit::TestAppContext, what: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let focused = window.focused(cx).unwrap_or_else(|| panic!("{what}：键盘焦点不能落在界外"));
+            assert!(focused == view.read(cx).snippet_new_focus, "{what}：焦点要在「新增片段」按钮上");
+        })
+        .unwrap();
     };
     ask(cx);
     assert_eq!(pending(cx).as_deref(), Some(name.as_str()), "点删除只是进入确认");
@@ -17767,9 +17774,10 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     })
     .unwrap();
     assert!(pending(cx).is_none(), "Esc 取消确认");
-    assert!(kept(cx), "取消不触碰片段表");
+    assert!(snippet.listed(), "取消不触碰片段表");
+    assert_focus_on_new(cx, "Esc 取消");
 
-    // 点遮罩也是取消。
+    // 点遮罩也是取消，焦点同样回到「新增片段」。
     ask(cx);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -17779,7 +17787,8 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     })
     .unwrap();
     assert!(pending(cx).is_none(), "点遮罩取消确认");
-    assert!(kept(cx), "点遮罩不触碰片段表");
+    assert!(snippet.listed(), "点遮罩不触碰片段表");
+    assert_focus_on_new(cx, "点遮罩取消");
 
     // 取消按钮同理。
     ask(cx);
@@ -17790,13 +17799,13 @@ fn snippet_delete_confirmation_cancels_on_escape_backdrop_and_cancel_button(cx: 
     })
     .unwrap();
     assert!(pending(cx).is_none(), "取消按钮取消确认");
-    assert!(kept(cx), "取消按钮不触碰片段表");
+    assert!(snippet.listed(), "取消按钮不触碰片段表");
+    assert_focus_on_new(cx, "取消按钮取消");
 
     // 没有待确认的片段时，确认命令什么都不做，也不改片段表。
     cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-confirm-delete", cx)));
     assert!(pending(cx).is_none());
-    assert!(kept(cx), "没有待确认的片段时确认命令不写盘");
-    let _ = store.remove(&name);
+    assert!(snippet.listed(), "没有待确认的片段时确认命令不写盘");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -17891,19 +17900,20 @@ fn a_multi_line_snippet_body_is_inserted_verbatim(cx: &mut gpui_kit::TestAppCont
 /// 焦点交给列表区的「新增片段」按钮，从那里按 Tab 还能继续往后走。
 #[gpui_kit::test]
 fn snippet_save_success_leaves_keyboard_focus_on_the_new_snippet_button(cx: &mut gpui_kit::TestAppContext) {
+    let _snippet_store = SNIPPET_STORE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     use crate::app::views::settings::SnippetField;
     let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-focus-save-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
-    let store = crate::state::snippets::install_global(&dir);
-    let name = format!("t10-focus-{}", uuid::Uuid::new_v4());
+    // 片段表是进程内唯一一份：名称与前缀都带 uuid，结束时（含 panic）把自己那条删掉。
+    let snippet = TempSnippet::new(&dir, "save");
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             view.perform("settings", cx);
             view.perform("settings-section-editor", cx);
             view.perform("snippet-new", cx);
-            view.model.snippets.set(SnippetField::Name, name.clone());
-            view.model.snippets.set(SnippetField::Prefix, "t10focus".into());
+            view.model.snippets.set(SnippetField::Name, snippet.name.clone());
+            view.model.snippets.set(SnippetField::Prefix, snippet.prefix.clone());
             view.model.snippets.set(SnippetField::Body, "SELECT 1".into());
         })
     });
@@ -17923,21 +17933,19 @@ fn snippet_save_success_leaves_keyboard_focus_on_the_new_snippet_button(cx: &mut
         assert!(next != view.read(cx).snippet_new_focus, "按 Tab 要能走到别的控件");
     })
     .unwrap();
-    assert!(store.list().iter().any(|item| item.name == name), "片段已经写盘");
-    // 片段表是进程内唯一一份：用完把自己那条删掉，别留给并行的用例。
-    let _ = store.remove(&name);
+    assert!(snippet.listed(), "片段已经写盘");
 }
 
 /// R4：删除确认层打开时键盘焦点先进「取消」；Tab 到「删除」再回车才写盘；
 /// 删除成功后焦点回到列表区的「新增片段」按钮，不会落在界外。
 #[gpui_kit::test]
 fn snippet_delete_layer_takes_focus_and_delete_success_leaves_it_on_a_control(cx: &mut gpui_kit::TestAppContext) {
+    let _snippet_store = SNIPPET_STORE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-focus-delete-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
-    let store = crate::state::snippets::install_global(&dir);
-    let name = format!("t10-delete-{}", uuid::Uuid::new_v4());
-    store.upsert(None, &name, "t10del", "SELECT 1").expect("写一条片段");
+    let snippet = TempSnippet::seeded(&dir, "delete");
+    let name = snippet.name.clone();
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             view.perform("settings", cx);
@@ -17950,12 +17958,12 @@ fn snippet_delete_layer_takes_focus_and_delete_success_leaves_it_on_a_control(cx
         assert!(window.try_find("snippet-delete-confirm").is_some(), "确认层画出来");
         let focused = window.focused(cx).expect("确认层打开时键盘焦点要进确认层");
         assert!(focused == view.read(cx).snippet_delete_cancel_focus, "初始焦点在「取消」按钮上");
-        assert!(store.list().iter().any(|item| item.name == name), "进入确认层不写盘");
+        assert!(snippet.listed(), "进入确认层不写盘");
         // Tab 到「删除」，回车才写盘。
         window.press("tab", cx);
         let on_confirm = window.focused(cx).expect("Tab 之后焦点仍在确认层");
         assert!(on_confirm == view.read(cx).snippet_delete_confirm_focus, "Tab 走到「删除」按钮");
-        assert!(store.list().iter().any(|item| item.name == name), "Tab 不写盘");
+        assert!(snippet.listed(), "Tab 不写盘");
         window.press("enter", cx);
         window.render_frame(cx);
         assert!(window.try_find("snippet-delete-confirm").is_none(), "确认后确认层收起");
@@ -17966,5 +17974,116 @@ fn snippet_delete_layer_takes_focus_and_delete_success_leaves_it_on_a_control(cx
         assert!(next != view.read(cx).snippet_new_focus, "按 Tab 要能走到别的控件");
     })
     .unwrap();
-    assert!(store.list().iter().all(|item| item.name != name), "回车确认后才写盘删除");
+    assert!(!snippet.listed(), "回车确认后才写盘删除");
+}
+
+/// R4：表单里的「取消」与「换一个表单」同样不能让焦点落到界外——输入框与正文编辑器随表单一起消失，
+/// 焦点交给列表区的「新增片段」按钮，从那里按 Tab 还能继续往后走。
+#[gpui_kit::test]
+fn snippet_form_cancel_and_form_replacement_hand_focus_to_the_new_snippet_button(cx: &mut gpui_kit::TestAppContext) {
+    let _snippet_store = SNIPPET_STORE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    use crate::app::views::settings::SnippetField;
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-focus-cancel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 窗口给高一些：片段表单连同多行正文编辑器要整块落在视口里，「取消」按钮才点得到。
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1360., 1400.);
+    let stored = TempSnippet::seeded(&dir, "form");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            view.perform("snippet-new", cx);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 先在表单里打字：焦点在名称输入框里。
+        view.update(cx, |view, cx| {
+            view.model.snippets.set(SnippetField::Name, "草稿".into());
+            view.model.snippets.set(SnippetField::Prefix, "draft".into());
+            view.model.snippets.set(SnippetField::Body, "SELECT 1".into());
+            view.fields.focus(DraftField::SnippetName, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx), "焦点在名称输入框里");
+        // 鼠标点「取消」：表单连同输入框一起消失。
+        window.click("snippet-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-group-snippet-form").is_none(), "取消后表单收起");
+        let focused = window.focused(cx).expect("取消表单后键盘焦点不能落在界外");
+        assert!(focused == view.read(cx).snippet_new_focus, "焦点在「新增片段」按钮上");
+        window.press("tab", cx);
+        let next = window.focused(cx).expect("按 Tab 之后焦点仍在某个控件上");
+        assert!(next != view.read(cx).snippet_new_focus, "按 Tab 要能走到别的控件");
+    })
+    .unwrap();
+
+    // 表单开着时点另一条的「编辑」：旧表单被替换，焦点同样交给「新增片段」。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-new", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |view, cx| view.fields.focus(DraftField::SnippetName, window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx), "焦点回到名称输入框里");
+        view.update(cx, |view, cx| view.perform(&format!("snippet-edit-{}", stored.name), cx));
+        window.render_frame(cx);
+        assert!(window.try_find("settings-group-snippet-form").is_some(), "换成编辑另一条后表单还在");
+        let focused = window.focused(cx).expect("替换表单后键盘焦点不能落在界外");
+        assert!(focused == view.read(cx).snippet_new_focus, "焦点在「新增片段」按钮上");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R4：删除确认层带 focus trap——确认层开着时 Tab 只在「取消」与「删除」之间循环，
+/// 不会走到被遮住的表单输入框或正文编辑器上；关闭后 trap 失效，焦点照常交给「新增片段」。
+#[gpui_kit::test]
+fn snippet_delete_layer_traps_tab_inside_while_it_is_open(cx: &mut gpui_kit::TestAppContext) {
+    let _snippet_store = SNIPPET_STORE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-snippet-trap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let snippet = TempSnippet::seeded(&dir, "trap");
+    let name = snippet.name.clone();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("settings", cx);
+            view.perform("settings-section-editor", cx);
+            // 确认层后面留着一个打开的表单：它的输入框与正文编辑器都在 Tab 序列里。
+            view.perform("snippet-new", cx);
+            view.perform(&format!("snippet-delete-{name}"), cx);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let trap = view.read(cx).snippet_delete_focus.clone();
+        let (cancel, confirm) = {
+            let view = view.read(cx);
+            (view.snippet_delete_cancel_focus.clone(), view.snippet_delete_confirm_focus.clone())
+        };
+        assert!(window.focused(cx).is_some_and(|focused| focused == cancel), "初始焦点在「取消」按钮上");
+        // 停靠点只有两个：按再多也必须留在这一层里，并且两个按钮都会被走到。
+        for round in 0..6 {
+            window.press("tab", cx);
+            let focused = window.focused(cx).expect("Tab 之后焦点仍在某个控件上");
+            assert!(focused == cancel || focused == confirm, "第 {round} 次 Tab 逃出了确认层");
+            assert!(trap.contains_focused(window, cx), "第 {round} 次 Tab 后焦点应在确认层容器内");
+            assert!(
+                !view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx)
+                    && !view.read(cx).fields.is_focused(DraftField::SnippetPrefix, window, cx),
+                "第 {round} 次 Tab 走到了被遮住的表单输入框"
+            );
+        }
+        // Esc 关闭确认层：trap 随之失效，焦点交给「新增片段」，再按 Tab 能走出去。
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let after = window.focused(cx).expect("关闭确认层后键盘焦点不能落在界外");
+        assert!(after == view.read(cx).snippet_new_focus, "焦点在「新增片段」按钮上");
+        window.press("tab", cx);
+        let next = window.focused(cx).expect("按 Tab 之后焦点仍在某个控件上");
+        assert!(next != view.read(cx).snippet_new_focus, "trap 关闭后按 Tab 要能走出确认层");
+    })
+    .unwrap();
+    assert!(snippet.listed(), "取消确认不写盘");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -3029,7 +3029,10 @@ impl WorkbenchModel {
             return Effect::None;
         }
         // 片段删除确认层：点遮罩等于取消，片段与文件都不变。
-        if self.snippets.pending_delete.take().is_some() {
+        // 走 `cancel_delete`：确认层连同它聚焦的按钮一起消失，键盘焦点交给列表区的「新增片段」按钮，
+        // 与 Esc、取消按钮落在同一个目标上。
+        if self.snippets.pending_delete.is_some() {
+            self.snippets.cancel_delete();
             return Effect::None;
         }
         if self.ddl_view.as_ref().is_some_and(|view| !view.copy_only) {

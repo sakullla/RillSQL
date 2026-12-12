@@ -9475,6 +9475,8 @@ impl Workbench {
     /// 片段删除确认层（R4）：与对象树的危险操作同一套模态确认——先看要删的是哪一条，
     /// 取消不碰片段与文件，确认后才写盘删除。
     /// 确认层打开时键盘焦点先进「取消」按钮：键盘用户不用鼠标就能取消，Tab 到「删除」再回车才写盘。
+    /// 确认层带 focus trap：Tab 只在「取消」与「删除」之间循环，不会走到被遮住的表单输入框或正文编辑器。
+    /// 关闭后这一层不再渲染，trap 随之失效，不会把焦点拉回来和「新增片段」按钮抢。
     fn snippet_delete_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let Some(name) = self.model.snippets.pending_delete.clone() else {
@@ -9491,6 +9493,7 @@ impl Workbench {
             body,
             &p,
         )
+        .focus_trap("snippet-delete-confirm", &self.snippet_delete_focus)
         .test_support()
         .child(
             kit::modal_actions()

@@ -183,6 +183,8 @@ pub struct Workbench {
     pub(super) snippet_new_focus: FocusHandle,
     pub(super) snippet_delete_cancel_focus: FocusHandle,
     pub(super) snippet_delete_confirm_focus: FocusHandle,
+    /// 删除确认层的 focus trap 容器句柄：Tab 只在这一层里循环。
+    pub(super) snippet_delete_focus: FocusHandle,
     /// 页签、资源树行、状态栏等位置的转圈：每个位置一个隔离实体，动画帧不通知工作台。
     pub(super) spinners: crate::ui::loading::SpinnerPool,
     /// 页签条的缓存视图：编辑器光标闪烁、转圈动画只把工作台标脏，不通知它；
@@ -539,6 +541,7 @@ impl Workbench {
             snippet_new_focus: cx.focus_handle().tab_stop(true),
             snippet_delete_cancel_focus: cx.focus_handle().tab_stop(true),
             snippet_delete_confirm_focus: cx.focus_handle().tab_stop(true),
+            snippet_delete_focus: cx.focus_handle(),
             spinners: crate::ui::loading::SpinnerPool::new(),
             tab_strip_host: cx.new(|_| TabStripHost { workbench: weak_self }),
             tab_picker: None,

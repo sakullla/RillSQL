@@ -140,26 +140,30 @@ pub struct SnippetPanel {
 impl SnippetPanel {
     /// 开始新增一条片段。
     pub fn open_new(&mut self) {
+        // 表单已经开着时是「换一个表单」：原来聚焦的输入框或正文编辑器随旧草稿一起消失，
+        // 键盘焦点交给列表区的「新增片段」按钮。
+        self.focus_new = self.draft.is_some();
         self.draft = Some(SnippetDraft::default());
         self.problem = None;
         self.notice = None;
-        self.focus_new = false;
     }
 
     /// 把已有片段放进表单编辑。
     pub fn open_edit(&mut self, snippet: &crate::state::Snippet) {
+        // 同 `open_new`：替换已打开的表单时焦点交给「新增片段」按钮。
+        self.focus_new = self.draft.is_some();
         self.draft = Some(SnippetDraft::editing(snippet));
         self.problem = None;
         self.notice = None;
-        self.focus_new = false;
     }
 
     /// 放弃草稿；已保存的片段不受影响。
     pub fn cancel(&mut self) {
+        // 表单连同聚焦的输入框一起消失：键盘焦点交给列表区的「新增片段」按钮。
+        self.focus_new = self.draft.is_some();
         self.draft = None;
         self.problem = None;
         self.notice = None;
-        self.focus_new = false;
     }
 
     pub fn set(&mut self, field: SnippetField, value: String) {
