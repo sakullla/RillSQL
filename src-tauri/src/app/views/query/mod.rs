@@ -1120,6 +1120,28 @@ impl QueryPane {
         (self.desk.active_id().map(str::to_owned), self.desk.view_gen(), self.desk.statement(), self.busy(), self.exchange_context())
     }
 
+    /// 交换面板全量导出用的查询来源：当前展示结果对应的用户原文语句与产生它的目标。
+    /// 固定结果、多语句、多结果集、没有结果集或没有执行目标时返回 None：这些不能重新执行导出。
+    /// 返回顺序：(connection_id, engine, database, 用户原文语句, 是否单条语句且单结果集)。
+    pub fn exchange_query_source(&self) -> Option<(String, String, String, String, bool)> {
+        // 固定结果不是当前这次执行的结果，重新执行得到的是另一份数据。
+        if self.desk.shown_pinned_target().is_some() {
+            return None;
+        }
+        let view = self.desk.shown_result()?;
+        // 一次执行里多于一条语句、或这条语句返回多个结果集时，不重新执行导出。
+        let single = self.desk.results().len() == 1 && view.result_set.is_none();
+        if !single || view.status != "ok" || view.columns.is_empty() {
+            return None;
+        }
+        let target = self.desk.results_target()?;
+        let sql = view.sql.trim();
+        if sql.is_empty() {
+            return None;
+        }
+        Some((target.connection_id, target.engine, target.database, sql.to_owned(), true))
+    }
+
     /// 当前查询目标的连接 / 库，用于交换面板标明来源。
     pub fn exchange_context(&self) -> String {
         let target = match self.desk.shown_pinned_target() { Some(target) => target, None => self.desk.results_target().or_else(|| self.desk.target()) };

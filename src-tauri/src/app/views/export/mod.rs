@@ -93,6 +93,29 @@ impl ExchangeCondition {
     }
 }
 
+/// 查询结果全量导出的来源：把当前结果集对应的用户原文语句交给流式导出通道，
+/// 在同一业务会话上不带读取上限重新执行。多语句、多结果集与固定结果时为 None。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryExportSource {
+    pub connection_id: String,
+    pub engine: String,
+    pub database: String,
+    /// 用户原文语句（`StatementView.sql`），不是带读取上限的 `sent_sql`。
+    pub sql: String,
+    /// 单条语句、单结果集；多语句脚本与多结果集为 false。
+    pub single: bool,
+}
+
+impl QueryExportSource {
+    /// 与导出通道同一份闸门：整段恰好一条语句且守卫判定为只读才允许重新执行。
+    pub fn gate(&self) -> Result<String, String> {
+        if !self.single {
+            return Err(crate::i18n::text(crate::i18n::interface_locale(), "ui.exchange.fullQueryGate"));
+        }
+        crate::grid::commands::query_export_gate(&self.engine, &self.sql)
+    }
+}
+
 /// 面板当前展示的来源快照。列、已读取行、目标与全量能力全部随它切换，
 /// 不再从 shell 的 table_spec 兜底，避免查询页拿到上一张表的目标。
 #[derive(Debug, Default)]
@@ -113,11 +136,20 @@ pub struct ExchangeSource {
     pub preview_bytes: Option<usize>,
     /// 当前已应用的条件（R13）；全表导出用同一份，分页/计数/导出口径一致。
     pub condition: ExchangeCondition,
+    /// 查询来源可重新执行的语句；表数据来源与不可重新执行的查询结果为 None。
+    pub query: Option<QueryExportSource>,
 }
 
 impl ExchangeSource {
     pub fn full_available(&self) -> bool {
-        self.kind == ExchangeSourceKind::Table && self.table.is_some() && !self.running
+        if self.running {
+            return false;
+        }
+        match self.kind {
+            ExchangeSourceKind::Table => self.table.is_some(),
+            // 查询结果要能重新执行才谈全量：单条、只读、闸门通过。
+            ExchangeSourceKind::Query => self.query.as_ref().is_some_and(|query| query.gate().is_ok()),
+        }
     }
 
     pub fn has_columns(&self) -> bool {
@@ -148,6 +180,12 @@ pub struct ExchangePane {
     /// 已读取行的导出上限；None 表示整个已读取范围。
     row_limit: Option<usize>,
     export_request: Option<ExportRequest>,
+    /// 查询结果全量导出：已确认「将重新执行这条语句并导出全部行」；来源变化时重置。
+    full_acknowledged: bool,
+    /// 正在等用户确认重新执行这条语句。
+    full_confirm: bool,
+    /// 正在跑的全量导出属于哪条连接：取消时据此向服务器发出取消。
+    full_connection: Option<String>,
     loaded: Option<Arc<crate::export::LoadedExport>>,
     loaded_control: Option<(String, Arc<crate::export::ExportControl>)>,
     dump_request: Option<DumpRequest>,
@@ -198,6 +236,9 @@ impl ExchangePane {
             format_name: "csv".to_owned(),
             row_limit: None,
             export_request: None,
+            full_acknowledged: false,
+            full_confirm: false,
+            full_connection: None,
             loaded: None,
             loaded_control: None,
             dump_request: None,
@@ -254,6 +295,8 @@ impl ExchangePane {
             self.mapping_attempted = false;
             self.confirmed = false;
             self.row_limit = None;
+            self.full_acknowledged = false;
+            self.full_confirm = false;
         }
         self.source = source;
     }
@@ -286,6 +329,15 @@ impl ExchangePane {
             "exchange-pick" => self.pick(cx),
             "exchange-export-loaded" => self.prompt_save(SaveKind::Loaded, cx),
             "exchange-export-full" => self.prompt_save(SaveKind::Full, cx),
+            "exchange-full-confirm" => {
+                self.full_confirm = false;
+                self.full_acknowledged = true;
+                self.prompt_save(SaveKind::Full, cx);
+            }
+            "exchange-full-cancel" => {
+                self.full_confirm = false;
+                self.notice = String::new();
+            }
             "exchange-dump" => self.prompt_save(SaveKind::Dump, cx),
             "exchange-migrate" => self.prompt_migrate(cx),
             "exchange-task-cancel" => self.cancel_current(),
@@ -533,8 +585,19 @@ impl ExchangePane {
         if self.source.kind.is_query() {
             match kind {
                 SaveKind::Full => {
-                    self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullQueryOnly"));
-                    return;
+                    // 查询结果的全量导出会重新执行这条语句：先确认，再选保存路径。
+                    // 来源还在执行时交给下面统一的「来源正在执行」说明，不在这里重复判定。
+                    if !self.source.running {
+                        if !self.source.full_available() {
+                            self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullQueryGate"));
+                            return;
+                        }
+                        if !self.full_acknowledged {
+                            self.full_confirm = true;
+                            self.notice = i18n::text(self.locale, "ui.exchange.fullConfirm");
+                            return;
+                        }
+                    }
                 }
                 SaveKind::Dump => {
                     self.block("dump", "dump", i18n::text(self.locale, "ui.exchange.dumpQueryOnly"));
@@ -600,7 +663,12 @@ impl ExchangePane {
                     return;
                 }
             },
-            Ok(Ok(None)) => return,
+            Ok(Ok(None)) => {
+                // 取消了保存对话框：这次确认作废，下次还要重新确认。
+                self.full_acknowledged = false;
+                self.full_confirm = false;
+                return;
+            }
             Ok(Err(error)) => {
                 let (id, kind) = save_slot(kind);
                 self.fail_open(id, kind, error.to_string());
@@ -707,20 +775,63 @@ impl ExchangePane {
     }
 
     fn start_full(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.source.kind.is_query() {
-            self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullQueryOnly"));
-            return;
-        }
         if self.source.running {
             self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullSourceRunning"));
             return;
         }
-        let Some(table) = self.source.table.as_ref().map(copy_table) else {
-            self.fail_open("full", "export", i18n::text(self.locale, "ui.exchange.fullNoTable"));
-            return;
+        let request = if self.source.kind.is_query() {
+            let Some(query) = self.source.query.clone() else {
+                self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullQueryGate"));
+                return;
+            };
+            // 面板自己给出原因：闸门的判定与导出通道同一份，但界面文案走 i18n，中英文都有。
+            if query.gate().is_err() {
+                self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullQueryGate"));
+                return;
+            }
+            self.query_full_request(&query, path)
+        } else {
+            let Some(table) = self.source.table.as_ref().map(copy_table) else {
+                self.fail_open("full", "export", i18n::text(self.locale, "ui.exchange.fullNoTable"));
+                return;
+            };
+            self.full_request(table, path)
         };
-        let request = self.full_request(table, path);
+        // 确认只对这一次导出有效：下一次全量导出还要重新确认。
+        self.full_acknowledged = false;
+        self.full_confirm = false;
         self.launch_full(request, cx);
+    }
+
+    /// 查询结果全量导出的请求：带用户原文语句，不追加读取上限。
+    /// 表名只用于 INSERT 格式的落点，与「导出已读取的行」用同一个名字。
+    fn query_full_request(&self, query: &QueryExportSource, path: std::path::PathBuf) -> ExportRequest {
+        ExportRequest {
+            id: format!("full-{}", uuid::Uuid::new_v4()),
+            mode: "query".to_owned(),
+            table: TableRef {
+                connection_id: query.connection_id.clone(),
+                database: query.database.clone(),
+                schema: String::new(),
+                table: "查询结果".to_owned(),
+                engine: query.engine.clone(),
+                include_foreign_keys: false,
+            },
+            filters: Vec::new(),
+            sort: None,
+            search: None,
+            filter_expression: None,
+            limit: 0,
+            truncated: false,
+            statement: query.sql.clone(),
+            acknowledged: true,
+            path: path.display().to_string(),
+            delimiter: ",".to_owned(),
+            null_token: "NULL".to_owned(),
+            bom: false,
+            header: true,
+            format: self.format_name.clone(),
+        }
     }
 
     /// 全表导出的请求：带着界面上已应用的同一份条件。SQL 表达式、关键字和结构化条件
@@ -751,11 +862,29 @@ impl ExchangePane {
         let services = Arc::clone(&self.services);
         let view = cx.entity().downgrade();
         let id = request.id.clone();
+        self.full_connection = Some(request.table.connection_id.clone());
         self.log.push(TaskView::running(id.clone(), "export", i18n::text(self.locale, "export.task.running")));
+        // 导出进行中按固定间隔重绘已写行数；这条任务结束后重绘循环自己结束。
+        let ticker_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                let keep = this
+                    .update(cx, |pane, cx| {
+                        cx.notify();
+                        pane.log.tasks.iter().any(|task| task.running_now() && task.id == ticker_id)
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |_, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             crate::app::views::grid::runtime_for_views().spawn(async move {
-                let result = export_full(&services.connections, &services.tasks, &request, false).await;
+                let result = export_full(&services.connections, &services.tasks, &services.query, &request, false).await;
                 let _ = tx.send(result);
             });
             let settled = rx.await;
@@ -765,6 +894,9 @@ impl ExchangePane {
                         match settled {
                             Ok(result) => this.store_task(&id, "export", result, cx),
                             Err(_) => this.fail_open(&id, "export", i18n::text(this.locale, "ui.exchange.noTaskResult")),
+                        }
+                        if !this.log.tasks.iter().any(|task| task.running_now() && task.id == id) {
+                            this.full_connection = None;
                         }
                         cx.notify();
                     });
@@ -1046,12 +1178,12 @@ impl ExchangePane {
         }
     }
 
-    /// 全量导出为什么不能用：来源是查询结果、来源还在执行、没有当前表。
+    /// 全量导出为什么不能用：来源还在执行、查询结果没有可重新执行的单条只读语句、没有当前表。
     fn full_block_key(&self) -> &'static str {
-        if self.source.kind.is_query() {
-            "ui.exchange.fullQueryOnly"
-        } else if self.source.running {
+        if self.source.running {
             "ui.exchange.fullSourceRunning"
+        } else if self.source.kind.is_query() {
+            "ui.exchange.fullQueryGate"
         } else {
             "ui.exchange.fullNoTable"
         }
@@ -1131,6 +1263,15 @@ impl ExchangePane {
                 "export" => {
                     crate::grid::request_grid_export_cancel(&id);
                     self.services.tasks.cancel_owner_tasks("export");
+                    // 本地停止与文件清理是保证；连接有可用取消通道时一并触发服务器端取消。
+                    if let Some(connection) = self.full_connection.clone() {
+                        let service = Arc::clone(&self.services.connections);
+                        crate::app::views::grid::runtime_for_views().spawn(async move {
+                            if let Some(transport) = service.cancel_transport(&connection) {
+                                let _ = transport.deliver().await;
+                            }
+                        });
+                    }
                 }
                 "import" => self.services.tasks.cancel_owner_tasks("import"),
                 _ => self.services.tasks.cancel_owner_tasks(kind),
@@ -1160,9 +1301,6 @@ impl ExchangePane {
         lines.push(i18n::fill(&i18n::text(self.locale, "ui.exchange.loadedRows"), &[("count", &self.source.rows.len().to_string()), ("partial", "")]));
         if self.source.truncated {
             lines.push(i18n::text(self.locale, "ui.exchange.line.partial"));
-        }
-        if self.source.kind.is_query() && !self.source.full_available() {
-            lines.push(i18n::text(self.locale, "ui.exchange.line.noFull"));
         }
         if self.source.running {
             lines.push(i18n::text(self.locale, "ui.exchange.queryRunning"));
@@ -1209,6 +1347,15 @@ impl Render for ExchangePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some((id, control)) = &self.loaded_control {
             if let Some(task) = self.log.tasks.iter_mut().find(|task| &task.id == id) { task.done_rows = control.done_rows(); }
+        }
+        // 流式全量导出把已写行数写回任务状态：面板在这里读出来显示。
+        for task in self.log.tasks.iter_mut() {
+            if !task.running_now() || task.kind != "export" {
+                continue;
+            }
+            if let Some(done) = crate::grid::commands::export_progress_rows(&task.id) {
+                task.done_rows = done;
+            }
         }
         if !self.open {
             return div().id("exchange-idle");
@@ -1419,19 +1566,45 @@ impl Render for ExchangePane {
         } else {
             blocked.push(("exchange-exchange-export-loaded", t("export.export.loaded"), BlockedAction::ExportLoaded));
         }
-        if complete_query && loaded_ready {
+        if complete_query && loaded_ready && !self.source.full_available() {
             // 见上：完整的查询结果没有“更全”的版本可导。
         } else if self.source.full_available() {
+            let hint = if self.source.kind.is_query() { t("ui.exchange.fullHintQuery") } else { t("ui.exchange.fullHint") };
             export = export.child(action_row(
                 "exchange-exchange-export-full",
                 IconName::Download,
                 t("export.export.full"),
-                t("ui.exchange.fullHint"),
+                hint,
                 &p,
                 act("exchange-export-full"),
             ));
         } else {
             blocked.push(("exchange-exchange-export-full", t("export.export.full"), BlockedAction::ExportFull));
+        }
+        if self.full_confirm {
+            // 查询结果的全量导出会重新执行这条语句：先确认，再选保存路径。
+            export = export.child(
+                div()
+                    .id("exchange-full-confirm")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::SM))
+                    .p(px(Space::MD))
+                    .rounded(px(Radius::PANEL))
+                    .bg(p.chrome)
+                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(t("ui.exchange.fullConfirm")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(Space::SM))
+                            .child(kit::tool_button("exchange-exchange-full-cancel", None, t("ui.exchange.fullConfirmNo"), act("exchange-full-cancel")))
+                            .child(kit::primary_button("exchange-exchange-full-confirm", Some(IconName::Check), t("ui.exchange.fullConfirmYes"), act("exchange-full-confirm"))),
+                    )
+                    .into_any_element(),
+            );
         }
         // 全库导出与跨库迁移都要有当前表；来源还在执行时迁移也要等。
         let has_table = !self.source.kind.is_query() && self.source.table.is_some();
@@ -1619,7 +1792,22 @@ impl Render for ExchangePane {
                             .flex()
                             .flex_col()
                             .child(div().truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(task.kind.to_owned())))
-                            .child(div().truncate().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(if task.detail.is_empty() { task.path.clone().unwrap_or_default() } else { task.detail.clone() }))),
+                            .child(div().truncate().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(if task.detail.is_empty() { task.path.clone().unwrap_or_default() } else { task.detail.clone() })))
+                            // 任务详情：实际发送的语句（用户原文，不含自动追加的读取上限）。
+                            .when(task.sent_sql.is_some(), |this| {
+                                this.child(
+                                    div()
+                                        .id("exchange-task-sent-sql")
+                                        .test_support()
+                                        .truncate()
+                                        .text_size(px(TypeScale::XS))
+                                        .text_color(p.text_faint)
+                                        .child(SharedString::from(i18n::fill(
+                                            &i18n::text(locale, "ui.exchange.sentSql"),
+                                            &[("sql", task.sent_sql.as_deref().unwrap_or_default())],
+                                        ))),
+                                )
+                            }),
                     )
                     .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(format!("{} {}", task.done_rows, i18n::text(locale, "ui.grid.rows")))))
                     .child(kit::pill(t(task.label_key()), fg, bg))
@@ -1925,6 +2113,7 @@ mod tests {
             context: "笔记 / main".to_owned(),
             preview_bytes: Some(crate::grid::DEFAULT_PREVIEW_BYTES),
             condition: Default::default(),
+            query: None,
         }
     }
 
@@ -1983,14 +2172,27 @@ mod tests {
             context: "笔记 / main".to_owned(),
             preview_bytes: None,
             condition: Default::default(),
+            query: None,
         }
     }
 
+    fn query_source_with(sql: &str, single: bool) -> ExchangeSource {
+        let mut source = query_source(false);
+        source.query = Some(QueryExportSource {
+            connection_id: "notes".to_owned(),
+            engine: "sqlite".to_owned(),
+            database: "main".to_owned(),
+            sql: sql.to_owned(),
+            single,
+        });
+        source
+    }
+
     #[test]
-    fn query_source_has_no_full_capability_and_reports_running_not_success() {
+    fn query_source_without_a_statement_has_no_full_capability_and_reports_running_not_success() {
         let mut pane = exchange_pane();
         pane.bind_source(query_source(true));
-        assert!(!pane.source().full_available(), "查询结果没有全量导出能力");
+        assert!(!pane.source().full_available(), "执行中的查询结果没有全量导出能力");
         let text = pane.lines().join("\n");
         assert!(text.contains("来源 当前查询结果"), "{text}");
         assert!(text.contains("目标 查询结果"), "{text}");
@@ -1999,9 +2201,39 @@ mod tests {
         assert!(!text.contains("已完成"), "{text}");
 
         pane.bind_source(query_source(false));
+        assert!(!pane.source().full_available(), "没有可重新执行的语句时不能声称全量能力");
         let text = pane.lines().join("\n");
-        assert!(text.contains("全量导出不可用"), "{text}");
+        assert!(!text.contains("全量导出不可用"), "面板不再重复一行不可用说明：{text}");
         assert!(!text.contains("查询正在执行"), "{text}");
+    }
+
+    /// 查询结果的全量导出只在「单条 + 只读」时开放；多语句与非只读语句只能导出已读取的行。
+    #[test]
+    fn query_full_export_needs_a_single_read_only_statement() {
+        let mut pane = exchange_pane();
+        pane.bind_source(query_source_with("SELECT label FROM notes", true));
+        assert!(pane.source().full_available(), "单条只读语句可以重新执行并全量导出");
+        pane.bind_source(query_source_with("SELECT label FROM notes", false));
+        assert!(!pane.source().full_available(), "多语句或多结果集不能重新执行导出");
+        pane.bind_source(query_source_with("SELECT 1; SELECT 2", true));
+        assert!(!pane.source().full_available(), "多语句不能重新执行导出");
+        pane.bind_source(query_source_with("DELETE FROM notes", true));
+        assert!(!pane.source().full_available(), "非只读语句不能重新执行导出");
+        assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullQueryGate");
+    }
+
+    /// 查询结果的全量导出请求带用户原文语句，不追加读取上限；确认前不弹保存对话框。
+    #[test]
+    fn query_full_request_carries_the_user_statement_after_confirmation() {
+        let mut pane = exchange_pane();
+        pane.bind_source(query_source_with("SELECT label FROM notes WHERE id > 2", true));
+        let query = pane.source().query.clone().expect("查询来源");
+        let request = pane.query_full_request(&query, std::path::PathBuf::from("/tmp/query.csv"));
+        assert_eq!(request.mode, "query");
+        assert_eq!(request.statement, "SELECT label FROM notes WHERE id > 2", "发出去的是用户原文，不追加读取上限");
+        assert!(request.acknowledged, "确认过的重新执行才发出");
+        assert_eq!(request.table.connection_id, "notes");
+        assert!(request.filters.is_empty() && request.search.is_none() && request.filter_expression.is_none());
     }
 
     /// 英文界面里导入导出面板的文字（来源分段、文字清单、不可用原因、取消说明）不含中文。
@@ -2238,6 +2470,7 @@ mod unified_state_tests {
             context: "笔记 / main".to_owned(),
             preview_bytes: None,
             condition: Default::default(),
+            query: None,
         }
     }
 
@@ -2254,6 +2487,7 @@ mod unified_state_tests {
             context: "笔记 / main".to_owned(),
             preview_bytes: None,
             condition: Default::default(),
+            query: None,
         }
     }
 
@@ -2286,7 +2520,7 @@ mod unified_state_tests {
         pane.bind_source(query_source(&["label"], true));
         assert_eq!(pane.blocked_reason(BlockedAction::ExportLoaded), "ui.exchange.queryRunning");
         assert_eq!(pane.blocked_next(BlockedAction::ExportLoaded), "ui.exchange.next.waitRead");
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullQueryOnly");
+        assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullSourceRunning");
         assert_eq!(pane.blocked_reason(BlockedAction::Dump), "ui.exchange.dumpQueryOnly");
         assert_eq!(pane.blocked_reason(BlockedAction::Migrate), "ui.exchange.migrateQueryOnly");
 
@@ -2617,7 +2851,7 @@ mod unified_state_tests {
             let export = window.within("exchange-export-card");
             let loaded = export.try_find("exchange-exchange-export-loaded").expect("导出结果");
             assert_eq!(loaded.role(), Some(gpui_kit::Role::Button));
-            assert!(export.try_find("exchange-exchange-export-full").is_none(), "完整结果不再列出不可用的全量导出");
+            assert!(export.try_find("exchange-exchange-export-full").is_none(), "没有可重新执行的语句时，完整结果不再列出不可用的全量导出");
         })
         .unwrap();
         let mut partial = query_source(&["city", "total"], false);
@@ -2629,5 +2863,40 @@ mod unified_state_tests {
             assert!(export.try_find("exchange-exchange-export-full").is_some(), "截断的结果仍说明全量导出不可用");
         })
         .unwrap();
+    }
+
+    /// 单条只读语句的查询结果列出可用的全量导出；点它先确认「将重新执行这条语句并导出全部行」，
+    /// 确认之后才弹保存路径对话框。
+    #[gpui_kit::test]
+    fn query_full_export_asks_for_confirmation_before_the_save_dialog(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, pane) = open_pane(cx, 900.);
+        let mut source = query_source(&["city", "total"], false);
+        source.truncated = true;
+        source.query = Some(QueryExportSource {
+            connection_id: "notes".to_owned(),
+            engine: "sqlite".to_owned(),
+            database: "main".to_owned(),
+            sql: "SELECT city, total FROM orders".to_owned(),
+            single: true,
+        });
+        bind(cx, &pane, source);
+        frame(cx, window);
+        cx.update_window(window, |_, window, _cx| {
+            let export = window.within("exchange-export-card");
+            assert!(export.try_find("exchange-exchange-export-full").is_some(), "单条只读语句的查询结果可以全量导出");
+        })
+        .unwrap();
+
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.command("exchange-export-full", cx)));
+        assert!(!cx.did_prompt_for_new_path(), "确认之前不弹保存对话框");
+        cx.update_window(window, |_, window, _cx| {
+            let export = window.within("exchange-export-card");
+            assert!(export.try_find("exchange-full-confirm").is_some(), "先给出重新执行的确认");
+        })
+        .unwrap();
+
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.command("exchange-full-confirm", cx)));
+        assert!(cx.did_prompt_for_new_path(), "确认之后才选保存路径");
     }
 }

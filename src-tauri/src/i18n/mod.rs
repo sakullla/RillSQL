@@ -1513,7 +1513,17 @@ dict! {
     "ui.exchange.kind.table" => "当前表数据", "Current table data";
     "ui.exchange.kind.query" => "当前查询结果", "Current query result";
     "ui.exchange.importBusy" => "导入还在进行，不能再次确认。", "An import is still running; it can't be confirmed again.";
-    "ui.exchange.fullQueryOnly" => "当前来源是查询结果，不能全量导出；只能导出已读取的行。", "The source is a query result, so a full export isn't possible; only the loaded rows can be exported.";
+    "ui.exchange.fullQueryGate" => "当前查询结果不是单条只读语句，不能重新执行并全量导出；只能导出已读取的行。", "The current query result is not a single read-only statement, so it can't be re-run for a full export; only the loaded rows can be exported.";
+    "ui.exchange.fullConfirm" => "将重新执行这条语句并导出全部行。", "This statement will be run again and every row will be exported.";
+    "ui.exchange.fullConfirmYes" => "确认并选择保存位置", "Confirm and choose where to save";
+    "ui.exchange.fullConfirmNo" => "取消", "Cancel";
+    "ui.exchange.fullHintQuery" => "重新执行这条语句，导出服务器返回的全部行", "Run this statement again and export every row the server returns";
+    "ui.exchange.sentSql" => "实际发送的语句：{sql}", "Statement actually sent: {sql}";
+    "query.export.busy" => "这条连接正在全量导出，导出结束后才能执行查询。", "A full export is running on this connection; queries can run once it finishes.";
+    "export.gate.multi" => "完整导出只接受单条语句；多语句脚本只能导出已读取的行。", "A full export accepts a single statement only; a multi-statement script can only export the loaded rows.";
+    "export.gate.notReadOnly" => "这条语句会写入或无法判定为只读，不能重新执行导出；只能导出已读取的行。", "This statement writes or cannot be judged read-only, so it can't be re-run for a full export; only the loaded rows can be exported.";
+    "export.gate.unacknowledged" => "执行前需说明会重新执行这条语句。", "The statement has to be acknowledged as re-run before it is executed.";
+    "query.export.queryRunning" => "这个连接已有正在执行的查询，等它结束后再全量导出。", "A query is already running on this connection; start the full export after it finishes.";
     "ui.exchange.dumpQueryOnly" => "当前来源是查询结果，不能全库导出；先切换到当前表数据。", "The source is a query result, so the database can't be dumped; switch to the current table data first.";
     "ui.exchange.sourceRunning" => "来源正在执行，结果尚未就绪，不能导出。", "The source is still running and its result isn't ready, so it can't be exported.";
     "ui.exchange.queryRunningExport" => "查询正在执行，结果尚未就绪，不能导出。", "The query is still running and its result isn't ready, so it can't be exported.";
@@ -1534,7 +1544,6 @@ dict! {
     "ui.exchange.line.queryTarget" => "目标 查询结果", "Target: query result";
     "ui.exchange.loadedRows" => "已读取 {count} 行{partial}", "{count} rows loaded{partial}";
     "ui.exchange.line.partial" => "仅已读取部分", "Only partly loaded";
-    "ui.exchange.line.noFull" => "全量导出不可用：查询结果只有已读取的行", "Full export unavailable: a query result only has its loaded rows";
     "ui.exchange.line.format" => "格式 {format}", "Format {format}";
     "ui.exchange.line.rangeFirst" => "范围 前 {limit} 行", "Range: first {limit} rows";
     "ui.exchange.line.rangeAll" => "范围 全部已读取行", "Range: all loaded rows";

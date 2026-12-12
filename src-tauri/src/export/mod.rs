@@ -14,7 +14,7 @@ pub use parse::ParsedTable;
 pub use tasks::{prefer_cancel, Phase, TaskLog, TaskView};
 pub use write::{render, render_insert_for, LoadedExport, ExportControl};
 #[allow(unused_imports)]
-pub use xlsx::{read_xlsx, workbook_initializations, workbook_test_lock, write_xlsx};
+pub use xlsx::{read_xlsx, workbook_initializations, workbook_test_lock, write_xlsx, XlsxStream};
 
 #[cfg(test)]
 mod tests;

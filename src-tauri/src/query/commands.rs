@@ -1,6 +1,6 @@
 //! 查询命令：在已打开的会话上执行、取消，并把已发起的语句写入本机历史。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,9 @@ pub struct QueryState {
     /// 只用来画只读标识（网格徽标、状态栏、连接行）；写入是否放行由守卫每次回读配置库判定，
     /// 不依赖这份快照。
     read_only: Arc<Mutex<HashMap<String, bool>>>,
+    /// 正在全量导出的连接（R2）：只占位，不建运行记录。查询窗口据此立即给出提示，
+    /// 而不是在这条连接的业务会话租约上静默等待。
+    holds: Arc<Mutex<HashSet<String>>>,
 }
 
 struct RunSlot {
@@ -128,6 +131,7 @@ impl QueryState {
             history_path,
             history: Arc::new(tokio::sync::Mutex::new(None)),
             read_only: Arc::new(Mutex::new(HashMap::new())),
+            holds: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -357,6 +361,10 @@ pub(crate) async fn start_workbench_run(
 }
 
 fn reserve_run(state: &QueryState, snapshot: RunDto, cancel_flag: Arc<AtomicBool>) -> Result<Reservation, String> {
+    // 全量导出占位先看：查询窗口立即得到「这条连接正在全量导出」，而不是在租约上静默等待。
+    if export_holds(state, &snapshot.connection_id) {
+        return Err(export_busy_message());
+    }
     let mut runs = state.runs.lock().expect("runs");
     if runs.values().any(|slot| slot_busy(slot, &snapshot.connection_id)) {
         return Err("这个连接已有正在执行的查询。可以切换到其他标签继续编辑。".to_owned());
@@ -376,6 +384,40 @@ fn reserve_run(state: &QueryState, snapshot: RunDto, cancel_flag: Arc<AtomicBool
         slot,
         active: true,
     })
+}
+
+fn export_holds(state: &QueryState, connection_id: &str) -> bool {
+    state.holds.lock().expect("holds").contains(connection_id)
+}
+
+fn export_busy_message() -> String {
+    crate::i18n::text(crate::i18n::interface_locale(), "query.export.busy")
+}
+
+/// 全量导出期间占住这条连接的查询占位。只占位、不建运行记录：
+/// 查询窗口在发起执行时立即拿到明确提示，导出结束或取消时占位随 `ConnectionHold` 释放。
+pub struct ConnectionHold {
+    state: QueryState,
+    connection_id: String,
+}
+
+impl Drop for ConnectionHold {
+    fn drop(&mut self) {
+        self.state.holds.lock().expect("holds").remove(&self.connection_id);
+    }
+}
+
+/// 占住这条连接的查询占位。这条连接上已有执行中的查询或导出时拒绝，不排队等待。
+pub fn reserve_connection(state: &QueryState, connection_id: &str) -> Result<ConnectionHold, String> {
+    let mut holds = state.holds.lock().expect("holds");
+    if holds.contains(connection_id) {
+        return Err(export_busy_message());
+    }
+    if state.runs.lock().expect("runs").values().any(|slot| slot_busy(slot, connection_id)) {
+        return Err(crate::i18n::text(crate::i18n::interface_locale(), "query.export.queryRunning"));
+    }
+    holds.insert(connection_id.to_owned());
+    Ok(ConnectionHold { state: state.clone(), connection_id: connection_id.to_owned() })
 }
 
 fn finish_run(slot: &RunSlot, batch: exec::BatchReport, notices: &[String]) {
@@ -964,5 +1006,33 @@ mod resource_tests {
             assert!(state.is_connection_busy("db"));
             assert_eq!(reservation.slot.snapshot.lock().unwrap().statements[0].rows.len(), 1000);
         }
+    }
+
+    /// 全量导出只占位、不建运行记录：导出期间这条连接上的查询立即被拒绝并说明原因，
+    /// 导出结束或取消后占位随 `ConnectionHold` 释放。
+    #[test]
+    fn export_hold_rejects_new_runs_and_releases_on_drop() {
+        let state = QueryState::new(PathBuf::new());
+        let hold = reserve_connection(&state, "db").expect("占位");
+        assert!(export_holds(&state, "db"));
+        assert_eq!(state.retained_run_count(), 0, "只占位，不建运行记录");
+        let refused = reserve_run(&state, snapshot("next", "running"), Arc::new(AtomicBool::new(false))).err().expect("导出期间不能发起查询");
+        assert!(refused.contains("全量导出"), "{refused}");
+        assert!(reserve_connection(&state, "db").is_err(), "同一条连接不重复占位");
+        assert!(reserve_connection(&state, "other").is_ok(), "别的连接不受影响");
+
+        drop(hold);
+        assert!(!export_holds(&state, "db"));
+        assert!(reserve_run(&state, snapshot("next", "running"), Arc::new(AtomicBool::new(false))).is_ok());
+    }
+
+    /// 这条连接上有执行中的查询时不排队等租约：直接拒绝全量导出。
+    #[test]
+    fn export_hold_refuses_while_a_query_is_running() {
+        let state = QueryState::new(PathBuf::new());
+        let _reservation = reserve_run(&state, snapshot("active", "running"), Arc::new(AtomicBool::new(false))).unwrap();
+        let refused = reserve_connection(&state, "db").err().expect("执行中的查询期间不能开始全量导出");
+        assert!(refused.contains("正在执行的查询"), "{refused}");
+        assert!(!export_holds(&state, "db"));
     }
 }

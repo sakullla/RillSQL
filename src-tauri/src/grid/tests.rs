@@ -115,7 +115,17 @@ fn csv_distinguishes_null_and_partial_files_follow_cancel_or_failure() {
     assert!(partial.notice.contains("不是完整结果"));
     assert!(select_export_gate("/* c */ SELECT 1").is_ok());
     assert!(select_export_gate("DELETE FROM t").is_err());
-    assert!(select_export_gate("SELECT 1; DELETE FROM t").unwrap_err().contains("单条"));
+    // 闸门的拒绝原因走 i18n：两种语言各有一条，断言不依赖测试进程当前的界面语言。
+    let gate_text = |key: &str| [crate::i18n::text(crate::i18n::Locale::ZhCn, key), crate::i18n::text(crate::i18n::Locale::En, key)];
+    assert!(gate_text("export.gate.multi").contains(&select_export_gate("SELECT 1; DELETE FROM t").unwrap_err()));
+    // 闸门是「整段恰好一条语句」且「守卫判定为只读」：只读的非 SELECT 写法也能重新执行，
+    // 非只读语句（含 INSERT … RETURNING）与多语句只能导出已读取的行。
+    assert!(select_export_gate("WITH t AS (SELECT 1) SELECT * FROM t").is_ok(), "只读的 CTE 可以重新执行导出");
+    assert!(select_export_gate("SELECT 1; SELECT 2").is_err(), "多语句不能重新执行导出");
+    assert!(select_export_gate("INSERT INTO t VALUES (1) RETURNING id").is_err(), "INSERT … RETURNING 不能重新执行导出");
+    assert!(select_export_gate("CALL p()").is_err(), "无法判定是否会写入的语句不能重新执行导出");
+    // 发出去的是用户原文：闸门不追加也不放大读取上限。
+    assert_eq!(select_export_gate("SELECT 1 LIMIT 5").unwrap(), "SELECT 1 LIMIT 5");
     let blocked = plan_export(Origin::Query, ExportScope::Full, Some("UPDATE t SET a = 1"), true, "q.csv");
     assert!(!blocked.allowed);
     let allowed = plan_export(Origin::Query, ExportScope::Full, Some("SELECT 1"), false, "q.csv");
@@ -537,7 +547,11 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     .await;
     assert!(query.success);
     assert_eq!(query.written_rows, 1);
+    // 任务详情要显示实际发送的语句：用户原文，没有自动追加的读取上限。
+    assert_eq!(query.sent_sql.as_deref(), Some("SELECT id, note FROM customers WHERE id = 3"));
     assert!(fs::read_to_string(query.path.unwrap()).unwrap().contains("他说\"\"你好\"\""));
+    // 流式写入期间把已写行数写回任务状态；任务结束后清掉，最终行数以结果为准。
+    assert_eq!(super::commands::export_progress_rows("query"), None, "任务结束后不留进度");
     let denied = live::run_export(&session, &spec("denied", ExportMode::Query, &dir.join("denied.csv").display().to_string(), 0, true, "DELETE FROM customers", true)).await;
     assert!(!denied.success);
     assert_eq!(denied.status, "blocked");
@@ -1122,7 +1136,8 @@ async fn xlsx_full_export_writes_select_and_table_rows_and_skips_updates() {
     let denied = live::run_export(&session, &update).await;
     assert!(!denied.success);
     assert_eq!(denied.status, "blocked");
-    assert!(denied.message.contains("SELECT"), "{}", denied.message);
+    let not_read_only = [crate::i18n::text(crate::i18n::Locale::ZhCn, "export.gate.notReadOnly"), crate::i18n::text(crate::i18n::Locale::En, "export.gate.notReadOnly")];
+    assert!(not_read_only.contains(&denied.message), "{}", denied.message);
     assert!(!denied.message.contains("未知导出格式"), "{}", denied.message);
     assert!(denied.path.is_none());
     assert!(!update_path.exists());

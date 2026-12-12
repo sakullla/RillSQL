@@ -2692,7 +2692,7 @@ fn exchange_source_follows_the_active_item_and_query_source_blocks_full_export(c
         assert!(text.contains("来源 当前查询结果"), "{text}");
         assert!(text.contains("目标 查询结果"), "{text}");
         assert!(text.contains("已读取 1 行"), "{text}");
-        assert!(text.contains("全量导出不可用"), "{text}");
+        assert!(!text.contains("全量导出不可用"), "面板不再重复一行不可用说明：{text}");
         view.exchange_generation(cx)
     });
 
@@ -2766,6 +2766,103 @@ fn exchange_source_follows_the_active_item_and_query_source_blocks_full_export(c
         assert!(text.contains("来源 当前查询结果"), "{text}");
         assert!(text.contains("已读取 1 行"), "{text}");
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 查询结果的全量导出从真实 QueryPane 取来源：单条只读语句的结果带用户原文语句，
+/// 面板列出全量导出，点它先确认「将重新执行这条语句并导出全部行」，确认之后才弹保存对话框；
+/// 多语句的结果不带来源，入口保持不可用。
+#[gpui_kit::test]
+fn query_full_export_starts_from_the_real_query_pane(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    use crate::app::views::export::ExchangeSourceKind;
+    use crate::query::desk::StatementView;
+
+    let dir = std::env::temp_dir().join(format!("rillsql-exchange-query-full-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    let (window, view) = open_workbench(cx, services, false);
+
+    let statement = |sql: &str| StatementView {
+        sql: sql.to_owned(),
+        sent_sql: Some(format!("{sql} LIMIT 100")),
+        rewrite: None,
+        rewrite_anchor: None,
+        status: "ok".to_owned(),
+        message: String::new(),
+        columns: vec!["id".to_owned(), "label".to_owned()],
+        rows: vec![vec![Some("1".to_owned()), Some("a".to_owned())]],
+        truncated: true,
+        affected: None,
+        elapsed_ms: Some(3),
+        error_at: None,
+        error_code: None,
+        range: None,
+        error_mark: None,
+        result_set: None,
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.perform("new-query", cx);
+            let query = view.model.active_tab.clone().expect("query item");
+            view.model.set_query_target(&query, Some("notes".to_owned()), Some("笔记".to_owned()), Some("main".to_owned()), Some("sqlite".to_owned()));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let query = view.read(cx).query.clone();
+        query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id, label FROM item")], cx));
+        view.update(cx, |view, cx| view.perform("open-exchange", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.exchange_kind(cx), ExchangeSourceKind::Query);
+        let source = view.exchange_query_source(cx).expect("单条只读语句的结果带来源");
+        assert_eq!(source.connection_id, "notes");
+        assert_eq!(source.database, "main");
+        assert_eq!(source.engine, "sqlite");
+        // 用户原文，不是带读取上限的 sent_sql。
+        assert_eq!(source.sql, "SELECT id, label FROM item");
+        assert!(source.single);
+        assert!(view.exchange_full_available(cx), "单条只读语句的查询结果可以全量导出");
+    });
+
+    // 发起：先确认，再选保存路径。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("exchange-export-full", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(!cx.did_prompt_for_new_path(), "确认之前不弹保存对话框");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("exchange-full-confirm", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_new_path(), "确认之后才选保存路径");
+
+    // 多语句的结果不带来源：入口保持不可用。
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let query = view.read(cx).query.clone();
+        query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id FROM item"), statement("SELECT label FROM item")], cx));
+        view.update(cx, |view, cx| view.perform("open-exchange", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.exchange_query_source(cx).is_none(), "多语句不能重新执行导出");
+        assert!(!view.exchange_full_available(cx));
+    });
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

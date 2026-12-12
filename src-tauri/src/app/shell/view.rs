@@ -12,7 +12,7 @@ use crate::app::views::admin::AdminPane;
 use crate::app::views::compare::{CompareContext, ComparePane};
 use crate::app::views::connections::blank_draft;
 use crate::app::views::diagram::DiagramPane;
-use crate::app::views::export::{ExchangePane, ExchangeSource, ExchangeSourceKind};
+use crate::app::views::export::{ExchangePane, ExchangeSource, ExchangeSourceKind, QueryExportSource};
 use crate::app::views::grid::{GridPane, GridTarget};
 use crate::app::views::mongo::MongoPane;
 use crate::app::views::object_editor::{EditorRequest, ObjectEditorPane};
@@ -1571,6 +1571,17 @@ impl Workbench {
     #[cfg(test)]
     pub fn exchange_columns(&self, cx: &App) -> Vec<String> {
         self.exchange.read(cx).source().columns.clone()
+    }
+
+    /// 面板当前绑定的查询导出来源（来自真实 QueryPane，不是手工构造的来源）。
+    #[cfg(test)]
+    pub fn exchange_query_source(&self, cx: &App) -> Option<QueryExportSource> {
+        self.exchange.read(cx).source().query.clone()
+    }
+
+    #[cfg(test)]
+    pub fn exchange_full_available(&self, cx: &App) -> bool {
+        self.exchange.read(cx).source().full_available()
     }
 
     #[cfg(test)]
@@ -3535,6 +3546,8 @@ impl Workbench {
             ExchangeSourceKind::Query => {
                 let pane = self.query.read(cx);
                 let (columns, rows) = if include_rows { let (columns, rows, _) = pane.exchange_result(); (columns, rows) } else { (pane.exchange_columns(), Vec::new()) };
+                // 全量导出要重新执行当前结果对应的用户原文语句；查询页给不出单条只读语句时为空。
+                let query = pane.exchange_query_source().map(|(connection_id, engine, database, sql, single)| QueryExportSource { connection_id, engine, database, sql, single });
                 ExchangeSource {
                     kind: ExchangeSourceKind::Query,
                     item: self.exchange_item.clone(),
@@ -3549,6 +3562,7 @@ impl Workbench {
                     preview_bytes: None,
                     // 查询结果没有可重读的表：网格不会借 SQL 筛选重跑语句，导出口径就是这些已读取行。
                     condition: Default::default(),
+                    query,
                 }
             }
             ExchangeSourceKind::Table => {
@@ -3579,6 +3593,7 @@ impl Workbench {
                         context: String::new(),
                         preview_bytes: None,
                         condition: Default::default(),
+                        query: None,
                     };
                 }
                 let rows = if include_rows { self.table.read(cx).exchange_sheet().2 } else { Vec::new() };
@@ -3607,6 +3622,7 @@ impl Workbench {
                     preview_bytes: Some(preview_bytes),
                     // 全表导出带的就是这一份已应用条件，导出与分页、计数同口径。
                     condition: self.table.read(cx).exchange_condition(),
+                    query: None,
                 }
             }
         }

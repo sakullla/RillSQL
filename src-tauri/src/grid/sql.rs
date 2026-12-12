@@ -376,6 +376,9 @@ pub fn select_export_gate(sql: &str) -> Result<String, String> {
 }
 
 /// 导出闸门走 query 的语句扫描，并带上引擎。
+/// 重新执行并完整导出只允许「整段恰好一条语句」且「守卫判定为只读」的情况：
+/// 多语句脚本与非只读语句（含 `INSERT … RETURNING`）只能导出已读取的行。
+/// 返回的是用户原文语句：既不追加也不放大 LIMIT/TOP/FETCH。
 pub fn select_export_gate_for(engine: &str, sql: &str) -> Result<String, String> {
     let report = crate::query::split_sql(engine, sql);
     if let Some(reason) = report.refusal {
@@ -390,15 +393,14 @@ pub fn select_export_gate_for(engine: &str, sql: &str) -> Result<String, String>
     if statements.is_empty() {
         return Err("没有可导出的语句".to_owned());
     }
+    let locale = crate::i18n::interface_locale();
     if statements.len() > 1 {
-        return Err("完整导出只接受单条 SELECT 语句".to_owned());
+        return Err(crate::i18n::text(locale, "export.gate.multi"));
     }
-    let statement = statements[0].clone();
-    let keyword = statement.chars().take_while(|ch| ch.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase();
-    if keyword != "SELECT" {
-        return Err("只有 SELECT 可以重新执行并完整导出".to_owned());
+    if !crate::query::split::is_guarded_read_only(engine, sql) {
+        return Err(crate::i18n::text(locale, "export.gate.notReadOnly"));
     }
-    Ok(statement)
+    Ok(statements[0].clone())
 }
 
 /// 网格不再保留自己的词法，只转发 query::split_sql。

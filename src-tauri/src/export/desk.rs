@@ -192,7 +192,30 @@ pub fn export_loaded(spec: &LoadedExport) -> TaskView {
     spec.write()
 }
 
-pub async fn export_full(service: &Service, tasks: &TaskBoard, request: &ExportRequest, cancel_late: bool) -> Result<TaskView, String> {
+pub async fn export_full(
+    service: &Service,
+    tasks: &TaskBoard,
+    query: &crate::query::QueryState,
+    request: &ExportRequest,
+    cancel_late: bool,
+) -> Result<TaskView, String> {
+    let query_mode = request.mode == "query";
+    // 查询结果的全量导出要在同一业务会话上重新执行：先占住这条连接的查询占位，
+    // 导出期间查询窗口立即得到「这条连接正在全量导出」，结束或取消时随 hold 释放。
+    let hold = if query_mode {
+        match crate::query::commands::reserve_connection(query, &request.table.connection_id) {
+            Ok(hold) => Some(hold),
+            Err(message) => return Ok(TaskView::finish(request.id.clone(), "export", Phase::Blocked, 0, message, None)),
+        }
+    } else {
+        None
+    };
+    // 任务详情要显示实际发送的语句：用户原文，不含自动追加的读取上限。闸门不通过时不显示。
+    let sent_sql = if query_mode {
+        crate::grid::commands::query_export_gate(&request.table.engine, &request.statement).ok()
+    } else {
+        None
+    };
     let token = tasks.begin("export");
     let dto = crate::application::grid::export(service, request).await?;
     let written = dto.written_rows;
@@ -234,6 +257,11 @@ pub async fn export_full(service: &Service, tasks: &TaskBoard, request: &ExportR
     } else {
         task
     };
+    let task = match sent_sql {
+        Some(sql) => task.with_sent_sql(sql),
+        None => task,
+    };
+    drop(hold);
     Ok(if cancel_late { prefer_cancel(task, true) } else { task })
 }
 

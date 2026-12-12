@@ -19,16 +19,24 @@ pub struct TaskView {
     pub detail: String,
     pub path: Option<String>,
     pub success: bool,
+    /// 这次任务实际发给服务器的语句（查询结果全量导出）：用户原文，不含自动追加的读取上限。
+    pub sent_sql: Option<String>,
 }
 
 impl TaskView {
     pub fn running(id: impl Into<String>, kind: &'static str, detail: impl Into<String>) -> Self {
-        Self { id: id.into(), kind, phase: Phase::Running, done_rows: 0, detail: detail.into(), path: None, success: false }
+        Self { id: id.into(), kind, phase: Phase::Running, done_rows: 0, detail: detail.into(), path: None, success: false, sent_sql: None }
     }
 
     pub fn finish(id: impl Into<String>, kind: &'static str, phase: Phase, done_rows: u64, detail: impl Into<String>, path: Option<String>) -> Self {
         let success = phase == Phase::Done;
-        Self { id: id.into(), kind, phase, done_rows, detail: detail.into(), path, success }
+        Self { id: id.into(), kind, phase, done_rows, detail: detail.into(), path, success, sent_sql: None }
+    }
+
+    /// 记下实际发送的语句，任务详情据此显示「实际发送的语句」。
+    pub fn with_sent_sql(mut self, sql: impl Into<String>) -> Self {
+        self.sent_sql = Some(sql.into());
+        self
     }
 
     pub fn label_key(&self) -> &'static str {

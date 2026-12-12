@@ -316,6 +316,7 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     sqlite_file(&file, &["CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)", "INSERT INTO items (id, note) VALUES (1, NULL), (2, '乙'), (3, '丙')"]).await;
     let service = open_service(&dir, "items", &file).await;
     let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
     let columns = vec!["id".into(), "note".into()];
     let loaded_rows = vec![vec![Some("1".into()), None]];
     for format in ["csv", "json", "xlsx", "markdown", "insert"] {
@@ -341,7 +342,7 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
 
     for format in ["csv", "json", "xlsx", "markdown", "insert"] {
         let path = dir.join(format!("full.{format}"));
-        let task = export_full(&service, &tasks, &export_request("full", "table-full", &path, format, 0, false, "", true), false).await.unwrap();
+        let task = export_full(&service, &tasks, &query, &export_request("full", "table-full", &path, format, 0, false, "", true), false).await.unwrap();
         assert_eq!(task.phase, Phase::Done, "{format} {}", task.detail);
         assert!(task.success, "{format} {}", task.detail);
         assert_eq!(task.done_rows, 3, "{format}");
@@ -359,19 +360,49 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     }
 
     let partial_path = dir.join("partial.csv");
-    let partial = export_full(&service, &tasks, &export_request("part", "table-loaded", &partial_path, "csv", 1, true, "", true), false).await.unwrap();
+    let partial = export_full(&service, &tasks, &query, &export_request("part", "table-loaded", &partial_path, "csv", 1, true, "", true), false).await.unwrap();
     assert_eq!(partial.phase, Phase::Partial, "{}", partial.detail);
     assert!(!partial.success);
     assert_eq!(partial.done_rows, 1);
     assert!(partial.detail.contains("不是完整结果") || partial.path.as_deref().unwrap_or("").contains("（部分）"), "{}", partial.detail);
 
     let blocked = dir.join("blocked.csv");
-    let denied = export_full(&service, &tasks, &export_request("deny", "query", &blocked, "csv", 0, false, "UPDATE items SET note = 'x'", true), false)
+    let denied = export_full(&service, &tasks, &query, &export_request("deny", "query", &blocked, "csv", 0, false, "UPDATE items SET note = 'x'", true), false)
         .await
         .unwrap();
     assert_eq!(denied.phase, Phase::Blocked, "{}", denied.detail);
     assert!(!denied.success);
     assert!(!blocked.exists());
+    assert!(denied.sent_sql.is_none(), "闸门没通过时不显示实际发送的语句");
+
+    // 查询结果全量导出：整张表重新执行一遍，文件行数等于服务器返回的行数，
+    // 任务详情带实际发送的语句（用户原文，没有自动追加的读取上限）。
+    let query_path = dir.join("query-full.csv");
+    let query_task = export_full(&service, &tasks, &query, &export_request("qfull", "query", &query_path, "csv", 0, false, "SELECT id, note FROM items", true), false)
+        .await
+        .unwrap();
+    assert_eq!(query_task.phase, Phase::Done, "{}", query_task.detail);
+    assert!(query_task.success, "{}", query_task.detail);
+    assert_eq!(query_task.done_rows, 3, "{}", query_task.detail);
+    assert_eq!(query_task.sent_sql.as_deref(), Some("SELECT id, note FROM items"));
+    let query_body = fs::read_to_string(&query_path).unwrap();
+    assert!(query_body.contains("乙") && query_body.contains("丙"), "{query_body}");
+    assert!(!query_body.contains("LIMIT"), "发出去的是用户原文：{query_body}");
+    // 导出结束后占位释放：这条连接可以再次开始全量导出。
+    assert!(crate::query::commands::reserve_connection(&query, "items").is_ok(), "导出结束后查询占位必须释放");
+
+    // 五种格式走同一条流式通道，任务详情都带实际发送的语句。
+    for format in ["csv", "json", "xlsx", "markdown", "insert"] {
+        let path = dir.join(format!("query-full.{format}"));
+        let task = export_full(&service, &tasks, &query, &export_request("qfull-format", "query", &path, format, 0, false, "SELECT id, note FROM items", true), false)
+            .await
+            .unwrap();
+        assert_eq!(task.phase, Phase::Done, "{format} {}", task.detail);
+        assert!(task.success, "{format} {}", task.detail);
+        assert_eq!(task.done_rows, 3, "{format}");
+        assert_eq!(task.sent_sql.as_deref(), Some("SELECT id, note FROM items"), "{format}");
+        assert!(path.is_file(), "{format}");
+    }
 
     let relative = stage_loaded("rel", "csv", Path::new("rows.csv"), columns.clone(), loaded_rows.clone(), false, "items");
     let rejected = super::export_loaded(&relative);
@@ -396,7 +427,7 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     assert!(failure.path.as_deref().unwrap_or("").contains(".partial"), "{failure:?}");
 
     let late_path = dir.join("late.csv");
-    let late = export_full(&service, &tasks, &export_request("late", "table-full", &late_path, "csv", 0, false, "", true), true).await.unwrap();
+    let late = export_full(&service, &tasks, &query, &export_request("late", "table-full", &late_path, "csv", 0, false, "", true), true).await.unwrap();
     assert_eq!(late.phase, Phase::Cancelled, "{}", late.detail);
     assert!(!late.success);
     assert_eq!(late.done_rows, 3, "{}", late.detail);
@@ -464,7 +495,7 @@ async fn sqlite_dump_and_migrate_report_real_ranges_and_do_not_call_cancel_succe
 
 #[test]
 fn exchange_source_capabilities_follow_the_selected_source() {
-    use crate::app::views::export::{ExchangeSource, ExchangeSourceKind};
+    use crate::app::views::export::{ExchangeSource, ExchangeSourceKind, QueryExportSource};
 
     let table = ExchangeSource {
         kind: ExchangeSourceKind::Table,
@@ -478,11 +509,12 @@ fn exchange_source_capabilities_follow_the_selected_source() {
         context: "items / main".to_owned(),
         preview_bytes: Some(crate::grid::DEFAULT_PREVIEW_BYTES),
         condition: Default::default(),
+        query: None,
     };
     assert!(table.full_available(), "表数据可以重新读取全量");
     assert!(table.has_columns());
 
-    let query = ExchangeSource {
+    let source = |query: Option<QueryExportSource>| ExchangeSource {
         kind: ExchangeSourceKind::Query,
         item: Some("query-1".to_owned()),
         table: None,
@@ -494,9 +526,27 @@ fn exchange_source_capabilities_follow_the_selected_source() {
         context: "items / main".to_owned(),
         preview_bytes: None,
         condition: Default::default(),
+        query,
     };
-    assert!(!query.full_available(), "查询结果只有已读取的行，不能声称全量能力");
-    assert!(query.has_columns(), "已读取的列仍可导出");
+    let statement = |sql: &str, single: bool| {
+        Some(QueryExportSource {
+            connection_id: "items".to_owned(),
+            engine: "sqlite".to_owned(),
+            database: "main".to_owned(),
+            sql: sql.to_owned(),
+            single,
+        })
+    };
+
+    // 没有语句的查询结果（多语句、多结果集、固定结果）只有已读取的行。
+    assert!(!source(None).full_available(), "没有可重新执行的语句时不能声称全量能力");
+    assert!(source(None).has_columns(), "已读取的列仍可导出");
+    // 单条只读语句可以重新执行并全量导出。
+    assert!(source(statement("SELECT id FROM items", true)).full_available(), "单条只读语句可以重新执行导出");
+    // 多语句与非只读语句不能重新执行。
+    assert!(!source(statement("SELECT id FROM items", false)).full_available(), "多语句或多结果集不能重新执行导出");
+    assert!(!source(statement("SELECT 1; SELECT 2", true)).full_available(), "多语句不能重新执行导出");
+    assert!(!source(statement("DELETE FROM items", true)).full_available(), "非只读语句不能重新执行导出");
 }
 
 #[test]

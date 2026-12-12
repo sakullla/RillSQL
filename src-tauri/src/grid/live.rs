@@ -90,6 +90,10 @@ pub struct ExportOutcome {
     pub residual_path: Option<String>,
     pub message: String,
     pub partial: bool,
+    /// 这次实际发给服务器的语句（查询来源的全量导出）：用户原文，不含自动追加的读取上限。
+    /// 表数据导出与没有发出语句的结局为 None。装箱是为了不把 `ExportOutcome` 撑过
+    /// `Result<_, ExportOutcome>` 的大小上限。
+    pub sent_sql: Option<Box<str>>,
 }
 
 pub async fn describe(session: &CatalogSession, database: &str, schema: &str, table: &str, engine_hint: &str) -> Result<TableSchema, String> {
@@ -418,6 +422,7 @@ async fn expect_one(session: &CatalogSession, schema: &TableSchema, locator: &[(
 }
 
 pub async fn run_export(session: &CatalogSession, spec: &ExportSpec) -> ExportOutcome {
+    super::commands::clear_export_progress(&spec.id);
     let flag = begin_job(&spec.id);
     let outcome = if flag.load(Ordering::Relaxed) {
         cancelled(0)
@@ -425,6 +430,7 @@ pub async fn run_export(session: &CatalogSession, spec: &ExportSpec) -> ExportOu
         export_body(session, spec, &flag).await
     };
     finish_job(&spec.id);
+    super::commands::clear_export_progress(&spec.id);
     if outcome.success && outcome.status != "done" {
         return ExportOutcome { success: false, status: "failed", ..outcome };
     }
@@ -490,9 +496,12 @@ async fn export_body(session: &CatalogSession, spec: &ExportSpec, flag: &AtomicB
                 Err(reason) => return blocked(reason),
             };
             if !spec.acknowledged {
-                return blocked("执行前需说明会重新执行这条 SELECT".to_owned());
+                return blocked(crate::i18n::text(crate::i18n::interface_locale(), "export.gate.unacknowledged"));
             }
-            stream_statement(session, &statement, spec, flag, false, None, crate::adapters::registry::sql_engine(&spec.engine_hint), &[]).await
+            let mut outcome = stream_statement(session, &statement, spec, flag, false, None, crate::adapters::registry::sql_engine(&spec.engine_hint), &[]).await;
+            // 面板在任务详情里显示实际发出的语句：用户原文，没有自动追加的读取上限。
+            outcome.sent_sql = Some(statement.into_boxed_str());
+            outcome
         }
         ExportMode::TableLoaded | ExportMode::TableFull => {
             let schema = match describe(session, &spec.database, &spec.schema, &spec.table, &spec.engine_hint).await {
@@ -577,6 +586,10 @@ impl ExportSink for FileSink<'_> {
         if let Some(outcome) = csv.control(self.flag, self.spec) {
             return self.stop(outcome);
         }
+        // xlsx 的表头由流式写入器在第一行写出，之后每收到一行就写一行。
+        if let Some(outcome) = csv.start_xlsx(names) {
+            return self.stop(outcome);
+        }
         if self.spec.header {
             if let Some(outcome) = csv.write_header(names) {
                 return self.stop(outcome);
@@ -598,7 +611,11 @@ impl ExportSink for FileSink<'_> {
         let Some(csv) = self.csv.as_mut() else { return false };
         match csv.write_cells(cells) {
             Some(outcome) => self.stop(outcome),
-            None => true,
+            None => {
+                // 每写完一行就把已写行数写回任务状态，面板据此显示进度。
+                super::commands::note_export_progress(&self.spec.id, csv.written);
+                true
+            }
         }
     }
 
@@ -633,7 +650,8 @@ struct CsvFile {
     marked_partial: bool,
     started: bool,
     written: u64,
-    xlsx_rows: Vec<Vec<Option<String>>>,
+    /// xlsx 的流式写入器：每收到一行就写进常量内存工作表，结束时才落盘。
+    xlsx: Option<crate::export::XlsxStream>,
 }
 
 impl CsvFile {
@@ -649,8 +667,15 @@ impl CsvFile {
             Ok(file) => file,
             Err(err) => return Err(failed_message(format!("路径不可写：{err}。没有生成完整结果。"))),
         };
+        // xlsx 不用这个文本句柄：先建一次确认路径可写，随后交给流式写入器落盘。
+        let file = if spec.format == "xlsx" {
+            drop(file);
+            None
+        } else {
+            Some(file)
+        };
         Ok(Self {
-            file: Some(file),
+            file,
             partial_path,
             final_path,
             delimiter: if spec.delimiter.is_empty() { ",".to_owned() } else { spec.delimiter.clone() },
@@ -665,12 +690,26 @@ impl CsvFile {
             marked_partial: partial,
             started: false,
             written: 0,
-            xlsx_rows: Vec::new(),
+            xlsx: None,
         })
     }
 
     fn set_names(&mut self, names: &[String]) {
         self.names = names.to_vec();
+    }
+
+    /// xlsx 之外的格式什么都不做；xlsx 在这里建常量内存工作表并写表头。
+    fn start_xlsx(&mut self, names: &[String]) -> Option<ExportOutcome> {
+        if self.format != "xlsx" {
+            return None;
+        }
+        match crate::export::XlsxStream::new(names) {
+            Ok(stream) => {
+                self.xlsx = Some(stream);
+                None
+            }
+            Err(message) => Some(self.fail(&message)),
+        }
     }
 
     fn write_header(&mut self, names: &[String]) -> Option<ExportOutcome> {
@@ -691,7 +730,12 @@ impl CsvFile {
 
     fn write_cells(&mut self, cells: &[Cell]) -> Option<ExportOutcome> {
         if self.format == "xlsx" {
-            self.xlsx_rows.push(cells.iter().map(xlsx_value).collect());
+            let row = cells.iter().map(xlsx_value).collect::<Vec<_>>();
+            if let Some(stream) = self.xlsx.as_mut() {
+                if let Err(message) = stream.write_row(&row) {
+                    return Some(self.fail(&message));
+                }
+            }
             self.written += 1;
             return None;
         }
@@ -790,7 +834,7 @@ impl CsvFile {
             }
         }
         if self.format == "xlsx" {
-            if let Err(err) = self.write_xlsx_package() {
+            if let Err(err) = self.save_xlsx() {
                 return residual(self.written, &self.partial_path, &crate::error_text::chain(&err));
             }
         }
@@ -819,12 +863,13 @@ impl CsvFile {
             residual_path: None,
             message,
             partial: self.marked_partial,
+            sent_sql: None,
         }
     }
 
     fn fail(&mut self, message: &str) -> ExportOutcome {
         if self.format == "xlsx" && self.written > 0 {
-            if let Err(err) = self.write_xlsx_package() {
+            if let Err(err) = self.save_xlsx() {
                 let message = format!("{message}；{err}");
                 self.file.take();
                 return residual(self.written, &self.partial_path, &message);
@@ -834,12 +879,11 @@ impl CsvFile {
         residual(self.written, &self.partial_path, message)
     }
 
-    fn write_xlsx_package(&mut self) -> io::Result<()> {
-        let bytes = crate::export::write_xlsx(&self.names, &self.xlsx_rows).map_err(io::Error::other)?;
-        let file = self.file.as_mut().ok_or_else(|| io::Error::other("文件已关闭"))?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        Ok(())
+    /// 把已经写进常量内存工作表的行落盘到未完成的临时文件；文本句柄必须先关掉。
+    fn save_xlsx(&mut self) -> io::Result<()> {
+        let stream = self.xlsx.take().ok_or_else(|| io::Error::other("没有 xlsx 工作表"))?;
+        self.file.take();
+        stream.save(&self.partial_path).map_err(io::Error::other)
     }
 
     fn cancel(&mut self) -> ExportOutcome {
@@ -952,6 +996,7 @@ fn cancelled(written: u64) -> ExportOutcome {
         residual_path: None,
         message: format!("已取消导出：写入 {written} 行后停止，未完成的文件已删除。"),
         partial: false,
+        sent_sql: None,
     }
 }
 
@@ -964,13 +1009,14 @@ fn blocked(message: impl Into<String>) -> ExportOutcome {
         residual_path: None,
         message: message.into(),
         partial: false,
+        sent_sql: None,
     }
 }
 
 fn failed_message(message: impl Into<String>) -> ExportOutcome {
     let message = message.into();
     let message = if message.contains("没有生成完整结果") { message } else { format!("{message}。没有生成完整结果。") };
-    ExportOutcome { status: "failed", success: false, written_rows: 0, path: None, residual_path: None, message, partial: false }
+    ExportOutcome { status: "failed", success: false, written_rows: 0, path: None, residual_path: None, message, partial: false, sent_sql: None }
 }
 
 fn residual(written: u64, path: &Path, message: &str) -> ExportOutcome {
@@ -982,6 +1028,7 @@ fn residual(written: u64, path: &Path, message: &str) -> ExportOutcome {
         residual_path: Some(path.display().to_string()),
         message: format!("{message}。已写入 {written} 行，不完整的文件保留为 {}，不会冒充完整结果。", path.display()),
         partial: false,
+        sent_sql: None,
     }
 }
 

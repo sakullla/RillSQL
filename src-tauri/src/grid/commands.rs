@@ -1,8 +1,38 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::connections::commands::ConnectionsState;
+
+/// 流式导出已写入的行数，按导出任务 id 记。面板渲染时读它显示进度；
+/// 任务结束（完成、失败或取消）后清掉，最终行数以任务结果为准。
+fn export_progress() -> &'static Mutex<HashMap<String, u64>> {
+    static PROGRESS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    PROGRESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 这个导出任务已经写进文件的行数；没有在跑或已经结束时为 None。
+pub fn export_progress_rows(id: &str) -> Option<u64> {
+    export_progress().lock().ok().and_then(|rows| rows.get(id).copied())
+}
+
+pub(crate) fn note_export_progress(id: &str, rows: u64) {
+    if let Ok(mut progress) = export_progress().lock() {
+        progress.insert(id.to_owned(), rows);
+    }
+}
+
+pub(crate) fn clear_export_progress(id: &str) {
+    if let Ok(mut progress) = export_progress().lock() {
+        progress.remove(id);
+    }
+}
+
+/// 全量导出的闸门：面板与导出通道共用同一份判定（单条语句 + 守卫判定为只读）。
+pub fn query_export_gate(engine: &str, sql: &str) -> Result<String, String> {
+    super::sql::select_export_gate_for(engine, sql)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]

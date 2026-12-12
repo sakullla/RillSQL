@@ -67,6 +67,46 @@ fn string_workbook(columns: &[String], rows: &[Vec<Option<String>>], mut progres
     Ok(workbook)
 }
 
+/// 流式写出：行按到达顺序写进常量内存工作表，结束时才落盘。
+/// 全量导出每收到一行就写一行，不再把整份结果攒在内存里。
+pub struct XlsxStream {
+    workbook: Workbook,
+    row: u32,
+}
+
+impl XlsxStream {
+    /// 表头写在第 0 行；之后每行按到达顺序追加。
+    pub fn new(columns: &[String]) -> Result<Self, String> {
+        touch_workbook();
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet_with_constant_memory().map_err(|error| error.to_string())?;
+        sheet.set_name("First").map_err(|error| error.to_string())?;
+        for (column, name) in columns.iter().enumerate() {
+            let column = u16::try_from(column).map_err(|error| error.to_string())?;
+            sheet.write_string(0, column, name).map_err(|error| error.to_string())?;
+        }
+        Ok(Self { workbook, row: 1 })
+    }
+
+    /// 写一行。空值与空串都不写单元格，与 `string_workbook` 的写法一致。
+    pub fn write_row(&mut self, cells: &[Option<String>]) -> Result<(), String> {
+        let row = self.row;
+        self.row = self.row.checked_add(1).ok_or_else(|| "xlsx 行数超出上限".to_owned())?;
+        let sheet = self.workbook.worksheet_from_index(0).map_err(|error| error.to_string())?;
+        for (column, value) in cells.iter().enumerate() {
+            if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
+                let column = u16::try_from(column).map_err(|error| error.to_string())?;
+                sheet.write_string(row, column, value).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save(mut self, path: &std::path::Path) -> Result<(), String> {
+        self.workbook.save(path).map_err(|error| error.to_string())
+    }
+}
+
 #[allow(dead_code)]
 pub fn write_typed(header: &[TypedCell], rows: &[Vec<TypedCell>]) -> Result<Vec<u8>, String> {
     write_book(&[("First", header, rows)])
