@@ -789,7 +789,11 @@ async fn query_full_export_realigns_the_session_database_after_drift() {
     // 会话当前库漂移到另一个库：同一连接上另一个标签先跑过别的库。
     let session = service.query_session("mysql").await.unwrap().expect("业务会话");
     session.session.grid_execute("USE shop").await.unwrap();
+    // 断言不依赖夹具种子的客户端字符集：镜像入口脚本以 latin1 客户端写入种子，标准新建卷上
+    // 读回是双重编码的文本。这里按同一连接读回来源库的内容，导出结果与它比较。
+    let expected = session.session.grid_fetch_cells("SELECT id, name FROM rillsql.customers ORDER BY id", 2).await.unwrap();
     drop(session);
+    assert_eq!(expected.len(), 2, "夹具的 customers 应有两行：{expected:?}");
 
     let tasks = TaskBoard::new();
     let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
@@ -799,10 +803,17 @@ async fn query_full_export_realigns_the_session_database_after_drift() {
     request.table.database = "rillsql".to_owned();
     request.table.engine = "mysql".to_owned();
     let task = export_full(&service, &tasks, &query, &request, false).await.unwrap();
+    // 漂移到 shop 之后导出必须回到来源库 rillsql：shop 里没有 customers，任务只能是 Done。
     assert_eq!(task.phase, Phase::Done, "{}", task.detail);
     assert_eq!(task.done_rows, 2, "{}", task.detail);
     let body = fs::read_to_string(&path).unwrap();
-    assert!(body.contains("林夏") && body.contains("周衡"), "{body}");
+    for row in &expected {
+        for cell in row {
+            if let crate::grid::Cell::Text(text) = cell {
+                assert!(body.contains(text.as_str()), "导出内容必须与同一连接读回的来源库一致：{body}");
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
