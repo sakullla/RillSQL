@@ -110,6 +110,7 @@ impl From<ChordProblem> for KeybindingProblem {
             ChordProblem::Command(id) => KeybindingProblem::ConflictCommand(id),
             ChordProblem::Display(id) => KeybindingProblem::ConflictDisplay(id),
             ChordProblem::Input(key) => KeybindingProblem::ConflictInput(key),
+            ChordProblem::RestoreOccupied(id) => KeybindingProblem::RestoreOccupied(id),
         }
     }
 }
@@ -192,6 +193,7 @@ impl KeybindingStore {
     /// 这条命令的出厂组合键若已被另一条命令的改绑占用，就拒绝并说明是哪一条命令：
     /// 否则同一个按键上会并存两条生效绑定，后注册的那条赢，另一条静默失效。
     /// 全部恢复默认不受影响：它清空整张覆盖层，不会制造这种并存。
+    /// 写回出厂组合键的保存（`set`）走的是同一判定，在 `keymap::validate_override` 里。
     pub fn reset(&self, id: &str) -> Result<(), KeybindingProblem> {
         self.reset_for(id, cfg!(target_os = "macos"))
     }
@@ -208,9 +210,8 @@ impl KeybindingStore {
         }
         let mut next = (*inner.overrides).clone();
         next.remove(id, mac);
-        if let Some((other, rebindable)) = keymap::restore_conflict(id, mac, &next) {
-            let problem = if rebindable { KeybindingProblem::RestoreOccupied(other.to_owned()) } else { KeybindingProblem::ConflictDisplay(other.to_owned()) };
-            return Err(problem);
+        if let Some(problem) = keymap::restore_problem(id, mac, &next) {
+            return Err(problem.into());
         }
         self.commit(&mut inner, next)
     }
@@ -422,6 +423,34 @@ mod tests {
         store.set_for("quick-open", "Mod+K", true).unwrap();
         assert_eq!(store.reset_for("command-palette", true).unwrap_err(), KeybindingProblem::RestoreOccupied("quick-open".into()));
         assert_eq!(store.overrides().table(true).len(), 2, "被拒绝的恢复不动任何一个平台");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R5：把组合键写回出厂值（改绑表单里的保存）与单项恢复默认走同一判定——
+    /// 出厂组合键空着时写回成功并移除覆盖；被另一条命令的改绑占用时拒绝，两条覆盖与文件都不变。
+    #[test]
+    fn saving_the_factory_chord_back_is_rejected_when_another_command_occupies_it() {
+        let dir = temp_dir("factory-save");
+        let store = KeybindingStore::new(&dir);
+        // 出厂组合键空着：写回出厂值成功，覆盖被移除。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        store.set_for("command-palette", "Mod+K", false).unwrap();
+        assert!(store.overrides().is_empty(), "写回出厂组合键会移除覆盖");
+
+        // 命令面板让出 Mod+K，快速打开占用 Mod+K，再把命令面板写回 Mod+K。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        store.set_for("quick-open", "Mod+K", false).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        let problem = store.set_for("command-palette", "Mod+K", false).expect_err("出厂组合键已被占用");
+        assert_eq!(problem, KeybindingProblem::RestoreOccupied("quick-open".into()));
+        assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+Alt+K"), "被拒绝的保存不改这一条");
+        assert_eq!(store.overrides().chord("quick-open", false), Some("Mod+K"), "被拒绝的保存也不动占用方");
+        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
+
+        // 占用方恢复默认之后，写回出厂值成功。
+        store.reset_for("quick-open", false).unwrap();
+        store.set_for("command-palette", "Mod+K", false).unwrap();
+        assert!(store.overrides().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

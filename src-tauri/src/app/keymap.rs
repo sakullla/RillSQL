@@ -521,14 +521,22 @@ pub fn restore_conflict_in(shortcuts: &[Shortcut], id: &str, mac: bool, override
         .map(|other| (other.id, other.rebindable()))
 }
 
-/// 条目出厂绑定实际占着的按键串（当前平台）。
-pub fn factory_keys(id: &str, mac: bool) -> BTreeSet<String> {
-    let Some(shortcut) = shortcut(id) else {
-        return BTreeSet::new();
-    };
-    let mut keys: BTreeSet<String> = keystrokes(shortcut.factory_chord_for(mac), mac).into_iter().collect();
-    keys.extend(binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false).into_iter().map(|(key, _)| key));
-    keys
+/// 把 `id` 恢复到出厂组合键（写回出厂组合键或单项恢复默认）时的拒绝原因：
+/// 占用方是可重绑命令时是 [`ChordProblem::RestoreOccupied`]，是只展示但确实绑定按键的条目时是 [`ChordProblem::Display`]。
+/// 表单即时校验与存储的保存、恢复默认共用这一个判定。
+pub fn restore_problem(id: &str, mac: bool, overrides: &Overrides) -> Option<ChordProblem> {
+    restore_problem_in(SHORTCUTS, id, mac, overrides)
+}
+
+/// 同 [`restore_problem`]，指定快捷键表（测试用合成条目核对只展示但确实绑定按键的条目）。
+pub fn restore_problem_in(shortcuts: &[Shortcut], id: &str, mac: bool, overrides: &Overrides) -> Option<ChordProblem> {
+    restore_conflict_in(shortcuts, id, mac, overrides).map(|(other, rebindable)| {
+        if rebindable {
+            ChordProblem::RestoreOccupied(other.to_owned())
+        } else {
+            ChordProblem::Display(other.to_owned())
+        }
+    })
 }
 
 /// 输入框内建的按键（gpui-base 0.9.0 `src/input/base/state.rs` 的 `init`，以上下文 `"Input"` 一次注册）。
@@ -637,6 +645,8 @@ pub enum ChordProblem {
     Command(String),
     /// 与一个只展示条目的组合键相同。
     Display(String),
+    /// 写回出厂组合键（或单项恢复默认）被拒绝：这条命令的出厂组合键已被另一条命令占用。
+    RestoreOccupied(String),
     /// 与输入框内建的按键相同。
     Input(String),
 }
@@ -771,6 +781,15 @@ pub fn validate_override(id: &str, chord: &str, mac: bool, current: &Overrides) 
     let factory = occupied_keys(shortcut, mac, None);
     let own = occupied_keys(shortcut, mac, Some(current));
     if keys.iter().all(|key| factory.contains(key) || own.contains(key)) {
+        // 写回出厂组合键等价于单项恢复默认：别的命令占着这条的出厂键时要拒绝，
+        // 否则同一个按键上会并存两条生效绑定，其中一条静默失效。
+        if is_factory_chord(id, &normalized, mac) {
+            let mut next = current.clone();
+            next.remove(id, mac);
+            if let Some(problem) = restore_problem(id, mac, &next) {
+                return Err(problem);
+            }
+        }
         return Ok(normalized);
     }
     if parsed.iter().any(is_plain_character) {
@@ -1205,6 +1224,32 @@ mod tests {
             Shortcut::new("nth-tab", "global", "Alt+1…9", "shell.shortcuts.nthTab"),
         ];
         assert_eq!(restore_conflict_in(&synthetic, "probe", false, &empty), Some(("nth-tab", false)));
+        assert_eq!(restore_problem_in(&synthetic, "probe", false, &empty), Some(ChordProblem::Display("nth-tab".into())));
+    }
+
+    /// R5：把组合键写回出厂值（改绑表单里的保存）与单项恢复默认走同一判定：
+    /// 表单的即时校验同样拒绝被占用的出厂组合键，并说明是哪一条命令。
+    #[test]
+    fn writing_the_factory_chord_back_is_validated_like_a_restore() {
+        let empty = Overrides::default();
+        for mac in [true, false] {
+            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
+                let factory = shortcut.factory_chord_for(mac);
+                let normalized = validate_override(shortcut.id, factory, mac, &empty)
+                    .unwrap_or_else(|problem| panic!("{} 的出厂组合键 {factory} 在出厂状态下被拒：{problem:?}", shortcut.id));
+                assert!(is_factory_chord(shortcut.id, &normalized, mac), "{} 归一成 {normalized}，与出厂 {factory} 不是同一组按键", shortcut.id);
+            }
+        }
+        // 命令面板让出 Mod+K，快速打开占用 Mod+K，再把命令面板写回 Mod+K。
+        let mut taken = Overrides::default();
+        taken.set("command-palette", "Mod+Alt+K", false);
+        taken.set("quick-open", "Mod+K", false);
+        assert_eq!(validate_override("command-palette", "Mod+K", false, &taken), Err(ChordProblem::RestoreOccupied("quick-open".into())));
+        // 写回当前生效的组合键没有任何变化，不算冲突。
+        assert_eq!(validate_override("command-palette", "Mod+Alt+K", false, &taken), Ok("Mod+Alt+K".to_owned()));
+        // 占用方恢复默认之后可以写回出厂组合键。
+        taken.remove("quick-open", false);
+        assert_eq!(validate_override("command-palette", "Mod+K", false, &taken), Ok("Mod+K".to_owned()));
     }
 
     /// R5：录入的组合键先归一成注册表写法；认不出的修饰键、按键名与空串都算无法解析。
