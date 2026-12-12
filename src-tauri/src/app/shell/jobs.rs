@@ -212,7 +212,7 @@ pub async fn execute_job(services: &AppServices, request: JobRequest) -> JobDone
             let Some(path) = request.import_path else {
                 return JobDone::Notice(token, Err("connections.page.importRillSql".into()));
             };
-            match connections::import_rows(services, PathBuf::from(path).as_path(), request.bundle_passphrase.as_deref()).await {
+            match connections::import_rows(services, PathBuf::from(path).as_path(), request.bundle_passphrase.as_deref(), crate::i18n::interface_locale()).await {
                 Ok((count, skipped, notes)) => match connections::list_rows(services).await {
                     Ok(rows) => JobDone::Imported(token, Ok((rows, count, skipped, notes))),
                     Err(err) => JobDone::Imported(token, Err(err)),
@@ -436,15 +436,25 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
                 model.enqueue(PendingJob::RefreshGroups);
                 model.bundle_unlock = None;
                 model.bundle_passphrase.clear();
-                if !skipped.is_empty() {
-                    model.notice_key = Some("connections.importReport.skippedTitle");
-                    model.notice_detail = skipped.join("\n");
-                } else if !notes.is_empty() {
-                    model.notice_key = Some("connections.importReport.notesTitle");
-                    model.notice_detail = notes.join("\n");
-                } else {
-                    model.notice_key = Some("connections.page.importRillSql");
-                    model.notice_detail = count.to_string();
+                // 两类清单同时非空时一并展示：跳过清单进通知详情，说明（「保持只读」等）单独留在
+                // `model.import_notices` 里由状态栏接在后面，说明不再被跳过清单挤掉。
+                match (skipped.is_empty(), notes.is_empty()) {
+                    (false, false) => {
+                        model.notice_key = Some("connections.importReport.skippedAndNotesTitle");
+                        model.notice_detail = skipped.join("\n");
+                    }
+                    (false, true) => {
+                        model.notice_key = Some("connections.importReport.skippedTitle");
+                        model.notice_detail = skipped.join("\n");
+                    }
+                    (true, false) => {
+                        model.notice_key = Some("connections.importReport.notesTitle");
+                        model.notice_detail = notes.join("\n");
+                    }
+                    (true, true) => {
+                        model.notice_key = Some("connections.page.importRillSql");
+                        model.notice_detail = count.to_string();
+                    }
                 }
             }
         }

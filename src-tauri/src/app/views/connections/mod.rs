@@ -828,7 +828,13 @@ pub const IMPORT_LAYOUT_LABEL: &str = "分组与顺序";
 
 /// 导入连接文件：返回（导入条数、跳过的连接与原因、单独归类的说明）。
 /// 「保持只读」是说明不是跳过：它进 `notes`，不进 `skipped`。
-pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option<&str>) -> Result<(usize, Vec<String>, Vec<String>), String> {
+/// 报告文字按调用方给的语言生成（后台任务传界面语言），不读进程内的全局语言。
+pub async fn import_rows(
+    services: &AppServices,
+    path: &Path,
+    passphrase: Option<&str>,
+    locale: crate::i18n::Locale,
+) -> Result<(usize, Vec<String>, Vec<String>), String> {
     let parsed = services.import_connections(path, passphrase).await?;
     let mut imported = 0;
     let mut notes: Vec<String> = Vec::new();
@@ -841,7 +847,6 @@ pub async fn import_rows(services: &AppServices, path: &Path, passphrase: Option
         let mut draft = draft_from_saved(&saved);
         if let Some(row) = existing.iter().find(|row| row.saved.id == saved.id).filter(|row| row.saved.read_only && !draft.read_only) {
             draft.read_only = true;
-            let locale = crate::i18n::interface_locale();
             let template = crate::i18n::text(locale, "connections.import.keptReadOnly");
             notes.push(crate::i18n::fill(&template, &[("name", &row.saved.name)]));
         }

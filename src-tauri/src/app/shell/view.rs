@@ -3143,10 +3143,23 @@ impl Workbench {
         }
         let services = Arc::clone(&self.services);
         let rx = jobs::spawn_job(services, request);
-        self.receive_job(owner, rx, cx);
+        // R1：这几个任务会改连接配置里的只读开关（保存、导入覆盖、删除、profile 导入）：
+        // 回执落地后把已打开的表数据网格与查询结果网格同步一遍，不等下一帧。
+        let sync_read_only = matches!(
+            job,
+            PendingJob::SaveConnection | PendingJob::DeleteConnection | PendingJob::ImportConnections | PendingJob::SaveProfiles(_)
+        );
+        self.receive_job_with_sync(owner, rx, sync_read_only, cx);
     }
 
-    pub(super) fn receive_job(&mut self, owner: &'static str, rx: tokio::sync::oneshot::Receiver<jobs::JobDone>, cx: &mut Context<Self>) {
+    /// 接一次后台任务回执；`sync_read_only` 为真时，回执落地后同步已打开网格的只读状态。
+    pub(super) fn receive_job_with_sync(
+        &mut self,
+        owner: &'static str,
+        rx: tokio::sync::oneshot::Receiver<jobs::JobDone>,
+        sync_read_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.entity().downgrade();
         self.job_tasks.retain(|task| !task.is_ready());
         self.job_tasks.push(cx.spawn(async move |_, cx| {
@@ -3156,6 +3169,9 @@ impl Workbench {
                     view.update(cx, |this, cx| {
                         if let Ok(done) = done {
                             apply_done(&mut this.model, &this.services, owner, done);
+                            if sync_read_only {
+                                this.sync_read_only_panes(cx);
+                            }
                             if owner == "profile-import" {
                                 this.pump_jobs(cx);
                             }

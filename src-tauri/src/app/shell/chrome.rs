@@ -64,6 +64,23 @@ pub(super) fn bind_palette_keys(cx: &mut App) {
     ]);
 }
 
+/// 导入报告的状态栏文字：跳过清单（通知详情）之外还有单独归类的说明（「保持只读」等）时，
+/// 说明另起一段跟在后面，两类清单一并展示；说明不会被读成「这条连接被跳过」。
+pub(super) fn import_report_notice(title: &str, detail: &str, notes_title: &str, notes: &[String]) -> String {
+    let mut text = title.to_owned();
+    if !detail.is_empty() {
+        text.push(' ');
+        text.push_str(detail);
+    }
+    if !notes.is_empty() {
+        text.push('\n');
+        text.push_str(notes_title);
+        text.push(' ');
+        text.push_str(&notes.join("\n"));
+    }
+    text
+}
+
 /// 点击后执行一条外壳命令。
 pub(super) fn act<S: Into<String>>(id: S, cx: &mut Context<Workbench>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<S> {
     let id: String = id.into();
@@ -115,9 +132,9 @@ impl Workbench {
         })
     }
 
-    /// R1：连接配置变了（保存、导入覆盖、删除）之后，已打开的表数据网格与查询结果网格
+    /// R1：连接配置变了（保存、导入覆盖、删除、profile 导入）之后，已打开的表数据网格与查询结果网格
     /// 立刻同步只读状态：变成只读时显示标识并拒绝新的暂存，变回可写时恢复可暂存。
-    /// 每帧调用一次，只有状态真的变了才动网格。
+    /// 由连接配置变更的任务回执触发（见 `receive_job`），不在 render 里；只有状态真的变了才动网格。
     pub(super) fn sync_read_only_panes(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
         self.query.update(cx, |pane, cx| pane.sync_grid_read_only(cx));
@@ -158,7 +175,6 @@ impl Workbench {
         if std::mem::take(&mut self.model.keybindings_dirty) {
             crate::app::keymap::apply(cx);
         }
-        self.sync_read_only_panes(cx);
         if self.seen_page != self.model.shell.page {
             let page = self.model.shell.page;
             self.seen_page = page;
@@ -3463,6 +3479,15 @@ impl Workbench {
             Some("catalog.ddl.failed") if !self.model.notice_detail.is_empty() => {
                 let detail = crate::catalog::definition::error_text(&self.model.notice_detail, self.model.locale());
                 format!("{} {detail}", self.model.text("catalog.ddl.failed")).trim_end().to_owned()
+            }
+            // 导入报告：跳过清单之外还有单独归类的说明（「保持只读」等）时，两个清单一并展示。
+            Some(key) if key.starts_with("connections.importReport.") && !self.model.import_notices.is_empty() && key != "connections.importReport.notesTitle" => {
+                import_report_notice(
+                    &self.model.text(key),
+                    &self.model.notice_detail,
+                    &self.model.text("connections.importReport.notesTitle"),
+                    &self.model.import_notices,
+                )
             }
             Some(key) if !self.model.notice_detail.is_empty() => format!("{} {}", self.model.text(key), self.model.notice_detail),
             Some(key) => self.model.text(key),

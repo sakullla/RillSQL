@@ -114,35 +114,106 @@ fn guard_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// 配置库文件此刻的指纹：身份（设备与 inode；Windows 上没有稳定接口，留空）、长度、修改时间与文件头
+/// 前 100 字节（SQLite 的变更计数器就在里头）。缓存里的句柄连同它打开时的指纹一起存：文件被删除、
+/// 被另一份替换或被整体改写之后指纹对不上，旧句柄作废、下一次判定重新打开，不要求重启进程。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    identity: Option<(u64, u64)>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    head: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+    // Windows 的文件索引要 `windows_by_handle`（未稳定）；长度、修改时间与文件头已经够判断替换。
+    None
+}
+
+/// 读不到（文件不存在或不可读）时为 `None`：缓存里的句柄随之作废。
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    let mut head = vec![0u8; 100];
+    let read = std::fs::File::open(path).ok().and_then(|mut file| file.read(&mut head).ok()).unwrap_or(0);
+    head.truncate(read);
+    Some(FileStamp { identity: file_identity(&meta), len: meta.len(), modified: meta.modified().ok(), head })
+}
+
+/// 缓存里的一条：已打开的句柄，以及它打开时那个文件的指纹。
+struct CachedStore {
+    store: crate::connections::store::Store,
+    stamp: Option<FileStamp>,
+}
+
 /// 已打开的配置库句柄（按路径缓存）。守卫每次判定只做一次按 id 的只读读取，
 /// 不再每次重新打开配置库（建目录、建连接池、跑完整迁移）。数据导入逐行提交时尤其明显。
-fn opened_stores() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, crate::connections::store::Store>> {
-    static STORES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, crate::connections::store::Store>>> =
+fn opened_stores() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedStore>> {
+    static STORES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedStore>>> =
         std::sync::OnceLock::new();
     STORES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// 丢弃这条路径的缓存句柄（连同它的连接池）。文件被删除或替换、或者读句柄出错时调用。
+fn forget_store(path: &std::path::Path) {
+    if let Ok(mut cache) = opened_stores().lock() {
+        cache.remove(path);
+    }
+}
+
+#[cfg(test)]
+fn store_opens() -> usize {
+    STORE_OPENS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+static STORE_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 async fn store_for(path: &std::path::Path) -> Option<crate::connections::store::Store> {
-    if let Some(store) = opened_stores().lock().ok().and_then(|cache| cache.get(path).cloned()) {
+    let stamp = file_stamp(path);
+    // 指纹读不到（文件被删）或与缓存时不同（文件被替换或改写）：旧句柄作废，重新打开。
+    let cached = opened_stores().lock().ok().and_then(|mut cache| match cache.get(path) {
+        Some(entry) if stamp.is_some() && entry.stamp == stamp => Some(entry.store.clone()),
+        _ => {
+            cache.remove(path);
+            None
+        }
+    });
+    if let Some(store) = cached {
         return Some(store);
     }
     // 打开失败不缓存：配置库稍后建好或恢复后，下一次判定会重新尝试。
     let store = crate::connections::store::Store::open(path).await.ok()?;
+    #[cfg(test)]
+    STORE_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut cache) = opened_stores().lock() {
-        cache.insert(path.to_path_buf(), store.clone());
+        cache.insert(path.to_path_buf(), CachedStore { store: store.clone(), stamp: file_stamp(path) });
     }
     Some(store)
 }
 
 async fn state_at(path: &std::path::Path, connection_id: &str) -> State {
-    let Some(store) = store_for(path).await else {
-        return State::Undetermined;
-    };
-    match store.read_only(connection_id).await {
-        Ok(Some(true)) => State::ReadOnly,
-        Ok(Some(false)) => State::Writable,
-        _ => State::Undetermined,
+    // 句柄读失败可能是它还指着被替换掉的旧文件：丢弃缓存重开一次再读；仍然失败按「无法判定」拦截。
+    for _ in 0..2 {
+        let Some(store) = store_for(path).await else {
+            return State::Undetermined;
+        };
+        match store.read_only(connection_id).await {
+            Ok(Some(true)) => return State::ReadOnly,
+            Ok(Some(false)) => return State::Writable,
+            // 配置库里没有这条连接：不能当成可写放行，也不值得为它重开一次。
+            Ok(None) => return State::Undetermined,
+            Err(_) => forget_store(path),
+        }
     }
+    State::Undetermined
 }
 
 /// 读配置库判定这条连接的只读状态。
@@ -233,5 +304,117 @@ pub(crate) async fn ensure_redis_command_writable(
     match redis_command_refusal(state_sync(service, connection_id), word, args) {
         Some(refusal) => Err(refusal),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rillsql-guard-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("connections.sqlite")
+    }
+
+    /// 一份完整配置库的字节：只有一条 id 为 `c1` 的连接，只读开关按参数给。
+    /// 用独立的连接池以 DELETE 日志写完再关闭，得到的就是一个自洽的单文件。
+    fn config_bytes(read_only: bool) -> Vec<u8> {
+        let path = temp_config("bytes");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+            sqlx::query(
+                "CREATE TABLE connections (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    env TEXT NOT NULL,
+                    read_only INTEGER NOT NULL DEFAULT 0
+                )",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO connections (id, name, engine, env, read_only) VALUES ('c1', 'demo', 'sqlite', 'none', ?1)")
+                .bind(i64::from(read_only))
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        });
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        bytes
+    }
+
+    /// 把这个路径上的文件原地换成另一份内容。配置库的句柄可能还开着（Windows 上删不掉也改名不了），
+    /// 所以主库文件重写、旁边的 `-wal`/`-shm` 清空：新句柄不会把旧库的日志套到新文件上。
+    fn replace_file(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let side = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if side.exists() {
+                let file = std::fs::OpenOptions::new().write(true).truncate(true).open(&side).unwrap();
+                drop(file);
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_config_store_is_reopened_and_the_new_config_decides() {
+        let path = temp_config("replaced");
+        std::fs::write(&path, config_bytes(false)).unwrap();
+        let service = Service::new_for_test(path.clone());
+        assert_eq!(state_sync(&service, "c1"), State::Writable, "替换前按旧配置放行");
+        let opened = store_opens();
+
+        replace_file(&path, &config_bytes(true));
+        assert_eq!(state_sync(&service, "c1"), State::ReadOnly, "配置库被替换后要读到新配置，不要求重启进程");
+        assert!(store_opens() > opened, "指纹变了必须丢弃缓存并重新打开句柄");
+
+        // 再换回可写：同一个进程里同一个路径，判定跟着新文件走。
+        replace_file(&path, &config_bytes(false));
+        assert_eq!(state_sync(&service, "c1"), State::Writable);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_config_store_that_cannot_be_reopened_still_blocks() {
+        let path = temp_config("reopen-fails");
+        std::fs::write(&path, config_bytes(false)).unwrap();
+        let service = Service::new_for_test(path.clone());
+        assert_eq!(state_sync(&service, "c1"), State::Writable);
+
+        // 换上去的不是配置库：缓存句柄作废后重开失败，按「无法判定」拦截。
+        replace_file(&path, b"not a database");
+        assert_eq!(state_sync(&service, "c1"), State::Undetermined);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let refusal = runtime.block_on(ensure_writable(&service, "c1", Operation::GridCommit)).expect_err("重开失败必须拦截");
+        assert_eq!(refusal.reason, Reason::Undetermined);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_store_and_an_unknown_id_still_block() {
+        // 配置库打不开（这个路径是个目录）。
+        let directory = temp_config("directory");
+        std::fs::create_dir_all(&directory).unwrap();
+        let blocked = Service::new_for_test(directory.clone());
+        assert_eq!(state_sync(&blocked, "c1"), State::Undetermined);
+
+        // 配置库打得开、但里面没有这条连接。
+        let path = temp_config("unknown-id");
+        std::fs::write(&path, config_bytes(false)).unwrap();
+        let service = Service::new_for_test(path.clone());
+        assert_eq!(state_sync(&service, "nobody"), State::Undetermined);
+        assert_eq!(state_sync(&service, "c1"), State::Writable, "存在的可写连接照常放行");
+
+        let _ = std::fs::remove_dir_all(&directory);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

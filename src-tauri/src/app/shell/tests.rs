@@ -1403,7 +1403,7 @@ fn closing_workbench_cancels_pending_job_receivers_on_the_ui_thread(cx: &mut gpu
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    cx.update(|cx| view.update(cx, |view, cx| view.receive_job("history", rx, cx)));
+    cx.update(|cx| view.update(cx, |view, cx| view.receive_job_with_sync("history", rx, false, cx)));
     cx.run_until_parked();
     assert!(!tx.is_closed(), "作业仍在等待后台回执");
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
@@ -2247,13 +2247,33 @@ fn people_count(path: &std::path::Path) -> i64 {
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async move {
+                    // 计数只是观察写库结果，不参与被测行为：导入或迁移还在写、或刚放掉的排他锁还没落定，
+                    // 读到的是「database is locked」。这里等锁而不是让用例在并行负载下偶发失败。
                     let pool = sqlx::sqlite::SqlitePoolOptions::new()
                         .max_connections(1)
-                        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true))
+                        .connect_with(
+                            sqlx::sqlite::SqliteConnectOptions::new()
+                                .filename(&path)
+                                .read_only(true)
+                                .busy_timeout(std::time::Duration::from_secs(30)),
+                        )
                         .await
                         .unwrap();
-                    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM people").fetch_one(&pool).await.unwrap();
+                    let mut count: i64 = -1;
+                    for _ in 0..20 {
+                        match sqlx::query_scalar("SELECT COUNT(*) FROM people").fetch_one(&pool).await {
+                            Ok(value) => {
+                                count = value;
+                                break;
+                            }
+                            Err(err) if err.to_string().contains("database is locked") => {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                            Err(err) => panic!("读取 people 行数失败：{err}"),
+                        }
+                    }
                     pool.close().await;
+                    assert!(count >= 0, "读取 people 行数一直被锁住");
                     count
                 })
             })
@@ -2934,11 +2954,25 @@ fn lock_sqlite(path: &std::path::Path) -> SqliteLock {
         runtime.block_on(async move {
             let pool = sqlx::sqlite::SqlitePoolOptions::new()
                 .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).busy_timeout(std::time::Duration::from_secs(2)))
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).busy_timeout(std::time::Duration::from_secs(30)))
                 .await
                 .unwrap();
             let mut conn = pool.acquire().await.unwrap();
-            sqlx::query("BEGIN EXCLUSIVE").execute(&mut *conn).await.unwrap();
+            // 上一个任务可能还占着这个库：等它收尾再拿排他锁，而不是在并行负载下直接判失败。
+            let mut locked = false;
+            for _ in 0..30 {
+                match sqlx::query("BEGIN EXCLUSIVE").execute(&mut *conn).await {
+                    Ok(_) => {
+                        locked = true;
+                        break;
+                    }
+                    Err(err) if err.to_string().contains("database is locked") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(err) => panic!("拿排他锁失败：{err}"),
+                }
+            }
+            assert!(locked, "排他锁一直被占用");
             let _ = ready_tx.send(());
             let _ = release_rx.recv();
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -2946,7 +2980,7 @@ fn lock_sqlite(path: &std::path::Path) -> SqliteLock {
             pool.close().await;
         });
     });
-    ready_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("exclusive lock");
+    ready_rx.recv_timeout(std::time::Duration::from_secs(60)).expect("exclusive lock");
     SqliteLock { release: Some(release_tx), thread: Some(thread) }
 }
 
@@ -2978,6 +3012,10 @@ fn pump_for(
 #[gpui_kit::test]
 fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_task(cx: &mut gpui_kit::TestAppContext) {
     use crate::export::Phase;
+
+    // 任务详情在后台线程按进程内的界面语言生成，而并行用例会改写这个全局值（外壳每帧把各自模型的
+    // 语言写进去）。两种语言都认，断言的还是同一条文案，不依赖某一门语言恰好生效。
+    let detail_has = |detail: &str, zh: &str, en: &str| detail.contains(zh) || detail.contains(en);
 
     cx.executor().allow_parking();
     let dir = std::env::temp_dir().join(format!("rillsql-exchange-guard-{}", uuid::Uuid::new_v4()));
@@ -3042,7 +3080,7 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
         let import = view.read(app).exchange_tasks(app).into_iter().find(|task| task.kind == "import").expect(&text);
         assert_eq!(import.phase, Phase::Blocked, "{text}");
         assert!(!import.success, "{text}");
-        assert!(import.detail.contains("还没有列映射"), "{text}");
+        assert!(detail_has(&import.detail, "还没有列映射", "no column mapping yet"), "{text}");
         assert!(!text.contains("进行中"), "{text}");
     });
     drop(source_lock);
@@ -3066,7 +3104,7 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
     .unwrap();
     drop(source_lock);
     pump_exchange(cx, window, &view, |view, app| {
-        view.exchange_tasks(app).iter().any(|task| task.kind == "import" && task.detail.contains("也不是仍在运行"))
+        view.exchange_tasks(app).iter().any(|task| task.kind == "import" && detail_has(&task.detail, "也不是仍在运行", "not still running"))
     });
     let settled = people_count(&source);
     assert!(settled < 5, "第一次确认还在写时取消，不得继续写入后续行，实际 {settled}");
@@ -3077,7 +3115,7 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
         let import = view.read(app).exchange_tasks(app).into_iter().rev().find(|task| task.kind == "import").expect(&text);
         assert_eq!(import.phase, Phase::Cancelled, "{text}");
         assert!(!import.success, "{text}");
-        assert!(import.detail.contains("已取消"), "{text}");
+        assert!(detail_has(&import.detail, "已取消", "Cancelled"), "{text}");
         assert!(!view.read(app).exchange_running_now(app), "{text}");
     });
 
@@ -16221,7 +16259,7 @@ async fn importing_a_file_restores_groups_and_order_through_import_rows() {
     crate::app::views::connections::export_rows(&source, None, None, &file).await.unwrap();
 
     let target = AppServices::new(Arc::new(Service::new_for_test(dir.join("target.sqlite"))));
-    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
+    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &file, None, crate::i18n::Locale::ZhCn).await.unwrap();
     assert_eq!(count, 3);
     assert!(skipped.is_empty(), "{skipped:?}");
     assert!(notes.is_empty(), "{notes:?}");
@@ -16593,7 +16631,8 @@ async fn importing_over_a_read_only_connection_keeps_it_read_only() {
     existing.read_only = true;
     target.save_connection(existing, None, None, None).await.unwrap();
 
-    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &file, None).await.unwrap();
+    // 报告文字按显式给的中文生成，不依赖进程内的全局界面语言（并行用例会改写它）。
+    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &file, None, crate::i18n::Locale::ZhCn).await.unwrap();
     assert_eq!(count, 1);
     assert!(skipped.is_empty(), "保持只读不是跳过：{skipped:?}");
     assert!(notes.iter().any(|note| note.contains("只读")), "导入结果要说明保持了只读：{notes:?}");
@@ -16613,9 +16652,77 @@ async fn importing_over_a_read_only_connection_keeps_it_read_only() {
     loose.id = Some(strict_id.clone());
     loose.name = "shop".into();
     target.save_connection(loose, None, None, None).await.unwrap();
-    crate::app::views::connections::import_rows(&target, &strict_file, None).await.unwrap();
+    crate::app::views::connections::import_rows(&target, &strict_file, None, crate::i18n::Locale::ZhCn).await.unwrap();
     let rows = target.list_connections().await.unwrap();
     assert!(rows.iter().find(|row| row.saved.id == strict_id).expect("连接还在").saved.read_only);
+    drop((source, target));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R1：导入同时产生跳过项与「保持只读」说明时，两者在导入结果里一并展示，说明不再被丢弃；
+/// 只有其中一类时保持原来的提示。
+#[tokio::test]
+async fn import_report_shows_skipped_rows_and_kept_read_only_notes_together() {
+    let dir = std::env::temp_dir().join(format!("rillsql-import-both-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "conn-kept-read-only";
+
+    // 本机已有：这条连接是只读的。
+    let target = services_at(&dir);
+    let mut existing = sample_draft(Engine::Postgres);
+    existing.id = Some(id.into());
+    existing.name = "shop".into();
+    existing.read_only = true;
+    existing.save_password = false;
+    target.save_connection(existing, None, None, None).await.unwrap();
+
+    // 导出文件：同 id 的连接在文件里是可写的（导入后保持只读，产生说明）。
+    let source = AppServices::new(Arc::new(Service::new_for_test(dir.join("source.sqlite"))));
+    let mut loose = sample_draft(Engine::Postgres);
+    loose.id = Some(id.into());
+    loose.name = "shop".into();
+    loose.save_password = false;
+    source.save_connection(loose, None, None, None).await.unwrap();
+    let notes_only = dir.join("notes-only.json");
+    crate::app::views::connections::export_rows(&source, None, None, &notes_only).await.unwrap();
+
+    // 再加一条解析不了的连接：进跳过清单。
+    let both = dir.join("both.json");
+    let mut envelope: serde_json::Value = serde_json::from_slice(&std::fs::read(&notes_only).unwrap()).unwrap();
+    envelope["connections"].as_array_mut().expect("connections 数组").push(serde_json::json!({"name": "跳过我", "engine": "oracle"}));
+    std::fs::write(&both, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &both, None, crate::i18n::Locale::ZhCn).await.unwrap();
+    assert!(!skipped.is_empty(), "解析不了的连接进跳过清单：{skipped:?}");
+    assert!(!notes.is_empty(), "覆盖只读连接要留下说明：{notes:?}");
+    let snapshot = crate::app::views::connections::list_rows(&target).await.unwrap();
+    let mut model = WorkbenchModel::new(Shell::default());
+    let token = model.prepare_list_token(&target.tasks);
+    apply_done(&mut model, &target, "connections", jobs::JobDone::Imported(token, Ok((snapshot, count, skipped.clone(), notes.clone()))));
+    assert_eq!(model.notice_key, Some("connections.importReport.skippedAndNotesTitle"));
+    assert_eq!(model.notice_detail, skipped.join("\n"), "跳过清单原样进通知详情");
+    assert_eq!(model.import_notices, notes, "说明单独归类，不混进跳过清单");
+    // 状态栏文字：跳过清单之外，说明另起一段跟在后面，两类都在。
+    let text = super::chrome::import_report_notice(
+        &model.text(model.notice_key.unwrap()),
+        &model.notice_detail,
+        &model.text("connections.importReport.notesTitle"),
+        &model.import_notices,
+    );
+    assert!(text.contains("跳过我"), "{text}");
+    assert!(text.contains("只读"), "{text}");
+
+    // 只有说明：保持原来的提示。
+    let (count, skipped, notes) = crate::app::views::connections::import_rows(&target, &notes_only, None, crate::i18n::Locale::ZhCn).await.unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert!(!notes.is_empty(), "{notes:?}");
+    let snapshot = crate::app::views::connections::list_rows(&target).await.unwrap();
+    let mut model = WorkbenchModel::new(Shell::default());
+    let token = model.prepare_list_token(&target.tasks);
+    apply_done(&mut model, &target, "connections", jobs::JobDone::Imported(token, Ok((snapshot, count, skipped, notes))));
+    assert_eq!(model.notice_key, Some("connections.importReport.notesTitle"));
+    assert_eq!(model.notice_detail, model.import_notices.join("\n"));
+
     drop((source, target));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -16653,7 +16760,99 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
 /// 只读开关改回去之后不再需要重新打开页签。
 #[gpui_kit::test]
 fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppContext) {
+    use crate::query::desk::StatementView;
+
     let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-sync-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, 1360., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.table.update(cx, |pane, cx| {
+                pane.plant_writable(
+                    crate::app::views::grid::GridTarget {
+                        connection_id: "notes".into(),
+                        connection_name: "笔记".into(),
+                        database: "main".into(),
+                        schema: String::new(),
+                        table: "customers".into(),
+                        engine: "sqlite".into(),
+                        environment: "dev".into(),
+                    },
+                    vec![("id", "integer"), ("name", "text")],
+                    vec![vec![Some("1"), Some("甲")]],
+                    "id",
+                    cx,
+                );
+            });
+        });
+    });
+
+    // 查询结果网格那一路：同一条连接上的一个查询结果。
+    let statement = |sql: &str| StatementView {
+        sql: sql.to_owned(),
+        sent_sql: Some(sql.to_owned()),
+        rewrite: None,
+        rewrite_anchor: None,
+        status: "ok".to_owned(),
+        message: String::new(),
+        columns: vec!["id".to_owned(), "label".to_owned()],
+        rows: vec![vec![Some("1".to_owned()), Some("a".to_owned())]],
+        truncated: false,
+        affected: None,
+        elapsed_ms: Some(1),
+        error_at: None,
+        error_code: None,
+        range: None,
+        error_mark: None,
+        result_set: None,
+    };
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.perform("new-query", cx);
+            let query = view.model.active_tab.clone().expect("query item");
+            view.model.set_query_target(&query, Some("notes".to_owned()), Some("笔记".to_owned()), Some("main".to_owned()), Some("sqlite".to_owned()));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        let query = view.read(cx).query.clone();
+        query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id, label FROM item")], cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let table_read_only = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).table.read(cx).connection_read_only_for_test());
+    // 查询结果网格是否按「连接为只读」处理：只读原因走菜单事实，连接只读时是连接本身那条文案。
+    let query_read_only = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            let reason = view.read(cx).query.read(cx).grid_menu_facts(cx).readonly_reason;
+            [i18n::Locale::ZhCn, i18n::Locale::En].iter().any(|locale| i18n::text(*locale, "grid.readonly.connection") == reason)
+        })
+    };
+    assert!(!table_read_only(cx));
+    assert!(!query_read_only(cx), "查询结果网格一开始不按连接只读处理");
+
+    // 连接配置改成只读（等价于保存连接后应用服务更新了快照）：外壳把已打开的页签同步一遍。
+    // 网格自己的渲染与标识在 app::views::grid 的测试里覆盖，这里只核对两处页签都被同步到。
+    services.query.note_read_only("notes", true);
+    cx.update(|cx| view.update(cx, |view, cx| view.sync_read_only_panes(cx)));
+    assert!(table_read_only(cx), "表数据网格要跟着变成只读");
+    assert!(query_read_only(cx), "查询结果网格要跟着变成只读");
+
+    // 关掉只读：同一个页签恢复，不需要重新打开这张表。
+    services.query.note_read_only("notes", false);
+    cx.update(|cx| view.update(cx, |view, cx| view.sync_read_only_panes(cx)));
+    assert!(!table_read_only(cx), "关闭只读后已打开的页签恢复可写");
+    assert!(!query_read_only(cx), "关闭只读后查询结果网格恢复可写");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R1：只读同步由连接配置变更的任务回执触发（settle 那一侧），render 只构建元素、不更新子实体。
+#[gpui_kit::test]
+fn connection_config_job_receipts_sync_open_grids_and_render_does_not(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-readonly-event-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let services = services_at(&dir);
     let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, 1360., 800.);
@@ -16681,17 +16880,25 @@ fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppCo
     let table_read_only = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).table.read(cx).connection_read_only_for_test());
     assert!(!table_read_only(cx));
 
-    // 连接配置改成只读（等价于保存连接后应用服务更新了快照）：外壳把已打开的页签同步一遍。
-    // 网格自己的渲染与标识在 app::views::grid 的测试里覆盖，这里只核对两处页签都被同步到。
+    // 配置变了，但没有任何事件：只渲染不改变子实体。
     services.query.note_read_only("notes", true);
-    cx.update(|cx| view.update(cx, |view, cx| view.sync_read_only_panes(cx)));
-    assert!(table_read_only(cx), "表数据网格要跟着变成只读");
-    let _ = window;
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(!table_read_only(cx), "render 只构建元素，不在渲染里同步子实体");
 
-    // 关掉只读：同一个页签恢复，不需要重新打开这张表。
-    services.query.note_read_only("notes", false);
-    cx.update(|cx| view.update(cx, |view, cx| view.sync_read_only_panes(cx)));
-    assert!(!table_read_only(cx), "关闭只读后已打开的页签恢复可写");
+    // 连接保存的任务回执落地：已打开的网格跟着同步。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.enqueue(PendingJob::SaveConnection);
+            view.settle(cx);
+        });
+    });
+    assert!(
+        pump_for(cx, window, &view, std::time::Duration::from_secs(30), |view, app| view.table.read(app).connection_read_only_for_test()),
+        "保存连接的回执落地后，已打开的表数据网格要同步成只读"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

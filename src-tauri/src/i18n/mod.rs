@@ -2761,6 +2761,7 @@ dict! {
     "connections.editor.readOnly" => "只读连接", "Read-only connection";
     "connections.editor.readOnlyHint" => "开启后，这条连接上所有会改变服务器数据或对象的操作都会在发出前被拦截；查询、导出与结构对比照常可用。", "When on, every operation on this connection that changes server data or objects is blocked before it is sent; queries, exports and structure comparison keep working.";
     "connections.importReport.notesTitle" => "导入说明", "Import notes";
+    "connections.importReport.skippedAndNotesTitle" => "已跳过（另有导入说明）", "Skipped (with import notes)";
     "connections.import.keptReadOnly" => "{name}：本机已有连接是只读，导入后保持只读。", "{name}: the connection already on this machine is read-only, so it stays read-only after the import.";
     "grid.readonly.connection" => "连接为只读：这张表不能提交修改。", "This connection is read-only: changes to this table cannot be committed.";
 }
