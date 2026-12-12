@@ -492,51 +492,47 @@ pub fn apply_with(cx: &mut gpui_kit::App, overrides: Option<&Overrides>) {
     cx.bind_keys(added);
 }
 
-/// 一条快捷键当前真正注册出去的按键串（只有真正生成绑定的按键才算占用）。
-fn bound_keys(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> BTreeSet<String> {
-    pairs_of_with(shortcut, mac, overrides).into_iter().map(|(key, _)| key).collect()
+/// 保存或恢复之后，条目 `shortcut` 在覆盖层 `layer` 下真正注册出去的按键串
+/// （只有真正生成绑定的按键才算占用；只展示的条目如果一条绑定都不生成就不占按键）。
+fn registered_keys(shortcut: &Shortcut, mac: bool, layer: &Overrides) -> BTreeSet<String> {
+    let overridden = layer.chord(shortcut.id, mac).is_some();
+    binding_pairs_with(shortcut, chord_with(shortcut, mac, Some(layer)), mac, overridden).into_iter().map(|(key, _)| key).collect()
 }
 
-/// 把 `id` 恢复成出厂组合键之后，哪一条快捷键的当前生效绑定占着同一个按键：
-/// 返回 `(条目 id, 是否可重绑)`；没有冲突时为 None。只看真正注册出去的绑定，
-/// 只展示且不绑定任何按键的条目（它们的组合键只是面板上的展示）不算占用。
-pub fn restore_conflict(id: &str, mac: bool, overrides: &Overrides) -> Option<(&'static str, bool)> {
-    restore_conflict_in(SHORTCUTS, id, mac, overrides)
+/// 把 `id` 改绑到 `chord` 之后的覆盖层：写回出厂组合键等于移除这条覆盖，其余情况是记录新组合键。
+pub fn layer_after(id: &str, chord: &str, mac: bool, current: &Overrides) -> Overrides {
+    let mut next = current.clone();
+    if is_factory_chord(id, chord, mac) {
+        next.remove(id, mac);
+    } else {
+        next.set(id, chord, mac);
+    }
+    next
 }
 
-/// 同 [`restore_conflict`]，指定快捷键表（测试用合成条目核对只展示但确实绑定按键的条目）。
-pub fn restore_conflict_in(shortcuts: &[Shortcut], id: &str, mac: bool, overrides: &Overrides) -> Option<(&'static str, bool)> {
+/// 不变式：覆盖层 `layer` 里不能有两条条目注册同一个按键（否则后注册的那条赢，另一条静默失效）。
+/// 返回与 `id` 相撞的那一条与原因：可重绑的命令是 [`ChordProblem::Command`]，
+/// 只展示但确实绑定按键的条目是 [`ChordProblem::Display`]；没有相撞时为 None。
+/// 改绑、写回出厂组合键、单项恢复默认与读盘都走这一个判定。
+pub fn collision(id: &str, mac: bool, layer: &Overrides) -> Option<ChordProblem> {
+    collision_in(SHORTCUTS, id, mac, layer)
+}
+
+/// 同 [`collision`]，指定快捷键表（测试用合成条目核对只展示但确实绑定按键的条目）。
+pub fn collision_in(shortcuts: &[Shortcut], id: &str, mac: bool, layer: &Overrides) -> Option<ChordProblem> {
     let target = shortcuts.iter().find(|shortcut| shortcut.id == id)?;
-    let factory: BTreeSet<String> = binding_pairs_with(target, target.factory_chord_for(mac), mac, false).into_iter().map(|(key, _)| key).collect();
-    if factory.is_empty() {
+    let mine = registered_keys(target, mac, layer);
+    if mine.is_empty() {
         return None;
     }
     shortcuts
         .iter()
         .filter(|other| other.id != id)
         .find(|other| {
-            let taken = bound_keys(other, mac, Some(overrides));
-            factory.iter().any(|key| taken.contains(key))
+            let taken = registered_keys(other, mac, layer);
+            mine.iter().any(|key| taken.contains(key))
         })
-        .map(|other| (other.id, other.rebindable()))
-}
-
-/// 把 `id` 恢复到出厂组合键（写回出厂组合键或单项恢复默认）时的拒绝原因：
-/// 占用方是可重绑命令时是 [`ChordProblem::RestoreOccupied`]，是只展示但确实绑定按键的条目时是 [`ChordProblem::Display`]。
-/// 表单即时校验与存储的保存、恢复默认共用这一个判定。
-pub fn restore_problem(id: &str, mac: bool, overrides: &Overrides) -> Option<ChordProblem> {
-    restore_problem_in(SHORTCUTS, id, mac, overrides)
-}
-
-/// 同 [`restore_problem`]，指定快捷键表（测试用合成条目核对只展示但确实绑定按键的条目）。
-pub fn restore_problem_in(shortcuts: &[Shortcut], id: &str, mac: bool, overrides: &Overrides) -> Option<ChordProblem> {
-    restore_conflict_in(shortcuts, id, mac, overrides).map(|(other, rebindable)| {
-        if rebindable {
-            ChordProblem::RestoreOccupied(other.to_owned())
-        } else {
-            ChordProblem::Display(other.to_owned())
-        }
-    })
+        .map(|other| if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) })
 }
 
 /// 输入框内建的按键（gpui-base 0.9.0 `src/input/base/state.rs` 的 `init`，以上下文 `"Input"` 一次注册）。
@@ -645,8 +641,6 @@ pub enum ChordProblem {
     Command(String),
     /// 与一个只展示条目的组合键相同。
     Display(String),
-    /// 写回出厂组合键（或单项恢复默认）被拒绝：这条命令的出厂组合键已被另一条命令占用。
-    RestoreOccupied(String),
     /// 与输入框内建的按键相同。
     Input(String),
 }
@@ -776,34 +770,32 @@ pub fn validate_override(id: &str, chord: &str, mac: bool, current: &Overrides) 
         }
         parsed.push(keystroke);
     }
-    // 这条条目自己的出厂按键与当前生效按键不算冲突：写回同一个组合键等于没有改动，
-    // 出厂绑定里本来就有与输入框内建重叠的按键（例如 Mod+Enter），不能因此把恢复默认也拒掉。
-    let factory = occupied_keys(shortcut, mac, None);
-    let own = occupied_keys(shortcut, mac, Some(current));
-    if keys.iter().all(|key| factory.contains(key) || own.contains(key)) {
-        // 写回出厂组合键等价于单项恢复默认：别的命令占着这条的出厂键时要拒绝，
-        // 否则同一个按键上会并存两条生效绑定，其中一条静默失效。
-        if is_factory_chord(id, &normalized, mac) {
-            let mut next = current.clone();
-            next.remove(id, mac);
-            if let Some(problem) = restore_problem(id, mac, &next) {
-                return Err(problem);
-            }
-        }
+    // 保存之后的覆盖层：写回出厂组合键等于移除这条覆盖。
+    let next = layer_after(id, &normalized, mac, current);
+    if next == *current {
+        // 写回当前生效的组合键：覆盖层没有任何变化。
         return Ok(normalized);
     }
-    if parsed.iter().any(is_plain_character) {
-        return Err(ChordProblem::PlainKey(normalized.clone()));
+    // 不变式：保存之后不能有两条条目注册同一个按键（单按法、多按法、写回出厂组合键都适用）。
+    if let Some(problem) = collision(id, mac, &next) {
+        return Err(problem);
     }
-    for other in SHORTCUTS.iter().filter(|other| other.id != id) {
-        let taken = occupied_keys(other, mac, Some(current));
-        if keys.iter().any(|key| taken.contains(key)) {
-            return Err(if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) });
+    // 选一个新组合键时的既有规则；出厂组合键豁免（出厂绑定本来就有与输入框内建重叠的按键，
+    // 例如 Mod+Enter；也有一眼看过去没有修饰键的 ?）。
+    if !is_factory_chord(id, &normalized, mac) {
+        if parsed.iter().any(is_plain_character) {
+            return Err(ChordProblem::PlainKey(normalized.clone()));
         }
-    }
-    for key in &keys {
-        if INPUT_KEYS.contains(&key.as_str()) {
-            return Err(ChordProblem::Input(key.clone()));
+        for other in SHORTCUTS.iter().filter(|other| other.id != id) {
+            let taken = occupied_keys(other, mac, Some(current));
+            if keys.iter().any(|key| taken.contains(key)) {
+                return Err(if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) });
+            }
+        }
+        for key in &keys {
+            if INPUT_KEYS.contains(&key.as_str()) {
+                return Err(ChordProblem::Input(key.clone()));
+            }
         }
     }
     Ok(normalized)
@@ -1200,31 +1192,73 @@ mod tests {
         }
     }
 
-    /// R5：单项恢复默认的占用判定只看真正注册出去的绑定：只展示且不绑定任何按键的条目不算占用，
-    /// 另一条命令的改绑或确实绑定按键的只展示条目占着出厂键时拒绝并说明对象。
+    /// R5：不变式「保存之后不能有两条条目注册同一个按键」只看真正注册出去的绑定：
+    /// 只展示且不绑定任何按键的条目不算占用（它们的组合键只是面板上的展示）；
+    /// 占用方是可重绑命令时归为命令冲突，是只展示但确实绑定按键的条目时归为只展示冲突。
     #[test]
-    fn restore_conflict_counts_only_bindings_that_are_actually_registered() {
+    fn collision_counts_only_bindings_that_are_actually_registered() {
         let empty = Overrides::default();
-        // 出厂状态下任何可重绑条目都能恢复默认：注册表里没有两条绑定占着同一个按键。
+        // 出厂状态下任何可重绑条目写回出厂组合键都不会相撞：注册表里没有两条绑定占着同一个按键。
         for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
             for mac in [true, false] {
-                assert_eq!(restore_conflict(shortcut.id, mac, &empty), None, "{} 的出厂组合键在出厂状态下被别的条目占着（mac={mac}）", shortcut.id);
+                let factory = shortcut.factory_chord_for(mac);
+                assert_eq!(collision(shortcut.id, mac, &layer_after(shortcut.id, factory, mac, &empty)), None, "{} 的出厂组合键在出厂状态下与别的条目同键（mac={mac}）", shortcut.id);
             }
         }
-        // 另一条命令的改绑占着出厂键：拒绝并说明是哪一条命令。
+        // 另一条命令的改绑占着出厂键：冲突并说明是哪一条命令。
         let mut taken = Overrides::default();
         taken.set("quick-open", "Mod+K", false);
-        assert_eq!(restore_conflict("command-palette", false, &taken), Some(("quick-open", true)));
+        assert_eq!(collision("command-palette", false, &taken), Some(ChordProblem::Command("quick-open".into())));
         // 占用方恢复默认之后不再冲突。
         taken.remove("quick-open", false);
-        assert_eq!(restore_conflict("command-palette", false, &taken), None);
-        // 合成表：只展示但确实绑定按键的条目（nth-tab 的固定 Alt+1…9）占着出厂键时同样拒绝，分类为只展示。
+        assert_eq!(collision("command-palette", false, &taken), None);
+        // 合成表：只展示但确实绑定按键的条目（nth-tab 的固定 Alt+1…9）占着出厂键时同样冲突，归类为只展示。
         let synthetic = [
             Shortcut::new("probe", "global", "Alt+1", "shell.shortcuts.nthTab").binds(&[|key: &'static str, _: bool| Some(KeyBinding::new(key, CommandPalette, None))]),
             Shortcut::new("nth-tab", "global", "Alt+1…9", "shell.shortcuts.nthTab"),
         ];
-        assert_eq!(restore_conflict_in(&synthetic, "probe", false, &empty), Some(("nth-tab", false)));
-        assert_eq!(restore_problem_in(&synthetic, "probe", false, &empty), Some(ChordProblem::Display("nth-tab".into())));
+        assert_eq!(collision_in(&synthetic, "probe", false, &empty), Some(ChordProblem::Display("nth-tab".into())));
+    }
+
+    /// R5：保存之后不能有两条条目注册同一个按键——多按法、写回出厂组合键、单项恢复默认都走这一个不变式。
+    /// 审查方场景：命令面板让出 Mod+K，快速打开占用 Mod+K，再在命令面板的表单里填 `Mod+K / Mod+Alt+K`
+    /// （两个按法都落在自己的出厂键与当前生效键之内，整串又不是出厂组合键）——必须拒绝并说明占用方。
+    #[test]
+    fn multi_stroke_write_back_is_rejected_when_another_command_occupies_a_key() {
+        let mut taken = Overrides::default();
+        taken.set("command-palette", "Mod+Alt+K", false);
+        taken.set("quick-open", "Mod+K", false);
+        assert_eq!(
+            validate_override("command-palette", "Mod+K / Mod+Alt+K", false, &taken),
+            Err(ChordProblem::Command("quick-open".into())),
+            "多按法写回没有被拒绝"
+        );
+        // 写回当前生效的组合键没有任何变化，不算冲突。
+        assert_eq!(validate_override("command-palette", "Mod+Alt+K", false, &taken), Ok("Mod+Alt+K".to_owned()));
+        // 没有别的条目占着这两个按键时，多按法可以保存。
+        let mut alone = Overrides::default();
+        alone.set("command-palette", "Mod+Alt+K", false);
+        assert_eq!(validate_override("command-palette", "Mod+K / Mod+Alt+K", false, &alone), Ok("Mod+K / Mod+Alt+K".to_owned()));
+    }
+
+    /// R5：性质式检查——对注册表里每一条可重绑条目与一组候选组合键（出厂、当前生效、出厂 ∪ 当前生效的多按法），
+    /// 校验一旦接受，保存之后的覆盖层里就不能有别的条目注册同一个按键。
+    #[test]
+    fn validation_never_accepts_a_candidate_that_would_collide_after_the_save() {
+        for mac in [true, false] {
+            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
+                let factory = shortcut.factory_chord_for(mac);
+                let mut own_layer = Overrides::default();
+                own_layer.set(shortcut.id, "Mod+Alt+Q", mac);
+                let own = "Mod+Alt+Q";
+                let multi = format!("{factory} / {own}");
+                for (chord, layer) in [(factory, &Overrides::default()), (own, &own_layer), (multi.as_str(), &own_layer)] {
+                    let Ok(normalized) = validate_override(shortcut.id, chord, mac, layer) else { continue };
+                    let next = layer_after(shortcut.id, &normalized, mac, layer);
+                    assert_eq!(collision(shortcut.id, mac, &next), None, "{} 接受了 {chord}，保存后与别的条目同键", shortcut.id);
+                }
+            }
+        }
     }
 
     /// R5：把组合键写回出厂值（改绑表单里的保存）与单项恢复默认走同一判定：
@@ -1244,7 +1278,7 @@ mod tests {
         let mut taken = Overrides::default();
         taken.set("command-palette", "Mod+Alt+K", false);
         taken.set("quick-open", "Mod+K", false);
-        assert_eq!(validate_override("command-palette", "Mod+K", false, &taken), Err(ChordProblem::RestoreOccupied("quick-open".into())));
+        assert_eq!(validate_override("command-palette", "Mod+K", false, &taken), Err(ChordProblem::Command("quick-open".into())));
         // 写回当前生效的组合键没有任何变化，不算冲突。
         assert_eq!(validate_override("command-palette", "Mod+Alt+K", false, &taken), Ok("Mod+Alt+K".to_owned()));
         // 占用方恢复默认之后可以写回出厂组合键。

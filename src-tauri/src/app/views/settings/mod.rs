@@ -1044,7 +1044,7 @@ mod tests {
 
         let mut panel = KeybindingPanel::default();
         let problem = panel.reset(&store, "command-palette").expect_err("出厂组合键被占用");
-        assert_eq!(problem, crate::state::KeybindingProblem::RestoreOccupied("quick-open".into()));
+        assert_eq!(problem, crate::state::KeybindingProblem::ConflictCommand("quick-open".into()));
         assert_eq!(problem.conflicting_id(), Some("quick-open"));
         assert_eq!(panel.problem.as_ref(), Some(&problem), "原因留在面板里给界面显示");
         assert!(panel.notice.is_none());

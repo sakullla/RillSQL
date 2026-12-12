@@ -17370,7 +17370,7 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     });
     cx.update(|cx| {
         let problem = view.read(cx).model.keybindings.problem.clone();
-        assert_eq!(problem, Some(crate::state::KeybindingProblem::RestoreOccupied("quick-open".into())), "恢复被拒绝并说明占用方");
+        assert_eq!(problem, Some(crate::state::KeybindingProblem::ConflictCommand("quick-open".into())), "恢复被拒绝并说明占用方");
         assert!(view.read(cx).model.keybindings.notice.is_none(), "被拒绝的恢复不算成功");
     });
     cx.update_window(window, |_, window, cx| {

@@ -2024,10 +2024,9 @@ dict! {
     "ui.settings.keyDisplayOnly" => "这条只展示、不可改绑：{value}", "This entry is listed only and cannot be rebound: {value}";
     "ui.settings.keyUnparsable" => "这个组合键无法解析：{value}", "This shortcut could not be parsed: {value}";
     "ui.settings.keyPlain" => "不含修饰键的普通字符键会抢走文本输入：{value}", "A plain character key without modifiers would take typing away: {value}";
-    "ui.settings.keyConflictCommand" => "与另一个命令的组合键相同：{value}", "Another command already uses this shortcut: {value}";
+    "ui.settings.keyConflictCommand" => "这个组合键已被另一条命令占用：{value}。改绑与恢复默认都受这一条约束。", "Another command already uses this shortcut: {value}. This applies to rebinding and to restoring defaults.";
     "ui.settings.keyConflictDisplay" => "与一个只展示条目的组合键相同：{value}", "An entry that cannot be rebound already uses this shortcut: {value}";
     "ui.settings.keyConflictInput" => "与输入框内建的按键相同，会破坏文本输入：{value}", "The text input already uses this key, so typing would break: {value}";
-    "ui.settings.keyRestoreOccupied" => "恢复默认被拒绝：这条命令的出厂组合键已被另一条命令占用：{value}。请先把那条命令恢复默认或改绑到别处，再恢复这一条。", "Restore was refused: another command already uses this command's default shortcut: {value}. Reset or rebind that command first, then restore this one.";
     "ui.settings.keyUnavailable" => "快捷键文件暂时不可用，组合键没有保存。", "The shortcut file is unavailable, so nothing was saved.";
     "ui.settings.keyWriteFailed" => "组合键没有保存，原有绑定不受影响。", "The shortcut was not saved; existing bindings are unchanged.";
     "ui.settings.saving" => "正在保存设置…", "Saving settings…";
