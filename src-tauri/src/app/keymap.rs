@@ -5,14 +5,18 @@
 //! 多个按法用 ` / ` 分隔。
 //!
 //! R5：用户可以把 `bind` 非空的条目改绑到别的组合键。覆盖层（`keybindings.json`）由 `state::keybindings` 持有，
-//! 这里每次读表都取当前覆盖层；运行时用 [`apply`] 重新注册：新绑定后注册、旧的出厂按键注册 `Unbind` 动作，
-//! 不用 `clear_key_bindings`（那会把输入框内建绑定一起清掉）。
+//! 这里每次读表都取当前覆盖层；运行时用 [`apply`] 只注册本轮变化的绑定：
+//! 新增的生效绑定照常注册，不再生效的旧绑定用「同一按键、同一上下文谓词的空动作」遮蔽，
+//! 不用 `clear_key_bindings`（那会把输入框内建绑定一起清掉），也不用 `Unbind` 标记
+//! （它不比较上下文，会让同键同动作的出厂绑定在更深的上下文里永久失效，恢复默认就回不来）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use gpui_kit::component::input;
-use gpui_kit::{KeyBinding, Unbind};
+use gpui_kit::KeyBinding;
+
+gpui_kit::actions!(rillsql_keymap, [Suppressed]);
 
 use super::{
     CloseTab, CommandPalette, CommitEdit, Dismiss, ExecuteCurrent, ExecuteQuery, ExecuteScript, ExplainSql, FocusExplorerSearch, FormatSql, NewQuery,
@@ -42,11 +46,14 @@ pub struct Shortcut {
     pub command: Option<&'static str>,
     /// 由本表注册的按键绑定。
     pub bind: &'static [BindFn],
+    /// 改绑之后生成绑定用的函数：默认与 `bind` 相同；绑定与平台或固定按键绑在一起的条目
+    /// （重做、替换、块注释的固定别名）单独给一组通用的，保证改到任何组合键都能产生绑定。
+    pub rebind: &'static [BindFn],
 }
 
 impl Shortcut {
     const fn new(id: &'static str, group: &'static str, chord: &'static str, label_key: &'static str) -> Self {
-        Self { id, group, label_key, mac: chord, other: chord, command: None, bind: &[] }
+        Self { id, group, label_key, mac: chord, other: chord, command: None, bind: &[], rebind: &[] }
     }
 
     /// 两个平台按法不同。
@@ -63,6 +70,13 @@ impl Shortcut {
 
     const fn binds(mut self, bind: &'static [BindFn]) -> Self {
         self.bind = bind;
+        self.rebind = bind;
+        self
+    }
+
+    /// 改绑之后用这组函数生成绑定（见 [`Shortcut::rebind`]）。
+    const fn rebinds(mut self, rebind: &'static [BindFn]) -> Self {
+        self.rebind = rebind;
         self
     }
 
@@ -184,14 +198,18 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("request-cancel", "editor", "Mod+.", "shell.shortcuts.requestCancel").command("request-cancel").binds(&[global!(RequestCancel)]),
     Shortcut::new("undo", "editor", "Mod+Z", "shell.shortcuts.undo"),
     // gpui-base 只给 Windows/Linux 绑了 Ctrl+Y 重做；补上常见的 Ctrl+Shift+Z。
+    // 出厂绑定只看 ctrl-shift-z、且只在非 macOS 上生效；改绑之后用通用函数，任何组合键都绑到输入框的重做。
     Shortcut::new("redo", "editor", "", "shell.shortcuts.redo")
         .split("Mod+Shift+Z", "Ctrl+Y / Ctrl+Shift+Z")
-        .binds(&[|key, mac| (!mac && key == "ctrl-shift-z").then(|| KeyBinding::new(key, input::Redo, Some("Input")))]),
+        .binds(&[|key, mac| (!mac && key == "ctrl-shift-z").then(|| KeyBinding::new(key, input::Redo, Some("Input")))])
+        .rebinds(&[|key, _| Some(KeyBinding::new(key, input::Redo, Some("Input")))]),
     Shortcut::new("find", "editor", "Mod+F", "shell.shortcuts.find"),
     // gpui-base 在 macOS 编辑器里把 ⌘⇧F 绑成“替换”，这里把替换改到 ⌥⌘F（见 format）。其它平台用内建的 Ctrl+H。
+    // 出厂只在 macOS 上由应用绑替换（其它平台用内建的 Ctrl+H）；改绑之后任何平台都绑到编辑器上下文。
     Shortcut::new("replace", "editor", "", "shell.shortcuts.replace")
         .split("Mod+Alt+F", "Ctrl+H")
-        .binds(&[|key, mac| mac.then(|| KeyBinding::new(key, input::Replace, Some(EDITOR_CONTEXT)))]),
+        .binds(&[|key, mac| mac.then(|| KeyBinding::new(key, input::Replace, Some(EDITOR_CONTEXT)))])
+        .rebinds(&[|key, _| Some(KeyBinding::new(key, input::Replace, Some(EDITOR_CONTEXT)))]),
     // 补全：macOS 上 ⌃Space 切输入法、⌘Space 是聚焦搜索，都被系统占用，改用 ⌥Space。
     Shortcut::new("autocomplete", "editor", "", "shell.shortcuts.autocomplete")
         .split("Alt+Space", "Control+Space")
@@ -199,9 +217,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
         .binds(&[global!(ShowAutocomplete)]),
     Shortcut::new("toggle-comment", "editor", "Mod+/", "shell.shortcuts.toggleComment").command("toggle-comment").binds(&[global!(ToggleComment)]),
     // ⌘⇧/：有的键盘布局把 Shift+/ 报成 ?，两种按键串都绑上。
+    // 改绑之后只保留通用的那条：固定的 ⌘? / Ctrl+? 别名不再触发这个命令（它随之被遮蔽）。
     Shortcut::new("toggle-block-comment", "editor", "Mod+Shift+/", "shell.shortcuts.toggleBlockComment")
         .command("toggle-block-comment")
-        .binds(&[global!(ToggleBlockComment), |_, mac| Some(KeyBinding::new(if mac { "cmd-?" } else { "ctrl-?" }, ToggleBlockComment, None))]),
+        .binds(&[global!(ToggleBlockComment), |_, mac| Some(KeyBinding::new(if mac { "cmd-?" } else { "ctrl-?" }, ToggleBlockComment, None))])
+        .rebinds(&[global!(ToggleBlockComment)]),
     Shortcut::new("toggle-results", "editor", "Mod+J", "shell.shortcuts.toggleResults").command("toggle-results").binds(&[global!(ToggleResults)]),
     // 同一上下文里后注册的绑定优先：macOS 编辑器里再绑一次，把 ⌘⇧F 从内建的“替换”还给格式化。
     Shortcut::new("format", "editor", "Mod+Shift+F", "shell.shortcuts.format")
@@ -322,11 +342,17 @@ pub fn bindings_of(shortcut: &Shortcut, mac: bool) -> Vec<KeyBinding> {
 
 /// 同 [`bindings_of`]，指定覆盖层（测试与校验用，不读进程内的表）。
 pub fn bindings_of_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> Vec<KeyBinding> {
-    binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac).into_iter().map(|(_, binding)| binding).collect()
+    pairs_of_with(shortcut, mac, overrides).into_iter().map(|(_, binding)| binding).collect()
 }
 
-/// 一条快捷键按给定组合键生成的 `(按键串, 绑定)` 对；按键串用于比较冲突与注册 `Unbind`。
-fn binding_pairs_with(shortcut: &Shortcut, chord: &str, mac: bool) -> Vec<(String, KeyBinding)> {
+/// 一条快捷键当前生效的 `(按键串, 绑定)` 对。
+pub fn pairs_of_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> Vec<(String, KeyBinding)> {
+    let overridden = overrides.is_some_and(|overrides| overrides.chord(shortcut.id, mac).is_some());
+    binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac, overridden)
+}
+
+/// 一条快捷键按给定组合键生成的 `(按键串, 绑定)` 对；`overridden` 为真时用改绑专用的绑定函数。
+fn binding_pairs_with(shortcut: &Shortcut, chord: &str, mac: bool, overridden: bool) -> Vec<(String, KeyBinding)> {
     // Alt+1…9 由外壳按固定按键注册，条目只用于展示，不跟着组合键走。
     if shortcut.id == "nth-tab" {
         return vec![
@@ -341,16 +367,31 @@ fn binding_pairs_with(shortcut: &Shortcut, chord: &str, mac: bool) -> Vec<(Strin
             ("alt-9".to_owned(), KeyBinding::new("alt-9", SelectTab9, None)),
         ];
     }
+    let binders = if overridden { shortcut.rebind } else { shortcut.bind };
     let mut pairs = Vec::new();
     for key in keystrokes(chord, mac) {
         let interned = intern(key.clone());
-        for bind in shortcut.bind {
+        for bind in binders {
             if let Some(binding) = bind(interned, mac) {
-                pairs.push((key.clone(), binding));
+                // 按键串取绑定自己的：有的绑定函数不看传入的组合键（块注释的固定别名 ⌘? / Ctrl+?）。
+                pairs.push((binding_keys(&binding), binding));
             }
         }
     }
     pairs
+}
+
+/// 一条绑定真正注册的按键串（gpui 记法）：绑定函数可能不按传入的组合键生成，
+/// 冲突校验与遮蔽旧绑定都要按它实际占着的按键来算。
+fn binding_keys(binding: &KeyBinding) -> String {
+    let os = if cfg!(target_os = "macos") {
+        gpui_kit::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui_kit::OperatingSystem::Windows
+    } else {
+        gpui_kit::OperatingSystem::Linux
+    };
+    binding.keystrokes().iter().map(|keystroke| keystroke.inner().unparse(os)).collect::<Vec<_>>().join(" ")
 }
 
 /// 指定平台上应用注册的全部按键绑定。
@@ -363,17 +404,31 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     key_bindings_for(cfg!(target_os = "macos"))
 }
 
-/// 一条快捷键上一次注册过的 `(按键串, 动作名)`。
-type AppliedPairs = BTreeSet<(String, &'static str)>;
+/// 上一轮注册过的一条生效绑定：按键串、动作名与上下文谓词（`KeyBinding` 本身不能放进进程内的静态表）。
+#[derive(Clone, PartialEq, Eq)]
+struct Record {
+    key: String,
+    action: &'static str,
+    predicate: Option<String>,
+}
 
-/// 上一次 [`apply`] 为每条快捷键注册过的 `(按键串, 动作名)`；下一次据此把不再生效的按键解绑。
-static APPLIED: Mutex<Option<BTreeMap<&'static str, AppliedPairs>>> = Mutex::new(None);
+type Applied = BTreeMap<&'static str, Vec<Record>>;
 
-/// 把注册表注册成进程内的按键绑定：先注册每条快捷键当前生效的绑定，再为不再生效的按键
-/// （被改绑替换掉的出厂按键、上一次生效的旧组合键）注册 `Unbind` 动作。保存、恢复默认与启动都走这里。
+/// 每个应用自己的一份「上一次 [`apply`] 注册过的生效绑定」：下一次只注册差异。
+/// 必须按应用分开记：进程内共用一份的话，另一个应用里的旧记录会让这个应用漏注册。
+struct AppliedState(Mutex<Applied>);
+impl gpui_kit::Global for AppliedState {}
+
+/// 把注册表注册成进程内的按键绑定：只注册本轮变化的条目——新增的生效绑定照常注册；
+/// 不再生效的旧绑定（被改绑替换掉的出厂按键、上一次生效的旧组合键）用同一按键、同一上下文谓词的
+/// 空动作 [`Suppressed`] 遮蔽。保存、恢复默认与启动都走这里；首次注册（没有上一轮记录）是全量。
 ///
-/// 不用 `clear_key_bindings`：它会把输入框内建绑定一起清掉。同一个按键与动作名的绑定，
-/// 后注册的 `Unbind` 会让先注册的绑定失效，所以旧组合键不再触发原来的命令。
+/// 为什么用「同谓词的空动作」而不是 `Unbind`：gpui 派发先按上下文深度、再按注册顺序排序，
+/// `Unbind` 不比较上下文且无谓词时深度取 `contexts.len()`，一旦留下就会让同键同动作的出厂绑定
+/// 在更深的上下文里永久失效，恢复默认后回不来。同谓词的遮蔽绑定与被停用的绑定深度相同、后注册，
+/// 因此只在同一个上下文里盖住它；恢复默认时新注册的出厂绑定又比遮蔽绑定更晚，照常生效。
+///
+/// 不用 `clear_key_bindings`：它会把输入框内建绑定一起清掉。
 pub fn apply(cx: &mut gpui_kit::App) {
     apply_with(cx, global_overrides().as_deref());
 }
@@ -381,42 +436,52 @@ pub fn apply(cx: &mut gpui_kit::App) {
 /// 同 [`apply`]，指定覆盖层（测试与校验用，不读进程内的表）。
 pub fn apply_with(cx: &mut gpui_kit::App, overrides: Option<&Overrides>) {
     let mac = cfg!(target_os = "macos");
-    let mut live = Vec::new();
-    let mut next: BTreeMap<&'static str, AppliedPairs> = BTreeMap::new();
-    let mut stale: Vec<(String, &'static str)> = Vec::new();
+    let mut live: BTreeMap<&'static str, Vec<(String, KeyBinding)>> = BTreeMap::new();
     for shortcut in SHORTCUTS {
-        let pairs = binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac);
-        let live_keys: BTreeSet<&String> = pairs.iter().map(|(key, _)| key).collect();
-        let recorded = next.entry(shortcut.id).or_default();
-        for (key, binding) in &pairs {
-            recorded.insert((key.clone(), binding.action().name()));
-        }
-        // 出厂按键里没有继续生效的：解绑，把按键交还给输入框与组件自己的处理。
-        for (key, binding) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac) {
-            if !live_keys.contains(&&key) {
-                stale.push((key, binding.action().name()));
+        live.insert(shortcut.id, pairs_of_with(shortcut, mac, overrides));
+    }
+    let next: Applied = live
+        .iter()
+        .map(|(id, pairs)| {
+            let records = pairs
+                .iter()
+                .map(|(key, binding)| Record { key: key.clone(), action: binding.action().name(), predicate: binding.predicate().map(|predicate| predicate.to_string()) })
+                .collect();
+            (*id, records)
+        })
+        .collect();
+    if !cx.has_global::<AppliedState>() {
+        cx.set_global(AppliedState(Mutex::new(BTreeMap::new())));
+        // 遮蔽绑定派发后什么也不做，并且就此打住：不能再落到排在它后面的旧绑定上。
+        cx.on_action(|_: &Suppressed, cx: &mut gpui_kit::App| cx.stop_propagation());
+    }
+    let previous = {
+        let state = cx.global::<AppliedState>();
+        let mut applied = state.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *applied, next.clone())
+    };
+
+    let mut added: Vec<KeyBinding> = Vec::new();
+    let mut removed: Vec<Record> = Vec::new();
+    for (id, pairs) in &live {
+        let old: &[Record] = previous.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let current = next.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        for (index, (_, binding)) in pairs.iter().enumerate() {
+            if !old.contains(&current[index]) {
+                added.push(binding.clone());
             }
         }
-        live.extend(pairs.into_iter().map(|(_, binding)| binding));
-    }
-    let mut applied = APPLIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(previous) = applied.take() {
-        for (id, pairs) in previous {
-            let current = next.get(id);
-            for pair in pairs {
-                if !current.is_some_and(|current| current.contains(&pair)) {
-                    stale.push(pair);
-                }
+        for record in old {
+            if !current.contains(record) {
+                removed.push(record.clone());
             }
         }
     }
-    // 这一次仍然生效的按键与动作不做解绑：同一次调用里新注册的真实绑定优先。
-    let live_pairs: AppliedPairs = next.values().flat_map(|pairs| pairs.iter().cloned()).collect();
-    stale.retain(|pair| !live_pairs.contains(pair));
-    *applied = Some(next);
-    drop(applied);
-    cx.bind_keys(live);
-    cx.bind_keys(stale.into_iter().map(|(key, action)| KeyBinding::new(intern(key), Unbind(action.into()), None)));
+
+    cx.bind_keys(added);
+    cx.bind_keys(removed.into_iter().map(|record| {
+        KeyBinding::new(intern(record.key), Suppressed, record.predicate.map(intern))
+    }));
 }
 
 /// 输入框内建的按键（gpui-base 0.9.0 `src/input/base/state.rs` 的 `init`，以上下文 `"Input"` 一次注册）。
@@ -625,8 +690,9 @@ fn is_plain_character(keystroke: &gpui_kit::Keystroke) -> bool {
 /// 一条快捷键当前占着的按键串：生效组合键生成的绑定，加上组合键本身的各个按法。
 fn occupied_keys(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> BTreeSet<String> {
     let chord = chord_with(shortcut, mac, overrides);
+    let overridden = overrides.is_some_and(|overrides| overrides.chord(shortcut.id, mac).is_some());
     let mut keys: BTreeSet<String> = keystrokes(chord, mac).into_iter().collect();
-    keys.extend(binding_pairs_with(shortcut, chord, mac).into_iter().map(|(key, _)| key));
+    keys.extend(binding_pairs_with(shortcut, chord, mac, overridden).into_iter().map(|(key, _)| key));
     keys
 }
 
@@ -977,6 +1043,72 @@ mod tests {
         assert_eq!(chord_with(undo, false, Some(&overrides)), "Mod+Z");
         assert!(!undo.rebindable());
         assert!(run.rebindable());
+    }
+
+    /// R5：每一条可重绑条目改到某个空闲组合键后都真的产生绑定，并且绑的是新组合键；
+    /// 原组合键（以及块注释的固定别名）不再有绑定。
+    #[test]
+    fn every_rebindable_entry_binds_the_new_chord_after_a_rebind() {
+        for mac in [true, false] {
+            let new_key = if mac { "cmd-alt-q" } else { "ctrl-alt-q" };
+            let typed = gpui_kit::Keystroke::parse(new_key).expect("新组合键可解析");
+            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
+                let mut overrides = Overrides::default();
+                overrides.set(shortcut.id, "Mod+Alt+Q", mac);
+                let bound = bindings_of_with(shortcut, mac, Some(&overrides));
+                assert!(!bound.is_empty(), "{} 改绑后没有生成绑定（mac={mac}）", shortcut.id);
+                for binding in &bound {
+                    assert_eq!(binding.match_keystrokes(std::slice::from_ref(&typed)), Some(false), "{} 改绑后的绑定不认新组合键", shortcut.id);
+                }
+                // 原组合键与固定别名都不再有绑定（运行时由 apply 注册遮蔽绑定盖住它们）。
+                for (key, _) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
+                    let factory = gpui_kit::Keystroke::parse(intern(key.clone())).expect("出厂按键可解析");
+                    assert!(
+                        !bound.iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&factory)) == Some(false)),
+                        "{} 改绑后出厂按键 {key} 仍有绑定",
+                        shortcut.id
+                    );
+                }
+            }
+        }
+        // 块注释的固定别名：出厂时存在，改绑后不再绑定这个动作。
+        let block = shortcut("toggle-block-comment").unwrap();
+        let alias = if cfg!(target_os = "macos") { "cmd-?" } else { "ctrl-?" };
+        let mut overrides = Overrides::default();
+        overrides.set("toggle-block-comment", "Mod+Alt+Q", false);
+        let alias_keystroke = gpui_kit::Keystroke::parse(intern(alias.to_owned())).unwrap();
+        assert!(bindings_of_with(block, false, None).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)), "出厂时别名在");
+        assert!(
+            !bindings_of_with(block, false, Some(&overrides)).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)),
+            "改绑后别名仍触发块注释"
+        );
+        // 重做与替换：出厂绑定与平台和具体按键绑定，改绑后用通用函数，任何平台都有绑定。
+        for id in ["redo", "replace"] {
+            let shortcut = shortcut(id).unwrap();
+            for mac in [true, false] {
+                let mut overrides = Overrides::default();
+                overrides.set(id, "Mod+Alt+Q", mac);
+                let bound = bindings_of_with(shortcut, mac, Some(&overrides));
+                assert_eq!(bound.len(), 1, "{id} 改绑后应当正好一条绑定（mac={mac}）");
+                let expected = if id == "redo" { "Input" } else { EDITOR_CONTEXT };
+                assert_eq!(bound[0].predicate().map(|predicate| predicate.to_string()).as_deref(), Some(expected), "{id} 保留自己的上下文");
+            }
+        }
+    }
+
+    /// R5：遮蔽绑定沿用被停用绑定的上下文谓词；谓词文本往返后与原来等价。
+    #[test]
+    fn shadow_bindings_keep_the_predicate_of_the_binding_they_cover() {
+        for mac in [true, false] {
+            for shortcut in SHORTCUTS {
+                for (key, binding) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
+                    let text = binding.predicate().map(|predicate| predicate.to_string());
+                    let shadow = KeyBinding::new(intern(key.clone()), Suppressed, text.as_deref().map(|text| intern(text.to_owned())));
+                    assert_eq!(shadow.predicate(), binding.predicate(), "{} 的遮蔽绑定谓词不一致", shortcut.id);
+                    assert_eq!(shadow.action().name(), "rillsql_keymap::Suppressed");
+                }
+            }
+        }
     }
 
     /// R5：录入的组合键先归一成注册表写法；认不出的修饰键、按键名与空串都算无法解析。

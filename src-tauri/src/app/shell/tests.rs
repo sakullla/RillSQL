@@ -16782,3 +16782,220 @@ fn rebinding_applies_immediately_and_the_old_chord_stops_firing(cx: &mut gpui_ki
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R5：带上下文谓词的条目在更深的上下文栈里改绑与恢复默认。
+/// gpui 派发先按上下文深度、再按注册顺序排序，所以遮蔽绑定必须沿用被停用绑定的谓词，
+/// 否则恢复默认后出厂键在更深的上下文里再也回不来（`Unbind` 标记就是这个坑）。
+#[gpui_kit::test]
+fn predicate_entries_rebind_and_restore_in_deeper_contexts(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-predicate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, _view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let stack = |names: &[&str]| -> Vec<gpui_kit::KeyContext> {
+        names
+            .iter()
+            .map(|name| {
+                let mut context = gpui_kit::KeyContext::default();
+                context.add(*name);
+                context
+            })
+            .collect()
+    };
+    let resolve = |key: &'static str, contexts: &[gpui_kit::KeyContext], cx: &gpui_kit::App| -> Option<Box<dyn gpui_kit::Action>> {
+        let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+        let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&[keystroke], contexts);
+        bindings.first().map(|binding| binding.action().boxed_clone())
+    };
+    // 两条都带上下文谓词（Workbench && !Input / Grid）；各自的上下文栈都比谓词匹配层更深。
+    let help_stacks = [stack(&["Workbench"]), stack(&["Workbench", "Grid"]), stack(&["Workbench", "Structure"])];
+    let grid_stacks = [stack(&["Workbench", "Grid"]), stack(&["Workbench", "Grid", "GridCell"])];
+    let first = if mac { "cmd-alt-h" } else { "ctrl-alt-h" };
+    let second = if mac { "cmd-alt-j" } else { "ctrl-alt-j" };
+    let grid_factory = if mac { "cmd-f" } else { "ctrl-f" };
+    let grid_first = if mac { "cmd-alt-g" } else { "ctrl-alt-g" };
+    let grid_second = if mac { "cmd-alt-k" } else { "ctrl-alt-k" };
+
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for contexts in &help_stacks {
+            let resolved = resolve("?", contexts, cx).expect("shortcut-help 出厂键没有绑定");
+            assert!(resolved.partial_eq(&crate::app::ShowHelp), "shortcut-help 出厂键在 {contexts:?} 里解析成了 {}", resolved.name());
+        }
+        for contexts in &grid_stacks {
+            let resolved = resolve(grid_factory, contexts, cx).expect("grid-find 出厂键没有绑定");
+            assert!(resolved.partial_eq(&crate::app::views::grid::GridFind), "grid-find 出厂键在 {contexts:?} 里解析成了 {}", resolved.name());
+        }
+    })
+    .unwrap();
+
+    // 第一次改绑：出厂键不再触发，新键触发。
+    let mut first_overrides = crate::app::keymap::Overrides::default();
+    first_overrides.set("shortcut-help", "Mod+Alt+H", mac);
+    first_overrides.set("grid-find", "Mod+Alt+G", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&first_overrides)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for contexts in &help_stacks {
+            let old = resolve("?", contexts, cx);
+            assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::ShowHelp)), "第一次改绑后出厂键仍打开帮助面板（{contexts:?}）");
+            let new = resolve(first, contexts, cx).expect("新键已绑定");
+            assert!(new.partial_eq(&crate::app::ShowHelp), "新键解析成了 {}", new.name());
+        }
+        for contexts in &grid_stacks {
+            let old = resolve(grid_factory, contexts, cx);
+            assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::views::grid::GridFind)), "第一次改绑后出厂键仍展开查找栏（{contexts:?}）");
+            let new = resolve(grid_first, contexts, cx).expect("查找栏新键已绑定");
+            assert!(new.partial_eq(&crate::app::views::grid::GridFind), "查找栏新键解析成了 {}", new.name());
+        }
+    })
+    .unwrap();
+
+    // 第二次改绑：第一次的键也不再触发，第二次的键触发。
+    let mut second_overrides = crate::app::keymap::Overrides::default();
+    second_overrides.set("shortcut-help", "Mod+Alt+J", mac);
+    second_overrides.set("grid-find", "Mod+Alt+K", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&second_overrides)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for contexts in &help_stacks {
+            for key in [first, "?"] {
+                let old = resolve(key, contexts, cx);
+                assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::ShowHelp)), "{key} 仍打开帮助面板（{contexts:?}）");
+            }
+            let new = resolve(second, contexts, cx).expect("第二个新键已绑定");
+            assert!(new.partial_eq(&crate::app::ShowHelp), "第二个新键解析成了 {}", new.name());
+        }
+        for contexts in &grid_stacks {
+            for key in [grid_first, grid_factory] {
+                let old = resolve(key, contexts, cx);
+                assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::views::grid::GridFind)), "{key} 仍展开查找栏（{contexts:?}）");
+            }
+            let new = resolve(grid_second, contexts, cx).expect("查找栏第二个新键已绑定");
+            assert!(new.partial_eq(&crate::app::views::grid::GridFind), "查找栏新键解析成了 {}", new.name());
+        }
+    })
+    .unwrap();
+
+    // 恢复默认：出厂键在所有上下文里重新生效，不需要重启。
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for contexts in &help_stacks {
+            let help = resolve("?", contexts, cx).expect("出厂键已恢复");
+            assert!(help.partial_eq(&crate::app::ShowHelp), "恢复默认后 ? 解析成了 {}（{contexts:?}）", help.name());
+            for key in [first, second] {
+                let old = resolve(key, contexts, cx);
+                assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::ShowHelp)), "{key} 在恢复默认后仍打开帮助面板（{contexts:?}）");
+            }
+        }
+        for contexts in &grid_stacks {
+            let find = resolve(grid_factory, contexts, cx).expect("查找栏出厂键已恢复");
+            assert!(find.partial_eq(&crate::app::views::grid::GridFind), "恢复默认后查找键解析成了 {}（{contexts:?}）", find.name());
+            for key in [grid_first, grid_second] {
+                let old = resolve(key, contexts, cx);
+                assert!(old.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::views::grid::GridFind)), "{key} 在恢复默认后仍展开查找栏（{contexts:?}）");
+            }
+        }
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R5：改绑块注释之后，固定的 ⌘? / Ctrl+? 别名不再触发它；未改绑时行为不变。
+#[gpui_kit::test]
+fn rebinding_block_comment_drops_its_fixed_alias(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-alias-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, _view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let (alias, factory, new_key) = if mac { ("cmd-?", "cmd-shift-/", "cmd-alt-q") } else { ("ctrl-?", "ctrl-shift-/", "ctrl-alt-q") };
+    let resolve = |key: &'static str, cx: &gpui_kit::App, window: &gpui_kit::Window| -> Option<Box<dyn gpui_kit::Action>> {
+        let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+        let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&[keystroke], &window.context_stack());
+        bindings.first().map(|binding| binding.action().boxed_clone())
+    };
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in [alias, factory] {
+            let action = resolve(key, cx, window).expect("出厂键已绑定");
+            assert!(action.partial_eq(&crate::app::ToggleBlockComment), "{key} 解析成了 {}", action.name());
+        }
+    })
+    .unwrap();
+
+    let mut overrides = crate::app::keymap::Overrides::default();
+    overrides.set("toggle-block-comment", "Mod+Alt+Q", mac);
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&overrides)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in [alias, factory] {
+            let action = resolve(key, cx, window);
+            assert!(action.as_ref().is_none_or(|action| !action.partial_eq(&crate::app::ToggleBlockComment)), "{key} 改绑后仍触发块注释");
+        }
+        let action = resolve(new_key, cx, window).expect("新键已绑定");
+        assert!(action.partial_eq(&crate::app::ToggleBlockComment), "新键解析成了 {}", action.name());
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R5：改绑后命令面板、应用内菜单与快捷键帮助面板都显示新组合键。
+/// 写的是进程内绑定表（条目选 `reveal-active-tab`，没有别的用例断言它的组合键或按它的键），用完恢复默认。
+#[gpui_kit::test]
+fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-display-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let mac = cfg!(target_os = "macos");
+    let store = crate::state::keybindings::global().expect("应用启动后绑定表已安装");
+    if let Some(parent) = store.path().parent() {
+        std::fs::create_dir_all(parent).expect("数据目录可用");
+    }
+    let factory = if mac { "Mod+Alt+L" } else { "Alt+Shift+L" };
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "改绑前是出厂组合键");
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| view.perform("help", cx));
+        view.update(cx, |view, _| view.model.help_query = "Mod+Alt+E".into());
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("help-row-reveal-active-tab").is_none(), "改绑前搜不到新组合键");
+    })
+    .unwrap();
+
+    store.set("reveal-active-tab", "Mod+Alt+E").expect("改绑写盘");
+    // 注册表读点：命令表、应用内菜单与帮助面板都从这里取组合键。
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some("Mod+Alt+E"));
+    assert_eq!(crate::app::Shell::command("reveal-active-tab").and_then(|command| command.chord()), Some("Mod+Alt+E"));
+    assert_eq!(super::menus::command_chord("reveal-active-tab"), Some("Mod+Alt+E"));
+    assert_eq!(crate::app::keymap::shortcut("reveal-active-tab").map(crate::app::keymap::Shortcut::chord), Some("Mod+Alt+E"));
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("help-row-reveal-active-tab").visible(), "快捷键帮助面板列出了这一条");
+        let hit = window.find("help-key-match-reveal-active-tab");
+        let expected = crate::app::keymap::display_chord_for("Mod+Alt+E", mac);
+        assert_eq!(hit.label(), Some(expected.as_str()), "帮助面板显示新组合键");
+    })
+    .unwrap();
+
+    // 命令面板：这一行的组合键同样来自注册表。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| view.perform("command-palette", cx));
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let entries = view.read(cx).model.palette_entries();
+        let entry = entries.iter().find(|entry| entry.id == "reveal-active-tab").expect("命令面板里有这一条");
+        assert_eq!(entry.shortcut, Some("Mod+Alt+E"), "命令面板这一行显示新组合键");
+    })
+    .unwrap();
+
+    store.reset_all().expect("恢复默认");
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "恢复默认后回到出厂组合键");
+    let _ = std::fs::remove_dir_all(&dir);
+}

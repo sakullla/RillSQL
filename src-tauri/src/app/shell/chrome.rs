@@ -8891,7 +8891,8 @@ impl Workbench {
                                 .child(type_label),
                         )),
                 )
-                .when_some(chord, |this, chord| this.child(kit::kbd(kit::shortcut(&chord.replace("Mod+", "Ctrl+")), &p)))
+                // 组合键按注册表写法显示：Mod+ 是 ⌘/Ctrl，真正的 Control 组合键是 ⌃/Ctrl。
+                .when_some(chord, |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p)))
                 .when(selected && chord.is_none(), |this| this.child(kit::icon(IconName::CornerDownLeft, 12., p.accent_text)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.model.shell.close_overlay();

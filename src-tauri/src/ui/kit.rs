@@ -1777,10 +1777,11 @@ pub fn kbd_element(content: impl IntoElement, p: &Palette) -> AnyElement {
 }
 
 pub fn shortcut(key: &str) -> String {
-    // 菜单表里的组合键用平台无关的 Mod+ 记法（历史上也写作 Ctrl+）：macOS 显示 ⌘，其它平台显示 Ctrl。
-    // 真正按 Control 键的组合写作 Control+（例如 Control+Tab），macOS 上显示 ⌃，不能误显示成 ⌘。
+    // 菜单表里的组合键用平台无关的 Mod+ 记法：macOS 显示 ⌘，其它平台显示 Ctrl。
+    // 真正按 Control 键的组合写作 Control+ 或 Ctrl+（例如 Control+Tab、用户改绑出来的 Ctrl+Alt+R），
+    // macOS 上显示 ⌃，不能误显示成 ⌘；与 `app::keymap::display_chord_for` 保持一致。
     if cfg!(target_os = "macos") {
-        key.replace("Control+", "⌃").replace("Mod+", "⌘").replace("Ctrl+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥")
+        key.replace("Control+", "⌃").replace("Mod+", "⌘").replace("Ctrl+", "⌃").replace("Shift+", "⇧").replace("Alt+", "⌥")
     } else {
         key.replace("Control+", "Ctrl+").replace("Mod+", "Ctrl+")
     }
