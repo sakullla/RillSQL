@@ -127,6 +127,20 @@ impl CatalogSession {
         }
     }
 
+    /// 把业务会话的当前库对齐到指定库：查询结果全量导出重新执行之前调用，
+    /// 与查询窗口 `attach_query` 用的是同一套（MySQL/MariaDB 借业务执行池、判定后 `USE`）。
+    /// 只有 MySQL/MariaDB 的会话当前库会跨批次漂移（执行池上限 1、归还时不 reset）；
+    /// 其余引擎跨库本来就被拒绝，这里什么都不做，行为不变。
+    pub async fn align_export_database(&self, engine: &str, database: &str) -> Result<(), String> {
+        match self {
+            Self::Mysql(pool) => {
+                let mut conn = mysql::exec::acquire_mysql_conn(pool).await?;
+                mysql::exec::align_mysql(&mut conn, engine, database).await
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// 流式导出一条语句的结果。`known_names` 是已知的列名（表导出），否则按结果集的列名。
     pub async fn grid_export(&self, sql: &str, known_names: Option<Vec<String>>, sink: &mut dyn ExportSink) {
         match self {

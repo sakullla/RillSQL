@@ -30,6 +30,9 @@ pub struct QueryState {
     /// 正在全量导出的连接（R2）：只占位，不建运行记录。查询窗口据此立即给出提示，
     /// 而不是在这条连接的业务会话租约上静默等待。
     holds: Arc<Mutex<HashSet<String>>>,
+    /// 发起查询与发起全量导出的互斥闸：两条路径的「判定 + 占位」都在这把锁下完成，
+    /// 不会交错成「查询与全量导出同时被放行」之后在租约上静默等待。
+    gate: Arc<Mutex<()>>,
 }
 
 struct RunSlot {
@@ -132,6 +135,7 @@ impl QueryState {
             history: Arc::new(tokio::sync::Mutex::new(None)),
             read_only: Arc::new(Mutex::new(HashMap::new())),
             holds: Arc::new(Mutex::new(HashSet::new())),
+            gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -361,7 +365,9 @@ pub(crate) async fn start_workbench_run(
 }
 
 fn reserve_run(state: &QueryState, snapshot: RunDto, cancel_flag: Arc<AtomicBool>) -> Result<Reservation, String> {
-    // 全量导出占位先看：查询窗口立即得到「这条连接正在全量导出」，而不是在租约上静默等待。
+    // 判定与占位都在闸内：全量导出占位先看，查询窗口立即得到「这条连接正在全量导出」，
+    // 而不是先被放行、再在租约上静默等待。
+    let _gate = state.gate.lock().expect("gate");
     if export_holds(state, &snapshot.connection_id) {
         return Err(export_busy_message());
     }
@@ -409,6 +415,8 @@ impl Drop for ConnectionHold {
 
 /// 占住这条连接的查询占位。这条连接上已有执行中的查询或导出时拒绝，不排队等待。
 pub fn reserve_connection(state: &QueryState, connection_id: &str) -> Result<ConnectionHold, String> {
+    // 与 reserve_run 同一把闸：判定与占位是一个整体，不会与正在发起的查询交错。
+    let _gate = state.gate.lock().expect("gate");
     let mut holds = state.holds.lock().expect("holds");
     if holds.contains(connection_id) {
         return Err(export_busy_message());

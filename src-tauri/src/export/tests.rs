@@ -493,6 +493,90 @@ async fn sqlite_dump_and_migrate_report_real_ranges_and_do_not_call_cancel_succe
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// R2 验收第 6 条：五种格式下，查询结果全量导出与「导出已读取的行」对同一数据写出的文件内容一致。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn query_full_export_matches_the_loaded_export_on_the_same_data() {
+    let _guard = workbook_test_lock();
+    let dir = temp_dir("parity");
+    let file = dir.join("items.sqlite");
+    sqlite_file(&file, &["CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)", "INSERT INTO items (id, note) VALUES (1, NULL), (2, '乙'), (3, '丙')"]).await;
+    let service = open_service(&dir, "items", &file).await;
+    let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+    let columns = vec!["id".to_owned(), "note".to_owned()];
+    let rows = vec![
+        vec![Some("1".to_owned()), None],
+        vec![Some("2".to_owned()), Some("乙".to_owned())],
+        vec![Some("3".to_owned()), Some("丙".to_owned())],
+    ];
+    for format in ["csv", "json", "markdown", "insert", "xlsx"] {
+        let full_path = dir.join(format!("parity-full.{format}"));
+        let loaded_path = dir.join(format!("parity-loaded.{format}"));
+        // 与面板的 query_full_request 同一份规则：除 JSON 外都写 UTF-8 BOM。
+        let mut request = export_request("parity", "query", &full_path, format, 0, false, "SELECT id, note FROM items ORDER BY id", true);
+        request.bom = format != "json";
+        let task = export_full(&service, &tasks, &query, &request, false).await.unwrap();
+        assert_eq!(task.phase, Phase::Done, "{format} {}", task.detail);
+        assert_eq!(task.done_rows, 3, "{format}");
+
+        let loaded = super::export_loaded(&stage_loaded("parity-loaded", format, &loaded_path, columns.clone(), rows.clone(), false, "items"));
+        assert!(loaded.success, "{format} {}", loaded.detail);
+
+        let full = fs::read(&full_path).unwrap();
+        let loaded = fs::read(&loaded_path).unwrap();
+        if format == "xlsx" {
+            // 工作簿是压缩包：按读回来的表比较内容。
+            assert_eq!(read_xlsx(&full).unwrap(), read_xlsx(&loaded).unwrap(), "{format}");
+        } else {
+            assert_eq!(full, loaded, "{format} 两条通道写出的文件必须逐字节一致");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 会话当前库漂移时，查询结果全量导出仍在产生该结果的来源库上重新执行。
+/// 默认 #[ignore]：需要 `docker compose -f docker/compose.yaml up -d mysql`（127.0.0.1:3306）。
+#[tokio::test]
+#[ignore = "需要 docker/compose.yaml 的 MySQL 夹具（127.0.0.1:3306，用户 rillsql）"]
+async fn query_full_export_realigns_the_session_database_after_drift() {
+    use crate::connections::model::{ConnectionDraft, Engine, Secret, SecretInput, TlsMode};
+
+    let dir = temp_dir("drift");
+    let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
+    let mut draft = ConnectionDraft::blank(Engine::Mysql);
+    draft.id = Some("mysql".to_owned());
+    draft.name = "mysql".to_owned();
+    draft.host = "127.0.0.1".to_owned();
+    draft.port = std::env::var("RILLSQL_LIVE_MYSQL_PORT").unwrap_or_else(|_| "3306".to_owned());
+    draft.tls_mode = TlsMode::Off;
+    draft.save_password = false;
+    draft.database.clear();
+    draft.username = "rillsql".to_owned();
+    service.save(draft, SecretInput::default()).await.unwrap();
+    let opened = service.open("mysql", SecretInput { password: Some(Secret::new("rillsql")), ..Default::default() }).await.unwrap();
+    assert!(opened.connected, "{:?}", opened.report);
+
+    // 会话当前库漂移到另一个库：同一连接上另一个标签先跑过别的库。
+    let session = service.query_session("mysql").await.unwrap().expect("业务会话");
+    session.session.grid_execute("USE shop").await.unwrap();
+    drop(session);
+
+    let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+    let path = dir.join("customers.csv");
+    let mut request = export_request("drift", "query", &path, "csv", 0, false, "SELECT id, name FROM customers", true);
+    request.table.connection_id = "mysql".to_owned();
+    request.table.database = "rillsql".to_owned();
+    request.table.engine = "mysql".to_owned();
+    let task = export_full(&service, &tasks, &query, &request, false).await.unwrap();
+    assert_eq!(task.phase, Phase::Done, "{}", task.detail);
+    assert_eq!(task.done_rows, 2, "{}", task.detail);
+    let body = fs::read_to_string(&path).unwrap();
+    assert!(body.contains("林夏") && body.contains("周衡"), "{body}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn exchange_source_capabilities_follow_the_selected_source() {
     use crate::app::views::export::{ExchangeSource, ExchangeSourceKind, QueryExportSource};

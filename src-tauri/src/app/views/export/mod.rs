@@ -184,8 +184,9 @@ pub struct ExchangePane {
     full_acknowledged: bool,
     /// 正在等用户确认重新执行这条语句。
     full_confirm: bool,
-    /// 正在跑的全量导出属于哪条连接：取消时据此向服务器发出取消。
-    full_connection: Option<String>,
+    /// 正在跑的查询全量导出（任务 id、连接 id）：取消时据此向服务器发出取消。
+    /// 表数据全量导出不记录，取消不会触发服务器端取消。
+    full_task: Option<(String, String)>,
     loaded: Option<Arc<crate::export::LoadedExport>>,
     loaded_control: Option<(String, Arc<crate::export::ExportControl>)>,
     dump_request: Option<DumpRequest>,
@@ -238,7 +239,7 @@ impl ExchangePane {
             export_request: None,
             full_acknowledged: false,
             full_confirm: false,
-            full_connection: None,
+            full_task: None,
             loaded: None,
             loaded_control: None,
             dump_request: None,
@@ -828,7 +829,8 @@ impl ExchangePane {
             path: path.display().to_string(),
             delimiter: ",".to_owned(),
             null_token: "NULL".to_owned(),
-            bom: false,
+            // 与「导出已读取的行」同一份规则：除 JSON 外都写 UTF-8 BOM，两条通道的文件逐字节一致。
+            bom: self.format_name != "json",
             header: true,
             format: self.format_name.clone(),
         }
@@ -862,7 +864,11 @@ impl ExchangePane {
         let services = Arc::clone(&self.services);
         let view = cx.entity().downgrade();
         let id = request.id.clone();
-        self.full_connection = Some(request.table.connection_id.clone());
+        // 只有查询结果的全量导出会重新执行语句：取消时才一并触发服务器端取消。
+        // 表数据全量导出不登记，也不覆盖正在跑的查询导出的登记。
+        if request.mode == "query" {
+            self.full_task = Some((id.clone(), request.table.connection_id.clone()));
+        }
         self.log.push(TaskView::running(id.clone(), "export", i18n::text(self.locale, "export.task.running")));
         // 导出进行中按固定间隔重绘已写行数；这条任务结束后重绘循环自己结束。
         let ticker_id = id.clone();
@@ -895,8 +901,9 @@ impl ExchangePane {
                             Ok(result) => this.store_task(&id, "export", result, cx),
                             Err(_) => this.fail_open(&id, "export", i18n::text(this.locale, "ui.exchange.noTaskResult")),
                         }
-                        if !this.log.tasks.iter().any(|task| task.running_now() && task.id == id) {
-                            this.full_connection = None;
+                        // 只在这条任务仍然登记时清空：新的全量导出已经在跑时不能误清它的连接号。
+                        if this.full_task.as_ref().is_some_and(|(task, _)| task == &id) {
+                            this.full_task = None;
                         }
                         cx.notify();
                     });
@@ -1178,6 +1185,14 @@ impl ExchangePane {
         }
     }
 
+    /// 查询来源为什么不能全量导出：有可重新执行的语句但闸门不放行，还是根本没有可重新执行的语句。
+    fn full_note_key(&self) -> &'static str {
+        match &self.source.query {
+            Some(query) if query.single => "ui.exchange.fullNote.notReadOnly",
+            _ => "ui.exchange.fullNote.noStatement",
+        }
+    }
+
     /// 全量导出为什么不能用：来源还在执行、查询结果没有可重新执行的单条只读语句、没有当前表。
     fn full_block_key(&self) -> &'static str {
         if self.source.running {
@@ -1264,7 +1279,8 @@ impl ExchangePane {
                     crate::grid::request_grid_export_cancel(&id);
                     self.services.tasks.cancel_owner_tasks("export");
                     // 本地停止与文件清理是保证；连接有可用取消通道时一并触发服务器端取消。
-                    if let Some(connection) = self.full_connection.clone() {
+                    // 只对查询结果的全量导出生效，且取消的必须是登记的那条任务。
+                    if let Some((_, connection)) = self.full_task.clone().filter(|(task, _)| *task == id) {
                         let service = Arc::clone(&self.services.connections);
                         crate::app::views::grid::runtime_for_views().spawn(async move {
                             if let Some(transport) = service.cancel_transport(&connection) {
@@ -1301,6 +1317,10 @@ impl ExchangePane {
         lines.push(i18n::fill(&i18n::text(self.locale, "ui.exchange.loadedRows"), &[("count", &self.source.rows.len().to_string()), ("partial", "")]));
         if self.source.truncated {
             lines.push(i18n::text(self.locale, "ui.exchange.line.partial"));
+        }
+        // 查询结果不能重新执行时给出具体原因：多语句/多结果集/固定结果，还是这条语句不是只读。
+        if self.source.kind.is_query() && !self.source.running && !self.source.full_available() {
+            lines.push(i18n::text(self.locale, self.full_note_key()));
         }
         if self.source.running {
             lines.push(i18n::text(self.locale, "ui.exchange.queryRunning"));
@@ -1567,7 +1587,15 @@ impl Render for ExchangePane {
             blocked.push(("exchange-exchange-export-loaded", t("export.export.loaded"), BlockedAction::ExportLoaded));
         }
         if complete_query && loaded_ready && !self.source.full_available() {
-            // 见上：完整的查询结果没有“更全”的版本可导。
+            // 完整的查询结果没有“更全”的版本可导；不能重新执行时仍要说明原因，不能静默消失。
+            export = export.child(
+                div()
+                    .id("exchange-full-note")
+                    .test_support()
+                    .text_size(px(TypeScale::XS))
+                    .text_color(p.text_faint)
+                    .child(t(self.full_note_key())),
+            );
         } else if self.source.full_available() {
             let hint = if self.source.kind.is_query() { t("ui.exchange.fullHintQuery") } else { t("ui.exchange.fullHint") };
             export = export.child(action_row(
@@ -2203,7 +2231,7 @@ mod tests {
         pane.bind_source(query_source(false));
         assert!(!pane.source().full_available(), "没有可重新执行的语句时不能声称全量能力");
         let text = pane.lines().join("\n");
-        assert!(!text.contains("全量导出不可用"), "面板不再重复一行不可用说明：{text}");
+        assert!(text.contains("全量导出不可用"), "不能重新执行时要给出具体原因：{text}");
         assert!(!text.contains("查询正在执行"), "{text}");
     }
 
@@ -2232,6 +2260,8 @@ mod tests {
         assert_eq!(request.mode, "query");
         assert_eq!(request.statement, "SELECT label FROM notes WHERE id > 2", "发出去的是用户原文，不追加读取上限");
         assert!(request.acknowledged, "确认过的重新执行才发出");
+        // 与「导出已读取的行」同一份 BOM 规则：除 JSON 外都写 UTF-8 BOM。
+        assert_eq!(request.bom, pane.format_name != "json");
         assert_eq!(request.table.connection_id, "notes");
         assert!(request.filters.is_empty() && request.search.is_none() && request.filter_expression.is_none());
     }
@@ -2852,6 +2882,12 @@ mod unified_state_tests {
             let loaded = export.try_find("exchange-exchange-export-loaded").expect("导出结果");
             assert_eq!(loaded.role(), Some(gpui_kit::Role::Button));
             assert!(export.try_find("exchange-exchange-export-full").is_none(), "没有可重新执行的语句时，完整结果不再列出不可用的全量导出");
+        })
+        .unwrap();
+        // 没有可重新执行的语句时，完整的查询结果也要给出说明，不能静默消失。
+        cx.update_window(window, |_, window, _cx| {
+            let export = window.within("exchange-export-card");
+            assert!(export.try_find("exchange-full-note").is_some(), "完整结果不支持全量导出时仍要说明原因");
         })
         .unwrap();
         let mut partial = query_source(&["city", "total"], false);

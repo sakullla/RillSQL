@@ -226,6 +226,13 @@ pub async fn export(service: &Service, request: &ExportRequest) -> Result<Export
     let expression = expression_of(&request.table.engine, request.filter_expression.as_deref())?;
     let sort = sort_of(request.sort.as_ref());
     let business = business(service, &request.table.connection_id).await?;
+    if mode == ExportMode::Query {
+        // 重新执行前把业务会话的当前库对齐到产生该结果的目标库：MySQL/MariaDB 的会话当前库
+        // 会跨批次漂移，用户原文不带库限定时会在另一个库上执行。对齐失败时不发出语句、不产生文件。
+        if let Err(message) = business.session.align_export_database(&request.table.engine, &request.table.database).await {
+            return Err(format!("导出前切换到来源库失败：{message}"));
+        }
+    }
     let spec = ExportSpec {
         id: request.id.clone(),
         mode,

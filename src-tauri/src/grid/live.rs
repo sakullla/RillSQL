@@ -498,7 +498,8 @@ async fn export_body(session: &CatalogSession, spec: &ExportSpec, flag: &AtomicB
             if !spec.acknowledged {
                 return blocked(crate::i18n::text(crate::i18n::interface_locale(), "export.gate.unacknowledged"));
             }
-            let mut outcome = stream_statement(session, &statement, spec, flag, false, None, crate::adapters::registry::sql_engine(&spec.engine_hint), &[]).await;
+            // INSERT 格式与「导出已读取的行」用同一个文件导出方言，两条通道写出的文件逐字节一致。
+            let mut outcome = stream_statement(session, &statement, spec, flag, false, None, crate::adapters::registry::FILE_EXPORT_DIALECT, &[]).await;
             // 面板在任务详情里显示实际发出的语句：用户原文，没有自动追加的读取上限。
             outcome.sent_sql = Some(statement.into_boxed_str());
             outcome
@@ -531,7 +532,8 @@ fn plain_columns(names: &[String], known: &[Column]) -> Vec<Column> {
         .iter()
         .map(|name| Column {
             name: name.clone(),
-            type_name: String::new(),
+            // 与「导出已读取的行」同一份列类型：INSERT 的字面量按文本写。
+            type_name: "TEXT".to_owned(),
             nullable: true,
             primary: false,
             unique: false,
@@ -748,11 +750,10 @@ impl CsvFile {
         if self.format == "markdown" {
             return self.write_markdown(cells);
         }
-        let fields = cells
-            .iter()
-            .map(|cell| match cell {
-                Cell::Null => encode_field(None, &self.null_token),
-                Cell::Text(text) => encode_field(Some(text), &self.null_token),
+        let fields = (0..self.names.len())
+            .map(|index| match cells.get(index) {
+                Some(Cell::Text(text)) => encode_field(Some(text), &self.null_token),
+                _ => encode_field(None, &self.null_token),
             })
             .collect::<Vec<_>>();
         if let Err(err) = self.write_line(&fields.join(&self.delimiter)) {
@@ -764,9 +765,9 @@ impl CsvFile {
 
     fn write_markdown(&mut self, cells: &[Cell]) -> Option<ExportOutcome> {
         let row = markdown_row(
-            cells.iter().map(|cell| match cell {
-                Cell::Null => None,
-                Cell::Text(text) => Some(text.as_str()),
+            (0..self.names.len()).map(|index| match cells.get(index) {
+                Some(Cell::Text(text)) => Some(text.as_str()),
+                _ => None,
             }),
             &self.null_token,
         );
@@ -933,37 +934,32 @@ fn output_path(path: &str, partial: bool) -> PathBuf {
     PathBuf::from(format!("{path}（部分）"))
 }
 
-fn json_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+fn json_object(names: &[String], cells: &[Cell]) -> String {
+    // 与「导出已读取的行」同一份规则：同名列取最后一列的值，键按首次出现的顺序；
+    // 键和值都用 serde_json 转义，两条通道写出的文件逐字节一致。
+    let mut fields: Vec<(usize, &str)> = Vec::new();
+    let mut positions = std::collections::HashMap::<&str, usize>::new();
+    for (index, name) in names.iter().enumerate() {
+        match positions.get(name.as_str()) {
+            Some(position) => fields[*position].0 = index,
+            None => {
+                positions.insert(name.as_str(), fields.len());
+                fields.push((index, name.as_str()));
+            }
         }
     }
-    out.push('"');
-    out
-}
-
-fn json_object(names: &[String], cells: &[Cell]) -> String {
-    let fields = names
+    let body = fields
         .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            let value = match cells.get(index) {
-                Some(Cell::Text(text)) => json_string(text),
+        .map(|(column, name)| {
+            let value = match cells.get(*column) {
+                Some(Cell::Text(text)) => serde_json::to_string(text).unwrap_or_else(|_| "null".to_owned()),
                 _ => "null".to_owned(),
             };
-            format!("{}:{value}", json_string(name))
+            format!("{}:{value}", serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned()))
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("{{{fields}}}")
+    format!("{{{body}}}")
 }
 
 /// 一行 Cell 写成一条带分号的 INSERT。全库导出（R7）的数据段复用同一套字面量规则（含二进制 hex）。

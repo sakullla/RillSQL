@@ -1514,6 +1514,8 @@ dict! {
     "ui.exchange.kind.query" => "当前查询结果", "Current query result";
     "ui.exchange.importBusy" => "导入还在进行，不能再次确认。", "An import is still running; it can't be confirmed again.";
     "ui.exchange.fullQueryGate" => "当前查询结果不是单条只读语句，不能重新执行并全量导出；只能导出已读取的行。", "The current query result is not a single read-only statement, so it can't be re-run for a full export; only the loaded rows can be exported.";
+    "ui.exchange.fullNote.noStatement" => "全量导出不可用：当前结果不是单条语句、单个结果集的可重新执行结果（多语句、多结果集、固定结果或没有执行目标）。", "Full export unavailable: the current result isn't a single statement with a single result set that can be re-run (multiple statements, multiple result sets, a pinned result, or no execution target).";
+    "ui.exchange.fullNote.notReadOnly" => "全量导出不可用：这条语句会写入或无法判定为只读，不能重新执行。", "Full export unavailable: this statement writes or cannot be judged read-only, so it can't be re-run.";
     "ui.exchange.fullConfirm" => "将重新执行这条语句并导出全部行。", "This statement will be run again and every row will be exported.";
     "ui.exchange.fullConfirmYes" => "确认并选择保存位置", "Confirm and choose where to save";
     "ui.exchange.fullConfirmNo" => "取消", "Cancel";

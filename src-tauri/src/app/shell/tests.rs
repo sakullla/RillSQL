@@ -2692,7 +2692,7 @@ fn exchange_source_follows_the_active_item_and_query_source_blocks_full_export(c
         assert!(text.contains("来源 当前查询结果"), "{text}");
         assert!(text.contains("目标 查询结果"), "{text}");
         assert!(text.contains("已读取 1 行"), "{text}");
-        assert!(!text.contains("全量导出不可用"), "面板不再重复一行不可用说明：{text}");
+        assert!(text.contains("全量导出不可用"), "不能重新执行时要给出具体原因：{text}");
         view.exchange_generation(cx)
     });
 
