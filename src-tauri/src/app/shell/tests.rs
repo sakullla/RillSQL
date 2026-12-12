@@ -16727,6 +16727,86 @@ async fn import_report_shows_skipped_rows_and_kept_read_only_notes_together() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// R1：导入结果在界面上可以完整阅读：状态栏那一格只是单行摘要（从末尾截断），
+/// 完整清单——跳过项与「保持只读」等说明——逐行画在它上方的导入结果面板里。
+#[gpui_kit::test]
+fn import_report_lines_are_readable_in_the_rendered_panel(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-import-report-panel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let skipped = "跳过的连接: 引擎不支持";
+    let note = "shop：本机已有连接是只读，导入后保持只读。";
+
+    // 两类清单同时非空：跳过清单与说明都在面板里整行可读。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.notice_key = Some("connections.importReport.skippedAndNotesTitle");
+            view.model.notice_detail = skipped.to_owned();
+            view.model.import_notes = vec![skipped.to_owned()];
+            view.model.import_notices = vec![note.to_owned()];
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let panel = window.try_find("import-report").expect("导入结果面板要画出来");
+        assert!(panel.visible(), "导入结果面板可见");
+        assert_eq!(window.try_find("import-report-skipped-0").expect("跳过清单逐行画出来").label(), Some(skipped));
+        assert_eq!(window.try_find("import-report-note-0").expect("说明逐行画出来").label(), Some(note));
+    })
+    .unwrap();
+
+    // 只有说明：说明仍然整行可读，不画跳过清单。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.notice_key = Some("connections.importReport.notesTitle");
+            view.model.notice_detail = note.to_owned();
+            view.model.import_notes = Vec::new();
+            view.model.import_notices = vec![note.to_owned()];
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.try_find("import-report-note-0").expect("只有说明时也要能读到完整说明").label(), Some(note));
+        assert!(window.try_find("import-report-skipped-0").is_none(), "没有跳过项时不画跳过清单");
+    })
+    .unwrap();
+
+    // 只有跳过清单：跳过清单仍然整行可读，不画说明。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.notice_key = Some("connections.importReport.skippedTitle");
+            view.model.notice_detail = skipped.to_owned();
+            view.model.import_notes = vec![skipped.to_owned()];
+            view.model.import_notices = Vec::new();
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.try_find("import-report-skipped-0").expect("只有跳过项时也要能读到完整清单").label(), Some(skipped));
+        assert!(window.try_find("import-report-note-0").is_none(), "没有说明时不画说明");
+    })
+    .unwrap();
+
+    // 通知换成别的之后，面板不再画。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.notice_key = Some("common.save");
+            view.model.notice_detail.clear();
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("import-report").is_none(), "当前通知不是导入报告时不画面板");
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// R1：只读连接在资源管理器连接行与状态栏都有只读标识；没开只读的连接不画。
 #[gpui_kit::test]
 fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut gpui_kit::TestAppContext) {

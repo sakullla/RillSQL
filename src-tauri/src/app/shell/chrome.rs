@@ -145,6 +145,67 @@ impl Workbench {
         self.model.shell.density.metrics()
     }
 
+    /// 导入结果面板：状态栏那一格是单行摘要（从末尾截断），完整内容——跳过清单与「保持只读」等说明——
+    /// 在这里逐行列出，可以完整阅读。只在当前通知还是导入报告时画在状态栏上方。
+    fn import_report_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.model.notice_key?;
+        if !key.starts_with("connections.importReport.") {
+            return None;
+        }
+        let skipped = self.model.import_notes.clone();
+        let notes = self.model.import_notices.clone();
+        if skipped.is_empty() && notes.is_empty() {
+            return None;
+        }
+        let p = Palette::of(cx);
+        let m = self.metrics();
+        let mut body = div().flex().flex_col().gap(px(Space::XS));
+        if !skipped.is_empty() {
+            body = body.child(kit::eyebrow(self.t("connections.importReport.skippedTitle"), &p)).children(
+                skipped.iter().enumerate().map(|(index, line)| {
+                    div()
+                        .id(format!("import-report-skipped-{index}"))
+                        .test_support()
+                        .aria_label(SharedString::from(line.clone()))
+                        .child(kit::control_text(line.clone(), TypeScale::SM, FontWeight::NORMAL, p.text))
+                }),
+            );
+        }
+        if !notes.is_empty() {
+            body = body.child(kit::eyebrow(self.t("connections.importReport.notesTitle"), &p)).children(
+                notes.iter().enumerate().map(|(index, line)| {
+                    div()
+                        .id(format!("import-report-note-{index}"))
+                        .test_support()
+                        .aria_label(SharedString::from(line.clone()))
+                        .child(kit::control_text(line.clone(), TypeScale::SM, FontWeight::NORMAL, p.text))
+                }),
+            );
+        }
+        Some(
+            div()
+                .id("import-report")
+                .test_support()
+                .absolute()
+                .left(px(Space::LG))
+                .bottom(px(m.status_h + Space::SM))
+                .w(px(self.model.viewport_width as f32 * 0.4))
+                .max_h(px(m.status_h * 8.0))
+                .flex()
+                .flex_col()
+                .gap(px(Space::SM))
+                .p(px(Space::MD))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.line)
+                .rounded(px(Radius::PANEL))
+                .shadow_lg()
+                .overflow_hidden()
+                .child(div().id("import-report-body").flex_1().min_h_0().scroll_area_y().child(body))
+                .into_any_element(),
+        )
+    }
+
     /// 绑定一个真实文本框到模型字段。
     pub(super) fn input_for(&mut self, field: DraftField, placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>) -> Input {
         self.field_input(field, placeholder, masked, window, cx).0
@@ -313,6 +374,11 @@ impl Workbench {
                     }),
             )
             .child(self.status_bar(cx));
+
+        // 导入结果的可阅读承载：状态栏那一格只是单行摘要，完整清单（跳过项与「保持只读」等说明）画在它上方。
+        if let Some(panel) = self.import_report_panel(cx) {
+            root = root.child(panel);
+        }
 
         // 盖在工作区上的浮层（模态、命令面板、右键菜单……）。编辑器贴着文本的浮层（行尾错误标记、错误弹层、
         // 签名提示）是 deferred 绘制，会画在这些普通层之上；有浮层时让它们这一帧不画。

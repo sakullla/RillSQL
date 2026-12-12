@@ -117,12 +117,13 @@ fn guard_runtime() -> &'static tokio::runtime::Runtime {
 /// 配置库文件此刻的指纹：身份（设备与 inode；Windows 上没有稳定接口，留空）、长度、修改时间与文件头
 /// 前 100 字节（SQLite 的变更计数器就在里头）。缓存里的句柄连同它打开时的指纹一起存：文件被删除、
 /// 被另一份替换或被整体改写之后指纹对不上，旧句柄作废、下一次判定重新打开，不要求重启进程。
+/// `head` 为 `None` 表示文件头此刻读不到（共享冲突、权限、文件正被重写）：内容无法确认，不当作文件变了。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     identity: Option<(u64, u64)>,
     len: u64,
     modified: Option<std::time::SystemTime>,
-    head: Vec<u8>,
+    head: Option<Vec<u8>>,
 }
 
 #[cfg(unix)]
@@ -137,14 +138,31 @@ fn file_identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// 读不到（文件不存在或不可读）时为 `None`：缓存里的句柄随之作废。
+/// 读不到元数据（文件不存在）时为 `None`：缓存里的句柄随之作废。
 fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
-    let mut head = vec![0u8; 100];
-    let read = std::fs::File::open(path).ok().and_then(|mut file| file.read(&mut head).ok()).unwrap_or(0);
-    head.truncate(read);
+    let head = std::fs::File::open(path).ok().and_then(|mut file| {
+        let mut head = vec![0u8; 100];
+        file.read(&mut head).ok().map(|read| {
+            head.truncate(read);
+            head
+        })
+    });
     Some(FileStamp { identity: file_identity(&meta), len: meta.len(), modified: meta.modified().ok(), head })
+}
+
+/// 缓存时的指纹与此刻的指纹是否说明「还是同一个文件」。
+/// 身份、长度、修改时间任一不同就是确认被替换或改写；文件头有一边读不到时内容无法确认，
+/// 只要身份、长度与修改时间没变就保留旧句柄，不做无谓的重开。
+fn unchanged(cached: &FileStamp, now: &FileStamp) -> bool {
+    if cached.identity != now.identity || cached.len != now.len || cached.modified != now.modified {
+        return false;
+    }
+    match (&cached.head, &now.head) {
+        (Some(cached), Some(now)) => cached == now,
+        _ => true,
+    }
 }
 
 /// 缓存里的一条：已打开的句柄，以及它打开时那个文件的指纹。
@@ -178,9 +196,10 @@ static STORE_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 async fn store_for(path: &std::path::Path) -> Option<crate::connections::store::Store> {
     let stamp = file_stamp(path);
-    // 指纹读不到（文件被删）或与缓存时不同（文件被替换或改写）：旧句柄作废，重新打开。
+    // 文件不存在（读不到元数据）或确认被替换/改写：旧句柄作废，重新打开。
+    // 指纹读不到内容（文件头打不开）而身份、长度、修改时间都没变：保留旧句柄，不重开。
     let cached = opened_stores().lock().ok().and_then(|mut cache| match cache.get(path) {
-        Some(entry) if stamp.is_some() && entry.stamp == stamp => Some(entry.store.clone()),
+        Some(entry) if matches!((&entry.stamp, &stamp), (Some(cached), Some(now)) if unchanged(cached, now)) => Some(entry.store.clone()),
         _ => {
             cache.remove(path);
             None
@@ -189,8 +208,9 @@ async fn store_for(path: &std::path::Path) -> Option<crate::connections::store::
     if let Some(store) = cached {
         return Some(store);
     }
-    // 打开失败不缓存：配置库稍后建好或恢复后，下一次判定会重新尝试。
-    let store = crate::connections::store::Store::open(path).await.ok()?;
+    // 只读打开：不建库、不迁移、不对配置库取写锁；文件不存在时打不开，按「无法判定」拦截。
+    // 打开失败不缓存：配置库稍后恢复后，下一次判定会重新尝试。
+    let store = crate::connections::store::Store::open_read_only(path).await.ok()?;
     #[cfg(test)]
     STORE_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut cache) = opened_stores().lock() {
@@ -390,7 +410,7 @@ mod tests {
         let service = Service::new_for_test(path.clone());
         assert_eq!(state_sync(&service, "c1"), State::Writable);
 
-        // 换上去的不是配置库：缓存句柄作废后重开失败，按「无法判定」拦截。
+        // 换上去的不是配置库：缓存句柄作废后重开读不出配置，按「无法判定」拦截。
         replace_file(&path, b"not a database");
         assert_eq!(state_sync(&service, "c1"), State::Undetermined);
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -416,5 +436,75 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&directory);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_config_store_is_not_created_and_blocks() {
+        let path = temp_config("missing");
+        let service = Service::new_for_test(path.clone());
+        assert_eq!(state_sync(&service, "c1"), State::Undetermined, "配置库不存在按无法判定拦截");
+        assert!(!path.exists(), "守卫的只读判定不得在磁盘上新建配置库");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reopening_while_the_app_writes_needs_no_write_lock() {
+        let path = temp_config("busy");
+        std::fs::write(&path, config_bytes(false)).unwrap();
+        let service = Service::new_for_test(path.clone());
+        assert_eq!(state_sync(&service, "c1"), State::Writable);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            // 应用自己正持有写事务（导入逐行保存、每次写后的 checkpoint 都在这条路上）。
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(false))
+                .await
+                .unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.unwrap();
+            sqlx::query("INSERT INTO connections (id, name, engine, env, read_only) VALUES ('busy', 'demo', 'sqlite', 'none', 0)")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+
+            // 缓存作废后重开：只读连接、不跑迁移，判定留在时间预算内，本可放行的操作不被拦。
+            forget_store(&path);
+            let started = std::time::Instant::now();
+            let state = state_sync(&service, "c1");
+            let elapsed = started.elapsed();
+            assert_eq!(state, State::Writable, "重开不得去取写锁");
+            assert!(elapsed < GUARD_TIMEOUT, "判定要留在守卫的时间预算内，实际 {elapsed:?}");
+
+            sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+            drop(conn);
+            pool.close().await;
+        });
+
+        // 重开没有跑迁移：表结构与守卫读之前一样（迁移会补出 position 列）。
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true))
+                .await
+                .unwrap();
+            let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('connections')").fetch_all(&pool).await.unwrap();
+            assert!(!columns.iter().any(|name| name == "position"), "守卫重开不得对配置库执行迁移：{columns:?}");
+            pool.close().await;
+        });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_file_head_does_not_invalidate_the_cached_handle() {
+        let base = FileStamp { identity: Some((1, 2)), len: 10, modified: None, head: Some(vec![1, 2, 3]) };
+        let unreadable = FileStamp { head: None, ..base.clone() };
+        assert!(unchanged(&base, &unreadable), "读不到文件头时保留旧句柄，不重开");
+        assert!(unchanged(&base, &base), "同一个文件不重开");
+        assert!(!unchanged(&base, &FileStamp { len: 11, ..base.clone() }), "长度变了：确认被改写");
+        assert!(!unchanged(&base, &FileStamp { identity: Some((1, 3)), ..base.clone() }), "身份变了：确认被替换");
+        assert!(!unchanged(&base, &FileStamp { head: Some(vec![9, 9, 9]), ..base.clone() }), "文件头变了：确认被改写");
     }
 }

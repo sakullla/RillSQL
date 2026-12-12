@@ -78,6 +78,9 @@ pub struct Store {
     pool: SqlitePool,
 }
 
+/// 只读入口等锁的时间上限：守卫的判定预算只有 2 秒，等不到锁就尽快失败，由调用方按「无法判定」拦截。
+const READ_ONLY_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl Store {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, sqlx::Error> {
         let path = path.as_ref().to_path_buf();
@@ -89,6 +92,22 @@ impl Store {
         let store = Self { pool };
         store.migrate().await?;
         Ok(store)
+    }
+
+    /// 只读打开一个已经存在的配置库：不建目录、不建库、不跑迁移，也不对它取写锁。
+    ///
+    /// 只读守卫用它读一列配置：配置库正被应用自己写入时（导入逐行保存、每次写后的 checkpoint），
+    /// 重开不会和这些写入争锁。文件不存在或打不开时返回错误，磁盘上不会因此多出一个配置库。
+    /// 等锁最多 [`READ_ONLY_BUSY_TIMEOUT`]：守卫的判定预算只有 2 秒，等不到就按「无法判定」拦截。
+    pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self, sqlx::Error> {
+        let path = path.as_ref().to_path_buf();
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(READ_ONLY_BUSY_TIMEOUT);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+        Ok(Self { pool })
     }
 
     async fn migrate(&self) -> Result<(), sqlx::Error> {
