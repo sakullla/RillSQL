@@ -208,26 +208,18 @@ impl Drop for Reservation {
     }
 }
 
-/// 只读预检用哪一份只读状态。两种方式最终都以配置库为准：守卫每次判定都同步回读一次配置库，
-/// 应用服务的同步快照只用来画只读标识，不参与放行判定。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Guarded {
-    /// 这里直接向守卫要状态（`guard::state_sync`）。
-    Check,
-    /// 调用方已经向守卫要过状态（查询视图在发起执行任务之前取，避免执行链路里再等一次）。
-    State(crate::application::guard::State),
-}
-
 pub async fn start_run(service: &Arc<Service>, state: &QueryState, request: StartRequest) -> Result<RunDto, String> {
-    start_workbench_run(service, state, request, None, Guarded::Check).await
+    start_workbench_run(service, state, request, None, None).await
 }
 
+/// 发起一次执行。`analyze` 为 `Some(locale)` 表示这次是「实际执行分析」（R6）：实际分析会真实执行
+/// 语句，所以发语句之前用守卫按连接状态本地判定一次，拒绝时给出界面语言的说明。
 pub(crate) async fn start_workbench_run(
     service: &Arc<Service>,
     state: &QueryState,
     request: StartRequest,
     answers: Option<tokio::sync::mpsc::UnboundedReceiver<BatchAnswer>>,
-    guarded: Guarded,
+    analyze: Option<crate::i18n::Locale>,
 ) -> Result<RunDto, String> {
     let report = split_sql(&request.engine, &request.sql);
     if let Some(reason) = report.refusal {
@@ -292,11 +284,23 @@ pub(crate) async fn start_workbench_run(
     let mut reservation = reserve_run(state, snapshot.clone(), Arc::clone(&cancel_flag))?;
     cancel_flag.store(false, Ordering::SeqCst);
     // R1：只读连接上整批预检。占位在预检之前已拿到，所以预检期间同一条连接不会插进第二个执行。
-    let current = match guarded {
-        // 以配置库为准（同步读一次，不给执行链路加异步往返）；界面快照只用来画只读标识。
-        Guarded::Check => crate::application::guard::state_sync(service, &request.connection_id),
-        Guarded::State(current) => current,
+    // 判定在执行任务里完成（界面线程不再等配置库）：守卫自己用独立运行时同步读配置库，
+    // 这里把这次同步等待放到阻塞线程上，执行任务本身也不被占住；阻塞任务没能给出结果时
+    // 按「无法判定」拦截。语义不变：配置库打不开、连接 id 不在配置库里、超时都拦截。
+    let current = {
+        let service = Arc::clone(service);
+        let connection_id = request.connection_id.clone();
+        match tokio::task::spawn_blocking(move || crate::application::guard::state_sync(&service, &connection_id)).await {
+            Ok(current) => current,
+            Err(_) => crate::application::guard::State::Undetermined,
+        }
     };
+    // 「实际执行分析」先过它自己的前置判定：只读或无法判定时本地拒绝，不向服务器发送任何语句。
+    if let Some(locale) = analyze {
+        if let Some(reason) = crate::application::guard::analyze_refusal(current, locale) {
+            return Err(reason);
+        }
+    }
     if let Some(refusal) = crate::application::guard::run_refusal(current, &request.engine, &request.sql) {
         return Err(refusal.message());
     }
@@ -940,6 +944,121 @@ pub async fn query_saved_rename(query: &QueryState, request: RenameRequest) -> R
 
 pub async fn query_saved_delete(query: &QueryState, id: String) -> Result<(), String> {
     query.history().await?.delete_saved(&id).await
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::connections::model::{ConnectionDraft, Engine as ConnEngine, SecretInput};
+
+    /// 存一条连接并打开它：只读开关按参数给，两条连接指向同一个库文件。
+    async fn open(service: &Service, id: &str, database: &Path, read_only: bool) {
+        let mut draft = ConnectionDraft::blank(ConnEngine::Sqlite);
+        draft.id = Some(id.to_owned());
+        draft.name = id.to_owned();
+        draft.file_path = database.display().to_string();
+        draft.read_only = read_only;
+        service.save(draft, SecretInput::default()).await.expect("保存连接");
+        let outcome = service.open(id, SecretInput::default()).await.expect("打开连接");
+        assert!(outcome.connected, "测试连接没有打开：{:?}", outcome.report.summary);
+    }
+
+    fn request(connection_id: &str, sql: &str) -> StartRequest {
+        StartRequest {
+            connection_id: connection_id.to_owned(),
+            connection_name: connection_id.to_owned(),
+            database: "main".to_owned(),
+            engine: "sqlite".to_owned(),
+            sql: sql.to_owned(),
+            limit: 10,
+            timeout_ms: None,
+        }
+    }
+
+    async fn settle(state: &QueryState, mut run: RunDto) -> RunDto {
+        let id = run.id.clone();
+        while crate::query::desk::run_pending(&run.status) {
+            run = poll_run(state, &id, true).await.expect("轮询执行");
+        }
+        let _ = release_run(state, &id);
+        run
+    }
+
+    /// R1：只读判定在执行任务里完成（调用方在执行任务里等它，不在界面线程上）。
+    /// 只读连接上的写入整批被拒、指出第一条被拦语句，一条语句都不发；实际执行分析用自己的原因本地拒绝；
+    /// 可写连接的执行照常。
+    #[tokio::test]
+    async fn the_run_task_refuses_writes_and_analyze_on_a_read_only_connection() {
+        let dir = std::env::temp_dir().join(format!("rillsql-run-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("orders.sqlite");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(true))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO orders (id, total) VALUES (1, 10)").execute(&pool).await.unwrap();
+
+        let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
+        open(&service, "ro", &database, true).await;
+        open(&service, "rw", &database, false).await;
+        let state = QueryState::new(dir.join("query-history.sqlite"));
+
+        // 只读连接：整批被拒，原因是第一条被拦语句的序号；执行占位随之撤掉。
+        let refused = start_workbench_run(&service, &state, request("ro", "SELECT 1; UPDATE orders SET total = 0; SELECT 2"), None, None)
+            .await
+            .expect_err("只读连接上的写入整批被拒");
+        assert!(refused.contains("第 2 条"), "{refused}");
+        assert_eq!(state.retained_run_count(), 0, "被拒绝的执行不保留占位");
+        let total: i64 = sqlx::query_scalar("SELECT total FROM orders WHERE id = 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(total, 10, "被拒的整批不得向服务器发送任何语句");
+
+        // 只读连接上的「实际执行分析」：按它自己的前置判定本地拒绝，同样一条语句都不发。
+        let analyze = start_workbench_run(
+            &service,
+            &state,
+            request("ro", "EXPLAIN QUERY PLAN UPDATE orders SET total = 0"),
+            None,
+            Some(crate::i18n::Locale::ZhCn),
+        )
+        .await
+        .expect_err("只读连接上的实际执行分析被拒");
+        assert_eq!(analyze, crate::i18n::text(crate::i18n::Locale::ZhCn, "query.plan.analyzeReadOnly"));
+        let total: i64 = sqlx::query_scalar("SELECT total FROM orders WHERE id = 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(total, 10, "被拒的实际分析不得向服务器发送任何语句");
+
+        // 可写连接：守卫放行，写入照常执行；实际执行分析也不受拦截。
+        let started = start_workbench_run(&service, &state, request("rw", "UPDATE orders SET total = 0 WHERE id = 1"), None, None)
+            .await
+            .expect("可写连接照常执行");
+        let run = settle(&state, started).await;
+        assert_eq!(run.status, "done", "{run:?}");
+        let total: i64 = sqlx::query_scalar("SELECT total FROM orders WHERE id = 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(total, 0, "可写连接的写入照常生效");
+
+        let started = start_workbench_run(
+            &service,
+            &state,
+            request("rw", "EXPLAIN QUERY PLAN SELECT * FROM orders"),
+            None,
+            Some(crate::i18n::Locale::ZhCn),
+        )
+        .await
+        .expect("可写连接上的实际分析不被守卫拦截");
+        assert_eq!(settle(&state, started).await.status, "done");
+
+        // 配置库里没有这条连接：按无法判定拦截（不存在的不当成可写放行）。
+        let unknown = start_workbench_run(&service, &state, request("nobody", "UPDATE orders SET total = 1"), None, None)
+            .await
+            .expect_err("不存在的连接按无法判定拦截");
+        assert!(unknown.contains("无法确认"), "{unknown}");
+
+        service.disconnect("ro");
+        service.disconnect("rw");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

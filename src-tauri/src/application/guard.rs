@@ -238,10 +238,13 @@ async fn state_at(path: &std::path::Path, connection_id: &str) -> State {
 
 /// 读配置库判定这条连接的只读状态。
 ///
-/// 守卫必须在业务操作发出之前完成判定，而判定不能给执行链路加一段异步往返（查询执行在界面任务里
-/// 发起，多一次等待就会把界面任务拖到下一帧之后）。所以这里把读取丢到守卫自己的运行时上，
-/// 调用方同步等结果，最多等 [`GUARD_TIMEOUT`]：超时、配置库打不开、连接 id 不在配置库里都按
-/// 「无法判定」拦截（不存在的 id 不能当成可写放行），只有确认存在且没有开只读的连接才放行。
+/// 守卫必须在业务操作发出之前完成判定，而判定不能给执行链路加一段异步往返（多一次等待就会把
+/// 界面任务拖到下一帧之后）。所以这里把读取丢到守卫自己的运行时上，调用方同步等结果，最多等
+/// [`GUARD_TIMEOUT`]：超时、配置库打不开、连接 id 不在配置库里都按「无法判定」拦截（不存在的 id
+/// 不能当成可写放行），只有确认存在且没有开只读的连接才放行。
+///
+/// 调用方不得在界面线程上直接调用：查询执行的前置判定已经移进执行任务（`query::commands`），
+/// 执行任务把它放到阻塞线程上再调这里，界面线程不再等配置库。
 pub(crate) fn state_sync(service: &Service, connection_id: &str) -> State {
     let (tx, rx) = std::sync::mpsc::channel();
     let path = service.config_path().to_path_buf();
@@ -252,13 +255,17 @@ pub(crate) fn state_sync(service: &Service, connection_id: &str) -> State {
     rx.recv_timeout(GUARD_TIMEOUT).unwrap_or(State::Undetermined)
 }
 
-/// 发起查询执行前的只读状态：以配置库为准同步读一次。
+/// 「实际执行分析」的前置判定（R6）：实际分析会真实执行语句，所以连接只读或判定不出是否只读时
+/// 在发送任何语句之前本地拒绝；可写连接返回 None，行为不变（有后果的语句仍走现有风险确认）。
 ///
-/// 应用内改变只读状态的路径不都经过应用服务（profile 导入自己生成连接 id），所以守卫不只信界面快照：
-/// 快照只用来画只读标识，写入是否放行每次都回读配置库。调用方（查询视图）在发起执行任务之前调用，
-/// 所以不会给执行链路加一段等待。
-pub(crate) fn state_for_run(service: &Service, connection_id: &str) -> State {
-    state_sync(service, connection_id)
+/// 查询窗口不再在界面线程上做这次判定：它随执行请求带进执行任务，由执行任务在发语句之前用
+/// 同一个判定拒绝。界面语言由调用方带进来（查询视图的界面语言可能与全局界面语言不同）。
+pub(crate) fn analyze_refusal(current: State, locale: Locale) -> Option<String> {
+    match current {
+        State::Writable => None,
+        State::ReadOnly => Some(text(locale, "query.plan.analyzeReadOnly")),
+        State::Undetermined => Some(text(locale, "query.plan.analyzeReadOnlyUnknown")),
+    }
 }
 
 /// 按已知状态预检一批语句：整批都是只读语句时放行；含一条不可放行的语句就整批拒绝，
@@ -495,6 +502,31 @@ mod tests {
             pool.close().await;
         });
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 「实际执行分析」的前置判定只看连接状态：可写放行，只读与无法判定各自给出原因，中英文都有。
+    #[test]
+    fn analyze_is_refused_unless_the_connection_is_writable() {
+        assert_eq!(analyze_refusal(State::Writable, Locale::ZhCn), None);
+        assert_eq!(analyze_refusal(State::Writable, Locale::En), None);
+        assert_eq!(
+            analyze_refusal(State::ReadOnly, Locale::ZhCn).as_deref(),
+            Some(text(Locale::ZhCn, "query.plan.analyzeReadOnly").as_str())
+        );
+        assert_eq!(
+            analyze_refusal(State::ReadOnly, Locale::En).as_deref(),
+            Some(text(Locale::En, "query.plan.analyzeReadOnly").as_str())
+        );
+        assert_eq!(
+            analyze_refusal(State::Undetermined, Locale::ZhCn).as_deref(),
+            Some(text(Locale::ZhCn, "query.plan.analyzeReadOnlyUnknown").as_str())
+        );
+        assert_eq!(
+            analyze_refusal(State::Undetermined, Locale::En).as_deref(),
+            Some(text(Locale::En, "query.plan.analyzeReadOnlyUnknown").as_str())
+        );
+        let en = analyze_refusal(State::ReadOnly, Locale::En).expect("只读要拒绝");
+        assert!(!crate::ddl::english::has_cjk(&en), "{en}");
     }
 
     #[test]

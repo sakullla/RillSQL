@@ -185,6 +185,9 @@ pub struct QueryPane {
     /// 目标按钮上一帧的位置：没有点击坐标时选择器从这里弹出。
     target_button: target::ButtonBounds,
     variable_values: HashMap<String, String>,
+    /// 等着确认的那一批（风险确认或变量输入）是不是「实际执行分析」：确认后沿原路径重新发起时，
+    /// 执行任务据此在发语句之前做只读前置判定。每次产生新的确认面板时覆盖。
+    pending_analyze: bool,
     /// 每个查询标签自己的右侧面板状态（开关、大纲/对象）。
     side: HashMap<String, SideState>,
     side_width: f32,
@@ -735,6 +738,7 @@ impl QueryPane {
             targets_known: false,
             target_button: Default::default(),
             variable_values: HashMap::new(),
+            pending_analyze: false,
             side: HashMap::new(),
             side_width: side::PANEL_WIDTH,
             side_dragging: false,
@@ -2162,6 +2166,22 @@ impl QueryPane {
     }
 
     fn start(&mut self, scope: RunScope, override_sql: Option<String>, cx: &mut Context<Self>) {
+        self.begin(scope, override_sql, false, cx);
+    }
+
+    /// 发起一次执行。`analyze` 表示这次是「实际执行分析」（R6）：只读或无法判定的连接上由执行任务
+    /// 在发语句之前本地拒绝；它随执行请求带进执行任务，界面线程不做判定、也不等配置库。
+    fn begin(&mut self, scope: RunScope, override_sql: Option<String>, analyze: bool, cx: &mut Context<Self>) {
+        // 实际执行分析的预判（非阻塞，不读配置库）：连接只读快照显示只读时直接在这里拒绝，
+        // 不弹风险确认——那会让用户确认一个根本不会执行的操作。快照里没有这条连接或显示可写时不预判：
+        // 照常走风险确认，由执行任务里的权威判定兜底。
+        if analyze {
+            if let Some(reason) = self.analyze_snapshot_refusal() {
+                self.desk.set_active_note(&reason);
+                cx.notify();
+                return;
+            }
+        }
         // 收起时再运行：结果区自动展开，新结果、变量输入和拒绝说明都看得到。
         if let Some(id) = self.desk.active_id().map(str::to_owned) {
             self.expand_collapsed(&id);
@@ -2175,13 +2195,16 @@ impl QueryPane {
             editor.update(cx, |editor, cx| editor.clear_errors(cx));
         }
         match self.desk.begin_run(&self.services.tasks, scope, override_sql) {
-            BeginRun::Ready(prepared) => self.spawn_run(prepared, cx),
+            BeginRun::Ready(prepared) => self.spawn_run(prepared, analyze.then_some(self.locale), cx),
             // 面板内容由 Desk 持有；这里只提示为什么还没执行。
             BeginRun::Risks(prompt) => {
+                // 确认之后沿原路径重新发起：这次执行仍然是（或不是）实际执行分析。
+                self.pending_analyze = analyze;
                 self.desk.set_active_note(&risk_panel::note(self.locale, &prompt));
                 cx.notify();
             }
             BeginRun::Variables(fields) => {
+                self.pending_analyze = analyze;
                 self.variable_values.clear();
                 for field in fields {
                     self.variable_values.insert(field.key, String::new());
@@ -2190,13 +2213,28 @@ impl QueryPane {
                 cx.notify();
             }
             BeginRun::Rejected(reason) => {
+                // 没有产生新的确认面板：pending_analyze 仍与面板上等着确认的那一批对应，不动它。
                 self.desk.set_active_note(&reason);
                 cx.notify();
             }
         }
     }
 
-    fn spawn_run(&mut self, prepared: PreparedRun, cx: &mut Context<Self>) {
+    /// 「实际执行分析」的非阻塞预判：连接只读快照显示只读时，直接在视图里本地拒绝，
+    /// 给出与执行任务相同的原因。
+    ///
+    /// 只看应用服务维护的连接只读快照（读连接列表、保存、删除、导入时更新），不读配置库，
+    /// 界面线程不会等。快照里没有这条连接、或显示可写时不预判（快照可能过期）：照常走风险确认，
+    /// 由执行任务在发语句之前按配置库做权威判定。
+    fn analyze_snapshot_refusal(&self) -> Option<String> {
+        let connection_id = self.desk.target().map(|target| target.connection_id)?;
+        if self.services.query.cached_read_only(&connection_id) != Some(true) {
+            return None;
+        }
+        crate::application::guard::analyze_refusal(crate::application::guard::State::ReadOnly, self.locale)
+    }
+
+    fn spawn_run(&mut self, prepared: PreparedRun, analyze: Option<Locale>, cx: &mut Context<Self>) {
         self.expand_collapsed(&prepared.tab_id);
         let ticket = Ticket { tab_id: prepared.tab_id.clone(), token: prepared.token, version: prepared.version };
         self.run_clock.insert(prepared.tab_id.clone(), std::time::Instant::now());
@@ -2222,17 +2260,16 @@ impl QueryPane {
             limit: prepared.limit,
             timeout_ms,
         };
-        // R1：发起执行前先过只读守卫。守卫同步回读一次配置库（在发起执行任务之前完成，
-        // 执行链路里不再等数据库）；配置库打不开、连接 id 不存在或读取超时都按无法判定处理，
-        // 含写入的整批不会发出去。
-        let guarded = crate::query::commands::Guarded::State(crate::application::guard::state_for_run(&services.connections, &request.connection_id));
+        // R1：只读判定不在界面线程上做：它随执行请求进执行任务，由执行任务在发语句之前完成
+        // （配置库打不开、连接 id 不存在或读取超时都按无法判定处理，含写入的整批不会发出去）。
+        // 拒绝原因经既有的运行结果/错误通道回到界面。
         runtime().spawn(async move {
             let started = match crate::query::commands::start_workbench_run(
                 &services.connections,
                 &services.query,
                 request,
                 Some(decisions),
-                guarded,
+                analyze,
             )
             .await
             {
@@ -2499,7 +2536,7 @@ impl QueryPane {
             return;
         };
         match self.desk.begin_run_limited(&self.services.tasks, RunScope::Current, Some(sql), limit) {
-            BeginRun::Ready(prepared) => self.spawn_run(prepared, cx),
+            BeginRun::Ready(prepared) => self.spawn_run(prepared, None, cx),
             BeginRun::Variables(_) | BeginRun::Risks(_) => {}
             BeginRun::Rejected(reason) => {
                 self.desk.set_active_note(&reason);
@@ -2606,25 +2643,18 @@ impl QueryPane {
 
     /// 计划入口：预估只看不执行；实际执行分析由适配器给出实际分析语句。
     /// 实际执行分析会真实执行语句：只读连接（以及判定不出是否只读的连接）上一律在本地拒绝，
-    /// 不生成也不发送任何语句；可写连接上有后果的语句在发送前走现有风险确认。
+    /// 不发送任何语句；这次判定由执行任务在发语句之前完成（`analyze` 标记随执行请求带下去），
+    /// 界面线程不读配置库。可写连接上有后果的语句在发送前仍走现有风险确认。
     fn explain(&mut self, mode: ExplainMode, cx: &mut Context<Self>) {
         if let Some(connection_id) = self.desk.target().map(|target| target.connection_id) {
             let version = self.services.connections.server_version(&connection_id);
             self.desk.set_server_version(&connection_id, version);
-            if mode == ExplainMode::Analyze {
-                let state = crate::application::guard::state_sync(&self.services.connections, &connection_id);
-                if let Some(reason) = analyze_read_only_refusal(state, self.locale) {
-                    self.desk.set_active_note(&reason);
-                    cx.notify();
-                    return;
-                }
-            }
         }
         match self.desk.explain_active(mode) {
             Ok(sql) => {
                 // 新的计划从第一个节点开始看；视图选择（画布 / 列表 / 原始）在会话里保留。
                 self.plan_selected = 0;
-                self.start(RunScope::Script, Some(sql), cx)
+                self.begin(RunScope::Script, Some(sql), mode == ExplainMode::Analyze, cx)
             }
             Err(reason) => {
                 self.desk.set_active_note(&reason);
@@ -2670,15 +2700,17 @@ impl QueryPane {
         let Some(sql) = self.desk.confirm_risks() else {
             return;
         };
-        self.start(RunScope::Script, Some(sql), cx);
+        let analyze = std::mem::take(&mut self.pending_analyze);
+        self.begin(RunScope::Script, Some(sql), analyze, cx);
     }
 
     fn confirm_variables(&mut self, cx: &mut Context<Self>) {
         let Some(sql) = self.desk.confirm_variables(&self.variable_values) else {
             return;
         };
+        let analyze = std::mem::take(&mut self.pending_analyze);
         self.variable_values.clear();
-        self.start(RunScope::Script, Some(sql), cx);
+        self.begin(RunScope::Script, Some(sql), analyze, cx);
     }
 
     pub fn adopt_navigation(&mut self, connections: &[crate::catalog::NavConnection], objects: Vec<TreeObject>, cx: &mut Context<Self>) {
@@ -5678,16 +5710,6 @@ impl QueryPane {
 
 /// 非查询工作项激活时的统一说明。
 pub const NOT_ACTIVE_QUERY: &str = "当前工作项不是查询标签；切回查询标签后再执行、格式化或取消。";
-
-/// 「实际执行分析」在只读连接上一律拦截（R6）：实际分析会真实执行语句，所以连接只读或判定不出是否只读时
-/// 在生成并发送语句之前就本地拒绝；可写连接返回 None，行为不变（有后果的语句仍走现有风险确认）。
-fn analyze_read_only_refusal(state: crate::application::guard::State, locale: Locale) -> Option<String> {
-    match state {
-        crate::application::guard::State::Writable => None,
-        crate::application::guard::State::ReadOnly => Some(i18n::text(locale, "query.plan.analyzeReadOnly")),
-        crate::application::guard::State::Undetermined => Some(i18n::text(locale, "query.plan.analyzeReadOnlyUnknown")),
-    }
-}
 
 /// 会真正发出执行请求的命令：工具条「运行」、更多菜单的当前语句/整条脚本、大纲里的单条执行。
 /// 这些命令在面板和外壳之间只有一份按需连接判断。
@@ -9026,32 +9048,18 @@ mod tests {
         assert_eq!(plan_view::step(2, 3, "home"), Some(0));
     }
 
-    /// 「实际执行分析」在只读连接上一律拦截（R6）：连接只读或判定不出时本地拒绝；可写连接照常生成实际分析语句。
-    #[test]
-    fn analyze_read_only_refusal_depends_only_on_the_connection_state() {
-        use crate::application::guard::State;
-        assert_eq!(analyze_read_only_refusal(State::Writable, Locale::ZhCn), None);
-        assert_eq!(analyze_read_only_refusal(State::Writable, Locale::En), None);
-        assert_eq!(analyze_read_only_refusal(State::ReadOnly, Locale::ZhCn).as_deref(), Some(i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnly").as_str()));
-        assert_eq!(analyze_read_only_refusal(State::ReadOnly, Locale::En).as_deref(), Some(i18n::text(Locale::En, "query.plan.analyzeReadOnly").as_str()));
-        assert_eq!(
-            analyze_read_only_refusal(State::Undetermined, Locale::ZhCn).as_deref(),
-            Some(i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnlyUnknown").as_str())
-        );
-        assert_eq!(
-            analyze_read_only_refusal(State::Undetermined, Locale::En).as_deref(),
-            Some(i18n::text(Locale::En, "query.plan.analyzeReadOnlyUnknown").as_str())
-        );
-    }
-
-    /// 只读连接上对 SELECT 与 DML 选择实际执行分析都被拒绝且不发送任何语句；可写连接上 SELECT 的实际分析不受影响。
+    /// 只读连接上对 SELECT 与 DML 选择实际执行分析都被拒绝且不发送任何语句；可写连接上有后果的语句仍要确认。
+    /// 界面线程不读配置库：连接只读快照显示只读时直接在视图里拒绝（不弹风险确认）；快照没有这条连接时
+    /// 照常走风险确认，由执行任务按配置库做权威判定并拒绝——原因经既有的运行结果/错误通道回到界面。
     #[gpui_kit::test]
     fn analyze_is_refused_on_a_read_only_connection_without_sending_anything(cx: &mut TestAppContext) {
         use crate::connections::model::{ConnectionDraft, SecretInput};
-        let dir = std::env::temp_dir().join(format!("rillsql-t8-analyze-{}", uuid::Uuid::new_v4()));
+        use std::time::Duration;
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("rillsql-t13-analyze-{}", uuid::Uuid::new_v4()));
         let (window, pane) = open_in(cx, &dir, 1100., 720.);
         let services = cx.update(|cx| Arc::clone(&pane.read(cx).services));
-        // 配置库里存一条只读连接与一条可写连接（不打开会话：拒绝发生在生成并发送语句之前）。
+        // 配置库里存一条只读连接与一条可写连接（不打开会话：拒绝发生在发出任何语句之前）。
         runtime().block_on(async {
             for (id, read_only) in [("ro", true), ("rw", false)] {
                 let mut draft = ConnectionDraft::blank(crate::connections::model::Engine::Sqlite);
@@ -9070,21 +9078,76 @@ mod tests {
             database: Some("shop".into()),
             engine: Some("postgres".into()),
         };
-        cx.update_window(window, |_, window, cx| {
-            // 只读连接：只读查询与有后果的语句都在本地拒绝，不发起执行。
-            for draft in ["SELECT * FROM orders", "UPDATE orders SET total = 0 WHERE id = 1"] {
+        let refusal = i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnly");
+        let update = "UPDATE orders SET total = 0 WHERE id = 1";
+
+        // 快照显示只读（应用服务在读连接列表、保存、删除、导入时更新）：直接在视图里拒绝，
+        // 不弹风险确认、不发起执行，一条语句都不发。
+        services.query.note_read_only("ro", true);
+        services.query.note_read_only("rw", false);
+        for draft in ["SELECT * FROM orders", update] {
+            cx.update_window(window, |_, window, cx| {
                 pane.update(cx, |pane, cx| {
                     let _ = pane.sync(std::slice::from_ref(&tab("ro", draft)), Some("q"), Locale::ZhCn, window, cx);
                     pane.explain(ExplainMode::Analyze, cx);
                 });
+            })
+            .unwrap();
+            cx.update(|cx| {
                 let pane = pane.read(cx);
-                assert_eq!(pane.desk.active_note(), i18n::text(Locale::ZhCn, "query.plan.analyzeReadOnly"), "{draft}");
+                assert_eq!(pane.desk.active_note(), refusal, "{draft}");
+                assert!(pane.desk.pending_risks().is_none(), "{draft} 不应弹风险确认");
                 assert!(!pane.desk.active_running(), "{draft} 不应发起执行");
                 assert!(pane.desk.results().is_empty(), "{draft} 不应产生结果");
-            }
-            // 可写连接：只读查询的实际分析不受影响，照常生成实际分析语句。
-            let writable = crate::application::guard::state_sync(&services.connections, "rw");
-            assert!(analyze_read_only_refusal(writable, Locale::ZhCn).is_none(), "可写连接不受只读拦截：{writable:?}");
+            });
+        }
+        assert_eq!(services.query.retained_run_count(), 0, "被拒绝的执行不保留运行记录");
+
+        // 可写连接：有后果的语句仍出现风险确认（确认前一条都不发）。
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&tab("rw", update)), Some("q"), Locale::ZhCn, window, cx);
+                pane.explain(ExplainMode::Analyze, cx);
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert!(pane.desk.pending_risks().is_some(), "可写连接上有后果的语句仍要确认");
+            assert!(!pane.desk.active_running(), "确认之前不发起执行");
+        });
+
+        // 快照里没有这条连接（可能过期）：不预判，照常走风险确认；确认之后由执行任务按配置库兜底拒绝。
+        services.query.forget_read_only("ro");
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&tab("ro", update)), Some("q"), Locale::ZhCn, window, cx);
+                pane.explain(ExplainMode::Analyze, cx);
+                assert!(pane.desk.pending_risks().is_some(), "快照没有这条连接时照常走风险确认");
+                pane.confirm_risks(cx);
+            });
+        })
+        .unwrap();
+        assert!(
+            wait_for_tokio(cx, window, Duration::from_secs(15), |cx| cx.update(|cx| {
+                let pane = pane.read(cx);
+                !pane.desk.active_running() && pane.desk.active_note() == refusal
+            })),
+            "确认之后应由执行任务按配置库本地拒绝"
+        );
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert!(pane.desk.results().is_empty(), "被拒的实际分析不应产生结果");
+        });
+        assert_eq!(services.query.retained_run_count(), 0, "被拒绝的执行不保留运行记录");
+
+        // 可写连接：只读查询的实际分析不受影响，守卫不拦，语句照常生成。
+        let writable = crate::application::guard::state_sync(&services.connections, "rw");
+        assert!(
+            crate::application::guard::analyze_refusal(writable, Locale::ZhCn).is_none(),
+            "可写连接不受只读拦截：{writable:?}"
+        );
+        cx.update_window(window, |_, window, cx| {
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(std::slice::from_ref(&tab("rw", "SELECT * FROM orders")), Some("q"), Locale::ZhCn, window, cx);
                 assert_eq!(
