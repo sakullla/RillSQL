@@ -17422,7 +17422,7 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     })
     .unwrap();
 
-    // 单项恢复默认与另一条命令的改绑冲突：拒绝并说明是哪一条，两条绑定都不变。
+    // 单项恢复默认随时可用：占用刚让出的出厂组合键的改绑被撤销，设置页列出是哪一条命令（中英文都有）。
     store.set("quick-open", factory).expect("占用刚让出的出厂组合键");
     cx.update(|cx| {
         view.update(cx, |view, cx| {
@@ -17432,28 +17432,62 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
         })
     });
     cx.update(|cx| {
-        let problem = view.read(cx).model.keybindings.problem.clone();
-        assert_eq!(problem, Some(crate::state::KeybindingProblem::ConflictCommand("quick-open".into())), "恢复被拒绝并说明占用方");
-        assert!(view.read(cx).model.keybindings.notice.is_none(), "被拒绝的恢复不算成功");
+        let panel = &view.read(cx).model.keybindings;
+        assert_eq!(panel.revoked, ["quick-open"], "面板列出被撤销改绑的命令");
+        assert!(panel.problem.is_none(), "恢复默认不因冲突被拒绝");
+        assert_eq!(panel.notice, Some(crate::app::views::settings::KeybindingNotice::Reset));
+    });
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "这一条回到出厂组合键");
+    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some("Mod+P"), "被撤销的那条回到自己的出厂组合键");
+    assert_eq!(crate::app::keymap::layer_collision(mac, &store.overrides()), None, "恢复之后没有两条条目注册同一个按键");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let revoked = window.find("settings-keybinding-revoked");
+        assert!(revoked.label().unwrap_or_default().contains("快速打开表"), "中文界面列出被撤销的命令");
+    })
+    .unwrap();
+    // 英文界面同样列出命令名称；用完把界面语言改回中文并再画一帧，不把进程内的界面语言留在英文。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.shell.locale = Locale::En;
+            cx.notify();
+        })
     });
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("settings-keybinding-problem").is_some(), "设置页显示拒绝原因");
+        let revoked = window.find("settings-keybinding-revoked");
+        assert!(revoked.label().unwrap_or_default().contains("Quick open table"), "英文界面列出被撤销的命令");
     })
     .unwrap();
-    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some("Mod+Alt+E"), "被拒绝的恢复不改这一条");
-    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some(factory), "被拒绝的恢复也不动占用方");
-
-    // 先把占用方恢复默认，再恢复这一条就能成功。
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.perform("keybinding-reset-quick-open", cx);
-            view.perform("keybinding-reset-reveal-active-tab", cx);
+            view.model.shell.locale = Locale::ZhCn;
+            cx.notify();
         })
     });
-    cx.update(|cx| assert!(view.read(cx).model.keybindings.problem.is_none(), "占用方恢复默认后可以恢复"));
-    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some(factory), "恢复默认后回到出厂组合键");
-    assert_eq!(crate::app::keymap::command_chord("quick-open"), Some("Mod+P"), "占用方回到自己的出厂组合键");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 改绑表单仍然拒绝同键：把快速打开再改回这个出厂组合键，再在表单里保存这一条的出厂组合键。
+    store.set("reveal-active-tab", "Mod+Alt+E").expect("再次改绑，先让出出厂组合键");
+    store.set("quick-open", factory).expect("再次占用");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("keybinding-edit-reveal-active-tab", cx);
+            view.model.keybindings.set_chord(factory.to_owned());
+            view.perform("keybinding-save", cx);
+        })
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).model.keybindings.problem,
+            Some(crate::state::KeybindingProblem::ConflictCommand("quick-open".into())),
+            "改绑表单拒绝同键并说明是哪一条命令"
+        );
+    });
+    assert_eq!(crate::app::keymap::command_chord("reveal-active-tab"), Some("Mod+Alt+E"), "被拒绝的保存不改绑定");
 
     store.reset_all().expect("恢复默认");
     let _ = std::fs::remove_dir_all(&dir);

@@ -2134,6 +2134,7 @@ dict! {
     "ui.settings.keyPlain" => "不含修饰键的普通字符键会抢走文本输入：{value}", "A plain character key without modifiers would take typing away: {value}";
     "ui.settings.keyConflictCommand" => "这个组合键已被另一条命令占用：{value}。改绑与恢复默认都受这一条约束。", "Another command already uses this shortcut: {value}. This applies to rebinding and to restoring defaults.";
     "ui.settings.keyConflictDisplay" => "与一个只展示条目的组合键相同：{value}", "An entry that cannot be rebound already uses this shortcut: {value}";
+    "ui.settings.keyRevoked" => "恢复默认已完成。为避免两条命令共用同一个组合键，下面这些命令的改绑被撤销，它们已回到各自的默认组合键：{value}", "Defaults restored. To keep two commands from sharing one shortcut, these custom shortcuts were undone and are back to their defaults: {value}";
     "ui.settings.keyConflictInput" => "与输入框内建的按键相同，会破坏文本输入：{value}", "The text input already uses this key, so typing would break: {value}";
     "ui.settings.keyUnavailable" => "快捷键文件暂时不可用，组合键没有保存。", "The shortcut file is unavailable, so nothing was saved.";
     "ui.settings.keyWriteFailed" => "组合键没有保存，原有绑定不受影响。", "The shortcut was not saved; existing bindings are unchanged.";

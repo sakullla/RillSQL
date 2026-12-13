@@ -535,6 +535,25 @@ pub fn collision_in(shortcuts: &[Shortcut], id: &str, mac: bool, layer: &Overrid
         .map(|other| if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) })
 }
 
+/// 覆盖层 `layer` 里第一组注册了同一个按键的两条条目（按注册表顺序），没有相撞时为 None。
+/// 单项恢复默认用它找到占用方并逐个撤销其改绑，直到这一层不再有两条条目同键。
+pub fn layer_collision(mac: bool, layer: &Overrides) -> Option<(&'static str, &'static str)> {
+    layer_collision_in(SHORTCUTS, mac, layer)
+}
+
+/// 同 [`layer_collision`]，指定快捷键表（测试用）。
+pub fn layer_collision_in(shortcuts: &[Shortcut], mac: bool, layer: &Overrides) -> Option<(&'static str, &'static str)> {
+    let registered: Vec<(&Shortcut, BTreeSet<String>)> = shortcuts.iter().map(|shortcut| (shortcut, registered_keys(shortcut, mac, layer))).collect();
+    for (index, (left, left_keys)) in registered.iter().enumerate() {
+        for (right, right_keys) in registered.iter().skip(index + 1) {
+            if left_keys.iter().any(|key| right_keys.contains(key)) {
+                return Some((left.id, right.id));
+            }
+        }
+    }
+    None
+}
+
 /// 输入框内建的按键（gpui-base 0.9.0 `src/input/base/state.rs` 的 `init`，以上下文 `"Input"` 一次注册）。
 /// 改绑到这里的按键会让输入框没法正常输入或移动光标，保存时一律拒绝。两个平台的写法都列出来：
 /// 覆盖层按平台存，某个平台的组合键不能撞上那个平台上输入框自己用的按键。

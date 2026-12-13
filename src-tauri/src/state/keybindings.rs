@@ -179,30 +179,29 @@ impl KeybindingStore {
         self.commit(&mut inner, next)
     }
 
-    /// 单项恢复默认；本来就没有覆盖时不写盘。
-    /// 恢复之后若会有两条条目注册同一个按键（另一条命令的改绑占着这条的出厂组合键），
-    /// 就拒绝并说明是哪一条命令——与改绑、写回出厂组合键用的是同一个不变式判定。
-    /// 全部恢复默认不受影响：它清空整张覆盖层，不会制造这种并存。
-    pub fn reset(&self, id: &str) -> Result<(), KeybindingProblem> {
+    /// 单项恢复默认；本来就没有覆盖时不写盘。恢复默认随时可用，不受当前是否有冲突影响。
+    /// 这条命令的出厂组合键若已被别的命令的改绑占用，就撤销占用方的改绑（它回到自己的出厂组合键）；
+    /// 占用方回到出厂组合键后若又被第三条命令的改绑占着，就继续撤销那条，直到这一层不再有两条条目注册同一个按键。
+    /// 返回被撤销改绑的条目 id（按撤销顺序），界面据此列出是哪几条命令的改绑被撤销。
+    pub fn reset(&self, id: &str) -> Result<Vec<String>, KeybindingProblem> {
         self.reset_for(id, cfg!(target_os = "macos"))
     }
 
     /// 同 [`Self::reset`]，指定平台。
-    pub fn reset_for(&self, id: &str, mac: bool) -> Result<(), KeybindingProblem> {
+    pub fn reset_for(&self, id: &str, mac: bool) -> Result<Vec<String>, KeybindingProblem> {
         self.ensure_loaded();
         let mut inner = self.lock();
         if keymap::shortcut(id).is_none() {
             return Err(KeybindingProblem::Unknown(id.to_owned()));
         }
         if inner.overrides.chord(id, mac).is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut next = (*inner.overrides).clone();
         next.remove(id, mac);
-        if let Some(problem) = keymap::collision(id, mac, &next) {
-            return Err(problem.into());
-        }
-        self.commit(&mut inner, next)
+        let revoked = resolve_collisions(&mut next, mac);
+        self.commit(&mut inner, next)?;
+        Ok(revoked)
     }
 
     /// 全部恢复默认：两个平台的覆盖都清空。
@@ -261,6 +260,21 @@ fn read_overrides(path: &Path) -> Overrides {
         }
     }
     kept
+}
+
+/// 逐个撤销占着同一按键的改绑，直到覆盖层 `layer` 里不再有两条条目注册同一个按键。
+/// 每一步只撤销有覆盖的一方，所以链条一定终止（出厂层本身没有冲突）。
+fn resolve_collisions(layer: &mut Overrides, mac: bool) -> Vec<String> {
+    let mut revoked = Vec::new();
+    while let Some((left, right)) = keymap::layer_collision(mac, layer) {
+        // 两条里谁有改绑就撤销谁；都没有改绑说明是注册表自身的冲突，这里没有可撤销的东西。
+        let Some(target) = [left, right].into_iter().find(|id| layer.chord(id, mac).is_some()) else {
+            break;
+        };
+        layer.remove(target, mac);
+        revoked.push(target.to_owned());
+    }
+    revoked
 }
 
 fn write_overrides(path: &Path, overrides: &Overrides) -> Result<(), KeybindingProblem> {
@@ -382,36 +396,46 @@ mod tests {
     /// R5：单项恢复默认——出厂组合键空着时照常恢复；被另一条命令的改绑占用时拒绝并说明是哪一条，
     /// 两条覆盖都不变；占用方恢复默认之后再恢复这一条就能成功。
     #[test]
-    fn single_reset_restores_a_free_factory_chord_and_rejects_an_occupied_one() {
+    fn single_reset_always_restores_and_revokes_the_occupying_rebinds() {
         let dir = temp_dir("restore");
         let store = KeybindingStore::new(&dir);
-        // 出厂组合键空着：照常恢复。
+        // 出厂组合键空着：照常恢复，没有撤销任何改绑。
         store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.reset_for("command-palette", false).unwrap();
+        assert!(store.reset_for("command-palette", false).unwrap().is_empty());
         assert!(store.overrides().is_empty());
 
-        // 命令面板让出出厂键 K，快速打开随后占用 K（校验只比对当前覆盖层，此时 K 已空出来）。
+        // 命令面板让出出厂键 K，快速打开随后占用 K；恢复命令面板随时可用：
+        // 它回到出厂键 K，快速打开的改绑被撤销、回到自己的出厂组合键。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        store.set_for("quick-open", "Mod+K", false).unwrap();
+        let revoked = store.reset_for("command-palette", false).expect("恢复默认随时可用");
+        assert_eq!(revoked, ["quick-open"], "占用方被撤销并报告");
+        assert!(store.overrides().is_empty(), "两条都回到各自的出厂组合键");
+        assert_eq!(keymap::layer_collision(false, &store.overrides()), None, "恢复之后没有两条条目同键");
+        assert!(KeybindingStore::new(&dir).overrides().is_empty(), "恢复结果落了盘");
+
+        // 级联：命令面板让出 K，快速打开占用 K；快速打开的出厂键 P 又被「新建查询」占用。
+        // 恢复命令面板要撤销快速打开的改绑，快速打开回到 P 时又要撤销新建查询的改绑。
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        store.set_for("quick-open", "Mod+K", false).unwrap();
+        store.set_for("new-query", "Mod+P", false).unwrap();
+        let revoked = store.reset_for("command-palette", false).expect("恢复默认随时可用");
+        assert_eq!(revoked, ["quick-open", "new-query"], "逐层撤销占用方");
+        assert!(store.overrides().is_empty(), "三条都回到各自的出厂组合键");
+        assert_eq!(keymap::layer_collision(false, &store.overrides()), None, "级联之后没有两条条目同键");
+
+        // 改绑表单仍然拒绝同键：写回被占用的出厂组合键是改绑，不是恢复。
         store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
         store.set_for("quick-open", "Mod+K", false).unwrap();
         let before = std::fs::read(store.path()).unwrap();
-        let problem = store.reset_for("command-palette", false).expect_err("出厂组合键被占用");
+        let problem = store.set_for("command-palette", "Mod+K", false).expect_err("改绑表单拒绝同键");
         assert_eq!(problem, KeybindingProblem::ConflictCommand("quick-open".into()));
-        assert_eq!(problem.conflicting_id(), Some("quick-open"));
-        assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+Alt+K"), "被拒绝的恢复不改覆盖层");
-        assert_eq!(store.overrides().chord("quick-open", false), Some("Mod+K"));
-        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的恢复不改文件");
+        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
 
-        // 先把占用它的改绑恢复默认，再恢复这一条就能成功。
-        store.reset_for("quick-open", false).unwrap();
-        store.reset_for("command-palette", false).unwrap();
+        // 全部恢复默认：清空整张覆盖层。
+        store.reset_all().unwrap();
         assert!(store.overrides().is_empty());
-        assert!(KeybindingStore::new(&dir).overrides().is_empty(), "恢复结果落了盘");
-
-        // 两个平台各自独立。
-        store.set_for("command-palette", "Mod+Alt+K", true).unwrap();
-        store.set_for("quick-open", "Mod+K", true).unwrap();
-        assert_eq!(store.reset_for("command-palette", true).unwrap_err(), KeybindingProblem::ConflictCommand("quick-open".into()));
-        assert_eq!(store.overrides().table(true).len(), 2, "被拒绝的恢复不动任何一个平台");
+        assert_eq!(keymap::layer_collision(false, &store.overrides()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -437,7 +461,7 @@ mod tests {
         assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
 
         // 占用方恢复默认之后，写回出厂值成功。
-        store.reset_for("quick-open", false).unwrap();
+        assert!(store.reset_for("quick-open", false).unwrap().is_empty());
         store.set_for("command-palette", "Mod+K", false).unwrap();
         assert!(store.overrides().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -451,7 +475,7 @@ mod tests {
         // 没有别的条目占着这两个按键：多按法可以保存。
         store.set_for("command-palette", "Mod+K / Mod+Alt+K", false).unwrap();
         assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+K / Mod+Alt+K"));
-        store.reset_for("command-palette", false).unwrap();
+        assert!(store.reset_for("command-palette", false).unwrap().is_empty(), "没有占用方时什么都不撤销");
 
         // 审查方场景：命令面板让出 Mod+K，快速打开占用 Mod+K，再写多按法——拒绝，两条覆盖与文件都不变。
         store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
