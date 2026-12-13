@@ -230,7 +230,7 @@ pub async fn export(service: &Service, request: &ExportRequest) -> Result<Export
         // 重新执行前把业务会话的当前库对齐到产生该结果的目标库：MySQL/MariaDB 的会话当前库
         // 会跨批次漂移，用户原文不带库限定时会在另一个库上执行。对齐失败时不发出语句、不产生文件。
         if let Err(message) = business.session.align_export_database(&request.table.engine, &request.table.database).await {
-            return Err(format!("导出前切换到来源库失败：{message}"));
+            return Err(crate::i18n::fill(&crate::i18n::text(crate::i18n::interface_locale(), "export.live.switchDatabaseFailed"), &[("message", &message)]));
         }
     }
     let spec = ExportSpec {

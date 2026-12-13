@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::grid::{insert_line, Cell, Column, Engine};
+use crate::i18n::{fill, interface_locale, text};
 
 use super::parse::ParsedTable;
 use super::tasks::{Phase, TaskView};
@@ -60,14 +61,15 @@ impl LoadedExport {
     pub fn write(&self) -> TaskView { self.write_controlled(&ExportControl::default()) }
 
     pub fn write_controlled(&self, control: &ExportControl) -> TaskView {
+        let locale = interface_locale();
         if !self.path.is_absolute() || self.path.file_name().is_none() {
-            return TaskView::finish(self.id.clone(), "export", Phase::Blocked, 0, "请选择完整的文件保存路径", None);
+            return TaskView::finish(self.id.clone(), "export", Phase::Blocked, 0, text(locale, "export.loaded.needPath"), None);
         }
         if self.format == "insert" && self.table.trim().is_empty() {
-            return TaskView::finish(self.id.clone(), "export", Phase::Blocked, 0, "INSERT 导出需要一张表的名字", None);
+            return TaskView::finish(self.id.clone(), "export", Phase::Blocked, 0, text(locale, "export.live.insertNeedsTable"), None);
         }
         if !matches!(self.format.as_str(), "csv" | "" | "json" | "markdown" | "insert" | "xlsx") {
-            return TaskView::finish(self.id.clone(), "export", Phase::Failed, 0, format!("未知导出格式 {}", self.format), None);
+            return TaskView::finish(self.id.clone(), "export", Phase::Failed, 0, fill(&text(locale, "export.live.unknownFormat"), &[("format", &self.format)]), None);
         }
         let mut target = self.path.clone();
         if self.truncated {
@@ -79,7 +81,7 @@ impl LoadedExport {
         let result = if self.format == "xlsx" {
             super::xlsx::write_xlsx_file(&self.columns, rows, &staging, |done| {
                 control.done.store(done as u64, Ordering::Relaxed);
-                if control.is_cancelled() { Err("已取消导出".to_owned()) } else { Ok(()) }
+                if control.is_cancelled() { Err(text(interface_locale(), "export.loaded.cancelledShort")) } else { Ok(()) }
             }).and_then(|()| File::options().write(true).open(&staging).and_then(|file| file.sync_all()).map_err(|error| error.to_string()))
         } else {
             (|| -> io::Result<()> {
@@ -93,27 +95,54 @@ impl LoadedExport {
         let done = control.done_rows();
         if control.is_cancelled() || self.cancel_after_rows.is_some() {
             let residual = if staging.exists() && fs::remove_file(&staging).is_err() { Some(staging.display().to_string()) } else { None };
+            let done_text = done.to_string();
             let detail = match &residual {
-                Some(path) => format!("已取消，已处理 {done} 行。部分文件未能删除：{path}"),
-                None => format!("已取消：实际完成 {done} 行，未完成的文件已删除。"),
+                Some(path) => fill(&text(locale, "export.loaded.cancelledResidual"), &[("n", &done_text), ("path", path)]),
+                None => fill(&text(locale, "export.loaded.cancelledDeleted"), &[("n", &done_text)]),
             };
             return TaskView::finish(self.id.clone(), "export", Phase::Cancelled, done, detail, residual);
         }
         if let Err(error) = result {
             let residual = staging.exists().then(|| staging.display().to_string());
-            return TaskView::finish(self.id.clone(), "export", Phase::Failed, done, format!("写入失败：{error}。已处理 {done} 行，目标文件未被替换。"), residual);
+            return TaskView::finish(
+                self.id.clone(),
+                "export",
+                Phase::Failed,
+                done,
+                fill(&text(locale, "export.loaded.writeFailed"), &[("error", &error), ("n", &done.to_string())]),
+                residual,
+            );
         }
         if self.fail_after_rows.is_some() {
-            return TaskView::finish(self.id.clone(), "export", Phase::Failed, done,
-                format!("写入失败。已处理 {done} 行，不完整的文件保留为 {}，不会冒充完整结果。", staging.display()), Some(staging.display().to_string()));
+            return TaskView::finish(
+                self.id.clone(),
+                "export",
+                Phase::Failed,
+                done,
+                fill(&text(locale, "export.loaded.writeFailedResidual"), &[("n", &done.to_string()), ("path", &staging.display().to_string())]),
+                Some(staging.display().to_string()),
+            );
         }
         if let Err(error) = fs::rename(&staging, &target) {
-            return TaskView::finish(self.id.clone(), "export", Phase::Failed, done,
-                format!("无法保存文件：{error}。目标文件未被替换，部分文件保留为 {}。", staging.display()), Some(staging.display().to_string()));
+            return TaskView::finish(
+                self.id.clone(),
+                "export",
+                Phase::Failed,
+                done,
+                fill(&text(locale, "export.loaded.saveFailed"), &[("error", &error.to_string()), ("path", &staging.display().to_string())]),
+                Some(staging.display().to_string()),
+            );
         }
         let phase = if self.truncated { Phase::Partial } else { Phase::Done };
-        let note = if self.truncated { "仅已读取的行，不是完整结果。" } else { "已导出全部给出的行。" };
-        TaskView::finish(self.id.clone(), "export", phase, done, format!("已导出 {done} 行到 {}。{note}", target.display()), Some(target.display().to_string()))
+        let note = if self.truncated { text(locale, "export.loaded.notePartial") } else { text(locale, "export.loaded.noteAll") };
+        TaskView::finish(
+            self.id.clone(),
+            "export",
+            phase,
+            done,
+            fill(&text(locale, "export.loaded.done"), &[("n", &done.to_string()), ("path", &target.display().to_string()), ("note", &note)]),
+            Some(target.display().to_string()),
+        )
     }
 }
 
@@ -185,10 +214,10 @@ fn render_text(writer: &mut impl Write, columns: &[String], rows: &[Vec<Option<S
             writer.write_all(b" |")?;
         }
         "insert" => {},
-        other => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("未知导出格式 {other}"))),
+        other => return Err(io::Error::new(io::ErrorKind::InvalidInput, fill(&text(interface_locale(), "export.live.unknownFormat"), &[("format", other)]))),
     }
     for (row_index, row) in rows.iter().enumerate() {
-        if control.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消导出")); }
+        if control.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, text(interface_locale(), "export.loaded.cancelledShort"))); }
         match options.format {
             "csv" | "" => {
                 writer.write_all(b"\r\n")?;

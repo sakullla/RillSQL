@@ -1653,6 +1653,9 @@ dict! {
     "export.live.fileClosed" => "文件已关闭", "The file is already closed";
     "export.live.noWorksheet" => "没有 xlsx 工作表", "There is no xlsx worksheet";
     "export.live.combined" => "{message}；{error}", "{message}; {error}";
+    "export.live.cancelDeleteFailed" => "取消后未能删除未完成的文件", "The unfinished file could not be deleted after cancelling";
+    "export.live.xlsxRowLimit" => "xlsx 行数超出上限", "The xlsx row count exceeds the limit";
+    "export.live.switchDatabaseFailed" => "导出前切换到来源库失败：{message}", "Switching to the source database before the export failed: {message}";
     // export_full 任务回执与取消优先。
     "export.task.cancelledWithState" => "已取消。实际完成范围 {n} 行。原先状态 {status}：{message}", "Cancelled. Actual completed range: {n} rows. Previous state {status}: {message}";
     "export.task.stale" => "这次结果已经过期，没有写回界面。", "This result is stale and was not written back to the interface.";

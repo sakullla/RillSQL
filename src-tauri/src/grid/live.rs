@@ -890,7 +890,7 @@ impl CsvFile {
         let written = self.written;
         self.file.take();
         if fs::remove_file(&self.partial_path).is_err() && self.partial_path.exists() {
-            return residual(written, &self.partial_path, "取消后未能删除未完成的文件");
+            return residual(written, &self.partial_path, &text(interface_locale(), "export.live.cancelDeleteFailed"));
         }
         cancelled(written)
     }

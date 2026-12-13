@@ -91,7 +91,7 @@ impl XlsxStream {
     /// 写一行。空值与空串都不写单元格，与 `string_workbook` 的写法一致。
     pub fn write_row(&mut self, cells: &[Option<String>]) -> Result<(), String> {
         let row = self.row;
-        self.row = self.row.checked_add(1).ok_or_else(|| "xlsx 行数超出上限".to_owned())?;
+        self.row = self.row.checked_add(1).ok_or_else(|| crate::i18n::text(crate::i18n::interface_locale(), "export.live.xlsxRowLimit"))?;
         let sheet = self.workbook.worksheet_from_index(0).map_err(|error| error.to_string())?;
         for (column, value) in cells.iter().enumerate() {
             if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
