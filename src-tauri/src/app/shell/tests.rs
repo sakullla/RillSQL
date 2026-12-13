@@ -18099,7 +18099,8 @@ fn snippet_delete_layer_traps_tab_inside_while_it_is_open(cx: &mut gpui_kit::Tes
 //
 // 环境变量：
 //   RILLSQL_T9_OUT   必填：截图输出目录
-//   RILLSQL_T9_DATA  可选：隔离的数据目录（默认 C:/Users/Public/rillsql-t9/data）
+//   RILLSQL_T9_DATA  可选：隔离的数据目录（默认 %PUBLIC%\rillsql-t9\data；不用 temp_dir 是因为
+//                     临时目录带本机账户名，会被渲染进截图里的路径）
 //   RILLSQL_T9_ONLY  可选：只跑名字里含该子串的用例
 // ============================================================================
 
@@ -18893,6 +18894,9 @@ async fn t9_scenario(
             })
             .await;
             println!("T9 grid loaded={loaded}");
+            if !loaded {
+                return Err("只读连接的表数据网格 20 秒内没有读到行".to_owned());
+            }
             cx.update(|cx| {
                 fixture.services.query.note_read_only("ro", true);
                 view.update(cx, |view, cx| view.sync_read_only_panes(cx));
@@ -18900,6 +18904,9 @@ async fn t9_scenario(
             t9_wait(cx, 400).await;
             let reason = cx.update(|cx| view.read(cx).table.read(cx).menu_facts().readonly_reason);
             println!("T9 table grid readonly_reason={reason}");
+            if reason.trim().is_empty() {
+                return Err("只读连接的表数据网格没有给出只读原因".to_owned());
+            }
             t9_shot(window, cx, out, stem).await?;
         }
         "grid-readonly-reason-writable" => {
@@ -18925,6 +18932,9 @@ async fn t9_scenario(
             t9_wait(cx, 500).await;
             let reason = cx.update(|cx| view.read(cx).query.read(cx).grid_menu_facts(cx).readonly_reason);
             println!("T9 writable-connection grid readonly_reason={reason}");
+            if reason.trim().is_empty() {
+                return Err("可写连接上的聚合结果没有给出只读原因".to_owned());
+            }
             t9_shot(window, cx, out, stem).await?;
         }
         "write-refused" => {
@@ -18944,6 +18954,9 @@ async fn t9_scenario(
             })
             .await;
             println!("T9 write refused note={refused}");
+            if !refused {
+                return Err("只读连接上的 UPDATE 15 秒内没有给出拒绝说明".to_owned());
+            }
             // 拒绝原因完整写在「消息」页：切过去再截图，状态栏那一行是截断的。
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
@@ -19051,26 +19064,7 @@ async fn t9_scenario(
             })
             .await;
             t9_shot(window, cx, out, &format!("{stem}-top")).await?;
-            for (index, delta) in [-700.0f32, -900.0].into_iter().enumerate() {
-                window
-                    .update(cx, |_, window, cx| {
-                        use gpui_kit::InputEvent as _;
-                        window.render_frame(cx);
-                        let width = f32::from(window.bounds().size.width);
-                        let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
-                        let event = gpui_kit::ScrollEvent {
-                            position,
-                            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(delta))),
-                            modifiers: Default::default(),
-                            ..Default::default()
-                        };
-                        window.dispatch_event(event.to_platform_input(), cx);
-                        window.render_frame(cx);
-                    })
-                    .map_err(|error| error.to_string())?;
-                t9_wait(cx, 300).await;
-                t9_shot(window, cx, out, &format!("{stem}-scroll{}", index + 1)).await?;
-            }
+            t9_scroll_shots(window, cx, out, stem, &[-700.0, -900.0]).await?;
             let detail = cx.update(|cx| {
                 let view = view.read(cx);
                 let tasks = view.exchange_tasks(cx);
@@ -19080,6 +19074,7 @@ async fn t9_scenario(
             println!("T9 export finished={finished} sent={:?} editor={:?} draft={:?}", detail.0, detail.1, detail.2);
             if !finished {
                 println!("T9 export panel text={}", detail.3);
+                return Err(format!("全量导出 60 秒内没有产出带实际发送语句的任务：{}", detail.3));
             }
             if detail.0.first().map(String::as_str) != Some(sql) {
                 return Err(format!("任务详情里的实际发送语句与用户语句不一致：{:?}", detail.0));
@@ -19101,11 +19096,15 @@ async fn t9_scenario(
             });
             let loaded = t9_poll(cx, 20000, |cx| cx.update(|cx| !view.read(cx).table_cell(0, 0, cx).is_empty())).await;
             println!("T9 import source loaded={loaded}");
+            if !loaded {
+                return Err("导入来源表 20 秒内没有读到行".to_owned());
+            }
             // 等表数据读取完全落定：来源版本一变，外壳会把面板来源重新绑回工作项。
             t9_wait(cx, 1500).await;
             cx.update(|cx| view.update(cx, |view, cx| view.perform("open-exchange", cx)));
             t9_wait(cx, 800).await;
             let path = fixture.import_path.clone();
+            let mut ready = false;
             for attempt in 0..3 {
                 cx.update(|cx| {
                     view.update(cx, |view, cx| {
@@ -19144,32 +19143,17 @@ async fn t9_scenario(
                 .await
                 {
                     println!("T9 import create draft=true attempt={attempt}");
+                    ready = true;
                     break;
                 }
                 println!("T9 import create draft not ready, attempt={attempt}");
                 t9_wait(cx, 600).await;
             }
-            t9_shot(window, cx, out, &format!("{stem}-top")).await?;
-            for (index, delta) in [-700.0f32, -900.0].into_iter().enumerate() {
-                window
-                    .update(cx, |_, window, cx| {
-                        use gpui_kit::InputEvent as _;
-                        window.render_frame(cx);
-                        let width = f32::from(window.bounds().size.width);
-                        let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
-                        let event = gpui_kit::ScrollEvent {
-                            position,
-                            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(delta))),
-                            modifiers: Default::default(),
-                            ..Default::default()
-                        };
-                        window.dispatch_event(event.to_platform_input(), cx);
-                        window.render_frame(cx);
-                    })
-                    .map_err(|error| error.to_string())?;
-                t9_wait(cx, 300).await;
-                t9_shot(window, cx, out, &format!("{stem}-scroll{}", index + 1)).await?;
+            if !ready {
+                return Err("导入建表确认三次尝试都没有出现 CREATE TABLE 预览".to_owned());
             }
+            t9_shot(window, cx, out, &format!("{stem}-top")).await?;
+            t9_scroll_shots(window, cx, out, stem, &[-700.0, -900.0]).await?;
         }
         "settings-snippets" => {
             cx.update(|cx| {
@@ -19217,6 +19201,9 @@ async fn t9_scenario(
             t9_wait(cx, 500).await;
             let problem = cx.update(|cx| view.read(cx).model.keybindings.problem.clone());
             println!("T9 keybinding problem={problem:?}");
+            if problem != Some(crate::state::KeybindingProblem::ConflictCommand("quick-open".into())) {
+                return Err(format!("恢复默认被拒的原因不是占用方 quick-open：{problem:?}"));
+            }
             t9_shot(window, cx, out, stem).await?;
             cx.update(|_cx| {
                 if let Some(store) = crate::state::keybindings::global() {
@@ -19308,6 +19295,9 @@ async fn t9_scenario(
                 })
                 .map_err(|error| error.to_string())?;
             println!("T9 focus after save on-new-button={} has-focus={}", focused.0, focused.1);
+            if !focused.0 || !focused.1 {
+                return Err("保存成功后键盘焦点没有落在「新增片段」按钮上".to_owned());
+            }
             t9_shot(window, cx, out, stem).await?;
             let moved = window
                 .update(cx, |_, window, cx| {
@@ -19319,6 +19309,9 @@ async fn t9_scenario(
                 })
                 .map_err(|error| error.to_string())?;
             println!("T9 focus after tab has-focus={} moved={}", moved.0, moved.1);
+            if !moved.0 || !moved.1 {
+                return Err("保存成功后按 Tab 没有走到别的控件".to_owned());
+            }
             let _ = crate::state::snippets::global().map(|store| store.remove(&name));
         }
         "focus-snippet-delete-trap" => {
@@ -19399,6 +19392,9 @@ async fn t9_scenario(
                 })
                 .map_err(|error| error.to_string())?;
             println!("T9 focus after cancel on-new-button={} has-focus={}", focused.0, focused.1);
+            if !focused.0 || !focused.1 {
+                return Err("取消表单后键盘焦点没有落在「新增片段」按钮上".to_owned());
+            }
             t9_shot(window, cx, out, stem).await?;
         }
         "focus-settings-section-switch" => {
@@ -19424,6 +19420,9 @@ async fn t9_scenario(
                 })
                 .map_err(|error| error.to_string())?;
             println!("T9 focus after section switch before={} after-tab={}", focused.0, focused.1);
+            if !focused.0 || !focused.1 {
+                return Err("表单开着时切换设置分区后键盘焦点丢失".to_owned());
+            }
             t9_shot(window, cx, out, stem).await?;
         }
         other => return Err(format!("未知用例：{other}")),
@@ -19432,6 +19431,38 @@ async fn t9_scenario(
 }
 
 use futures::FutureExt as _;
+
+
+/// 把抽屉滚到底部再逐段截图：导出任务详情与导入建表确认共用这一份。
+async fn t9_scroll_shots(
+    window: gpui_kit::AnyWindowHandle,
+    cx: &mut gpui_kit::AsyncApp,
+    out: &std::path::Path,
+    stem: &str,
+    deltas: &[f32],
+) -> Result<(), String> {
+    for (index, delta) in deltas.iter().enumerate() {
+        window
+            .update(cx, |_, window, cx| {
+                use gpui_kit::InputEvent as _;
+                window.render_frame(cx);
+                let width = f32::from(window.bounds().size.width);
+                let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
+                let event = gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(*delta))),
+                    modifiers: Default::default(),
+                    ..Default::default()
+                };
+                window.dispatch_event(event.to_platform_input(), cx);
+                window.render_frame(cx);
+            })
+            .map_err(|error| error.to_string())?;
+        t9_wait(cx, 300).await;
+        t9_shot(window, cx, out, &format!("{stem}-scroll{}", index + 1)).await?;
+    }
+    Ok(())
+}
 
 async fn t9_theme_sweep(cx: &mut gpui_kit::AsyncApp, fixture: &T9Fixture, out: &std::path::Path, only: Option<&str>) -> Vec<String> {
     let mut failures = Vec::new();
@@ -19503,14 +19534,19 @@ async fn t9_theme_sweep(cx: &mut gpui_kit::AsyncApp, fixture: &T9Fixture, out: &
 fn offscreen_verification_capture() {
     let out = std::path::PathBuf::from(std::env::var("RILLSQL_T9_OUT").expect("RILLSQL_T9_OUT"));
     std::fs::create_dir_all(&out).expect("输出目录");
-    let data = std::env::var("RILLSQL_T9_DATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("C:/Users/Public/rillsql-t9/data"));
+    let data = std::env::var("RILLSQL_T9_DATA").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        // 默认落在公共目录：系统临时目录带本机账户名，会被渲染进截图里的路径。
+        std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(".")).join("rillsql-t9").join("data")
+    });
     std::fs::create_dir_all(&data).expect("数据目录");
     let only = std::env::var("RILLSQL_T9_ONLY").ok();
 
     let fixture = t9_fixture(&data);
+    let data_for_check = data.clone();
     let cells = t9_cells();
+    // 任何场景失败都要让这条命令以非 0 退出：失败清单由后台任务交回测试线程，再由 assert 拦住。
+    let failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = std::sync::Arc::clone(&failures);
     let app = gpui_platform::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
@@ -19519,6 +19555,17 @@ fn offscreen_verification_capture() {
             // 保活窗口：gpui 在最后一个窗口关闭时结束事件循环，用例窗口逐个关闭后仍要继续跑。
             let _keepalive = cx.update(|cx| t9_open_window(cx, Arc::clone(&fixture.services), 320., 240.));
             let mut failures: Vec<String> = Vec::new();
+            // 进程内唯一的片段表与快捷键表必须落在隔离数据目录：别的用例先装表的话，
+            // settings-keybinding-restore-rejected 末尾的 reset_all 会抹掉别人的覆盖层。
+            for (name, path) in [
+                ("snippets", crate::state::snippets::global().map(|store| store.path().to_path_buf())),
+                ("keybindings", crate::state::keybindings::global().map(|store| store.path().to_path_buf())),
+            ] {
+                match path.as_deref().and_then(|path| path.parent()) {
+                    Some(parent) if parent == data_for_check.as_path() => {}
+                    other => failures.push(format!("进程内全局 {name} 表不在隔离数据目录：{other:?}")),
+                }
+            }
             let mut shots = 0usize;
             for cell in &cells {
                 let mut names: Vec<&str> = T9_SCENARIOS.to_vec();
@@ -19568,8 +19615,11 @@ fn offscreen_verification_capture() {
             for failure in &failures {
                 println!("T9 FAILURE {failure}");
             }
+            sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(failures);
             cx.update(|cx| cx.quit());
         })
         .detach();
     });
+    let failures = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(failures.is_empty(), "离屏核验有 {} 个场景失败：{}", failures.len(), failures.join(" | "));
 }
