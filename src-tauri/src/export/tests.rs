@@ -857,11 +857,12 @@ async fn query_full_export_matches_the_loaded_export_on_duplicate_columns_with_s
 
 /// PostgreSQL 上查询结果全量导出：用户原文不带转换，
 /// 普通列类型（数值、日期时间、uuid、json、数组…）必须能导出，
-/// 导出文本与同一连接上网格读取拿到的一致。
+/// 导出文本与查询窗口（简单查询、文本协议）看到的一致。
 #[tokio::test]
 #[ignore = "需要 docker/compose.yaml 的 PostgreSQL 夹具（127.0.0.1:5432）"]
 async fn postgres_query_full_export_reads_raw_column_types() {
     use crate::connections::model::{ConnectionDraft, Engine, Secret, SecretInput, TlsMode};
+    use crate::query::commands::{poll_run, start_run, StartRequest};
 
     let dir = temp_dir("pg-types");
     let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
@@ -878,9 +879,7 @@ async fn postgres_query_full_export_reads_raw_column_types() {
     let opened = service.open("postgres", SecretInput { password: Some(Secret::new("postgres")), ..Default::default() }).await.unwrap();
     assert!(opened.connected, "{:?}", opened.report);
 
-    let tasks = TaskBoard::new();
-    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
-    let run = |statement: &str, file: &str| {
+    let run_export = |statement: &str, file: &str| {
         let service = Arc::clone(&service);
         let tasks = TaskBoard::new();
         let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
@@ -895,11 +894,9 @@ async fn postgres_query_full_export_reads_raw_column_types() {
             export_full(&service, &tasks, &query, &request, false).await.unwrap()
         }
     };
-    let _ = &tasks;
-    let _ = &query;
 
     // 1) 夹具里的 orders：integer / integer / text / numeric。
-    let task = run("SELECT * FROM orders", "orders.csv").await;
+    let task = run_export("SELECT * FROM orders", "orders.csv").await;
     assert_eq!(task.phase, Phase::Done, "{}", task.detail);
     assert_eq!(task.done_rows, 3, "{}", task.detail);
 
@@ -908,48 +905,75 @@ async fn postgres_query_full_export_reads_raw_column_types() {
     session
         .session
         .grid_execute(
-            "CREATE TABLE IF NOT EXISTS rillsql_export_types (id integer PRIMARY KEY, flag boolean, small smallint, big bigint, real_col real, double_col double precision,              text_col text, bytes bytea, amount numeric(10,2), day date, clock time, stamp timestamp, stamp_tz timestamptz, ident uuid, doc json, docb jsonb,              tags text[], numbers integer[], ips inet, nets cidr)",
+            "CREATE TABLE IF NOT EXISTS rillsql_export_types (id integer PRIMARY KEY, flag boolean, small smallint, big bigint, real_col real, double_col double precision, \
+             text_col text, bytes bytea, amount numeric(10,2), day date, clock time, stamp timestamp, stamp_tz timestamptz, ident uuid, doc json, docb jsonb, \
+             tags text[], numbers integer[], ips inet, nets cidr)",
         )
         .await
         .unwrap();
     session
         .session
         .grid_execute(
-            "INSERT INTO rillsql_export_types VALUES (1, true, 7, 9000000000, 1.5, 2.25, 'demo', '\\x4142', 128.50, DATE '2026-01-02', TIME '03:04:05',              TIMESTAMP '2026-01-02 03:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+00', '11111111-2222-3333-4444-555555555555', '{\"a\":1}'::json, '{\"b\":2}'::jsonb,              ARRAY['x','y'], ARRAY[1,2], '192.168.0.1', '10.0.0.0/8') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO rillsql_export_types VALUES (1, true, 7, 9000000000, 1.5, 2.25, 'demo', '\\x4142', 128.50, DATE '2026-01-02', TIME '03:04:05', \
+             TIMESTAMP '2026-01-02 03:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+00', '11111111-2222-3333-4444-555555555555', '{\"a\":1}'::json, '{\"b\":2}'::jsonb, \
+             ARRAY['x','y'], ARRAY[1,2], '192.168.0.1', '10.0.0.0/8') ON CONFLICT (id) DO NOTHING",
         )
         .await
         .unwrap();
-    // 同一连接上网格读取拿到的值，以及服务器自己的文本渲染（查询窗口看到的就是它）：
-    // 导出文本必须与两者一致。
-    let expected = session.session.grid_fetch_cells("SELECT * FROM rillsql_export_types ORDER BY id", 20).await.unwrap();
-    // 服务器自己的文本渲染用 ::text 取；布尔值与 inet 不在这里比，
-    // 因为文本协议（查询窗口看到的）写 t/f 与 192.168.0.1，
-    // 而 ::text 写 true/false 与 192.168.0.1/32；导出走的是前者（已用 psql 核对）。
-    let server_text = session
-        .session
-        .grid_fetch_cells(
-            "SELECT small::text, big::text, real_col::text, double_col::text, text_col::text, bytes::text, amount::text, day::text, clock::text, \
-             stamp::text, stamp_tz::text, ident::text, doc::text, docb::text, tags::text, numbers::text, nets::text \
-             FROM rillsql_export_types ORDER BY id",
-            17,
-        )
-        .await
-        .unwrap();
+    // 列下标越界不能 panic：按读不到这一列处理。
+    let out_of_range = session.session.grid_fetch_cells("SELECT 1", 5).await.unwrap_err();
+    assert_eq!(out_of_range, i18n::fill(&i18n::text(Locale::ZhCn, "export.sink.columnReadFailed"), &[("index", "1")]), "{out_of_range}");
     drop(session);
 
-    let task = run("SELECT * FROM rillsql_export_types ORDER BY id", "types.csv").await;
+    // 独立的对照：同一条语句走查询窗口的执行通道（简单查询、文本协议），
+    // 不经过 pg_cell，导出文本必须与它逐列一致。
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+    let mut snapshot = start_run(
+        &service,
+        &query,
+        StartRequest {
+            connection_id: "postgres".to_owned(),
+            connection_name: "postgres".to_owned(),
+            database: "rillsql".to_owned(),
+            engine: "postgres".to_owned(),
+            sql: "SELECT * FROM rillsql_export_types ORDER BY id".to_owned(),
+            limit: 100,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    // 必须用 continue_read 轮询：否则当前线程的运行时不会让出，执行任务永远不会推进。
+    for _ in 0..200 {
+        if !crate::query::desk::run_pending(&snapshot.status) {
+            break;
+        }
+        snapshot = poll_run(&query, &snapshot.id, true).await.unwrap();
+    }
+    assert!(!crate::query::desk::run_pending(&snapshot.status), "查询窗口的执行没有在轮询上限内结束：{}", snapshot.status);
+    let shown = snapshot.statements.first().expect("查询窗口的结果").rows.clone();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+
+    let task = run_export("SELECT * FROM rillsql_export_types ORDER BY id", "types.csv").await;
     assert_eq!(task.phase, Phase::Done, "{}", task.detail);
     assert_eq!(task.done_rows, 1, "{}", task.detail);
     let body = fs::read_to_string(dir.join("types.csv")).unwrap();
     // CSV 字段带引号，内部的引号翻倍：按同一写法比较。
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
-    for row in expected.iter().chain(server_text.iter()) {
-        for cell in row {
-            if let crate::grid::Cell::Text(text) = cell {
-                assert!(body.contains(&quoted(text)), "导出文本必须与网格读取及服务器文本一致：{body}（缺 {text}）");
-            }
+    for (row_index, row) in shown.iter().enumerate() {
+        for (column_index, cell) in row.iter().enumerate() {
+            let Some(text) = cell else { continue };
+            assert!(
+                body.contains(&quoted(text)),
+                "第 {row_index} 行第 {column_index} 列与查询窗口不一致：{body}（缺 {text}）"
+            );
         }
     }
+
+    // 测试结束时清掉临时表，不在夹具里留下东西。
+    let session = service.query_session("postgres").await.unwrap().expect("业务会话");
+    session.session.grid_execute("DROP TABLE IF EXISTS rillsql_export_types").await.unwrap();
+    drop(session);
     let _ = fs::remove_dir_all(&dir);
 }
 

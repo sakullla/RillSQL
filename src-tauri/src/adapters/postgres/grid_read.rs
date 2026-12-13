@@ -135,7 +135,14 @@ enum PgTextError {
 }
 
 fn pg_cell(row: &tokio_postgres::Row, index: usize) -> Result<Cell, String> {
-    let ty = row.columns()[index].type_().clone();
+    // 调用方给的列数超过真实列数时不能直接下标越界：按读不到这一列处理。
+    let Some(column) = row.columns().get(index) else {
+        return Err(crate::i18n::fill(
+            &crate::i18n::text(crate::i18n::interface_locale(), "export.sink.columnReadFailed"),
+            &[("index", &index.to_string())],
+        ));
+    };
+    let ty = column.type_().clone();
     let raw = row.try_get::<_, PgRaw>(index).map_err(|err| decode_failed_message(index, &ty, &err.to_string()))?;
     match raw.0 {
         None => Ok(Cell::Null),
@@ -150,15 +157,50 @@ fn pg_cell(row: &tokio_postgres::Row, index: usize) -> Result<Cell, String> {
 fn unsupported_type_message(index: usize, ty: &Type) -> String {
     crate::i18n::fill(
         &crate::i18n::text(crate::i18n::interface_locale(), "export.sink.unsupportedColumnType"),
-        &[("index", &index.to_string()), ("type", ty.name())],
+        &[("index", &index.to_string()), ("type", &pg_type_label(ty))],
     )
 }
 
 fn decode_failed_message(index: usize, ty: &Type, error: &str) -> String {
     crate::i18n::fill(
         &crate::i18n::text(crate::i18n::interface_locale(), "export.sink.columnDecodeFailed"),
-        &[("index", &index.to_string()), ("type", ty.name()), ("error", error)],
+        &[("index", &index.to_string()), ("type", &pg_type_label(ty)), ("error", error)],
     )
+}
+
+/// 类型在消息里的名字：内置类型用 SQL 写法（integer[] 而不是 _int4），其余用线上名称。
+fn pg_type_label(ty: &Type) -> String {
+    let name = match *ty {
+        Type::BOOL => "boolean",
+        Type::INT2 => "smallint",
+        Type::INT4 => "integer",
+        Type::INT8 => "bigint",
+        Type::FLOAT4 => "real",
+        Type::FLOAT8 => "double precision",
+        Type::NUMERIC => "numeric",
+        Type::VARCHAR => "character varying",
+        Type::BPCHAR => "character",
+        Type::TEXT => "text",
+        Type::NAME => "name",
+        Type::BYTEA => "bytea",
+        Type::DATE => "date",
+        Type::TIME => "time without time zone",
+        Type::TIMETZ => "time with time zone",
+        Type::TIMESTAMP => "timestamp without time zone",
+        Type::TIMESTAMPTZ => "timestamp with time zone",
+        Type::UUID => "uuid",
+        Type::JSON => "json",
+        Type::JSONB => "jsonb",
+        Type::INET => "inet",
+        Type::CIDR => "cidr",
+        _ => {
+            return match ty.kind() {
+                Kind::Array(member) => format!("{}[]", pg_type_label(member)),
+                _ => ty.name().to_owned(),
+            }
+        }
+    };
+    name.to_owned()
 }
 
 fn decode<'a, T: FromSql<'a>>(ty: &Type, raw: &'a [u8]) -> Result<T, PgTextError> {
@@ -181,8 +223,8 @@ fn pg_text(ty: &Type, raw: &[u8]) -> Result<String, PgTextError> {
         Type::INT2 => decode::<i16>(ty, raw).map(|value| value.to_string()),
         Type::INT4 => decode::<i32>(ty, raw).map(|value| value.to_string()),
         Type::INT8 => decode::<i64>(ty, raw).map(|value| value.to_string()),
-        Type::FLOAT4 => decode::<f32>(ty, raw).map(|value| value.to_string()),
-        Type::FLOAT8 => decode::<f64>(ty, raw).map(|value| value.to_string()),
+        Type::FLOAT4 => decode::<f32>(ty, raw).map(|value| pg_float_text(&format!("{value:e}"), 6)),
+        Type::FLOAT8 => decode::<f64>(ty, raw).map(|value| pg_float_text(&format!("{value:e}"), 15)),
         // 查询窗口看到的是服务器文本形式的 bytea（\x…），这里按同一写法输出。
         Type::BYTEA => Ok(format!("\\x{}", hex_text(raw))),
         Type::NUMERIC => pg_numeric_text(ty, raw),
@@ -197,7 +239,7 @@ fn pg_text(ty: &Type, raw: &[u8]) -> Result<String, PgTextError> {
         Type::INET | Type::CIDR => pg_inet_text(ty, raw),
         Type::VARCHAR | Type::BPCHAR | Type::TEXT | Type::NAME | Type::UNKNOWN => utf8_text(ty, raw),
         _ => match ty.kind() {
-            Kind::Array(member) => pg_array_text(member, raw),
+            Kind::Array(member) => pg_array_text(ty, member, raw),
             // 域类型按底层类型解码；枚举的二进制就是标签文本。
             Kind::Domain(inner) => pg_text(inner, raw),
             Kind::Enum(_) => utf8_text(ty, raw),
@@ -210,6 +252,44 @@ fn pg_text(ty: &Type, raw: &[u8]) -> Result<String, PgTextError> {
 /// 会话时区不是 UTC 时，查询窗口按会话时区显示，这里与它不同（见结果里的说明）。
 fn pg_timestamptz_text(value: chrono::DateTime<chrono::Utc>) -> String {
     format!("{}+00", value.format("%Y-%m-%d %H:%M:%S%.f"))
+}
+
+/// 按服务器的文本写法输出浮点数：最短可往返的数字，幂次小于 -4 或不小于 precision 时用指数形式（e+NN / e-NN），
+/// 无穷与 NaN 写 Infinity / -Infinity / NaN。precision 是 float4 的 6 与 float8 的 15。
+fn pg_float_text(exponential: &str, precision: i32) -> String {
+    let (mantissa, exponent) = exponential.split_once('e').unwrap_or((exponential, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let sign = if negative { "-" } else { "" };
+    if mantissa == "inf" {
+        return format!("{sign}Infinity");
+    }
+    if mantissa == "NaN" {
+        return "NaN".to_owned();
+    }
+    let digits: String = mantissa.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    if (-4..precision).contains(&exponent) {
+        // 普通小数写法。
+        let point = exponent + 1;
+        if point > 0 {
+            let point = point as usize;
+            if digits.len() > point {
+                return format!("{sign}{}.{}", &digits[..point], &digits[point..]);
+            }
+            return format!("{sign}{digits}{}", "0".repeat(point - digits.len()));
+        }
+        return format!("{sign}0.{}{digits}", "0".repeat((-point) as usize));
+    }
+    // 指数形式：幂次至少两位。
+    let head = &digits[..1];
+    let tail = &digits[1..];
+    let mantissa = if tail.is_empty() { head.to_owned() } else { format!("{head}.{tail}") };
+    format!("{sign}{mantissa}e{exponent:+03}")
 }
 
 /// numeric 的二进制：ndigits、weight、sign、dscale 各一个 int16，后面是 base-10000 的位。
@@ -249,12 +329,15 @@ fn pg_numeric_text(ty: &Type, raw: &[u8]) -> Result<String, PgTextError> {
     } else {
         integer.push('0');
     }
+    // 小数部分按 base-10000 的组幂次从 -1 往下排：第 i 组的幂次是 weight - i，
+    // 幂次还没到第一个有效位时（weight ≤ -2）先补 0000，不能从第一个有效位开始。
     let mut fraction = String::new();
-    for index in (weight + 1).max(0) as usize..ndigits {
-        fraction.push_str(&format!("{:04}", digit(index)));
-    }
+    let mut power = -1i32;
     while fraction.len() < dscale {
-        fraction.push('0');
+        let index = weight - power;
+        let value = if index >= 0 && (index as usize) < ndigits { digit(index as usize) } else { 0 };
+        fraction.push_str(&format!("{value:04}"));
+        power -= 1;
     }
     fraction.truncate(dscale);
     let mut text = String::new();
@@ -297,8 +380,8 @@ fn pg_inet_text(ty: &Type, raw: &[u8]) -> Result<String, PgTextError> {
 }
 
 /// 一维数组的二进制：维度、标志、元素类型，各维的长度与下界，然后是每个元素的长度与字节。
-fn pg_array_text(member: &Type, raw: &[u8]) -> Result<String, PgTextError> {
-    let fail = |what: &str| PgTextError::Failed(member.clone(), what.to_owned());
+fn pg_array_text(array: &Type, member: &Type, raw: &[u8]) -> Result<String, PgTextError> {
+    let fail = |what: &str| PgTextError::Failed(array.clone(), what.to_owned());
     if raw.len() < 12 {
         return Err(fail("数组头部不完整"));
     }
@@ -307,11 +390,14 @@ fn pg_array_text(member: &Type, raw: &[u8]) -> Result<String, PgTextError> {
     if ndim == 0 {
         return Ok("{}".to_owned());
     }
-    // 多维数组没有可用的解码器：报出元素类型，不猜文本。
+    // 多维数组没有可用的解码器：报出数组类型（integer[]），不猜文本。
     if ndim != 1 {
-        return Err(PgTextError::Unsupported(member.clone()));
+        return Err(PgTextError::Unsupported(array.clone()));
     }
     let len = int(12).max(0) as usize;
+    // 下界不是 1 时，服务器在花括号前写 [lbound:ubound]=。
+    let lbound = int(16);
+    let prefix = if lbound != 1 { format!("[{}:{}]=", lbound, lbound + len as i32 - 1) } else { String::new() };
     let mut at = 20;
     let mut parts = Vec::with_capacity(len);
     for _ in 0..len {
@@ -329,7 +415,7 @@ fn pg_array_text(member: &Type, raw: &[u8]) -> Result<String, PgTextError> {
         at += size;
         parts.push(quote_array_element(&pg_text(member, bytes)?));
     }
-    Ok(format!("{{{}}}", parts.join(",")))
+    Ok(format!("{prefix}{{{}}}", parts.join(",")))
 }
 
 /// 数组元素的引号规则与服务器一致：空串、NULL、与 { } , " \ 或空白都会加引号。
@@ -482,16 +568,8 @@ mod column_trait_tests {
 mod pg_text_tests {
     use super::*;
 
-    fn numeric(ndigits: i16, weight: i16, sign: u16, dscale: i16, digits: &[i16]) -> Vec<u8> {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&ndigits.to_be_bytes());
-        raw.extend_from_slice(&weight.to_be_bytes());
-        raw.extend_from_slice(&sign.to_be_bytes());
-        raw.extend_from_slice(&dscale.to_be_bytes());
-        for digit in digits {
-            raw.extend_from_slice(&digit.to_be_bytes());
-        }
-        raw
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len() / 2).map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("十六进制")).collect()
     }
 
     fn text_of(ty: &Type, raw: &[u8]) -> String {
@@ -502,14 +580,106 @@ mod pg_text_tests {
         }
     }
 
+    /// (numeric_send 十六进制, 服务器文本)：全部在 PostgreSQL 16 夹具上实测得到。
+    const NUMERIC_CASES: &[(&str, &str)] = &[
+        ("0001fffe0000000804d2", "0.00001234"),
+        ("0001fffe000000051388", "0.00005"),
+        ("0001fffd0000000903e8", "0.000000001"),
+        ("0001fffe4000000804d2", "-0.00001234"),
+        ("0000000000000000", "0"),
+        ("0000000000000004", "0.0000"),
+        ("000200000000000200801388", "128.50"),
+        ("000200000000000100011388", "1.5"),
+        ("00010001000000000001", "10000"),
+        ("000500040000000004d2162e23340d801ed2", "12345678901234567890"),
+        ("00010005000000000001", "100000000000000000000"),
+        ("0001ffff000000011388", "0.5"),
+        ("0001ffff0000000201f4", "0.05"),
+        ("0001ffff000000030032", "0.005"),
+        ("0001ffff000000040005", "0.0005"),
+        ("0002000000000004000c0d48", "12.3400"),
+        ("0002000000000004000108fc", "1.2300"),
+        ("00000000c0000000", "NaN"),
+        ("00000000d0000020", "Infinity"),
+        ("00000000f0000020", "-Infinity"),
+    ];
+
+    const FLOAT8_CASES: &[(&str, &str)] = &[
+        ("0000000000000000", "0"),
+        ("8000000000000000", "-0"),
+        ("3ff0000000000000", "1"),
+        ("3ff8000000000000", "1.5"),
+        ("4002000000000000", "2.25"),
+        ("4008000000000000", "3"),
+        ("3fb999999999999a", "0.1"),
+        ("3fe0000000000000", "0.5"),
+        ("3f847ae147ae147b", "0.01"),
+        ("3f50624dd2f1a9fc", "0.001"),
+        ("3f1f75104d551d69", "0.00012"),
+        ("3f1a36e2eb1c432d", "0.0001"),
+        ("3ee4f8b588e368f1", "1e-05"),
+        ("3eb0c6f7a0b5ed8d", "1e-06"),
+        ("3ddb7cdfd9d7bdbb", "1e-10"),
+        ("01a56e1fc2f8f359", "1e-300"),
+        ("4059000000000000", "100"),
+        ("42a2309ce5400000", "10000000000000"),
+        ("42d6bcc41e900000", "100000000000000"),
+        ("42dc12218377de40", "123456789012345"),
+        ("430c6bf526340000", "1e+15"),
+        ("4341c37937e08000", "1e+16"),
+        ("4376345785d8a000", "1e+17"),
+        ("437b69b4ba630f35", "1.2345678901234568e+17"),
+        ("444b1ae4d6e2ef50", "1e+21"),
+        ("4480f0cf064dd592", "1e+22"),
+        ("7e37e43c8800759c", "1e+300"),
+        ("fe37e43c8800759c", "-1e+300"),
+        ("7ff0000000000000", "Infinity"),
+        ("fff0000000000000", "-Infinity"),
+        ("7ff8000000000000", "NaN"),
+    ];
+
+    const FLOAT4_CASES: &[(&str, &str)] = &[
+        ("00000000", "0"),
+        ("80000000", "-0"),
+        ("3fc00000", "1.5"),
+        ("3f000000", "0.5"),
+        ("3dcccccd", "0.1"),
+        ("38d1b717", "0.0001"),
+        ("3727c5ac", "1e-05"),
+        ("358637bd", "1e-06"),
+        ("47c34f80", "99999"),
+        ("47c35000", "100000"),
+        ("49742400", "1e+06"),
+        ("4b189680", "1e+07"),
+        ("4b800000", "1.6777216e+07"),
+        ("7e967699", "1e+38"),
+        ("7f800000", "Infinity"),
+        ("7fc00000", "NaN"),
+    ];
+
     #[test]
-    fn numeric_binary_matches_the_server_text() {
-        assert_eq!(text_of(&Type::NUMERIC, &numeric(2, 0, 0x0000, 2, &[128, 5000])), "128.50");
-        assert_eq!(text_of(&Type::NUMERIC, &numeric(2, 0, 0x0000, 2, &[42, 0])), "42.00");
-        assert_eq!(text_of(&Type::NUMERIC, &numeric(1, 0, 0x4000, 0, &[7])), "-7");
-        assert_eq!(text_of(&Type::NUMERIC, &numeric(0, 0, 0x0000, 0, &[])), "0");
-        assert_eq!(text_of(&Type::NUMERIC, &numeric(1, -1, 0x0000, 4, &[2500])), "0.2500");
-        assert_eq!(text_of(&Type::NUMERIC, &numeric(0, 0, 0xC000, 0, &[])), "NaN");
+    fn numeric_matches_the_server_text_for_every_boundary() {
+        for (hex, text) in NUMERIC_CASES {
+            assert_eq!(text_of(&Type::NUMERIC, &from_hex(hex)), *text, "numeric_send {hex}");
+        }
+        // 服务器不会发出负零：'-0'::numeric 的 sign 为 0（已实测），
+        // 手工构造的负零仍焹写出负号。
+        let negative_zero = from_hex("0000000040000000");
+        assert_eq!(text_of(&Type::NUMERIC, &negative_zero), "-0");
+    }
+
+    #[test]
+    fn float8_matches_the_server_text() {
+        for (hex, text) in FLOAT8_CASES {
+            assert_eq!(text_of(&Type::FLOAT8, &from_hex(hex)), *text, "float8send {hex}");
+        }
+    }
+
+    #[test]
+    fn float4_matches_the_server_text() {
+        for (hex, text) in FLOAT4_CASES {
+            assert_eq!(text_of(&Type::FLOAT4, &from_hex(hex)), *text, "float4send {hex}");
+        }
     }
 
     #[test]
@@ -519,8 +689,6 @@ mod pg_text_tests {
         assert_eq!(text_of(&Type::INT2, &7i16.to_be_bytes()), "7");
         assert_eq!(text_of(&Type::INT4, &(-3i32).to_be_bytes()), "-3");
         assert_eq!(text_of(&Type::INT8, &9_000_000_000i64.to_be_bytes()), "9000000000");
-        assert_eq!(text_of(&Type::FLOAT4, &1.5f32.to_be_bytes()), "1.5");
-        assert_eq!(text_of(&Type::FLOAT8, &2.25f64.to_be_bytes()), "2.25");
         assert_eq!(text_of(&Type::TEXT, "demo".as_bytes()), "demo");
         assert_eq!(text_of(&Type::BYTEA, &[0x41, 0x42]), "\\x4142");
     }
@@ -537,7 +705,6 @@ mod pg_text_tests {
     fn uuid_date_time_and_timestamptz_render_like_the_server() {
         let bytes = [0x11u8; 16];
         assert_eq!(text_of(&Type::UUID, &bytes), uuid::Uuid::from_bytes(bytes).to_string());
-        // 2000-01-01 起的微秒数：2026-01-02 03:04:05 UTC。
         let micros = (chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap() - chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()).num_microseconds().unwrap();
         assert_eq!(text_of(&Type::TIMESTAMP, &micros.to_be_bytes()), "2026-01-02 03:04:05");
         assert_eq!(text_of(&Type::TIMESTAMPTZ, &micros.to_be_bytes()), "2026-01-02 03:04:05+00");
@@ -554,21 +721,16 @@ mod pg_text_tests {
     }
 
     #[test]
-    fn arrays_quote_elements_like_the_server() {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&1i32.to_be_bytes());
-        raw.extend_from_slice(&1i32.to_be_bytes());
-        raw.extend_from_slice(&25i32.to_be_bytes());
-        raw.extend_from_slice(&2i32.to_be_bytes());
-        raw.extend_from_slice(&1i32.to_be_bytes());
-        for element in ["x", "a b"] {
-            raw.extend_from_slice(&(element.len() as i32).to_be_bytes());
-            raw.extend_from_slice(element.as_bytes());
-        }
-        assert_eq!(text_of(&Type::TEXT_ARRAY, &raw), "{x,\"a b\"}");
+    fn arrays_quote_elements_and_write_non_one_lower_bounds() {
+        // 服务器实测：'[2:3]={a,b}'::text[] 的 array_send。
+        assert_eq!(text_of(&Type::TEXT_ARRAY, &from_hex("000000010000000000000019000000020000000200000001610000000162")), "[2:3]={a,b}");
+        // 下界为 1 时不写前缀：'{1,2}'::int[] 的 array_send。
+        assert_eq!(text_of(&Type::INT4_ARRAY, &from_hex("000000010000000000000017000000020000000100000004000000010000000400000002")), "{1,2}");
+        assert_eq!(text_of(&Type::INT4_ARRAY, &from_hex("000000000000000000000017")), "{}");
+        // 引号规则：空串、NULL、空白与引号都加引号。
+        assert_eq!(text_of(&Type::TEXT_ARRAY, &from_hex("000000010000000000000019000000030000000100000003612062000000044e554c4c00000003782279")), "{\"a b\",\"NULL\",\"x\\\"y\"}");
         assert_eq!(quote_array_element(""), "\"\"");
         assert_eq!(quote_array_element("NULL"), "\"NULL\"");
-        assert_eq!(quote_array_element("a\"b"), "\"a\\\"b\"");
     }
 
     #[test]
@@ -578,5 +740,25 @@ mod pg_text_tests {
         let message = unsupported_type_message(3, &interval);
         assert!(message.contains("interval"), "{message}");
         assert!(message.contains('3'), "{message}");
+        // 多维数组报数组类型（integer[]），不是元素类型。
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_be_bytes());
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        raw.extend_from_slice(&23i32.to_be_bytes());
+        for _ in 0..2 {
+            raw.extend_from_slice(&2i32.to_be_bytes());
+            raw.extend_from_slice(&1i32.to_be_bytes());
+        }
+        for value in [1i32, 2, 3, 4] {
+            raw.extend_from_slice(&4i32.to_be_bytes());
+            raw.extend_from_slice(&value.to_be_bytes());
+        }
+        let Err(PgTextError::Unsupported(ty)) = pg_text(&Type::INT4_ARRAY, &raw) else {
+            panic!("多维数组应该报不支持");
+        };
+        let message = unsupported_type_message(0, &ty);
+        assert!(message.contains("integer[]"), "{message}");
+        assert_eq!(pg_type_label(&Type::INT4), "integer");
+        assert_eq!(pg_type_label(&Type::TIMESTAMPTZ), "timestamp with time zone");
     }
 }
