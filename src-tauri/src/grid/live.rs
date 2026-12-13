@@ -1012,7 +1012,7 @@ fn failed_message(message: impl Into<String>) -> ExportOutcome {
     let message = message.into();
     let locale = interface_locale();
     // 已经带「没有生成完整结果」的说明（两种语言都认）不再重复追加。
-    let already = message.contains(&text(Locale::ZhCn, "export.live.noCompleteResult")) || message.contains(&text(Locale::En, "export.live.noCompleteResult"));
+    let already = message.contains(&text(Locale::ZhCn, "export.live.noCompleteResultPhrase")) || message.contains(&text(Locale::En, "export.live.noCompleteResultPhrase"));
     let message = if already { message } else { format!("{message}{}", text(locale, "export.live.noCompleteResult")) };
     ExportOutcome { status: "failed", success: false, written_rows: 0, path: None, residual_path: None, message, partial: false, sent_sql: None }
 }

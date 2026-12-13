@@ -1663,6 +1663,12 @@ dict! {
     "export.sink.noChannel" => "这个连接没有连着可查询的数据库", "This connection has no queryable database";
     "export.sink.noTableExport.keyValue" => "Redis 没有表数据导出；请使用键浏览器。", "Redis has no table-data export; use the key browser.";
     "export.sink.noTableExport.document" => "MongoDB 没有表数据导出；请使用集合文档浏览器。", "MongoDB has no table-data export; use the collection document browser.";
+    // 导出通道读一列失败时的原因（查询结果全量导出不把列转成文本）。
+    "export.sink.unsupportedColumnType" => "第 {index} 列是 PostgreSQL 的 {type} 类型，没有可用的解码器，这一列无法导出。", "Column {index} is a PostgreSQL {type} value and has no available decoder, so this column can't be exported.";
+    "export.sink.columnDecodeFailed" => "第 {index} 列（{type}）解码失败：{error}", "Column {index} ({type}) could not be decoded: {error}";
+    "export.sink.columnReadFailed" => "读不到第 {index} 列", "Column {index} could not be read";
+    "export.sink.columnCountMismatch" => "结果集的列数（{actual}）与导出列名（{width}）不一致，没有生成完整结果。", "The result set has {actual} columns but the export has {width} column names. No complete result was produced.";
+    "export.live.noCompleteResultPhrase" => "没有生成完整结果", "No complete result was produced";
     // export_full 任务回执与取消优先。
     "export.task.cancelledWithState" => "已取消。实际完成范围 {n} 行。原先状态 {status}：{message}", "Cancelled. Actual completed range: {n} rows. Previous state {status}: {message}";
     "export.task.stale" => "这次结果已经过期，没有写回界面。", "This result is stale and was not written back to the interface.";

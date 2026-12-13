@@ -127,7 +127,10 @@ fn tds_cell(row: &tiberius::Row, index: usize) -> Cell {
 /// 由调用方按失败处理——不崩溃，也不写出表头与数据对不上的文件。
 fn tds_row_cells(row: &tiberius::Row, width: usize) -> Result<Vec<Cell>, String> {
     if row.len() != width {
-        return Err(format!("结果集的列数（{}）与导出列名（{width}）不一致，没有生成完整结果。", row.len()));
+        return Err(crate::i18n::fill(
+            &crate::i18n::text(crate::i18n::interface_locale(), "export.sink.columnCountMismatch"),
+            &[("actual", &row.len().to_string()), ("width", &width.to_string())],
+        ));
     }
     Ok((0..width).map(|index| tds_cell(row, index)).collect())
 }

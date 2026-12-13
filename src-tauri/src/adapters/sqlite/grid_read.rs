@@ -151,7 +151,7 @@ fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, index: usize) -> Result<Cell, Stri
     if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(index) {
         return Ok(cell_text(value.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())));
     }
-    Err(format!("读不到第 {index} 列"))
+    Err(crate::i18n::fill(&crate::i18n::text(crate::i18n::interface_locale(), "export.sink.columnReadFailed"), &[("index", &index.to_string())]))
 }
 
 async fn describe_sqlite(pool: &sqlx::SqlitePool, table: &str) -> Result<TableSchema, String> {
