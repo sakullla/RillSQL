@@ -18609,7 +18609,7 @@ const T9_SCENARIOS: [&str; 13] = [
     "import-create-table-confirm",
     "settings-snippets",
     "settings-keybindings-rebind",
-    "settings-keybinding-restore-rejected",
+    "settings-keybinding-restore-revokes",
     "plan-menu-two-modes",
     "plan-actual-vs-estimated",
 ];
@@ -18660,6 +18660,8 @@ struct T9Fixture {
     rows: Vec<ConnectionRecord>,
     export_path: std::path::PathBuf,
     import_path: std::path::PathBuf,
+    /// 只读连接背后的库文件：写入被拒之后要重新读一遍，确认服务器侧没有变化。
+    read_only_file: std::path::PathBuf,
 }
 
 /// 隔离的 SQLite 夹具：两条真实连接（一条只读、一条可写）与两张通用表。
@@ -18763,14 +18765,43 @@ fn t9_fixture(data: &std::path::Path) -> T9Fixture {
             vec![record_for("ro", "demo-uat", Engine::Sqlite), record_for("rw", "shop-main", Engine::Sqlite), record_for("pg", "pg-demo", Engine::Postgres)],
             export_dir.join("orders-full.csv"),
             import_path,
+            read_only_file,
         ));
     });
-    let (services, mut rows, export_path, import_path) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("T9 夹具");
+    let (services, mut rows, export_path, import_path, read_only_file) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("T9 夹具");
     // 模型里的连接行与真实配置一致：只读那条打开只读。
     if let Some(row) = rows.iter_mut().find(|row| row.saved.id == "ro") {
         row.saved.read_only = true;
     }
-    T9Fixture { services, rows, export_path, import_path }
+    T9Fixture { services, rows, export_path, import_path, read_only_file }
+}
+
+/// 直接读夹具库（不经应用会话）：返回 customers 的全部行，用来确认写入被拒之后服务器侧没有变化。
+async fn t9_read_customers(path: std::path::PathBuf) -> Result<Vec<(i64, String, Option<String>)>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    crate::app::views::grid::runtime_for_views().spawn(async move {
+        let result = async {
+            use sqlx::Row as _;
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+                .await
+                .map_err(|error| error.to_string())?;
+            let rows = sqlx::query("SELECT id, name, city FROM customers ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push((row.get::<i64, _>(0), row.get::<String, _>(1), row.get::<Option<String>, _>(2)));
+            }
+            pool.close().await;
+            Ok(out)
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+    rx.await.map_err(|error| error.to_string())?
 }
 
 async fn t9_wait(cx: &mut gpui_kit::AsyncApp, millis: u64) {
@@ -18833,6 +18864,9 @@ async fn t9_resize(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncAp
     }
 }
 
+/// 本次运行写出的 PNG 数量：跑完要核对，免得中途提前退出也能「零失败」。
+static T9_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 async fn t9_shot(
     window: gpui_kit::AnyWindowHandle,
     cx: &mut gpui_kit::AsyncApp,
@@ -18862,6 +18896,7 @@ async fn t9_shot(
         return Err(format!("{stem}：写出的 PNG 读回后与画面不一致"));
     }
     println!("T9 SHOT {stem} {width}x{height} {} bytes", encoded.len());
+    T9_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok((width, height))
 }
 
@@ -19005,6 +19040,17 @@ async fn t9_scenario(
             });
             t9_wait(cx, 400).await;
             t9_shot(window, cx, out, stem).await?;
+            // 拒绝之后服务器侧必须原样：重新读一遍只读连接的库文件，比对行数与每一行的值。
+            let rows = t9_read_customers(fixture.read_only_file.clone()).await?;
+            let expected = vec![
+                (1i64, "ada".to_owned(), Some("berlin".to_owned())),
+                (2i64, "linus".to_owned(), Some("oslo".to_owned())),
+                (3i64, "grace".to_owned(), Some("york".to_owned())),
+            ];
+            println!("T9 write refused server rows={rows:?}");
+            if rows != expected {
+                return Err(format!("写入被拒之后服务器数据变了：{rows:?}，期望 {expected:?}"));
+            }
         }
         "exchange-full-export-confirm" => {
             cx.update(|cx| {
@@ -19224,8 +19270,10 @@ async fn t9_scenario(
             t9_wait(cx, 500).await;
             t9_shot(window, cx, out, stem).await?;
         }
-        "settings-keybinding-restore-rejected" => {
+        "settings-keybinding-restore-revokes" => {
+            // 单项恢复默认随时可用：出厂组合键被另一条命令的改绑占用时，占用方的改绑被撤销，界面列出是哪一条。
             let factory = if cfg!(target_os = "macos") { "Mod+Alt+L" } else { "Alt+Shift+L" };
+            let quick_factory = "Mod+P";
             cx.update(|cx| {
                 let store = crate::state::keybindings::global().expect("keybinding store");
                 store.set("reveal-active-tab", "Mod+Alt+E").expect("rebind");
@@ -19238,12 +19286,38 @@ async fn t9_scenario(
                 })
             });
             t9_wait(cx, 500).await;
-            let problem = cx.update(|cx| view.read(cx).model.keybindings.problem.clone());
-            println!("T9 keybinding problem={problem:?}");
-            if problem != Some(crate::state::KeybindingProblem::ConflictCommand("quick-open".into())) {
-                return Err(format!("恢复默认被拒的原因不是占用方 quick-open：{problem:?}"));
+            let panel = cx.update(|cx| view.read(cx).model.keybindings.clone());
+            let reveal = crate::app::keymap::command_chord("reveal-active-tab").map(str::to_owned);
+            let quick = crate::app::keymap::command_chord("quick-open").map(str::to_owned);
+            println!("T9 restore problem={:?} notice={:?} revoked={:?} reveal={reveal:?} quick={quick:?}", panel.problem, panel.notice, panel.revoked);
+            if panel.problem.is_some() {
+                return Err(format!("单项恢复默认被拒绝了：{:?}", panel.problem));
             }
-            t9_shot(window, cx, out, stem).await?;
+            if panel.revoked != vec!["quick-open".to_owned()] {
+                return Err(format!("恢复默认没有撤销占用方 quick-open：{:?}", panel.revoked));
+            }
+            if reveal.as_deref() != Some(factory) {
+                return Err(format!("恢复默认后 reveal-active-tab 不是出厂组合键：{reveal:?}"));
+            }
+            if quick.as_deref() != Some(quick_factory) {
+                return Err(format!("占用方 quick-open 没有回到自己的出厂组合键：{quick:?}"));
+            }
+            // 提示与被撤销清单画在快捷键分组末尾，900 高度下在折叠线以下：滚到页面底部再拍一张。
+            t9_shot(window, cx, out, &format!("{stem}-top")).await?;
+            let rendered = window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find("settings-keybinding-revoked").is_some()
+                })
+                .map_err(|error| error.to_string())?;
+            println!("T9 restore revoked-list rendered={rendered}");
+            if !rendered {
+                return Err("设置页没有画出被撤销改绑的清单".to_owned());
+            }
+            for delta in [-1500.0f32, -1500.0, -1500.0] {
+                t9_wheel(window, cx, delta).await?;
+            }
+            t9_shot(window, cx, out, &format!("{stem}-notice")).await?;
             cx.update(|_cx| {
                 if let Some(store) = crate::state::keybindings::global() {
                     let _ = store.reset_all();
@@ -19458,20 +19532,49 @@ async fn t9_scenario(
             t9_wait(cx, 400).await;
             cx.update(|cx| view.update(cx, |view, cx| view.perform("settings-section-appearance", cx)));
             t9_wait(cx, 400).await;
-            let focused = window
+            let facts = window
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
-                    let before = window.focused(cx).is_some();
+                    let stale_before = view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx);
+                    let before = window.focused(cx);
                     window.press("tab", cx);
-                    let after = window.focused(cx).is_some();
-                    (before, after)
+                    let stale_after = view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx);
+                    let after = window.focused(cx);
+                    (stale_before, before.is_some(), stale_after, after.is_some(), before != after)
                 })
                 .map_err(|error| error.to_string())?;
-            println!("T9 focus after section switch before={} after-tab={}", focused.0, focused.1);
-            if !focused.0 || !focused.1 {
-                return Err("表单开着时切换设置分区后键盘焦点丢失".to_owned());
+            println!(
+                "T9 section-switch stale_before={} focus_before={} stale_after={} focus_after={} tab_moved={}",
+                facts.0, facts.1, facts.2, facts.3, facts.4
+            );
+            // 真正的检查：焦点不能挂在已经不在画面上的表单输入框上，按 Tab 要能走到别的控件。
+            if facts.0 || facts.2 {
+                return Err("切换设置分区后焦点仍挂在已不显示的片段表单输入框上".to_owned());
+            }
+            if !facts.1 || !facts.3 || !facts.4 {
+                return Err(format!("切换设置分区后焦点不在可见控件上，或按 Tab 没有移动：{facts:?}"));
             }
             t9_shot(window, cx, out, stem).await?;
+            // 同一个表单再离开设置页：这一段只作观察（焦点是否还在某个控件上），不作为失败条件，
+            // 结果由报告作为未关闭项记录。
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("activity-workspace", cx)));
+            t9_wait(cx, 400).await;
+            let facts = window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let stale_before = view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx);
+                    let before = window.focused(cx);
+                    window.press("tab", cx);
+                    let stale_after = view.read(cx).fields.is_focused(DraftField::SnippetName, window, cx);
+                    let after = window.focused(cx);
+                    (stale_before, before.is_some(), stale_after, after.is_some(), before != after)
+                })
+                .map_err(|error| error.to_string())?;
+            println!(
+                "T9 OBSERVE leave-settings stale_before={} focus_before={} stale_after={} focus_after={} tab_moved={}",
+                facts.0, facts.1, facts.2, facts.3, facts.4
+            );
+            t9_shot(window, cx, out, &format!("{stem}-workspace")).await?;
         }
         other => return Err(format!("未知用例：{other}")),
     }
@@ -19480,6 +19583,28 @@ async fn t9_scenario(
 
 use futures::FutureExt as _;
 
+
+/// 向窗口里某个点派发一次滚轮事件（只进窗口自身的事件队列，不触碰系统输入）。
+async fn t9_wheel(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncApp, delta: f32) -> Result<(), String> {
+    window
+        .update(cx, |_, window, cx| {
+            use gpui_kit::InputEvent as _;
+            window.render_frame(cx);
+            let width = f32::from(window.bounds().size.width);
+            let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
+            let event = gpui_kit::ScrollEvent {
+                position,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(delta))),
+                modifiers: Default::default(),
+                ..Default::default()
+            };
+            window.dispatch_event(event.to_platform_input(), cx);
+            window.render_frame(cx);
+        })
+        .map_err(|error| error.to_string())?;
+    t9_wait(cx, 300).await;
+    Ok(())
+}
 
 /// 把抽屉滚到底部再逐段截图：导出任务详情与导入建表确认共用这一份。
 async fn t9_scroll_shots(
@@ -19490,23 +19615,7 @@ async fn t9_scroll_shots(
     deltas: &[f32],
 ) -> Result<(), String> {
     for (index, delta) in deltas.iter().enumerate() {
-        window
-            .update(cx, |_, window, cx| {
-                use gpui_kit::InputEvent as _;
-                window.render_frame(cx);
-                let width = f32::from(window.bounds().size.width);
-                let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
-                let event = gpui_kit::ScrollEvent {
-                    position,
-                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(*delta))),
-                    modifiers: Default::default(),
-                    ..Default::default()
-                };
-                window.dispatch_event(event.to_platform_input(), cx);
-                window.render_frame(cx);
-            })
-            .map_err(|error| error.to_string())?;
-        t9_wait(cx, 300).await;
+        t9_wheel(window, cx, *delta).await?;
         t9_shot(window, cx, out, &format!("{stem}-scroll{}", index + 1)).await?;
     }
     Ok(())
@@ -19626,7 +19735,11 @@ fn offscreen_verification_capture() {
     std::fs::create_dir_all(&out).expect("输出目录");
     let data = std::env::var("RILLSQL_T9_DATA").map(std::path::PathBuf::from).unwrap_or_else(|_| {
         // 默认落在公共目录：系统临时目录带本机账户名，会被渲染进截图里的路径。
-        std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(".")).join("rillsql-t9").join("data")
+        // 没有 %PUBLIC% 就直接失败：退到当前目录会把仓库路径渲染进截图。
+        let public = std::env::var_os("PUBLIC").unwrap_or_else(|| {
+            panic!("RILLSQL_T9_DATA 未设置，且 %PUBLIC% 也不存在：隔离数据目录必须显式给出，不能退到当前目录")
+        });
+        std::path::PathBuf::from(public).join("rillsql-t9").join("data")
     });
     std::fs::create_dir_all(&data).expect("数据目录");
     let only = std::env::var("RILLSQL_T9_ONLY").ok();
@@ -19701,6 +19814,17 @@ fn offscreen_verification_capture() {
             }
             let sweep = t9_theme_sweep(cx, &fixture, &out, only).await;
             failures.extend(sweep);
+            // 不带过滤跑完整套时，场景次数与写出的 PNG 数量都要对上：中途提前退出不能靠「零失败」蒙混过去。
+            if only.is_none() {
+                let files = T9_FILES.load(std::sync::atomic::Ordering::Relaxed);
+                println!("T9 COUNT scenarios={shots} files={files}");
+                if shots != 108 {
+                    failures.push(format!("场景运行次数不对：{shots}，期望 108"));
+                }
+                if files != 166 {
+                    failures.push(format!("写出的 PNG 数量不对：{files}，期望 166"));
+                }
+            }
             println!("T9 DONE shots={shots} failures={}", failures.len());
             for failure in &failures {
                 println!("T9 FAILURE {failure}");
