@@ -489,7 +489,7 @@ impl ExchangePane {
                                     this.preview = None;
                                     this.confirmed = false;
                                     this.create = None;
-                                    this.notice = message;
+                                    this.notice = crate::ddl::english::localize(&message, this.locale);
                                 }
                             }
                             let _ = services_locale;
@@ -609,7 +609,7 @@ impl ExchangePane {
     fn enter_create(&mut self, preview: &ImportPreview, table: &TableRef, reason: String, cx: &mut Context<Self>) {
         if crate::adapters::ddl::ddl_named(&table.engine).is_none() {
             self.create = None;
-            self.notice = reason;
+            self.notice = crate::ddl::english::localize(&reason, self.locale);
             return;
         }
         if let Some(problem) = crate::export::column_name_problem(&preview.table) {
@@ -665,7 +665,7 @@ impl ExchangePane {
                                     Ok(plan) => draft.plan = Some(plan),
                                     Err(message) => {
                                         draft.plan = None;
-                                        this.notice = message;
+                                        this.notice = crate::ddl::english::localize(&message, this.locale);
                                     }
                                 }
                             }
@@ -1716,10 +1716,13 @@ impl ExchangePane {
                 }
                 if let Some(plan) = &draft.plan {
                     for reason in &plan.blocked {
-                        lines.push(reason.clone());
+                        lines.push(crate::ddl::english::localize(reason, self.locale));
                     }
                     for sql in &plan.sql {
                         lines.push(sql.clone());
+                    }
+                    for (_, text) in &plan.risks {
+                        lines.push(crate::ddl::english::localize(text, self.locale));
                     }
                 }
             }
@@ -2222,9 +2225,12 @@ impl Render for ExchangePane {
                             }
                             create = create.child(div().flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(t("export.create.columns"), &p)).child(list));
                             if let Some(plan) = &draft.plan {
+                                // 计划文字在生成时已按界面语言给出；这里再按面板语言过一次，
+                                // 语言在预览生成之后切换时也不会留着旧语言的句子。
                                 if !plan.blocked.is_empty() {
                                     for reason in &plan.blocked {
-                                        create = create.child(div().text_size(px(TypeScale::XS)).text_color(p.danger).child(SharedString::from(reason.clone())));
+                                        let text = crate::ddl::english::localize(reason, locale);
+                                        create = create.child(div().text_size(px(TypeScale::XS)).text_color(p.danger).child(SharedString::from(text)));
                                     }
                                 } else {
                                     create = create.child(kit::eyebrow(t("export.create.sql"), &p));
@@ -2239,7 +2245,8 @@ impl Render for ExchangePane {
                                         );
                                     }
                                     for (_, text) in &plan.risks {
-                                        create = create.child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(text.clone())));
+                                        let text = crate::ddl::english::localize(text, locale);
+                                        create = create.child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(text)));
                                     }
                                 }
                             }
@@ -2797,6 +2804,37 @@ mod tests {
         assert!(!pane.apply_prod_before_run(true), "执行前重算成生产：没输入新表名不能执行");
         assert!(pane.create.as_ref().is_some_and(|draft| draft.prod));
         assert!(pane.apply_prod_before_run(false), "标签改回非生产后可以执行");
+    }
+
+    /// 面板里的建表计划文字按面板语言显示：英文界面下不能留着中文的风险提示与阻断原因。
+    #[test]
+    fn create_plan_text_follows_the_panel_language() {
+        let mut pane = exchange_pane();
+        pane.bind_source(table_source("orders", &["id"]));
+        pane.import_table = "orders_new".to_owned();
+        pane.preview = Some(crate::export::ImportPreview {
+            path: "orders.csv".to_owned(),
+            format: "csv".to_owned(),
+            table: crate::export::ParsedTable { columns: vec!["id".to_owned()], rows: vec![vec![Some("1".to_owned())]] },
+            truncated: false,
+            file_size: 0,
+            read_bytes: 0,
+            notice: String::new(),
+        });
+        let mut draft = create_draft(false);
+        draft.plan = Some(crate::export::CreateTablePlan {
+            sql: vec!["CREATE TABLE orders_new (id INTEGER);".to_owned()],
+            risks: vec![("info".to_owned(), "创建一张新表。同名对象已存在时数据库会报错，不会覆盖已有表或数据。".to_owned())],
+            blocked: Vec::new(),
+        });
+        pane.create = Some(draft);
+        pane.set_locale(Locale::En);
+        let english = pane.lines().join("\n");
+        assert!(english.contains("Creates a new table"), "英文界面下风险提示要换成英文：{english}");
+        assert!(!english.contains("创建一张新表"), "{english}");
+        pane.set_locale(Locale::ZhCn);
+        let chinese = pane.lines().join("\n");
+        assert!(chinese.contains("创建一张新表"), "{chinese}");
     }
 
     /// 生产状态是按某一跳之前的连接算的：这一跳之间换了连接就不能拿旧判定放行。

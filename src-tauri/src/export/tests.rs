@@ -1478,3 +1478,39 @@ async fn a_cancelled_create_table_never_sends_the_statement() {
     assert_eq!(scalar_count(&file, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'orders'").await, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 建表计划的风险提示与阻断原因按界面语言给出：英文界面下不能是硬编码中文。
+#[tokio::test]
+async fn create_table_plan_notes_follow_the_interface_language() {
+    let dir = temp_dir("create-locale");
+    let file = dir.join("shop.sqlite");
+    sqlite_file(&file, &["CREATE TABLE existing (id INTEGER PRIMARY KEY)"]).await;
+    let service = open_service(&dir, "shop", &file).await;
+    let csv = dir.join("orders.csv");
+    fs::write(&csv, "id,note\n1,甲\n").unwrap();
+    let preview = open_import(&csv.display().to_string(), ImportEntry::Drop).await.unwrap();
+    let table = people_table("shop", "orders");
+    let columns = create_columns("sqlite", &preview.table);
+
+    let guard = crate::i18n::ThreadInterfaceLocaleGuard::new();
+    // 中文界面：原文照旧。
+    let plan = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(plan.risks.iter().any(|(_, text)| text.contains("创建一张新表")), "{plan:?}");
+    assert!(plan.risks.iter().any(|(_, text)| text.contains("没有主键")), "{plan:?}");
+    // 面板显示时还会按面板语言再过一次：中文界面下生成的计划在英文界面里也显示英文。
+    let from_chinese = crate::ddl::english::localize(&plan.risks[0].1, Locale::En);
+    assert!(from_chinese.contains("Creates a new table"), "{from_chinese}");
+    // 英文界面：同一份计划给出英文。
+    crate::i18n::set_interface_locale(Locale::En);
+    let english = preview_create_table(&service, &table, &columns).await.unwrap();
+    assert!(english.risks.iter().all(|(_, text)| !crate::ddl::english::has_cjk(text)), "英文界面下风险提示不能有中文：{english:?}");
+    assert!(english.risks.iter().any(|(_, text)| text.contains("Creates a new table")), "{english:?}");
+    assert!(english.risks.iter().any(|(_, text)| text.contains("No primary key")), "{english:?}");
+    // 表已存在的阻断原因同样按语言给出。
+    let existing = people_table("shop", "existing");
+    let blocked = preview_create_table(&service, &existing, &columns).await.unwrap();
+    assert!(blocked.blocked.iter().all(|text| !crate::ddl::english::has_cjk(text)), "英文界面下阻断原因不能有中文：{blocked:?}");
+    assert!(blocked.blocked.iter().any(|text| text.contains("already exists")), "{blocked:?}");
+    drop(guard);
+    let _ = fs::remove_dir_all(&dir);
+}

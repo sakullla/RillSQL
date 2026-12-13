@@ -128,7 +128,7 @@ fn plan_create(snapshot: &Snapshot, name: &str, columns: &[ColumnDraft], options
         });
     }
     if !blocked.is_empty() {
-        return finish(snapshot.engine, false, target, blocked, risks, Vec::new());
+        return finish_create(snapshot.engine, false, target, blocked, risks, Vec::new());
     }
     let autoincrement = columns.iter().any(|column| !column.dropped && column.primary && column.auto);
     match create_statement_for(
@@ -145,10 +145,26 @@ fn plan_create(snapshot: &Snapshot, name: &str, columns: &[ColumnDraft], options
         Ok(sql) => {
             let mut steps = vec![Step { label: format!("创建 {name}"), sql }];
             steps.extend(create_comment_steps(snapshot, name.trim(), columns, options));
-            finish(snapshot.engine, false, target, Vec::new(), risks, steps)
+            finish_create(snapshot.engine, false, target, Vec::new(), risks, steps)
         }
-        Err(message) => finish(snapshot.engine, false, target, vec![message], risks, Vec::new()),
+        Err(message) => finish_create(snapshot.engine, false, target, vec![message], risks, Vec::new()),
     }
+}
+
+/// 建表计划里给人看的文字按界面语言给出：风险、阻断原因与步骤名取 `ddl::english` 里已有的译文。
+/// 执行层比对的是 SQL，文字不影响执行；中文界面下与原来逐字相同。
+fn finish_create(engine: Engine, rebuild: bool, target: String, blocked: Vec<String>, risks: Vec<Risk>, steps: Vec<Step>) -> Plan {
+    let locale = crate::i18n::interface_locale();
+    let blocked = blocked.into_iter().map(|text| super::english::localize(&text, locale)).collect();
+    let risks = risks
+        .into_iter()
+        .map(|risk| Risk { level: risk.level, text: super::english::localize(&risk.text, locale) })
+        .collect();
+    let steps = steps
+        .into_iter()
+        .map(|step| Step { label: super::english::localize(&step.label, locale), sql: step.sql })
+        .collect();
+    finish(engine, rebuild, target, blocked, risks, steps)
 }
 
 /// 建表后另写的注释语句（不支持内联注释的方言）。内联注释的方言在这里不产生语句。
