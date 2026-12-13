@@ -336,7 +336,8 @@ mod tests {
         let reopened = KeybindingStore::new(&dir);
         assert_eq!(reopened.overrides().chord("run-selection", false), Some("Mod+Alt+R"), "重启后仍在");
 
-        reopened.reset("run-selection").unwrap();
+        // 这条覆盖写在非当前平台的表里（上一行用 mac=false 写入），恢复默认要按同一平台取，才能清掉它。
+        reopened.reset_for("run-selection", false).unwrap();
         assert!(reopened.overrides().is_empty());
         assert_eq!(reopened.revision(), 1, "恢复默认推进这一份表自己的代次");
         let after_reset = KeybindingStore::new(&dir);

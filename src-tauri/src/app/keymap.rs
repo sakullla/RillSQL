@@ -198,10 +198,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("request-cancel", "editor", "Mod+.", "shell.shortcuts.requestCancel").command("request-cancel").binds(&[global!(RequestCancel)]),
     Shortcut::new("undo", "editor", "Mod+Z", "shell.shortcuts.undo"),
     // gpui-base 只给 Windows/Linux 绑了 Ctrl+Y 重做；补上常见的 Ctrl+Shift+Z。
-    // 出厂绑定只看 ctrl-shift-z、且只在非 macOS 上生效；改绑之后用通用函数，任何组合键都绑到输入框的重做。
+    // macOS 的编辑器自己绑了 ⌘⇧Z，这里用同一动作再绑一次：改绑后应用注册的遮蔽绑定才能盖住它。
+    // 出厂绑定只看各平台的 Shift 形重做键；改绑之后用通用函数，任何组合键都绑到输入框的重做。
     Shortcut::new("redo", "editor", "", "shell.shortcuts.redo")
         .split("Mod+Shift+Z", "Ctrl+Y / Ctrl+Shift+Z")
-        .binds(&[|key, mac| (!mac && key == "ctrl-shift-z").then(|| KeyBinding::new(key, input::Redo, Some("Input")))])
+        .binds(&[|key, mac| ((!mac && key == "ctrl-shift-z") || (mac && key == "cmd-shift-z"))
+            .then(|| KeyBinding::new(key, input::Redo, Some("Input")))])
         .rebinds(&[|key, _| Some(KeyBinding::new(key, input::Redo, Some("Input")))]),
     Shortcut::new("find", "editor", "Mod+F", "shell.shortcuts.find"),
     // gpui-base 在 macOS 编辑器里把 ⌘⇧F 绑成“替换”，这里把替换改到 ⌥⌘F（见 format）。其它平台用内建的 Ctrl+H。
@@ -1150,15 +1152,17 @@ mod tests {
         }
         // 块注释的固定别名：出厂时存在，改绑后不再绑定这个动作。
         let block = shortcut("toggle-block-comment").unwrap();
-        let alias = if cfg!(target_os = "macos") { "cmd-?" } else { "ctrl-?" };
-        let mut overrides = Overrides::default();
-        overrides.set("toggle-block-comment", "Mod+Alt+Q", false);
-        let alias_keystroke = gpui_kit::Keystroke::parse(intern(alias.to_owned())).unwrap();
-        assert!(bindings_of_with(block, false, None).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)), "出厂时别名在");
-        assert!(
-            !bindings_of_with(block, false, Some(&overrides)).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)),
-            "改绑后别名仍触发块注释"
-        );
+        for mac in [true, false] {
+            let alias = if mac { "cmd-?" } else { "ctrl-?" };
+            let mut overrides = Overrides::default();
+            overrides.set("toggle-block-comment", "Mod+Alt+Q", mac);
+            let alias_keystroke = gpui_kit::Keystroke::parse(intern(alias.to_owned())).unwrap();
+            assert!(bindings_of_with(block, mac, None).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)), "出厂时别名在（mac={mac}）");
+            assert!(
+                !bindings_of_with(block, mac, Some(&overrides)).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)),
+                "改绑后别名仍触发块注释（mac={mac}）"
+            );
+        }
         // 重做与替换：出厂绑定与平台和具体按键绑定，改绑后用通用函数，任何平台都有绑定。
         for id in ["redo", "replace"] {
             let shortcut = shortcut(id).unwrap();
