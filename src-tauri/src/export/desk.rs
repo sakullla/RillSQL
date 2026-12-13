@@ -378,10 +378,10 @@ pub async fn export_full(
             "export",
             Phase::Cancelled,
             written,
-            format!("已取消。实际完成范围 {written} 行。原先状态 {status}：{message}"),
+            fill(&text(interface_locale(), "export.task.cancelledWithState"), &[("n", &written.to_string()), ("status", &status), ("message", &message)]),
             None,
         ),
-        TaskOutcome::Stale { .. } => TaskView::finish(request.id.clone(), "export", Phase::Failed, written, "这次结果已经过期，没有写回界面。", None),
+        TaskOutcome::Stale { .. } => TaskView::finish(request.id.clone(), "export", Phase::Failed, written, text(interface_locale(), "export.task.stale"), None),
         TaskOutcome::Current { value, .. } => {
             let phase = if value.status == "cancelled" {
                 Phase::Cancelled
@@ -397,7 +397,14 @@ pub async fn export_full(
         }
     };
     let task = if partial && task.phase == Phase::Done {
-        TaskView::finish(request.id.clone(), "export", Phase::Partial, task.done_rows, format!("{} 这不是完整结果。", task.detail), task.path)
+        TaskView::finish(
+            request.id.clone(),
+            "export",
+            Phase::Partial,
+            task.done_rows,
+            fill(&text(interface_locale(), "export.task.notComplete"), &[("detail", &task.detail)]),
+            task.path,
+        )
     } else {
         task
     };

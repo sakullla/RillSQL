@@ -9,15 +9,12 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::adapters::grid::ExportSink;
 use crate::connections::CatalogSession;
+use crate::i18n::{fill, interface_locale, text, Locale};
 
 use super::sql;
 use super::store::{Applied, Cell, Column, CommitReport, Engine, Failed, Filter, Sort, TableSchema, COMMIT_RULE};
 
 const MAX_PAGE: u64 = 10_000;
-
-fn no_channel() -> String {
-    "这个连接没有连着可查询的数据库".to_owned()
-}
 
 pub struct LiveRow {
     pub id: String,
@@ -472,13 +469,13 @@ fn export_format(spec: &ExportSpec) -> Result<&'static str, ExportOutcome> {
         "markdown" => Ok("markdown"),
         "insert" => {
             if spec.table.trim().is_empty() {
-                Err(blocked("INSERT 导出需要一张表的名字"))
+                Err(blocked(text(interface_locale(), "export.live.insertNeedsTable")))
             } else {
                 Ok("insert")
             }
         }
         "xlsx" => Ok("xlsx"),
-        other => Err(blocked(format!("未知导出格式 {other}"))),
+        other => Err(blocked(fill(&text(interface_locale(), "export.live.unknownFormat"), &[("format", other)]))),
     }
 }
 
@@ -487,7 +484,7 @@ async fn export_body(session: &CatalogSession, spec: &ExportSpec, flag: &AtomicB
         return outcome;
     }
     if session.is_scripted() {
-        return failed_message(no_channel());
+        return failed_message(text(interface_locale(), "export.live.noChannel"));
     }
     match spec.mode {
         ExportMode::Query => {
@@ -556,7 +553,7 @@ async fn stream_statement(
 ) -> ExportOutcome {
     let mut sink = FileSink { spec, flag, partial, engine, columns, csv: None, outcome: None };
     session.grid_export(sql, known_names, &mut sink).await;
-    sink.outcome.unwrap_or_else(|| failed_message("导出没有完成"))
+    sink.outcome.unwrap_or_else(|| failed_message(text(interface_locale(), "export.live.incomplete")))
 }
 
 /// 导出文件一侧：读到列名才建文件写表头；之后每行先查取消/注入失败，再写。
@@ -661,13 +658,13 @@ impl CsvFile {
         let final_path = output_path(path, partial);
         if let Some(parent) = final_path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                return Err(failed_message(format!("路径不可写：目录不存在 {}。没有生成完整结果。", parent.display())));
+                return Err(failed_message(fill(&text(interface_locale(), "export.live.parentMissing"), &[("path", &parent.display().to_string())])));
             }
         }
         let partial_path = PathBuf::from(format!("{}.partial", final_path.display()));
         let file = match File::create(&partial_path) {
             Ok(file) => file,
-            Err(err) => return Err(failed_message(format!("路径不可写：{err}。没有生成完整结果。"))),
+            Err(err) => return Err(failed_message(fill(&text(interface_locale(), "export.live.pathNotWritable"), &[("error", &err.to_string())]))),
         };
         // xlsx 不用这个文本句柄：先建一次确认路径可写，随后交给流式写入器落盘。
         let file = if spec.format == "xlsx" {
@@ -803,13 +800,13 @@ impl CsvFile {
             return Some(self.cancel());
         }
         if spec.fail_after_rows == Some(self.written) {
-            return Some(self.fail("写入失败"));
+            return Some(self.fail(&text(interface_locale(), "export.live.writeFailed")));
         }
         None
     }
 
     fn write_chunk(&mut self, text: &str) -> io::Result<()> {
-        let file = self.file.as_mut().ok_or_else(|| io::Error::other("文件已关闭"))?;
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other(crate::i18n::text(interface_locale(), "export.live.fileClosed")))?;
         if !self.started {
             if self.format == "csv" && self.bom {
                 file.write_all("\u{feff}".as_bytes())?;
@@ -845,16 +842,18 @@ impl CsvFile {
             return residual(self.written, &self.partial_path, &crate::error_text::chain(&err));
         }
         if self.final_path.exists() && fs::remove_file(&self.final_path).is_err() {
-            return residual(self.written, &self.partial_path, "无法替换目标文件");
+            return residual(self.written, &self.partial_path, &text(interface_locale(), "export.live.replaceFailed"));
         }
         if let Err(err) = fs::rename(&self.partial_path, &self.final_path) {
             return residual(self.written, &self.partial_path, &crate::error_text::chain(&err));
         }
         let path = self.final_path.display().to_string();
+        let locale = interface_locale();
+        let written = self.written.to_string();
         let message = if self.marked_partial {
-            format!("已导出 {} 行到 {path}（仅已读取的行，不是完整结果）", self.written)
+            fill(&text(locale, "export.live.donePartial"), &[("n", &written), ("path", &path)])
         } else {
-            format!("已导出 {} 行。", self.written)
+            fill(&text(locale, "export.live.done"), &[("n", &written)])
         };
         ExportOutcome {
             status: "done",
@@ -871,7 +870,7 @@ impl CsvFile {
     fn fail(&mut self, message: &str) -> ExportOutcome {
         if self.format == "xlsx" && self.written > 0 {
             if let Err(err) = self.save_xlsx() {
-                let message = format!("{message}；{err}");
+                let message = fill(&text(interface_locale(), "export.live.combined"), &[("message", message), ("error", &err.to_string())]);
                 self.file.take();
                 return residual(self.written, &self.partial_path, &message);
             }
@@ -882,7 +881,7 @@ impl CsvFile {
 
     /// 把已经写进常量内存工作表的行落盘到未完成的临时文件；文本句柄必须先关掉。
     fn save_xlsx(&mut self) -> io::Result<()> {
-        let stream = self.xlsx.take().ok_or_else(|| io::Error::other("没有 xlsx 工作表"))?;
+        let stream = self.xlsx.take().ok_or_else(|| io::Error::other(text(interface_locale(), "export.live.noWorksheet")))?;
         self.file.take();
         stream.save(&self.partial_path).map_err(io::Error::other)
     }
@@ -990,7 +989,7 @@ fn cancelled(written: u64) -> ExportOutcome {
         written_rows: written,
         path: None,
         residual_path: None,
-        message: format!("已取消导出：写入 {written} 行后停止，未完成的文件已删除。"),
+        message: fill(&text(interface_locale(), "export.live.cancelled"), &[("n", &written.to_string())]),
         partial: false,
         sent_sql: None,
     }
@@ -1011,7 +1010,10 @@ fn blocked(message: impl Into<String>) -> ExportOutcome {
 
 fn failed_message(message: impl Into<String>) -> ExportOutcome {
     let message = message.into();
-    let message = if message.contains("没有生成完整结果") { message } else { format!("{message}。没有生成完整结果。") };
+    let locale = interface_locale();
+    // 已经带「没有生成完整结果」的说明（两种语言都认）不再重复追加。
+    let already = message.contains(&text(Locale::ZhCn, "export.live.noCompleteResult")) || message.contains(&text(Locale::En, "export.live.noCompleteResult"));
+    let message = if already { message } else { format!("{message}{}", text(locale, "export.live.noCompleteResult")) };
     ExportOutcome { status: "failed", success: false, written_rows: 0, path: None, residual_path: None, message, partial: false, sent_sql: None }
 }
 
@@ -1022,7 +1024,10 @@ fn residual(written: u64, path: &Path, message: &str) -> ExportOutcome {
         written_rows: written,
         path: None,
         residual_path: Some(path.display().to_string()),
-        message: format!("{message}。已写入 {written} 行，不完整的文件保留为 {}，不会冒充完整结果。", path.display()),
+        message: fill(
+            &text(interface_locale(), "export.live.residual"),
+            &[("message", message), ("n", &written.to_string()), ("path", &path.display().to_string())],
+        ),
         partial: false,
         sent_sql: None,
     }

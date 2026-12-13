@@ -382,7 +382,9 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     assert_eq!(partial.phase, Phase::Partial, "{}", partial.detail);
     assert!(!partial.success);
     assert_eq!(partial.done_rows, 1);
-    assert!(partial.detail.contains("不是完整结果") || partial.path.as_deref().unwrap_or("").contains("（部分）"), "{}", partial.detail);
+    // 导出通道的提示跟随界面语言：中英文写法都接受。
+    let has_partial_note = partial.detail.contains("不是完整结果") || partial.detail.contains("not the complete result");
+    assert!(has_partial_note || partial.path.as_deref().unwrap_or("").contains("（部分）"), "{}", partial.detail);
 
     let blocked = dir.join("blocked.csv");
     let denied = export_full(&service, &tasks, &query, &export_request("deny", "query", &blocked, "csv", 0, false, "UPDATE items SET note = 'x'", true), false)
@@ -449,7 +451,7 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     assert_eq!(late.phase, Phase::Cancelled, "{}", late.detail);
     assert!(!late.success);
     assert_eq!(late.done_rows, 3, "{}", late.detail);
-    assert!(late.detail.contains("已取消"), "{}", late.detail);
+    assert!(late.detail.contains("已取消") || late.detail.contains("Cancelled"), "{}", late.detail);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -508,6 +510,95 @@ async fn sqlite_dump_and_migrate_report_real_ranges_and_do_not_call_cancel_succe
     assert!(!stopped.success, "{}", stopped.detail);
     assert!(stopped.detail.contains("已取消"), "{}", stopped.detail);
     assert!(!stopped.detail.contains("进行中"), "{}", stopped.detail);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 任务详情与面板通知跟随界面语言：全量导出与「导出已读取的行」在中文与英文下各有一条对应内容。
+#[tokio::test]
+async fn export_task_details_follow_the_interface_language() {
+    let dir = temp_dir("locale");
+    let file = dir.join("items.sqlite");
+    sqlite_file(&file, &["CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)", "INSERT INTO items (id, note) VALUES (1, NULL), (2, '乙')"]).await;
+    let service = open_service(&dir, "items", &file).await;
+    let tasks = TaskBoard::new();
+    let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
+    let has_cjk = |text: &str| text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+    // 当前线程接管界面语言：不把英文带给并行的其他用例。
+    let _guard = crate::i18n::ThreadInterfaceLocaleGuard::new();
+    for (locale, expect_cjk) in [(Locale::ZhCn, true), (Locale::En, false)] {
+        crate::i18n::set_interface_locale(locale);
+        let tag = if expect_cjk { "zh" } else { "en" };
+
+        // 全量导出的任务详情。
+        let path = dir.join(format!("locale-{tag}.csv"));
+        let mut request = export_request("locale", "query", &path, "csv", 0, false, "SELECT id, note FROM items", true);
+        request.bom = false;
+        let task = export_full(&service, &tasks, &query, &request, false).await.unwrap();
+        assert_eq!(task.phase, Phase::Done, "{locale:?} {}", task.detail);
+        assert_eq!(task.detail, i18n::fill(&i18n::text(locale, "export.live.done"), &[("n", "2")]), "{locale:?}");
+        assert_eq!(has_cjk(&task.detail), expect_cjk, "{locale:?} {}", task.detail);
+
+        // 「导出已读取的行」的任务详情。
+        let loaded_path = dir.join(format!("loaded-{tag}.csv"));
+        let loaded = super::export_loaded(&stage_loaded("locale-loaded", "csv", &loaded_path, vec!["id".into(), "note".into()], vec![vec![Some("1".into()), None]], false, "items"));
+        let expected = i18n::fill(
+            &i18n::text(locale, "export.loaded.done"),
+            &[("n", "1"), ("path", &loaded_path.display().to_string()), ("note", &i18n::text(locale, "export.loaded.noteAll"))],
+        );
+        assert_eq!(loaded.detail, expected, "{locale:?}");
+        assert_eq!(has_cjk(&loaded.detail), expect_cjk, "{locale:?} {}", loaded.detail);
+
+        // 取消优先的提示同样是双语。
+        let cancelled = crate::export::prefer_cancel(crate::export::TaskView::finish("locale-cancel", "export", Phase::Done, 3, "detail", None), true);
+        assert_eq!(cancelled.phase, Phase::Cancelled);
+        assert_eq!(
+            cancelled.detail,
+            i18n::fill(&i18n::text(locale, "export.task.cancelledPreferred"), &[("n", "3"), ("detail", "detail")]),
+            "{locale:?}"
+        );
+        assert_eq!(has_cjk(&cancelled.detail), expect_cjk, "{locale:?} {}", cancelled.detail);
+    }
+    // 新增的键两种语言都有内容，英文里不残中文。
+    for key in [
+        "export.live.done",
+        "export.live.donePartial",
+        "export.live.cancelled",
+        "export.live.noCompleteResult",
+        "export.live.residual",
+        "export.live.replaceFailed",
+        "export.live.parentMissing",
+        "export.live.pathNotWritable",
+        "export.live.insertNeedsTable",
+        "export.live.unknownFormat",
+        "export.live.noChannel",
+        "export.live.incomplete",
+        "export.live.writeFailed",
+        "export.live.fileClosed",
+        "export.live.noWorksheet",
+        "export.live.combined",
+        "export.gate.empty",
+        "export.task.cancelledWithState",
+        "export.task.stale",
+        "export.task.notComplete",
+        "export.task.cancelledPreferred",
+        "export.loaded.needPath",
+        "export.loaded.cancelledShort",
+        "export.loaded.cancelledDeleted",
+        "export.loaded.cancelledResidual",
+        "export.loaded.writeFailed",
+        "export.loaded.writeFailedResidual",
+        "export.loaded.saveFailed",
+        "export.loaded.done",
+        "export.loaded.notePartial",
+        "export.loaded.noteAll",
+    ] {
+        let zh = i18n::text(Locale::ZhCn, key);
+        let en = i18n::text(Locale::En, key);
+        assert_ne!(zh, key, "{key}");
+        assert_ne!(en, key, "{key}");
+        assert_ne!(zh, en, "{key} 两种语言必须不同");
+        assert!(!has_cjk(&en), "{key}: {en}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

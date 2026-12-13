@@ -390,10 +390,10 @@ pub fn select_export_gate_for(engine: &str, sql: &str) -> Result<String, String>
         .map(|piece| piece.text.trim().to_owned())
         .filter(|item| !item.is_empty())
         .collect::<Vec<_>>();
-    if statements.is_empty() {
-        return Err("没有可导出的语句".to_owned());
-    }
     let locale = crate::i18n::interface_locale();
+    if statements.is_empty() {
+        return Err(crate::i18n::text(locale, "export.gate.empty"));
+    }
     if statements.len() > 1 {
         return Err(crate::i18n::text(locale, "export.gate.multi"));
     }

@@ -103,6 +103,11 @@ fn delete_stops_when_the_locator_matches_two_rows() {
     assert_eq!(store.rows.len(), 2);
 }
 
+/// 导出通道的提示现在跟随界面语言：断言同时接受中英文写法，不依赖测试进程当前的界面语言。
+fn message_has_any(message: &str, fragments: &[&str]) -> bool {
+    fragments.iter().any(|fragment| message.contains(fragment))
+}
+
 #[test]
 fn csv_distinguishes_null_and_partial_files_follow_cancel_or_failure() {
     let text = render_csv(&["id".to_owned(), "note".to_owned()], &[vec![Some("1".to_owned()), None], vec![Some("2".to_owned()), Some(String::new())], vec![Some("3".to_owned()), Some("他说\"你好\"，\n下一行".to_owned())]], "");
@@ -519,7 +524,7 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     let partial = live::run_export(&session, &spec("partial", ExportMode::TableLoaded, &partial_path.display().to_string(), 100, true, "", true)).await;
     assert!(partial.success);
     assert!(partial.partial);
-    assert!(partial.message.contains("不是完整结果"));
+    assert!(message_has_any(&partial.message, &["不是完整结果", "not the complete result"]), "{}", partial.message);
     let partial_file = PathBuf::from(partial.path.unwrap());
     assert!(partial_file.display().to_string().contains("（部分）"));
     assert_eq!(partial.written_rows, 100);
@@ -537,7 +542,7 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     assert!(full.success);
     assert!(!full.partial);
     assert_eq!(full.written_rows, 131);
-    assert!(!full.message.contains("不是完整结果"));
+    assert!(!message_has_any(&full.message, &["不是完整结果", "not the complete result"]), "{}", full.message);
 
     let query_path = dir.join("query.csv");
     let query = live::run_export(
@@ -568,7 +573,7 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     let cancelled = live::run_export(&session, &spec("job-cancel", ExportMode::TableFull, &dir.join("cancel.csv").display().to_string(), 0, false, "", true)).await;
     assert!(!cancelled.success);
     assert_eq!(cancelled.status, "cancelled");
-    assert!(cancelled.message.contains("未完成的文件已删除"));
+    assert!(message_has_any(&cancelled.message, &["未完成的文件已删除", "the unfinished file was deleted"]), "{}", cancelled.message);
     assert!(!dir.join("cancel.csv").exists());
     assert!(!PathBuf::from(format!("{}.partial", dir.join("cancel.csv").display())).exists());
 
@@ -576,7 +581,7 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     failing.fail_after_rows = Some(1);
     let failed = live::run_export(&session, &failing).await;
     assert!(!failed.success);
-    assert!(failed.message.contains("不会冒充完整结果"));
+    assert!(message_has_any(&failed.message, &["不会冒充完整结果", "will not be presented as a complete result"]), "{}", failed.message);
     let residual = PathBuf::from(failed.residual_path.unwrap());
     assert!(residual.exists());
     let residual_body = fs::read_to_string(&residual).unwrap();
@@ -626,7 +631,7 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
 
     let missing = live::run_export(&session, &spec("missing", ExportMode::TableFull, &dir.join("missing").join("out.csv").display().to_string(), 0, false, "", true)).await;
     assert!(!missing.success);
-    assert!(missing.message.contains("路径不可写"));
+    assert!(message_has_any(&missing.message, &["路径不可写", "Path not writable"]), "{}", missing.message);
     assert!(missing.residual_path.is_none());
 
     match &session {
@@ -1138,7 +1143,7 @@ async fn xlsx_full_export_writes_select_and_table_rows_and_skips_updates() {
     assert_eq!(denied.status, "blocked");
     let not_read_only = [crate::i18n::text(crate::i18n::Locale::ZhCn, "export.gate.notReadOnly"), crate::i18n::text(crate::i18n::Locale::En, "export.gate.notReadOnly")];
     assert!(not_read_only.contains(&denied.message), "{}", denied.message);
-    assert!(!denied.message.contains("未知导出格式"), "{}", denied.message);
+    assert!(!message_has_any(&denied.message, &["未知导出格式", "Unknown export format"]), "{}", denied.message);
     assert!(denied.path.is_none());
     assert!(!update_path.exists());
     assert!(!PathBuf::from(format!("{}.partial", update_path.display())).exists());

@@ -81,7 +81,10 @@ impl TaskLog {
 /// 代次已取消时，迟到的成功结果也不能改回完成。
 pub fn prefer_cancel(mut task: TaskView, cancelled: bool) -> TaskView {
     if cancelled && task.phase != Phase::Cancelled {
-        task.detail = format!("已取消。实际完成范围 {} 行。{}", task.done_rows, task.detail);
+        task.detail = crate::i18n::fill(
+            &crate::i18n::text(crate::i18n::interface_locale(), "export.task.cancelledPreferred"),
+            &[("n", &task.done_rows.to_string()), ("detail", &task.detail)],
+        );
         task.phase = Phase::Cancelled;
         task.success = false;
         task.path = None;
