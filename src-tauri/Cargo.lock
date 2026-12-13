@@ -8201,7 +8201,7 @@ dependencies = [
 
 [[package]]
 name = "rillsql"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "argon2 0.5.3",
  "async-trait",
