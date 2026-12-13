@@ -18087,3 +18087,1489 @@ fn snippet_delete_layer_traps_tab_inside_while_it_is_open(cx: &mut gpui_kit::Tes
     assert!(snippet.listed(), "取消确认不写盘");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// T9：离屏核验入口（默认忽略）。
+//
+// 真实 Windows 渲染器 + 隐藏窗口（`show: false`、`focus: false`）：窗口从不显示、不抢焦点，
+// 不调用任何系统级输入或截屏接口；画面由 `Window::render_to_image` 画进离屏纹理后读回像素。
+// 状态全部走 crate 内 API（`perform`、模型字段、`plant_*`、服务夹具）与窗口内的合成事件
+// （`TestWindowExt` 的 click / press 只向窗口自身派发事件，不触碰系统输入）。
+// 只在显式 `-- --ignored offscreen_verification_capture` 时运行；普通 `cargo test` 不受影响。
+//
+// 环境变量：
+//   RILLSQL_T9_OUT   必填：截图输出目录
+//   RILLSQL_T9_DATA  可选：隔离的数据目录（默认 C:/Users/Public/rillsql-t9/data）
+//   RILLSQL_T9_ONLY  可选：只跑名字里含该子串的用例
+// ============================================================================
+
+static T9_CRC: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+
+fn t9_crc_table() -> &'static [u32; 256] {
+    T9_CRC.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (index, slot) in table.iter_mut().enumerate() {
+            let mut value = index as u32;
+            for _ in 0..8 {
+                value = if value & 1 == 1 { 0xEDB8_8320 ^ (value >> 1) } else { value >> 1 };
+            }
+            *slot = value;
+        }
+        table
+    })
+}
+
+fn t9_crc32(chunks: &[&[u8]]) -> u32 {
+    let table = t9_crc_table();
+    let mut crc = 0xFFFF_FFFFu32;
+    for chunk in chunks {
+        for byte in chunk.iter() {
+            crc = table[((crc ^ *byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn t9_adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for byte in chunk {
+            a += *byte as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+const T9_LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const T9_LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const T9_DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const T9_DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+struct T9BitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    bits: u32,
+}
+
+impl T9BitWriter {
+    fn new() -> Self {
+        Self { out: Vec::new(), acc: 0, bits: 0 }
+    }
+
+    /// 原始比特：低位在前。
+    fn put(&mut self, value: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.acc |= (value as u64) << self.bits;
+        self.bits += count;
+        while self.bits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    /// 霍夫曼码：高位在前。
+    fn put_code(&mut self, code: u32, count: u32) {
+        for index in (0..count).rev() {
+            self.put((code >> index) & 1, 1);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+fn t9_fixed_symbol(writer: &mut T9BitWriter, symbol: u32) {
+    match symbol {
+        0..=143 => writer.put_code(0x30 + symbol, 8),
+        144..=255 => writer.put_code(0x190 + (symbol - 144), 9),
+        256..=279 => writer.put_code(symbol - 256, 7),
+        _ => writer.put_code(0xC0 + (symbol - 280), 8),
+    }
+}
+
+fn t9_hash3(bytes: &[u8]) -> usize {
+    ((bytes[0] as usize) << 10 ^ (bytes[1] as usize) << 5 ^ bytes[2] as usize) & ((1 << 15) - 1)
+}
+
+/// 固定霍夫曼 + 贪心 LZ77：不依赖任何压缩库，输出标准 deflate 流。
+fn t9_deflate(data: &[u8]) -> Vec<u8> {
+    let mut writer = T9BitWriter::new();
+    writer.put(1, 1); // 最后一个块
+    writer.put(1, 2); // 固定霍夫曼
+    let mut head = vec![-1i32; 1 << 15];
+    let mut prev = vec![-1i32; data.len().max(1)];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if pos + 3 <= data.len() {
+            let hash = t9_hash3(&data[pos..pos + 3]);
+            let mut candidate = head[hash];
+            let mut chain = 0;
+            while candidate >= 0 && chain < 16 {
+                let from = candidate as usize;
+                if pos - from > 32768 {
+                    break;
+                }
+                let limit = (data.len() - pos).min(258);
+                let mut len = 0usize;
+                while len < limit && data[from + len] == data[pos + len] {
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_dist = pos - from;
+                    if len >= 258 {
+                        break;
+                    }
+                }
+                candidate = prev[from];
+                chain += 1;
+            }
+            prev[pos] = head[hash];
+            head[hash] = pos as i32;
+        }
+        if best_len >= 3 {
+            let mut length_index = 28usize;
+            while length_index > 0 && T9_LEN_BASE[length_index] as usize > best_len {
+                length_index -= 1;
+            }
+            t9_fixed_symbol(&mut writer, 257 + length_index as u32);
+            if T9_LEN_EXTRA[length_index] > 0 {
+                writer.put((best_len - T9_LEN_BASE[length_index] as usize) as u32, T9_LEN_EXTRA[length_index] as u32);
+            }
+            let mut dist_index = 29usize;
+            while dist_index > 0 && T9_DIST_BASE[dist_index] as usize > best_dist {
+                dist_index -= 1;
+            }
+            writer.put_code(dist_index as u32, 5);
+            if T9_DIST_EXTRA[dist_index] > 0 {
+                writer.put((best_dist - T9_DIST_BASE[dist_index] as usize) as u32, T9_DIST_EXTRA[dist_index] as u32);
+            }
+            for offset in 1..best_len {
+                let at = pos + offset;
+                if at + 3 <= data.len() {
+                    let hash = t9_hash3(&data[at..at + 3]);
+                    prev[at] = head[hash];
+                    head[hash] = at as i32;
+                }
+            }
+            pos += best_len;
+        } else {
+            t9_fixed_symbol(&mut writer, data[pos] as u32);
+            pos += 1;
+        }
+    }
+    t9_fixed_symbol(&mut writer, 256);
+    writer.finish()
+}
+
+fn t9_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&t9_crc32(&[kind, data]).to_be_bytes());
+}
+
+/// RGBA8、无过滤、单个 IDAT 的 PNG。
+fn t9_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let stride = width as usize * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for row in 0..height as usize {
+        raw.push(0u8);
+        raw.extend_from_slice(&pixels[row * stride..(row + 1) * stride]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() / 4 + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    zlib.extend_from_slice(&t9_deflate(&raw));
+    zlib.extend_from_slice(&t9_adler32(&raw).to_be_bytes());
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    t9_chunk(&mut out, b"IHDR", &header);
+    t9_chunk(&mut out, b"IDAT", &zlib);
+    t9_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+struct T9BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+}
+
+impl<'a> T9BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, bit: 0 }
+    }
+
+    fn bit(&mut self) -> Result<u32, String> {
+        if self.pos >= self.data.len() {
+            return Err("压缩流提前结束".to_owned());
+        }
+        let value = (self.data[self.pos] >> self.bit) & 1;
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+        Ok(value as u32)
+    }
+
+    fn bits(&mut self, count: u32) -> Result<u32, String> {
+        let mut value = 0u32;
+        for index in 0..count {
+            value |= self.bit()? << index;
+        }
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+fn t9_fixed_symbol_read(reader: &mut T9BitReader<'_>) -> Result<u32, String> {
+    let mut code = 0u32;
+    let mut len = 0u32;
+    loop {
+        code = (code << 1) | reader.bit()?;
+        len += 1;
+        if len == 7 && code <= 0x17 {
+            return Ok(code + 256);
+        }
+        if len == 8 && (0x30..=0xBF).contains(&code) {
+            return Ok(code - 0x30);
+        }
+        if len == 8 && (0xC0..=0xC7).contains(&code) {
+            return Ok(code - 0xC0 + 280);
+        }
+        if len == 9 && (0x190..=0x1FF).contains(&code) {
+            return Ok(code - 0x190 + 144);
+        }
+        if len > 9 {
+            return Err("固定霍夫曼码非法".to_owned());
+        }
+    }
+}
+
+fn t9_inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = T9BitReader::new(data);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = reader.bit()?;
+        let kind = reader.bits(2)?;
+        match kind {
+            0 => {
+                reader.align();
+                if reader.pos + 4 > reader.data.len() {
+                    return Err("存储块头不完整".to_owned());
+                }
+                let len = u16::from_le_bytes([reader.data[reader.pos], reader.data[reader.pos + 1]]) as usize;
+                let check = u16::from_le_bytes([reader.data[reader.pos + 2], reader.data[reader.pos + 3]]) as usize;
+                if len ^ 0xFFFF != check {
+                    return Err("存储块长度校验失败".to_owned());
+                }
+                reader.pos += 4;
+                if reader.pos + len > reader.data.len() {
+                    return Err("存储块数据不完整".to_owned());
+                }
+                out.extend_from_slice(&reader.data[reader.pos..reader.pos + len]);
+                reader.pos += len;
+            }
+            1 => loop {
+                let symbol = t9_fixed_symbol_read(&mut reader)?;
+                if symbol < 256 {
+                    out.push(symbol as u8);
+                    continue;
+                }
+                if symbol == 256 {
+                    break;
+                }
+                let index = (symbol - 257) as usize;
+                if index >= 29 {
+                    return Err("长度码非法".to_owned());
+                }
+                let length = T9_LEN_BASE[index] as usize + reader.bits(T9_LEN_EXTRA[index] as u32)? as usize;
+                let mut dist_code = 0u32;
+                for _ in 0..5 {
+                    dist_code = (dist_code << 1) | reader.bit()?;
+                }
+                let dist_index = dist_code as usize;
+                if dist_index >= 30 {
+                    return Err("距离码非法".to_owned());
+                }
+                let distance = T9_DIST_BASE[dist_index] as usize + reader.bits(T9_DIST_EXTRA[dist_index] as u32)? as usize;
+                if distance > out.len() {
+                    return Err("距离越界".to_owned());
+                }
+                let start = out.len() - distance;
+                for offset in 0..length {
+                    let byte = out[start + offset];
+                    out.push(byte);
+                }
+            },
+            _ => return Err("只支持存储块与固定霍夫曼块".to_owned()),
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// 读回自己写出的 PNG：逐块校验 CRC、还原 deflate、核对 Adler32 与像素。
+fn t9_png_decode(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    if bytes.len() < 8 || bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
+        return Err("PNG 签名不对".to_owned());
+    }
+    let mut pos = 8usize;
+    let (mut width, mut height) = (0u32, 0u32);
+    let mut idat: Vec<u8> = Vec::new();
+    let mut ended = false;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if pos + 12 + len > bytes.len() {
+            return Err("块不完整".to_owned());
+        }
+        let kind = &bytes[pos + 4..pos + 8];
+        let data = &bytes[pos + 8..pos + 8 + len];
+        let crc = u32::from_be_bytes([bytes[pos + 8 + len], bytes[pos + 9 + len], bytes[pos + 10 + len], bytes[pos + 11 + len]]);
+        if t9_crc32(&[kind, data]) != crc {
+            return Err(format!("CRC 不一致：{}", String::from_utf8_lossy(kind)));
+        }
+        match kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if data[8] != 8 || data[9] != 6 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+                    return Err("只支持 RGBA8、无过滤、不交织".to_owned());
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => {
+                ended = true;
+                break;
+            }
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    if !ended {
+        return Err("没有 IEND".to_owned());
+    }
+    if idat.len() < 6 || idat[0] != 0x78 {
+        return Err("zlib 头不对".to_owned());
+    }
+    let body = &idat[2..idat.len() - 4];
+    let adler = u32::from_be_bytes([idat[idat.len() - 4], idat[idat.len() - 3], idat[idat.len() - 2], idat[idat.len() - 1]]);
+    let raw = t9_inflate(body)?;
+    if t9_adler32(&raw) != adler {
+        return Err("Adler32 不一致".to_owned());
+    }
+    let stride = width as usize * 4;
+    if raw.len() != (stride + 1) * height as usize {
+        return Err(format!("行数据长度不对：{} != {}", raw.len(), (stride + 1) * height as usize));
+    }
+    let mut pixels = Vec::with_capacity(stride * height as usize);
+    for row in 0..height as usize {
+        let start = row * (stride + 1);
+        if raw[start] != 0 {
+            return Err("只支持无过滤行".to_owned());
+        }
+        pixels.extend_from_slice(&raw[start + 1..start + 1 + stride]);
+    }
+    Ok((width, height, pixels))
+}
+
+#[derive(Clone)]
+struct T9Cell {
+    locale: &'static str,
+    theme: &'static str,
+    density: &'static str,
+    width: f32,
+    height: f32,
+    focus: bool,
+}
+
+impl T9Cell {
+    fn new(locale: &'static str, theme: &'static str, density: &'static str, width: f32, height: f32, focus: bool) -> Self {
+        Self { locale, theme, density, width, height, focus }
+    }
+
+    fn tag(&self) -> String {
+        format!("{}_{}_{}_{}x{}", self.locale, self.theme, self.density, self.width as i32, self.height as i32)
+    }
+
+    fn locale_command(&self) -> &'static str {
+        if self.locale == "en" {
+            "locale-en"
+        } else {
+            "locale-zh"
+        }
+    }
+
+    fn theme_command(&self) -> &'static str {
+        if self.theme == "dark" {
+            "theme-dark"
+        } else {
+            "theme-light"
+        }
+    }
+
+    fn density_command(&self) -> &'static str {
+        match self.density {
+            "compact" => "density-compact",
+            "relaxed" => "density-relaxed",
+            _ => "density-standard",
+        }
+    }
+}
+
+fn t9_cells() -> Vec<T9Cell> {
+    vec![
+        T9Cell::new("en", "dark", "standard", 1360., 900., true),
+        T9Cell::new("en", "dark", "standard", 760., 820., false),
+        T9Cell::new("en", "dark", "standard", 640., 800., false),
+        T9Cell::new("zh", "light", "standard", 1360., 900., false),
+        T9Cell::new("zh", "light", "standard", 760., 820., false),
+        T9Cell::new("en", "dark", "compact", 760., 820., false),
+        T9Cell::new("en", "dark", "relaxed", 760., 820., false),
+        T9Cell::new("en", "light", "standard", 1360., 900., false),
+    ]
+}
+
+const T9_SCENARIOS: [&str; 13] = [
+    "conn-form-readonly-switch",
+    "explorer-tab-status-readonly",
+    "grid-readonly-marker",
+    "grid-readonly-reason-writable",
+    "write-refused",
+    "exchange-full-export-confirm",
+    "export-task-sent-statement",
+    "import-create-table-confirm",
+    "settings-snippets",
+    "settings-keybindings-rebind",
+    "settings-keybinding-restore-rejected",
+    "plan-menu-two-modes",
+    "plan-actual-vs-estimated",
+];
+
+const T9_FOCUS_SCENARIOS: [&str; 4] = [
+    "focus-snippet-save",
+    "focus-snippet-delete-trap",
+    "focus-snippet-form-cancel",
+    "focus-settings-section-switch",
+];
+
+fn t9_statement(sql: &str, sent: Option<&str>, columns: &[&str], rows: Vec<Vec<&str>>) -> crate::query::desk::StatementView {
+    crate::query::desk::StatementView {
+        sql: sql.to_owned(),
+        sent_sql: sent.map(str::to_owned),
+        rewrite: None,
+        rewrite_anchor: None,
+        status: "ok".to_owned(),
+        message: String::new(),
+        columns: columns.iter().map(|name| (*name).to_owned()).collect(),
+        rows: rows.into_iter().map(|row| row.into_iter().map(|cell| Some(cell.to_owned())).collect()).collect(),
+        truncated: false,
+        affected: None,
+        elapsed_ms: Some(3),
+        error_at: None,
+        error_code: None,
+        range: None,
+        error_mark: None,
+        result_set: None,
+    }
+}
+
+fn t9_plan_statement() -> crate::query::desk::StatementView {
+    let json = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1800,
+        "Actual Total Time": 12.5, "Actual Rows": 1700, "Actual Loops": 3,
+        "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 55.0, "Plan Rows": 5000,
+                   "Actual Total Time": 4.25, "Actual Rows": 4990, "Actual Loops": 1}]}}]"#;
+    t9_statement(
+        "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id",
+        None,
+        &["QUERY PLAN"],
+        vec![vec![json]],
+    )
+}
+
+struct T9Fixture {
+    services: Arc<AppServices>,
+    rows: Vec<ConnectionRecord>,
+    export_path: std::path::PathBuf,
+    import_path: std::path::PathBuf,
+}
+
+/// 隔离的 SQLite 夹具：两条真实连接（一条只读、一条可写）与两张通用表。
+fn t9_fixture(data: &std::path::Path) -> T9Fixture {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let directory = data.to_path_buf();
+    crate::app::views::grid::runtime_for_views().spawn(async move {
+        let read_only_file = directory.join("demo-uat.sqlite");
+        let writable_file = directory.join("shop-main.sqlite");
+        for (path, statements) in [
+            (
+                &read_only_file,
+                vec![
+                    "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT)".to_owned(),
+                    "INSERT INTO customers (id, name, city) VALUES (1, 'ada', 'berlin'), (2, 'linus', 'oslo'), (3, 'grace', 'york')".to_owned(),
+                ],
+            ),
+            (
+                &writable_file,
+                vec![
+                    "CREATE TABLE orders (id INTEGER PRIMARY KEY, label TEXT NOT NULL, amount INTEGER)".to_owned(),
+                    "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".to_owned(),
+                    "INSERT INTO customers (id, name) VALUES (1, 'ada'), (2, 'linus')".to_owned(),
+                ],
+            ),
+        ] {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path).create_if_missing(true))
+                .await
+                .expect("fixture pool");
+            for sql in statements {
+                // 夹具语句由用例自己给出，不接收外部输入。
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.expect("fixture statement");
+            }
+            pool.close().await;
+        }
+        // 可写库里放 500 行订单，供全量导出核对行数。
+        {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&writable_file))
+                .await
+                .expect("writable pool");
+            for index in 1..=500i64 {
+                sqlx::query("INSERT INTO orders (id, label, amount) VALUES (?, ?, ?)")
+                    .bind(index)
+                    .bind(format!("order-{index}"))
+                    .bind(index * 10)
+                    .execute(&pool)
+                    .await
+                    .expect("order row");
+            }
+            pool.close().await;
+        }
+        let export_dir = directory.join("export");
+        std::fs::create_dir_all(&export_dir).expect("export dir");
+        let import_path = directory.join("import-orders.csv");
+        std::fs::write(&import_path, "id,label,amount\n1,order-1,10\n2,order-2,20\n3,order-3,30\n").expect("import csv");
+
+        let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(directory.join("connections.sqlite")))));
+        for (id, name, path, read_only) in [
+            ("ro", "demo-uat", &read_only_file, true),
+            ("rw", "shop-main", &writable_file, false),
+        ] {
+            let mut draft = crate::connections::model::ConnectionDraft::blank(Engine::Sqlite);
+            draft.id = Some(id.to_owned());
+            draft.name = name.to_owned();
+            draft.file_path = path.display().to_string();
+            draft.read_only = read_only;
+            services
+                .connections
+                .save(draft, crate::connections::model::SecretInput::default())
+                .await
+                .map_err(|error| error.message())
+                .expect("save connection");
+            let outcome = services
+                .connections
+                .open(id, crate::connections::model::SecretInput::default())
+                .await
+                .expect("open connection");
+            assert!(outcome.connected, "夹具连接没有打开：{}", id);
+        }
+        {
+            let mut draft = crate::connections::model::ConnectionDraft::blank(Engine::Postgres);
+            draft.id = Some("pg".to_owned());
+            draft.name = "pg-demo".to_owned();
+            draft.host = "127.0.0.1".to_owned();
+            draft.port = "5432".to_owned();
+            draft.database = "shop".to_owned();
+            draft.username = "postgres".to_owned();
+            services
+                .connections
+                .save(draft, crate::connections::model::SecretInput::default())
+                .await
+                .map_err(|error| error.message())
+                .expect("save pg connection");
+        }
+        let _ = tx.send((
+            services,
+            vec![record_for("ro", "demo-uat", Engine::Sqlite), record_for("rw", "shop-main", Engine::Sqlite), record_for("pg", "pg-demo", Engine::Postgres)],
+            export_dir.join("orders-full.csv"),
+            import_path,
+        ));
+    });
+    let (services, mut rows, export_path, import_path) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("T9 夹具");
+    // 模型里的连接行与真实配置一致：只读那条打开只读。
+    if let Some(row) = rows.iter_mut().find(|row| row.saved.id == "ro") {
+        row.saved.read_only = true;
+    }
+    T9Fixture { services, rows, export_path, import_path }
+}
+
+async fn t9_wait(cx: &mut gpui_kit::AsyncApp, millis: u64) {
+    cx.background_executor().timer(std::time::Duration::from_millis(millis)).await;
+}
+
+async fn t9_poll<F>(cx: &mut gpui_kit::AsyncApp, millis: u64, mut ready: F) -> bool
+where
+    F: FnMut(&mut gpui_kit::AsyncApp) -> bool,
+{
+    let mut waited = 0u64;
+    loop {
+        if ready(cx) {
+            return true;
+        }
+        if waited >= millis {
+            return false;
+        }
+        t9_wait(cx, 50).await;
+        waited += 50;
+    }
+}
+
+fn t9_open_window(
+    cx: &mut gpui_kit::App,
+    services: Arc<AppServices>,
+    width: f32,
+    height: f32,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<super::view::Workbench>) {
+    let bounds = gpui_kit::Bounds {
+        origin: gpui_kit::Point::default(),
+        size: gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)),
+    };
+    let (window, view) = gpui_kit::open_window(
+        gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+            show: false,
+            focus: false,
+            ..Default::default()
+        },
+        cx,
+        |window, cx| cx.new(|cx| super::view::Workbench::with_services(window, cx, services, false)),
+    )
+    .expect("offscreen window");
+    let shell = view.read(cx).shell().clone();
+    crate::app::install_workbench_actions(cx, &view);
+    crate::app::install_menus(cx, &shell);
+    (window, view)
+}
+
+async fn t9_resize(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncApp, width: f32, height: f32) {
+    let size = gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height));
+    window.update(cx, |_, window, _| window.resize(size)).expect("resize");
+    for _ in 0..240 {
+        t9_wait(cx, 25).await;
+        let now = window.update(cx, |_, window, _| window.bounds().size).expect("bounds");
+        if f32::from(now.width) >= width - 0.5 && f32::from(now.height) >= height - 0.5 {
+            return;
+        }
+    }
+}
+
+async fn t9_shot(
+    window: gpui_kit::AnyWindowHandle,
+    cx: &mut gpui_kit::AsyncApp,
+    out: &std::path::Path,
+    stem: &str,
+) -> Result<(u32, u32), String> {
+    for _ in 0..3 {
+        t9_wait(cx, 40).await;
+    }
+    let image = window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_to_image()
+        })
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let (width, height) = (image.width(), image.height());
+    let pixels = image.as_raw();
+    if pixels.len() != width as usize * height as usize * 4 {
+        return Err(format!("像素长度不对：{} != {}", pixels.len(), width as usize * height as usize * 4));
+    }
+    let path = out.join(format!("{stem}.png"));
+    let encoded = t9_png(pixels, width, height);
+    std::fs::write(&path, &encoded).map_err(|error| error.to_string())?;
+    let (decoded_width, decoded_height, decoded) = t9_png_decode(&path)?;
+    if decoded_width != width || decoded_height != height || decoded != *pixels {
+        return Err(format!("{stem}：写出的 PNG 读回后与画面不一致"));
+    }
+    println!("T9 SHOT {stem} {width}x{height} {} bytes", encoded.len());
+    Ok((width, height))
+}
+
+fn t9_query_tab(view: &gpui_kit::Entity<super::view::Workbench>, cx: &mut gpui_kit::App, connection: &str, name: &str, database: &str, engine: &str, sql: &str) {
+    view.update(cx, |view, cx| {
+        view.perform("new-query", cx);
+        let tab = view.model.active_tab.clone().expect("query item");
+        view.model.set_query_target(&tab, Some(connection.to_owned()), Some(name.to_owned()), Some(database.to_owned()), Some(engine.to_owned()));
+        query_item(&mut view.model).draft = sql.to_owned();
+        cx.notify();
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn t9_scenario(
+    name: &str,
+    cx: &mut gpui_kit::AsyncApp,
+    window: gpui_kit::AnyWindowHandle,
+    view: &gpui_kit::Entity<super::view::Workbench>,
+    fixture: &T9Fixture,
+    out: &std::path::Path,
+    stem: &str,
+) -> Result<(), String> {
+    match name {
+        "conn-form-readonly-switch" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.perform("new-connection", cx);
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 400).await;
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let toggled = view.model.connections.toggle_read_only();
+                    assert!(toggled, "只读开关应当在草稿上翻转");
+                    cx.notify();
+                })
+            });
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "explorer-tab-status-readonly" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(view, cx, "ro", "demo-uat", "main", "sqlite", "SELECT id, name FROM customers");
+            });
+            t9_wait(cx, 500).await;
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "grid-readonly-marker" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    let _ = view.model.dispatch("open-table:ro|demo-uat|main||customers|sqlite|dev");
+                    cx.notify();
+                })
+            });
+            let loaded = t9_poll(cx, 20000, |cx| {
+                cx.update(|cx| !view.read(cx).table_cell(0, 0, cx).is_empty())
+            })
+            .await;
+            println!("T9 grid loaded={loaded}");
+            cx.update(|cx| {
+                fixture.services.query.note_read_only("ro", true);
+                view.update(cx, |view, cx| view.sync_read_only_panes(cx));
+            });
+            t9_wait(cx, 400).await;
+            let reason = cx.update(|cx| view.read(cx).table.read(cx).menu_facts().readonly_reason);
+            println!("T9 table grid readonly_reason={reason}");
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "grid-readonly-reason-writable" => {
+            // 可写连接上不可编辑的查询结果用的是同一枚只读徽标，原因不同。
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(view, cx, "rw", "shop-main", "main", "sqlite", "SELECT COUNT(*) AS total FROM orders");
+            });
+            t9_wait(cx, 400).await;
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let pane = view.query.clone();
+                    pane.update(cx, |pane, cx| {
+                        pane.plant_run(vec![t9_statement("SELECT COUNT(*) AS total FROM orders", None, &["total"], vec![vec!["500"]])], cx);
+                    });
+                })
+            });
+            t9_wait(cx, 500).await;
+            let reason = cx.update(|cx| view.read(cx).query.read(cx).grid_menu_facts(cx).readonly_reason);
+            println!("T9 writable-connection grid readonly_reason={reason}");
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "write-refused" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(view, cx, "ro", "demo-uat", "main", "sqlite", "UPDATE customers SET city = 'lyon' WHERE id = 1");
+            });
+            t9_wait(cx, 600).await;
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
+            let refused = t9_poll(cx, 15000, |cx| {
+                cx.update(|cx| !view.read(cx).query_note(cx).is_empty())
+            })
+            .await;
+            println!("T9 write refused note={refused}");
+            // 拒绝原因完整写在「消息」页：切过去再截图，状态栏那一行是截断的。
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let pane = view.query.clone();
+                    pane.update(cx, |pane, cx| pane.command("query-view:messages", cx));
+                })
+            });
+            t9_wait(cx, 400).await;
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "exchange-full-export-confirm" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(view, cx, "rw", "shop-main", "main", "sqlite", "SELECT id, label FROM orders");
+            });
+            t9_wait(cx, 400).await;
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let pane = view.query.clone();
+                    pane.update(cx, |pane, cx| {
+                        let mut statement = t9_statement(
+                            "SELECT id, label FROM orders",
+                            Some("SELECT id, label FROM orders LIMIT 100"),
+                            &["id", "label"],
+                            vec![vec!["1", "order-1"], vec!["2", "order-2"]],
+                        );
+                        statement.truncated = true;
+                        pane.plant_run(vec![statement], cx);
+                    });
+                    view.perform("open-exchange", cx);
+                })
+            });
+            t9_wait(cx, 500).await;
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("exchange-export-full", cx)));
+            t9_wait(cx, 400).await;
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "export-task-sent-statement" => {
+            let sql = "SELECT id, label FROM orders";
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(view, cx, "rw", "shop-main", "main", "sqlite", sql);
+            });
+            t9_wait(cx, 400).await;
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let pane = view.query.clone();
+                    pane.update(cx, |pane, cx| {
+                        let mut statement = t9_statement(sql, Some("SELECT id, label FROM orders LIMIT 100"), &["id", "label"], vec![vec!["1", "order-1"]]);
+                        statement.truncated = true;
+                        pane.plant_run(vec![statement], cx);
+                    });
+                    view.perform("open-exchange", cx);
+                })
+            });
+            t9_wait(cx, 500).await;
+            // 上一格的导出文件还在的话，这次导出会被拒：先删掉，保证每格都真的重新执行一遍。
+            let _ = std::fs::remove_file(&fixture.export_path);
+            let path = fixture.export_path.display().to_string();
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let request = crate::grid::commands::ExportRequest {
+                        id: format!("full-{}", uuid::Uuid::new_v4()),
+                        mode: "query".to_owned(),
+                        table: crate::grid::commands::TableRef {
+                            connection_id: "rw".to_owned(),
+                            database: "main".to_owned(),
+                            schema: String::new(),
+                            table: "query-result".to_owned(),
+                            engine: "sqlite".to_owned(),
+                            include_foreign_keys: false,
+                        },
+                        filters: Vec::new(),
+                        sort: None,
+                        search: None,
+                        filter_expression: None,
+                        limit: 0,
+                        truncated: false,
+                        statement: sql.to_owned(),
+                        acknowledged: true,
+                        path: path.clone(),
+                        delimiter: ",".to_owned(),
+                        null_token: "NULL".to_owned(),
+                        bom: true,
+                        header: true,
+                        format: "csv".to_owned(),
+                    };
+                    let pane = view.exchange.clone();
+                    pane.update(cx, |pane, _cx| pane.stage_export(request));
+                    view.perform("exchange-full-confirm", cx);
+                })
+            });
+            let finished = t9_poll(cx, 60000, |cx| {
+                cx.update(|cx| view.read(cx).exchange_tasks(cx).iter().any(|task| !task.running_now() && task.sent_sql.is_some()))
+            })
+            .await;
+            t9_shot(window, cx, out, &format!("{stem}-top")).await?;
+            for (index, delta) in [-700.0f32, -900.0].into_iter().enumerate() {
+                window
+                    .update(cx, |_, window, cx| {
+                        use gpui_kit::InputEvent as _;
+                        window.render_frame(cx);
+                        let width = f32::from(window.bounds().size.width);
+                        let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
+                        let event = gpui_kit::ScrollEvent {
+                            position,
+                            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(delta))),
+                            modifiers: Default::default(),
+                            ..Default::default()
+                        };
+                        window.dispatch_event(event.to_platform_input(), cx);
+                        window.render_frame(cx);
+                    })
+                    .map_err(|error| error.to_string())?;
+                t9_wait(cx, 300).await;
+                t9_shot(window, cx, out, &format!("{stem}-scroll{}", index + 1)).await?;
+            }
+            let detail = cx.update(|cx| {
+                let view = view.read(cx);
+                let tasks = view.exchange_tasks(cx);
+                let sent = tasks.iter().filter_map(|task| task.sent_sql.clone()).collect::<Vec<_>>();
+                (sent, view.query_editor_text(cx), view.query.read(cx).draft(), view.exchange_text(cx))
+            });
+            println!("T9 export finished={finished} sent={:?} editor={:?} draft={:?}", detail.0, detail.1, detail.2);
+            if !finished {
+                println!("T9 export panel text={}", detail.3);
+            }
+            if detail.0.first().map(String::as_str) != Some(sql) {
+                return Err(format!("任务详情里的实际发送语句与用户语句不一致：{:?}", detail.0));
+            }
+            if detail.1 != sql && detail.2 != sql {
+                return Err(format!("编辑器文本与用户语句不一致：{:?}", detail.1));
+            }
+        }
+        "import-create-table-confirm" => {
+            // 来源工作项是一张真实存在的表；面板来源改成一张库里没有的表，导入目标因此进入「建表并导入」。
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    let _ = view.model.dispatch("open-table:rw|shop-main|main||orders|sqlite|dev");
+                    cx.notify();
+                })
+            });
+            let loaded = t9_poll(cx, 20000, |cx| cx.update(|cx| !view.read(cx).table_cell(0, 0, cx).is_empty())).await;
+            println!("T9 import source loaded={loaded}");
+            // 等表数据读取完全落定：来源版本一变，外壳会把面板来源重新绑回工作项。
+            t9_wait(cx, 1500).await;
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("open-exchange", cx)));
+            t9_wait(cx, 800).await;
+            let path = fixture.import_path.clone();
+            for attempt in 0..3 {
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        let item = view.model.active_tab.clone();
+                        let pane = view.exchange.clone();
+                        pane.update(cx, |pane, cx| {
+                            let source = crate::app::views::export::ExchangeSource {
+                                kind: crate::app::views::export::ExchangeSourceKind::Table,
+                                item,
+                                table: Some(crate::grid::commands::TableRef {
+                                    connection_id: "rw".to_owned(),
+                                    database: "main".to_owned(),
+                                    schema: String::new(),
+                                    table: "orders_new".to_owned(),
+                                    engine: "sqlite".to_owned(),
+                                    include_foreign_keys: false,
+                                }),
+                                columns: vec!["id".to_owned(), "label".to_owned(), "amount".to_owned()],
+                                rows: vec![vec![Some("1".to_owned()), Some("order-1".to_owned()), Some("10".to_owned())]],
+                                truncated: false,
+                                running: false,
+                                label: "orders_new".to_owned(),
+                                context: "shop-main / main".to_owned(),
+                                preview_bytes: None,
+                                condition: Default::default(),
+                                query: None,
+                            };
+                            pane.bind_source(source);
+                            pane.preview_file(path.clone(), crate::export::ImportEntry::Dialog, cx);
+                        });
+                    })
+                });
+                if t9_poll(cx, 8000, |cx| {
+                    cx.update(|cx| view.read(cx).exchange_text(cx).to_uppercase().contains("CREATE TABLE"))
+                })
+                .await
+                {
+                    println!("T9 import create draft=true attempt={attempt}");
+                    break;
+                }
+                println!("T9 import create draft not ready, attempt={attempt}");
+                t9_wait(cx, 600).await;
+            }
+            t9_shot(window, cx, out, &format!("{stem}-top")).await?;
+            for (index, delta) in [-700.0f32, -900.0].into_iter().enumerate() {
+                window
+                    .update(cx, |_, window, cx| {
+                        use gpui_kit::InputEvent as _;
+                        window.render_frame(cx);
+                        let width = f32::from(window.bounds().size.width);
+                        let position = gpui_kit::point(gpui_kit::px(width - 120.), gpui_kit::px(420.));
+                        let event = gpui_kit::ScrollEvent {
+                            position,
+                            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(delta))),
+                            modifiers: Default::default(),
+                            ..Default::default()
+                        };
+                        window.dispatch_event(event.to_platform_input(), cx);
+                        window.render_frame(cx);
+                    })
+                    .map_err(|error| error.to_string())?;
+                t9_wait(cx, 300).await;
+                t9_shot(window, cx, out, &format!("{stem}-scroll{}", index + 1)).await?;
+            }
+        }
+        "settings-snippets" => {
+            cx.update(|cx| {
+                let store = crate::state::snippets::global().expect("snippet store");
+                let _ = store.upsert(None, "demo-orders", "dord", "SELECT id, label\nFROM orders\nORDER BY id;");
+                let _ = store.upsert(None, "demo-customers", "dcus", "SELECT id, name FROM customers;");
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("snippet-new", cx);
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Name, "demo-report".into());
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Prefix, "drep".into());
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Body, "SELECT id,\n  label\nFROM orders;".into());
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 600).await;
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "settings-keybindings-rebind" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("keybinding-edit-command-palette", cx);
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 500).await;
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "settings-keybinding-restore-rejected" => {
+            let factory = if cfg!(target_os = "macos") { "Mod+Alt+L" } else { "Alt+Shift+L" };
+            cx.update(|cx| {
+                let store = crate::state::keybindings::global().expect("keybinding store");
+                store.set("reveal-active-tab", "Mod+Alt+E").expect("rebind");
+                store.set("quick-open", factory).expect("occupy");
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("keybinding-reset-reveal-active-tab", cx);
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 500).await;
+            let problem = cx.update(|cx| view.read(cx).model.keybindings.problem.clone());
+            println!("T9 keybinding problem={problem:?}");
+            t9_shot(window, cx, out, stem).await?;
+            cx.update(|_cx| {
+                if let Some(store) = crate::state::keybindings::global() {
+                    let _ = store.reset_all();
+                }
+            });
+        }
+        "plan-menu-two-modes" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(view, cx, "pg", "pg-demo", "shop", "postgres", "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id");
+            });
+            t9_wait(cx, 500).await;
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.click("query-act-explain", cx);
+                    window.render_frame(cx);
+                })
+                .map_err(|error| error.to_string())?;
+            t9_wait(cx, 400).await;
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "plan-actual-vs-estimated" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.connections.rows = fixture.rows.clone();
+                    view.model.connections.loaded = true;
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+                t9_query_tab(
+                    view,
+                    cx,
+                    "pg",
+                    "pg-demo",
+                    "shop",
+                    "postgres",
+                    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id",
+                );
+            });
+            t9_wait(cx, 400).await;
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let pane = view.query.clone();
+                    pane.update(cx, |pane, cx| pane.plant_run(vec![t9_plan_statement()], cx));
+                })
+            });
+            t9_wait(cx, 500).await;
+            t9_shot(window, cx, out, &format!("{stem}-canvas")).await?;
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.click("plan-view-list", cx);
+                    window.render_frame(cx);
+                })
+                .map_err(|error| error.to_string())?;
+            t9_wait(cx, 300).await;
+            t9_shot(window, cx, out, &format!("{stem}-list")).await?;
+        }
+        "focus-snippet-save" => {
+            let name = format!("demo-focus-{}", uuid::Uuid::new_v4().simple());
+            let prefix = format!("df{}", uuid::Uuid::new_v4().simple());
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("snippet-new", cx);
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Name, name.clone());
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Prefix, prefix.clone());
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Body, "SELECT 1".into());
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 500).await;
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-save", cx)));
+            t9_wait(cx, 400).await;
+            let focused = window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let focused = window.focused(cx);
+                    let target = view.read(cx).snippet_new_focus.clone();
+                    (focused.as_ref().is_some_and(|handle| *handle == target), focused.is_some())
+                })
+                .map_err(|error| error.to_string())?;
+            println!("T9 focus after save on-new-button={} has-focus={}", focused.0, focused.1);
+            t9_shot(window, cx, out, stem).await?;
+            let moved = window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.press("tab", cx);
+                    let focused = window.focused(cx);
+                    let target = view.read(cx).snippet_new_focus.clone();
+                    (focused.is_some(), focused.as_ref().is_some_and(|handle| *handle != target))
+                })
+                .map_err(|error| error.to_string())?;
+            println!("T9 focus after tab has-focus={} moved={}", moved.0, moved.1);
+            let _ = crate::state::snippets::global().map(|store| store.remove(&name));
+        }
+        "focus-snippet-delete-trap" => {
+            let name = format!("demo-trap-{}", uuid::Uuid::new_v4().simple());
+            let prefix = format!("dt{}", uuid::Uuid::new_v4().simple());
+            cx.update(|cx| {
+                let store = crate::state::snippets::global().expect("snippet store");
+                store.upsert(None, &name, &prefix, "SELECT 1").expect("seed snippet");
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("snippet-new", cx);
+                    view.perform(&format!("snippet-delete-{name}"), cx);
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 500).await;
+            t9_shot(window, cx, out, &format!("{stem}-open")).await?;
+            let mut escaped = 0;
+            for round in 0..4 {
+                let inside = window
+                    .update(cx, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.press("tab", cx);
+                        let trap = view.read(cx).snippet_delete_focus.clone();
+                        let cancel = view.read(cx).snippet_delete_cancel_focus.clone();
+                        let confirm = view.read(cx).snippet_delete_confirm_focus.clone();
+                        let focused = window.focused(cx);
+                        let ok = focused.is_some_and(|handle| handle == cancel || handle == confirm);
+                        (ok, trap.contains_focused(window, cx))
+                    })
+                    .map_err(|error| error.to_string())?;
+                if !inside.0 || !inside.1 {
+                    escaped += 1;
+                }
+                println!("T9 trap round={round} inside-layer={} trap-holds={}", inside.0, inside.1);
+            }
+            t9_shot(window, cx, out, &format!("{stem}-after-tab")).await?;
+            if escaped > 0 {
+                return Err(format!("确认层焦点陷阱失效 {escaped} 次"));
+            }
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.press("escape", cx);
+                })
+                .map_err(|error| error.to_string())?;
+            let _ = crate::state::snippets::global().map(|store| store.remove(&name));
+        }
+        "focus-snippet-form-cancel" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("snippet-new", cx);
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Name, "demo-draft".into());
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Prefix, "ddraft".into());
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Body, "SELECT 1".into());
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 400).await;
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    view.update(cx, |view, cx| view.fields.focus(DraftField::SnippetName, window, cx));
+                    window.render_frame(cx);
+                })
+                .map_err(|error| error.to_string())?;
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("snippet-cancel", cx)));
+            t9_wait(cx, 300).await;
+            let focused = window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let focused = window.focused(cx);
+                    let target = view.read(cx).snippet_new_focus.clone();
+                    (focused.as_ref().is_some_and(|handle| *handle == target), focused.is_some())
+                })
+                .map_err(|error| error.to_string())?;
+            println!("T9 focus after cancel on-new-button={} has-focus={}", focused.0, focused.1);
+            t9_shot(window, cx, out, stem).await?;
+        }
+        "focus-settings-section-switch" => {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.perform("settings", cx);
+                    view.perform("settings-section-editor", cx);
+                    view.perform("snippet-new", cx);
+                    view.model.snippets.set(crate::app::views::settings::SnippetField::Name, "demo-switch".into());
+                    cx.notify();
+                })
+            });
+            t9_wait(cx, 400).await;
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("settings-section-appearance", cx)));
+            t9_wait(cx, 400).await;
+            let focused = window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let before = window.focused(cx).is_some();
+                    window.press("tab", cx);
+                    let after = window.focused(cx).is_some();
+                    (before, after)
+                })
+                .map_err(|error| error.to_string())?;
+            println!("T9 focus after section switch before={} after-tab={}", focused.0, focused.1);
+            t9_shot(window, cx, out, stem).await?;
+        }
+        other => return Err(format!("未知用例：{other}")),
+    }
+    Ok(())
+}
+
+use futures::FutureExt as _;
+
+async fn t9_theme_sweep(cx: &mut gpui_kit::AsyncApp, fixture: &T9Fixture, out: &std::path::Path, only: Option<&str>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for preset in crate::ui::kit::ThemePreset::ALL {
+        for surface in ["settings-editor", "query"] {
+            let stem = format!("v3-theme-{}-{surface}_en_dark_standard_1360x900", preset.code());
+            if let Some(filter) = only {
+                if !stem.contains(filter) {
+                    continue;
+                }
+            }
+            let (window, view) = cx.update(|cx| t9_open_window(cx, Arc::clone(&fixture.services), 1360., 900.));
+            println!("T9 RUN {stem}");
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.perform("locale-en", cx);
+                    view.perform("theme-dark", cx);
+                    view.perform("density-standard", cx);
+                })
+            });
+            t9_resize(window, cx, 1360., 900.).await;
+            for _ in 0..8 {
+                let active = cx.update(|cx| crate::ui::kit::active_preset(cx));
+                if active == preset {
+                    break;
+                }
+                cx.update(|cx| view.update(cx, |view, cx| view.perform("editor-theme-next", cx)));
+                t9_wait(cx, 120).await;
+            }
+            let active = cx.update(|cx| crate::ui::kit::active_preset(cx));
+            if active != preset {
+                failures.push(format!("{stem}：主题没有切到 {:?}", preset.code()));
+            }
+            if surface == "settings-editor" {
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.perform("settings", cx);
+                        view.perform("settings-section-editor", cx);
+                        cx.notify();
+                    })
+                });
+            } else {
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.model.connections.rows = fixture.rows.clone();
+                        view.model.connections.loaded = true;
+                        view.model.shell.sidebar_open = true;
+                        cx.notify();
+                    });
+                    t9_query_tab(&view, cx, "rw", "shop-main", "main", "sqlite", "SELECT id, label FROM orders");
+                });
+            }
+            t9_wait(cx, 600).await;
+            println!("T9 RUN {stem}");
+            let outcome = std::panic::AssertUnwindSafe(t9_shot(window, cx, out, &stem)).catch_unwind().await;
+            match outcome {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => failures.push(format!("{stem}：{error}")),
+                Err(_) => failures.push(format!("{stem}：截图 panic")),
+            }
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+    failures
+}
+
+#[test]
+#[ignore = "T9 离屏核验：隐藏窗口 + 真实渲染器；显式 --ignored 时才运行"]
+fn offscreen_verification_capture() {
+    let out = std::path::PathBuf::from(std::env::var("RILLSQL_T9_OUT").expect("RILLSQL_T9_OUT"));
+    std::fs::create_dir_all(&out).expect("输出目录");
+    let data = std::env::var("RILLSQL_T9_DATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("C:/Users/Public/rillsql-t9/data"));
+    std::fs::create_dir_all(&data).expect("数据目录");
+    let only = std::env::var("RILLSQL_T9_ONLY").ok();
+
+    let fixture = t9_fixture(&data);
+    let cells = t9_cells();
+    let app = gpui_platform::application().with_assets(gpui_kit::assets::AllAssets);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.spawn(async move |cx| {
+            let only = only.as_deref();
+            // 保活窗口：gpui 在最后一个窗口关闭时结束事件循环，用例窗口逐个关闭后仍要继续跑。
+            let _keepalive = cx.update(|cx| t9_open_window(cx, Arc::clone(&fixture.services), 320., 240.));
+            let mut failures: Vec<String> = Vec::new();
+            let mut shots = 0usize;
+            for cell in &cells {
+                let mut names: Vec<&str> = T9_SCENARIOS.to_vec();
+                if cell.focus {
+                    names.extend_from_slice(&T9_FOCUS_SCENARIOS);
+                }
+                for name in names {
+                    let stem = format!("v3-{name}_{}", cell.tag());
+                    if let Some(filter) = only {
+                        if !stem.contains(filter) {
+                            continue;
+                        }
+                    }
+                    println!("T9 RUN {stem}");
+                    let outcome = std::panic::AssertUnwindSafe(async {
+                        let (window, view) = cx.update(|cx| t9_open_window(cx, Arc::clone(&fixture.services), cell.width, cell.height));
+                        cx.update(|cx| {
+                            view.update(cx, |view, cx| {
+                                view.perform(cell.locale_command(), cx);
+                                view.perform(cell.theme_command(), cx);
+                                view.perform(cell.density_command(), cx);
+                            })
+                        });
+                        t9_resize(window, cx, cell.width, cell.height).await;
+                        let result = t9_scenario(name, cx, window, &view, &fixture, &out, &stem).await;
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                        result
+                    })
+                    .catch_unwind()
+                    .await;
+                    match outcome {
+                        Ok(Ok(())) => shots += 1,
+                        Ok(Err(error)) => {
+                            eprintln!("T9 FAIL {stem}：{error}");
+                            failures.push(format!("{stem}：{error}"));
+                        }
+                        Err(_) => {
+                            eprintln!("T9 PANIC {stem}");
+                            failures.push(format!("{stem}：用例 panic"));
+                        }
+                    }
+                }
+            }
+            let sweep = t9_theme_sweep(cx, &fixture, &out, only).await;
+            failures.extend(sweep);
+            println!("T9 DONE shots={shots} failures={}", failures.len());
+            for failure in &failures {
+                println!("T9 FAILURE {failure}");
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}

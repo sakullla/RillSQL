@@ -1,140 +1,162 @@
-# 集成验证报告：RillSQL 日常查询与改数据短板补齐（T9）
+# 集成验证报告：RillSQL 日常查询与改数据短板补齐（T9，第二轮：离屏渲染核验）
 
-验证日期 2026-12-12；仓库 main，提交 48d1ea4；写入范围仅 `docs/verification/2026-12-11-workbench-gap-closure/`。
+验证日期 2026-12-13；仓库 main，基线提交 a4da7ab，本轮在 `src-tauri/src/app/shell/tests.rs` 增加离屏核验入口。写入范围：`docs/verification/2026-12-11-workbench-gap-closure/` 与 `src-tauri/src/app/shell/tests.rs`。
 
-证据分两类逐条标注：Rust 测试证据（cargo test / clippy / live 测试输出）与原生应用证据（Windows 桌面会话启动 debug 版 rillsql.exe，隔离资料目录 + 通用夹具，实际操作并截图）。
+本报告由执行 Owner 根据 T9 Worker 返回的草稿落盘。
+本轮只做离屏渲染核验：真实 Windows 渲染器 + 隐藏窗口（show: false、focus: false），画面由 Window::render_to_image
+画进离屏纹理后读回像素；全程没有显示窗口、没有抢焦点、没有移动真实指针、没有调用系统级输入或截屏接口。
+窗口内的点击/按键/滚轮只通过 gpui-kit 的 TestWindowExt 向窗口自身派发合成事件（window.dispatch_event），
+不触碰系统输入、不改变输入法。状态全部走 crate 内 API（perform、模型字段、plant_*、服务夹具）。
 
-本报告由执行 Owner 根据 T9 Worker 返回的结果落盘；第 9 节的四个问题在本次验证后仍未修复。
 
-## 1. 环境与隐私隔离
+## 1. 环境与隔离
 
-- Windows 11 Pro x86_64，150% DPI（窗口 DPI 144），桌面 2560×1440；cargo 1.99.1 / rustc 1.99.1；下载时设 `CARGO_HTTP_CHECK_REVOKE=false`。
-- 构建产物实际在用户目录 `.cargo/target/debug/rillsql.exe`，不是执行计划写的 `src-tauri/target/debug/rillsql.exe`（本机 `CARGO_TARGET_DIR` 指向用户 `.cargo/target`）。
-- 隔离资料目录 `RILLSQL_DEBUG_DATA_DIR` 指向 `C:\Users\Public\rillsql-t9\data-old`（旧配置）与 `data-new`（本轮配置）。从未打开、复制、读取或截图用户真实资料目录。
-- 通用夹具：`docker compose -f docker/compose.yaml up -d` 起 PostgreSQL 16(5432)、MySQL 8.4(3306)、MariaDB 11.4(3307)、SQL Server 2022(1433)、Redis 7(6379 与 7001-7003)、MongoDB 8(27017)，全部 healthy；验证后已 `docker compose down`（未删卷）。
-- SQLite 演示库自建 `demo.sqlite`（customers 3 行、orders 500 行合成数据）与 `import_orders.csv`（12 行）、`import_orders.json`。
-- 截图方式：PowerShell + .NET `PrintWindow(PW_RENDERFULLCONTENT)`，按 `DWMWA_EXTENDED_FRAME_BOUNDS` 裁剪，只截 RillSQL 窗口本身，不含桌面其它窗口。
-- 隐私核对：截图与报告只出现通用夹具内容（连接名 demo-dev / demo-uat / demo-pg / demo-mysql / demo-mariadb、主机 127.0.0.1、账号 postgres / rillsql、库 rillsql / public、表 orders / customers / imported_orders、合成行数据）与 `C:\Users\Public\...` 自建路径；没有真实环境的连接名、主机、账号、口令、库表列名或行数据，也没有本机账户名。
+- Windows 11 Pro x86_64，cargo 1.99.1 / rustc 1.99.1；构建产物在 ~/.cargo/target（本机 ~/.cargo/config.toml 指向该目录）。
+- 离屏入口：src-tauri/src/app/shell/tests.rs 的 `offscreen_verification_capture`（#[ignore]，普通 cargo test 不运行）。
+  环境变量 RILLSQL_T9_OUT（输出目录）、RILLSQL_T9_DATA（隔离数据目录）、RILLSQL_T9_ONLY（只跑名字含该子串的用例）。
+- 隔离数据目录 C:/Users/Public/rillsql-t9/data-run*；夹具是自建 SQLite（demo-uat.sqlite 只读连接、shop-main.sqlite 可写连接，
+  customers / orders 两张通用表，orders 500 行合成数据）与 import-orders.csv（3 行）。另存了一条未连接的 PostgreSQL 连接 pg-demo（127.0.0.1:5432/shop）。
+  从未打开、复制或渲染用户真实数据目录。
+- 截图里的名字只有通用夹具：连接 demo-uat / shop-main / pg-demo，表 customers / orders / orders_new，
+  行数据 ada/linus/grace、berlin/oslo/york、order-1…order-500；路径只有 C:/Users/Public/rillsql-t9/…。没有真实环境的连接名、主机、账号、口令、库表列名或行数据；报告文本不写本机账户名（构建产物路径以 ~/.cargo/target 表示）。
+- PNG 由用例内自写的编码器写出（固定霍夫曼 + LZ77 的 deflate、CRC32、Adler32，不依赖 image crate），
+  写完立即用用例内解码器读回校验（CRC、Adler32、逐像素一致）；另外用 .NET System.Drawing 逐个解码了全部 157 个文件，全部成功。
 
-## 2. 门禁结果（Rust 测试证据）
+## 2. 门禁结果（Rust 测试证据，本轮最终代码）
 
 | 门禁 | 命令 | 退出码 | 结果 |
 | --- | --- | --- | --- |
-| 全量测试第 1 次 | `cargo test --manifest-path src-tauri/Cargo.toml --locked` | 0 | rillsql_lib 2220 passed / 0 failed / 38 ignored（共 2258 条，101.65s）；main 0 条；rillsql-package 1 passed；doc-tests 0 条 |
-| 全量测试第 2 次 | 同上 | 0 | 同样 2220 passed / 0 failed / 38 ignored（106.80s），未出现 0xc0000409 崩溃 |
-| Clippy | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked` | 0 | 无告警输出。注意：cargo 判定输入未变，直接复用缓存结果（Finished in 1.32s），没有重新跑 rustc |
-| 原生构建 | `cargo build --manifest-path src-tauri/Cargo.toml --bin rillsql --locked` | 0 | Finished dev profile in 3m 55s |
+| 全量测试第 1 次 | CARGO_BUILD_JOBS=4 cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads 4 | 0 | rillsql_lib 2233 passed / 0 failed / 39 ignored（共 2272 条，115.21s）；main 0 条；rillsql-package 1 passed；doc-tests 0 条 |
+| 全量测试第 2 次 | 同上 | 0 | 2233 passed / 0 failed / 39 ignored（115.05s）；两次都没有 0xc0000409 |
+| Clippy | CARGO_BUILD_JOBS=4 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked | 0 | 0 条告警；运行前 touch 了 src-tauri/src/app/shell/tests.rs，是真实重跑（Checking rillsql … 30.59s） |
+| 原生构建 | CARGO_BUILD_JOBS=4 cargo build --manifest-path src-tauri/Cargo.toml --bin rillsql --locked | 0 | Finished dev profile；产物 ~/.cargo/target/debug/rillsql.exe（链接在同源上一轮门禁完成，本轮该命令 1.28s 复核通过；tests.rs 只影响测试目标） |
 
-T13 记录过的全量测试偶发崩溃（0xc0000409）在两次运行中都没有复现。
+39 条 ignored = 原有 38 条 + 本轮新增的离屏入口 1 条。
 
 ## 3. live 测试（Rust 测试证据）
 
-| 测试 | 命令（`cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored <filter>`） | 结果 |
-| --- | --- | --- |
-| T11 SQL Server 导出流式（5 条）`adapters::sqlserver::grid_read_live_tests` | `-- --ignored adapters::sqlserver::grid_read_live_tests` | 已运行：4 通过 / 1 失败，退出码 101；重跑结果相同 |
-| T4 `export::tests::query_full_export_realigns_the_session_database_after_drift` | `-- --ignored query_full_export_realigns_the_session_database_after_drift` | 已运行：失败，退出码 101，两次失败点不同（见第 9 节） |
-| PostgreSQL / MySQL / MariaDB 实际执行分析 live 测试 | — | 不存在，未运行：仓库里没有 `#[ignore]` 的实际执行分析用例（grep 共 47 处 `#[ignore]`，逐条核对无此类）；T8 的分析用例是离线单元测试（`query/plan.rs`、`adapters/tests.rs`），已在全量测试通过 |
-| （额外）`query::risk_live_tests::execution_risk_on_real_fixtures` | `-- --ignored execution_risk_on_real_fixtures --nocapture` | 已运行：通过，退出码 0；PostgreSQL、MySQL、MariaDB、SQL Server、SQLite、Redis、MongoDB 七个引擎全部完成 |
+夹具：docker compose -f docker/compose.yaml up -d（退出码 0；postgres / mysql / mariadb / mssql / redis / redis-cluster / mongo 全部 healthy）；
+验证后 docker compose -f docker/compose.yaml down（退出码 0，无容器残留）。mssql-init 容器退出码 1（sqlcmd: Cannot open database "rillsql" requested by the login），
+与首轮记录一致：卷内种子已完整，live 测试全部通过。
 
-T11 失败用例与观测值：`typed_columns_export_as_text_instead_of_null`，panicked at `src\adapters\sqlserver\grid_read_live_tests.rs:155`，datetimeoffset 按 UTC 落文本：`[Text("128.50"), Text("0f8fad5b-d9cb-469f-a165-70867728950e"), Text("<root><a>1</a></root>"), Text("2024-01-02"), Text("15:04:05"), Text("2024-01-02 15:04:05"), Text("2024-01-02T11:04:05+00:00"), Null]`。
+| 测试 | 命令 | 退出码 | 结果 |
+| --- | --- | --- | --- |
+| T11 SQL Server 导出流式（5 条）adapters::sqlserver::grid_read_live_tests | cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored adapters::sqlserver::grid_read_live_tests --test-threads 1 | 0 | 5 passed / 0 failed（含首轮失败的 typed_columns_export_as_text_instead_of_null） |
+| T4 export::tests::query_full_export_realigns_the_session_database_after_drift | cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored query_full_export_realigns_the_session_database_after_drift --test-threads 1 | 0 | 1 passed / 0 failed |
 
-T4 两次失败：(1) 第一次 `src\export\tests.rs:791`，`ERROR 1044 (42000): Access denied for user 'rillsql'@'%' to database 'shop'` —— 本机 MySQL 卷早于 `docker/init/mysql-ux-round3.sql`，shop / shop_archive / shop_search_a / shop_search_b 四个库不存在；处理是把该种子应用到运行中的容器（`docker exec -i ... mysql -uroot -proot < docker/init/mysql-ux-round3.sql`，只新增库与授权，不重建卷、不改仓库）。(2) 补齐后 `src\export\tests.rs:805`，导出跑通（漂移后仍在 rillsql 库执行、写出 2 行），但 CSV 中文乱码：`'1','æž—å¤'` / `'2','å‘¨è¡¡'`，即 UTF-8 字节按 Latin-1 解码。
+没有出现 0xc0000409。
 
-未运行的其它 `#[ignore]` 测试：`transaction::live_tests`、`adapters::postgres::index_live_tests`、`adapters::mysql::{index,object,table}_live_tests`、`adapters::mysql::catalog_read::search_live_tests`、`adapters::mysql::routine_definition`、`app::shell::tests` 夹具用例、`app::views::grid::session` MySQL live、`connections::tests` 大目录用例 —— 属于更早轮次或需要 `scripts/verify-*.py` 另起夹具。
+## 4. 离屏核验矩阵（全部为「离屏渲染的应用」证据；未查的格写明原因）
 
-夹具状态：mssql-init 首次 compose up 退出码 1（建库后立刻连接、库尚未上线），重跑报 `There is already an object named 'customers'`，卷内种子完整（customers 3 行、orders 3 行）；`execution_risk_on_real_fixtures` 留下 `risk_drop_<pid>` 探测表（既有行为，未清理）；原生验证建的 `public.imported_orders` 已 DROP TABLE。
+列：A en/深色/标准/1360×900；B en/深色/标准/760×820；C en/深色/标准/640×800；D zh/浅色/标准/1360×900；
+E zh/浅色/标准/760×820；F en/深色/紧凑/760×820；G en/深色/宽松/760×820；H en/浅色/标准/1360×900。
 
-## 4. 用本轮之前的本地配置启动（原生应用证据）
+| 界面（R1–R6） | A | B | C | D | E | F | G | H |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R1 连接表单只读开关 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R1 只读标识（连接行/页签/状态栏，连接名 demo-uat） | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R1 表数据网格只读徽标 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R1 可写连接上不可编辑结果的同一枚徽标 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R1 写入被拒（只读连接 UPDATE） | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R2 交换面板全量导出确认 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R2 完成的任务详情与实际发送的语句 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R3 导入建表确认（推断列 + CREATE TABLE 预览 + 确认按钮） | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R4 设置页片段列表与多行正文表单 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R5 设置页快捷键列表与改绑表单 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R5 恢复默认被拒并说明占用方 | 截图未拍到拒绝横幅（见 6.3） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
+| R6 工具栏计划菜单两种模式 | 已查 | 已查 | 未查（菜单没有出现在窗口内，见 6.5） | 已查 | 已查 | 已查 | 已查 | 已查 |
+| R6 实际分析计划视图（实际 / 预估并列） | 已查 | 已查（计划树区域为空，见 5.4） | 已查（侧栏覆盖，见 6.4） | 已查 | 已查（计划树区域为空） | 已查（计划树区域为空） | 已查（计划树区域为空） | 已查 |
 
-构造：`connections.sqlite` 按本轮之前的建表语句建库（取自 `git show 6a5426c:src-tauri/src/connections/store.rs` 的 `migrate()`，没有 `read_only` 列），写入 5 条连接；`app-state.json` version 2，theme=light、density=standard、locale=zh-CN、editorFont=13、editorTheme=studio、pageSize=100，空会话；不写 `sql-snippets.json` 与 `keybindings.json`。
+专项（只在 A 列，另有说明）：
+- 片段保存成功后的焦点：已查（用例内断言 window.focused == snippet_new_focus；截图 v3-focus-snippet-save_*）。
+- 片段删除确认层的焦点陷阱：已查（连按 4 次 Tab，焦点始终在「取消 / 删除」之间，断言 0 次逃出；截图 v3-focus-snippet-delete-trap_*-open / -after-tab）。
+- 表单取消后的焦点：已查（断言焦点在「新增片段」；截图 v3-focus-snippet-form-cancel_*）。
+- 表单开着时切换设置分区后键盘是否还可用：已查（切换分区后按 Tab，断言焦点仍在某个控件上；截图 v3-focus-settings-section-switch_*）。
+- 四套主题扫描（Studio / Warm Linen / Slate Mist / Forest Pine，en/深色/标准/1360×900）：设置页编辑器分区与查询视图各一张，8 张全部已查。
 
-| 检查 | 结果 | 证据 |
-| --- | --- | --- |
-| 应用正常启动 | 通过 | 00-：5 条连接列出，无只读标记 |
-| 原有设置不变 | 通过 | 01-：设置页显示 浅色 / 标准 / 中文（简体）/ 13 px / 极简工作室；退出后 `app-state.json` 这些值原样保留，只补新字段默认值 |
-| 原有连接可用 | 通过 | 02-：demo-dev 连接成功，状态栏「已连接 · demo-dev」 |
-| 旧连接默认可写 | 通过 | 04-：SELECT COUNT(*) → 500；05-：INSERT → 「成功 · 影响 1 行」，服务器侧多了 id=99 |
-| 默认快捷键不变 | 通过 | Ctrl+T 新建查询（03-）、Ctrl+K 命令面板（06-）、Ctrl+, 设置（01-） |
-| 旧配置库升级 | 通过 | 会话后读 `connections.sqlite`：`read_only` 列已由迁移补上，5 条全部为 0 |
-| 不产生新文件 | 通过 | 资料目录只有 `app-state.json`、`connections.sqlite`、`query-history.sqlite` |
+R1–R6 里没有离屏截图的部分（关闭只读后恢复写入、Redis/MongoDB 拦截、网格提交/结构变更/导入/对象编辑器/迁移的拦截、
+导出进度与取消、JSON/XLSX 导入、生产确认、片段校验与补全插入、快捷键重启后仍在等）：只有 Rust 测试证据（上面 2233 条全量测试）。
 
-## 5. R1–R6 原生验证（原生应用证据，除注明外均为 zh-CN / 浅色 / 紧凑 / 1360×900）
+## 5. 发现的问题（产品）
 
-R1：连接表单只读开关（14-）；连接行只读徽标（10-）；页签与状态栏只读标识（11-）；网格只读徽标（15-）；写入被拒并说明原因「连接为只读：第 1 条语句会写入或无法判定是否会写入，整批没有发送。」（12-、13-），拦截后 customers 仍 4 行、无 id=98；只读连接上 SELECT 正常（15-）。未验证（原生）：关闭开关后写入恢复、Redis/MongoDB 拦截、其它写入落点（网格提交、结构变更、导入、对象编辑器、跨库迁移）——只有 Rust 测试证据。
+### 5.1 全量导出的任务详情与面板通知在英文界面下是中文（8 格全部出现）。
+  v3-export-task-sent-statement_* 的 -top（面板顶部通知）与 -scroll1/-scroll2（任务卡片）都显示「已导出 500 行。」，同一张卡片上的
+  「Statement actually sent: …」标签是英文。位置：src-tauri/src/grid/live.rs:855 与 :857（format!("已导出 {} 行。", …) 硬编码中文），
+  同类还有 src-tauri/src/grid/export.rs:155、:277 与 src-tauri/src/export/write.rs:115-116。
 
-R2（只读 SQLite 连接）：读取上限截断「100+ 行 / 再读取 100 行」（20-）；交换面板来源「当前查询结果」与「导出全部结果」，全库导出与跨库迁移在查询来源下禁用并给原因（21-）；任务「已导出 500 行 / 已完成」，「实际发送的语句：SELECT * FROM orders」无自动 LIMIT（22-）；导出文件实际 500 个数据行（id 1…500），表头与引号格式同「导出已读取的行」（含 BOM，NULL 写作 NULL）。未验证（原生）：进度、取消、报错不留文件、会话状态依赖、五种格式一致性（只做了 CSV）。环境说明：保存对话框默认目录是用户下载目录（`app/views/export/mod.rs` 的 `export_dir`），本次导出写到那里，核对内容后已删除该文件。
+### 5.2 导入建表的计划风险提示在英文界面下是中文（8 格全部出现）。
+  v3-import-create-table-confirm_*-scroll1/-scroll2 里 CREATE TABLE 预览下方两行是「创建一张新表。同名对象已存在时数据库会报错，不会覆盖已有表或数据。」
+  与「没有主键：之后可以新增行，但不能在表格里修改或删除已有行。」。位置：src-tauri/src/ddl/plan.rs:122 与 :127 直接写中文字面量，
+  没有走 src-tauri/src/ddl/english.rs:88-95 里已经存在的英文译文。
 
-R3（PostgreSQL 夹具）：文件载入（30-）；填入 imported_orders 后横幅「目标表不存在：按文件全部行推断列类型，确认后建表并导入。」（31-）；推断列与类型可改、可空开关（id/customer_id bigint、status text、total bigint、created_on date、note text 可空）与 CREATE TABLE 预览（32-、33-）；确认后用 psql 核对 `public.imported_orders` 存在且 12 行、created_on 为 date（34- 显示面板回到既有表字段映射）。未验证（原生）：JSON 与 XLSX、生产确认、非法表名、取消确认、只读拦截。
+### 5.3 查询工具栏的连接 / 库面包屑在英文 760 与 640 下被省略号截断（「demo…」「m…」），中文同宽度完整。
+  v3-explorer-tab-status-readonly_*、v3-grid-readonly-marker_*、v3-write-refused_* 的 B/C/F/G 列都出现；资源管理器连接行本身（demo-uat + 定宽锁形徽标）
+  在三种宽度下都完整。位置：查询页工具栏的目标选择面包屑（src-tauri/src/app/views/query/mod.rs 的工具栏目标按钮，本轮未定位到具体行）。
 
-R4：片段空态与新增按钮（40-）；表单与多行正文三行带行号、换行保留（41-、42-）；保存成功列表出现 demo-select / sel / 首行预览、提示「片段已保存」、`sql-snippets.json` 写出（43-）；删除确认层「删除后无法恢复。确认删除片段「demo-select」？」（44-）；删除成功回到空态、提示「片段已删除」、文件变为 `{"version":1,"snippets":[]}`（45-）。未验证（原生）：校验拒绝、补全插入、重启后仍在（本次在重启前已删除该片段，磁盘文件已核对，但没有做保存→重启→列表仍在的原生验证）、坏文件备份位置。
+### 5.4 计划视图在 760 宽（标准 / 紧凑 / 宽松）下计划树与画布区域高度为 0，只剩节点详情面板：
+  v3-plan-actual-vs-estimated_*_760x820-canvas.png 与 -list.png 里徽标（Cost 90 / Actual time 12.5 ms / ~1,800 rows / 1,700 actual rows / No obvious issues）
+  与模式按钮都在，但节点区域是空的。1360 宽下画布与列表都正常。位置：src-tauri/src/app/views/query/plan_view.rs（本轮未定位到具体行）。
 
-R5：列表每行有组合键、改绑、恢复默认，只展示条目标「不可改绑」并给原因（50-）；改绑 Ctrl+Shift+N 被拒「与一个只展示条目的组合键相同：设为 NULL」（51-）；改绑 Ctrl+Alt+N 成功并写入 `keybindings.json`（52-）；Ctrl+Alt+N 新建了查询页签，随后按 Ctrl+T 前后截图 MD5 相同（1fada936e4fb），旧键失效（53-）；命令面板显示「新建查询 — Ctrl+Alt+N」（54-）；恢复默认后覆盖层清空、再按 Ctrl+T 截图变化（55-）。未验证（原生）：重启后仍在、与可重绑命令冲突、破坏文本输入的组合键、无法解析的组合键、应用内菜单与帮助面板同步。
+### 5.5 640 宽下点击工具栏「执行计划」后菜单没有出现在窗口内（v3-plan-menu-two-modes_en_dark_standard_640x800.png），其余七格菜单都正常弹出。
+  位置未定位；无法从截图判断是被窗口右缘裁掉还是没有打开。
 
-R6（PostgreSQL 夹具）：工具栏菜单两项「预估执行计划（Ctrl+Shift+E）」「实际执行分析」（63-）；实际分析计划视图徽标「代价 1.03 / 实际耗时 0.022 ms / 预估 3 行 / 实际 3 行 / 未发现明显问题」，节点行与右侧详情并列显示代价、实际耗时、预估行数、实际行数、循环次数（64-）；SQLite 连接上选实际分析提示「SQLite 不支持实际执行并分析，没有发送会修改数据的语句。」（65-）。未验证（原生）：MySQL / MariaDB 实际分析、UPDATE/DELETE 风险确认与取消、只读关系型连接上的拦截文案、预估模式与本轮之前一致。
+## 6. 观察与限制（不是产品缺陷，或无法从本轮证据判定）
 
-## 6. 矩阵样本（原生应用证据）
+### 6.1 640 宽下用例显式打开了资源管理器侧栏，侧栏以覆盖层盖住内容区左侧（v3-*_640x800 全部）。应用在窄窗口把侧栏变成覆盖层，
+  关闭侧栏后内容完整；本轮没有另外拍「侧栏关闭」的 640 画面。
+### 6.2 计划视图的模式偏好写进界面偏好并跨格共享：v3-plan-actual-vs-estimated_*-canvas.png 在第一格之后显示的是列表视图
+  （上一格点过「List」）。文件名里的 canvas 与内容不符的只有这些 -canvas 文件，列表视图本身另有 -list 文件。
+### 6.3 「恢复默认被拒」的横幅画在被拒那一行旁边，900 高度下在折叠线以下，截图只拍到设置页顶部（能看到占用方「Quick open table = Alt+Shift+L」）。
+  拒绝本身由用例内断言证明：model.keybindings.problem == ConflictCommand("quick-open")（日志 T9 keybinding problem=Some(ConflictCommand("quick-open"))，8 格一致）。
+### 6.4 760 紧凑档下片段表单的「保存 / 取消」落在视口底边（页面可滚动，v3-settings-snippets_en_dark_compact_760x820.png）。
+### 6.5 640 宽的计划菜单（见 5.5）。
+### 6.6 本轮没有覆盖 SQL Server 查询窗口的 datetimeoffset 单元格：离屏夹具只用了 SQLite 与一条未连接的 PostgreSQL 连接，
+  没有连 docker 的 SQL Server。转换本身的证据是 5 条 SQL Server live 测试全部通过（含 typed_columns_export_as_text_instead_of_null）。
+### 6.7 图像复核方式：157 张全部看过，方式是 40 张 2×2 联系表（1360 宽的图约 49% 缩放、760 约 87%、640 约 100%），另有约 15 张关键图按原尺寸逐张看。
+  小字号文字（例如徽标里的具体数字）以联系表为准可能看不全，判定重叠 / 截断 / 裁切 / 错误态以联系表与原尺寸两处一致为准。
+### 6.8 截图里的滚动只用于把抽屉滚到任务详情或建表确认；没有用悬停，因此只读徽标的原因文案没有出现在画面里，
+  原因文案由用例读出的 menu_facts().readonly_reason 给出（见 7.2）。
 
-| 界面 | zh-CN/浅色/紧凑/1360×900 | en/深色/标准/1360×900 | en/深色/标准/760×820 | zh-CN/深色/标准/760×820 |
-| --- | --- | --- | --- | --- |
-| R1 连接表单只读开关 | 已查 14- | 已查 78- | 已查 79- | 未查 |
-| R1 只读标识（连接行/页签/状态栏） | 已查 10-/11- | 已查 70- | 已查 81- | 已查 82- |
-| R1 网格只读标识与写入被拒 | 已查 12-/13-/15- | 未查 | 未查 | 未查 |
-| R2 交换面板与全量导出 | 已查 21-/22- | 未查 | 未查 | 未查 |
-| R3 导入建表 | 已查 31- 至 34- | 未查 | 未查 | 未查 |
-| R4 片段区 | 已查 40- 至 45- | 已查 77- | 已查 80- | 未查 |
-| R5 快捷键区 | 已查 50- 至 55- | 已查 77- | 已查 80- | 未查 |
-| R6 计划菜单与实际分析 | 已查 63-/64- | 未查 | 未查 | 未查 |
+## 7. 对首轮报告的更正
 
-主题扫描（设置页，en/深色/1360×900）：Studio、Warm Linen、Slate Mist、Forest Pine 四套都实际应用并截图（71- 至 74-）；逐张目视复核了 Studio 与 Forest Pine，Warm Linen 与 Slate Mist 已截图但未逐张复核；四张主题卡片本身完整可见，无重叠无截断。密度扫描（设置页，en/深色/1360×900）：紧凑、标准、宽松三档都实际切换并截图（75-、71-、76-），逐张目视复核，无重叠无截断。
+### 7.1 R2 证据：首轮 22- 是桌面自动化在中文界面下截的，面板底部被截断，只拍到「已导出 500 行」，没有「实际发送的语句」那一行；
+  同一张图的编辑器文本是 `SELECT * FROM ordersC:\Users\Public\rilsql-t9\export\orders-full.csv`（导出路径串进了编辑器，是自动化操作痕迹）。
+  本轮 v3-export-task-sent-statement_*-scroll1/-scroll2 拍到「Statement actually sent: SELECT id, label FROM orders」（无自动 LIMIT），
+  并且用例断言 editor_text 与 sent_sql 都等于用户原文（8 格一致，日志 T9 export finished=true sent=["SELECT id, label FROM orders"] editor="SELECT id, label FROM orders"）。
 
-已查组合里没有发现新增元素重叠；发现一处截断（英文只读徽标挤掉连接名）与一处焦点丢失（见第 7、9 节）。未检查的组合：R2、R3、R6 在英文/深色/窄屏/其它密度下的表现，R1 写入拦截在英文与深色下，640 宽度极限视口，浅色主题下的四套主题，设置页以外的密度扫描。
+### 7.2 R1 网格只读徽标：徽标文字是通用的「Read-only / 只读」，具体原因只在悬停提示里。本轮用 menu_facts().readonly_reason 取到两条不同原因并各拍一张：
+  只读连接上「This connection is read-only: changes to this table cannot be committed.」（v3-grid-readonly-marker_*），
+  可写连接上的聚合结果「This is an aggregate result and one row stands for many, so the grid is read-only.」（v3-grid-readonly-reason-writable_*）。
+  首轮 15- 只证明了「徽标存在」，没有区分这两种来源。
 
-## 7. 焦点落点专项观察（原生应用证据）
+### 7.3 首轮 9.2（MySQL 导出中文乱码）是夹具数据问题（种子脚本字符集），产品测试已改为与编码无关；本轮 live 测试通过。
 
-保存成功后：点击保存 → 表单消失、列表出现片段、提示「片段已保存」（43-）；紧接着按 x、按 Tab、按 Enter，三张截图与保存后截图 MD5 完全相同（3e52339e8003），界面无任何变化；之后在空白处点击一次再按 Tab，焦点移到右上角「返回工作台」并出现可见焦点框，说明页面本身支持 Tab 导航，保存成功后确实是焦点丢失。删除成功后：点击删除 → 确认层 → 点击删除 → 列表回到空态、提示「片段已删除」（45-）；紧接着按 Tab，截图与删除后 MD5 完全相同（d4f5ff1843ec）。结论：片段保存成功与删除成功后键盘焦点都不落在任何元素上，键盘输入在用户再次点击之前无效，与本轮无焦点丢失的要求不符。
+### 7.4 视口尺寸：首轮截图实际是 1348×894（2022×1341 像素）与 748×814（1122×1221 像素）的窗口，不是报告写的 1360×900 / 760×820。
+  本轮 v3 是 1360×900（2040×1350）、760×820（1140×1230）、640×800（960×1200），150% DPI。
+
+### 7.5 首轮英文样本处于错误状态：70-matrix-workbench_en_dark_standard_1360x900.png 里是「Could not load the overview」+ demo-pg 的密码框
+  （连接没有保存密码），并且连接行显示的是修复前的文字徽标与被截断的连接名「demo…」。它不能作为「R1 只读标识已核验」的证据；
+  本轮 v3-explorer-tab-status-readonly_* 在 8 格里用真实只读连接重新核对了连接行 / 页签 / 状态栏三处标识。
 
 ## 8. 截图索引
 
-共 52 张，全部位于 `docs/verification/2026-12-11-workbench-gap-closure/screenshots/`，均为本机实际采集的 RillSQL 窗口图像。
+目录：docs/verification/2026-12-11-workbench-gap-closure/screenshots/，共 209 个文件（首轮 52 张 + v3 157 张）。
 
-- 00–06 旧配置启动：00-old-config-launch、01-old-config-settings、02-old-config-connected、03-old-config-new-query、04-old-config-select、05-old-config-insert-writable、06-old-config-palette（均 zh-CN_light_standard_1360x900）。
-- 10–15 R1：10-r1-explorer-readonly-badge、11-r1-readonly-markers、12-r1-write-refused、13-r1-refusal-message、14-r1-connection-form-readonly-switch、15-r1-select-on-readonly（均 zh-CN_light_compact_1360x900）。
-- 20–22 R2：20-r2-read-limit-truncated、21-r2-exchange-panel-full-export、22-r2-full-export-task-500-rows。
-- 30–34 R3：30-r3-import-file-loaded、31-r3-target-table-name、32-r3-inferred-columns、33-r3-create-table-confirm、34-r3-after-create-import。
-- 40–45 R4：40-r4-snippets-empty、41-r4-snippet-form、42-r4-snippet-multiline-body、43-r4-after-save-focus、44-r4-delete-confirm、45-r4-after-delete-focus。
-- 50–55 R5：50-r5-rebind-form、51-r5-conflict-rejected、52-r5-rebound-ctrl-alt-n、53-r5-new-chord-opens-tab、54-r5-palette-shows-new-chord、55-r5-restored-default。
-- 60–65 R6：60-r6-password-prompt、61-r6-postgres-connected、62-r6-postgres-query-tab、63-r6-plan-menu-two-modes、64-r6-analyze-actual-vs-estimated（均 zh-CN_light_compact_1360x900）、65-r6-analyze-unsupported-sqlite（zh-CN_dark_standard_1360x900）。
-- 70–82 矩阵：70-matrix-workbench_en_dark_standard_1360x900、71-matrix-settings-appearance-studio_en_dark_standard_1360x900、72-matrix-settings-theme-warm-linen、73-matrix-settings-theme-slate-mist、74-matrix-settings-theme-forest-pine、75-matrix-settings-density-compact_en_dark_1360x900、76-matrix-settings-density-relaxed_en_dark_1360x900、77-matrix-settings-editor_en_dark_standard_1360x900、78-matrix-connection-form_en_dark_standard_1360x900、79-matrix-connection-form_en_dark_standard_760x820、80-matrix-settings-editor_en_dark_standard_760x820、81-matrix-workbench_en_dark_standard_760x820、82-matrix-workbench_zh-CN_dark_standard_760x820。
+- 首轮 52 张（00- 至 82-，文件名带 zh-CN/en 与 1360x900 / 760x820）：桌面自动化证据（PowerShell + PrintWindow + 模拟输入），本轮未改动、未复核。
+- v2-* 共 92 张：被叫停的桌面自动化尝试留下的文件，未经复核；已移出仓库，保存在 `C:/Users/Public/rillsql-t9/v2-shots/`，不作为交付证据。
+- v3-* 共 157 张：离屏渲染证据（真实 Windows 渲染器 + 隐藏窗口 + render_to_image），本轮全部复核。命名规则
+  v3-<场景>_<locale>_<theme>_<density>_<宽>x<高>[-后缀].png。场景：conn-form-readonly-switch、explorer-tab-status-readonly、
+  grid-readonly-marker、grid-readonly-reason-writable、write-refused、exchange-full-export-confirm、export-task-sent-statement（-top/-scroll1/-scroll2）、
+  import-create-table-confirm（-top/-scroll1/-scroll2）、settings-snippets、settings-keybindings-rebind、settings-keybinding-restore-rejected、
+  plan-menu-two-modes、plan-actual-vs-estimated（-canvas/-list）、focus-snippet-save、focus-snippet-delete-trap（-open/-after-tab）、
+  focus-snippet-form-cancel、focus-settings-section-switch（这四个只在 en/深色/标准/1360×900）、
+  theme-{studio,linen,mist,pine}-{settings-editor,query}（只 en/深色/标准/1360×900）。
 
-## 9. 发现的问题
+## 9. 结论
 
-1) SQL Server datetimeoffset 导出文本比 UTC 早一个偏移量（产品问题）。位置 `src-tauri/src/adapters/sqlserver/exec.rs:180`（`tds_string_cell`）与 :265（`tds_datetime_offset_text`），断言在 `grid_read_live_tests.rs:155`。输入 `CAST('2024-01-02 15:04:05 +02:00' AS datetimeoffset)` 导出为 `2024-01-02T11:04:05+00:00`，而 sqlcmd 直接查服务器（`CONVERT(...,127)`）得到 `2024-01-02T13:04:05Z`，少 2 小时。查询窗口与导出共用同一转换，推测窗口显示同样值，但未做原生确认。未修复。
-
-2) MySQL 全量导出中文乱码（产品或环境问题，根因未确定）。位置 `src-tauri/src/export/tests.rs:805`。导出确实在来源库上重新执行并写出 2 行，但 CSV 中 林夏 / 周衡 变成 æž—å¤ / å‘¨è¡¡。可能原因（均未验证）：应用 MySQL 连接未显式设置客户端字符集（`adapters/mysql/connect.rs` 用 `OptsBuilder::default()`），或导出写盘路径；夹具侧库与列都是 utf8mb4。未修复、未定性。
-
-3) 片段保存 / 删除成功后键盘焦点丢失（产品问题）。位置：设置页片段表单（`app/shell/chrome.rs` 的 `snippet_settings`，命令处理在 `app/shell/model.rs:1265` 起）。观测见第 7 节。未修复。
-
-4) 英文界面下只读徽标挤掉连接名（产品问题）。位置：资源管理器连接行只读徽标（`app/views/connections/mod.rs` 一带）。英文 Read-only 比中文「只读」宽，连接名被省略号截断（70-、81-）；中文 760 宽下名称完整（82-）。功能不受影响。未修复。
-
-5) 环境问题（非产品）：本机 MySQL 卷早于 `mysql-ux-round3.sql`，已把种子应用到运行中的容器；远程连接必须同时有 `tls_mode` 与 `tls_server_name`（`connections/route.rs:62`），自建连接行缺这两列会被拒——这是构造夹具数据的问题。
-
-## 10. 未验证项与限制
-
-- Clippy 的本轮实跑：cargo 复用缓存结果（退出码 0、无告警），未重新检查。
-- 实际执行分析的 live 测试：仓库不存在此类 `#[ignore]` 用例。
-- MySQL / MariaDB 实际分析（原生）、UPDATE/DELETE 风险确认与取消、只读关系型连接上的拦截文案、预估模式对照：未操作。
-- 关闭只读开关后写入恢复、只读拦截的其它落点（网格提交、结构变更、导入、对象编辑器、迁移、Redis、MongoDB）：只有 Rust 测试证据。
-- 全量导出的进度、取消、报错不留文件、会话状态依赖、五种格式一致性（原生只做 CSV）：只有 Rust 测试证据。
-- JSON / XLSX 建表导入、生产确认、非法表名、取消确认、只读拦截（原生）：只有 Rust 测试证据。
-- 片段校验拒绝、补全插入、重启后仍在（原生）：未操作。
-- 快捷键重启后仍在、与可重绑命令冲突、破坏文本输入的组合键、无法解析的组合键、菜单与帮助面板同步（原生）：未操作。
-- R2 / R3 / R6 在英文、深色、窄屏、其它密度下的表现；640 宽度极限视口；浅色主题下的四套主题；设置页以外的密度扫描：未做。
-- Warm Linen / Slate Mist 两张主题截图的逐张目视复核：已截图未复核。
-- 旧配置启动只覆盖 SQLite 连接，远程连接需口令提示未在旧配置下验证。
-- 截图只含 RillSQL 窗口；自动化输入期间把窗口输入法临时切到 US，结束后已恢复并复验（0x8040804）。
-- 验证过程中在用户下载目录产生过一个导出文件（已删除）、在 PostgreSQL 夹具建过一张表（已删除）；`execution_risk_on_real_fixtures` 留下的 `risk_drop_*` 探测表未清理。
-- 夹具容器已 `docker compose down`（卷保留）；无 RillSQL 进程残留。
-
-## 11. 结论
-
-门禁：全量测试两次通过（2220 passed / 0 failed / 38 ignored，退出码 0，无崩溃）；Clippy 退出码 0 无告警（缓存回放）；原生构建成功。live 测试：T11 五条中四条通过、一条失败（datetimeoffset）；T4 漂移用例失败（先因夹具缺库，补齐后因导出乱码）；风险 live 测试七个引擎全过；实际执行分析没有 live 用例可跑。原生验证：R1–R6 的核心验收点都在通用夹具上观察到并留有截图；旧配置启动正常，原有设置、连接（默认可写）与默认快捷键不变。发现的四个问题（9.1–9.4）均未修复，其中焦点丢失与英文截断直接对应本轮无重叠、截断或焦点丢失的验收要求。
+- 门禁：全量测试两次通过（2233 passed / 0 failed / 39 ignored，退出码 0，无 0xc0000409）；Clippy 退出码 0、0 告警、真实重跑；原生构建退出码 0。
+- live 测试：SQL Server 5 条全过（含 datetimeoffset 那条）；MySQL 漂移 1 条通过。
+- 离屏核验：R1–R6 的 13 个界面 × 8 个视口/语言/主题/密度格共 104 次场景运行全部产出截图并复核，另加 4 个焦点专项与 8 张主题扫描；
+  0 次场景失败（运行日志 T9 DONE shots=108 failures=0）。
+- 发现的 5 个问题（5.1–5.5）都在 src-tauri 源码里，本轮未修；其中 5.1、5.2 属于「英文界面残留中文」的验收要求违反。
+- 未覆盖：SQL Server 查询窗口的 datetimeoffset 画面、640 宽的计划菜单、R5 拒绝横幅的画面位置。
