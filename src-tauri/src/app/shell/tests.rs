@@ -19258,7 +19258,7 @@ async fn t9_scenario(
                 })
             });
             t9_wait(cx, 500).await;
-            t9_shot(window, cx, out, &format!("{stem}-canvas")).await?;
+            // 先列表后画布：视图选择写进界面偏好并被后续单元格沿用，画布留在最后才不会让 `-canvas` 图变成列表。
             window
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
@@ -19268,6 +19268,15 @@ async fn t9_scenario(
                 .map_err(|error| error.to_string())?;
             t9_wait(cx, 300).await;
             t9_shot(window, cx, out, &format!("{stem}-list")).await?;
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.click("plan-view-canvas", cx);
+                    window.render_frame(cx);
+                })
+                .map_err(|error| error.to_string())?;
+            t9_wait(cx, 300).await;
+            t9_shot(window, cx, out, &format!("{stem}-canvas")).await?;
         }
         "focus-snippet-save" => {
             let name = format!("demo-focus-{}", uuid::Uuid::new_v4().simple());
@@ -19527,6 +19536,48 @@ async fn t9_theme_sweep(cx: &mut gpui_kit::AsyncApp, fixture: &T9Fixture, out: &
         }
     }
     failures
+}
+
+/// T8-A5：640×800 外壳里，覆盖式侧栏打开时点击计划入口，两项菜单都要在窗口内；
+/// 覆盖式侧栏的遮罩不能盖住查询工具栏——遮罩铺满正文时工具栏点击被吞，菜单打不开（真实渲染器里如此）。
+#[gpui_kit::test]
+fn plan_menu_opens_at_640_with_the_overlay_sidebar_open(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-t8-menu-{}", uuid::Uuid::new_v4()));
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.perform("new-query", cx);
+            let tab = view.model.active_tab.clone().expect("query item");
+            view.model.set_query_target(&tab, Some("pg".to_owned()), Some("pg-demo".to_owned()), Some("shop".to_owned()), Some("postgres".to_owned()));
+            query_item(&mut view.model).draft = "SELECT 1".to_owned();
+            view.model.shell.sidebar_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        // 遮罩不能盖住计划入口按钮（a40ec49 上遮罩铺满整个正文，这一行失败）。
+        let scrim = window.find("sidebar-scrim").bounds();
+        let button = window.find("query-act-explain").bounds();
+        let center = button.center();
+        let covered = center.x >= scrim.left() && center.x <= scrim.right() && center.y >= scrim.top() && center.y <= scrim.bottom();
+        assert!(!covered, "覆盖式侧栏的遮罩不能盖住计划入口按钮：scrim={scrim:?} button={button:?}");
+        window.click("query-act-explain", cx);
+        window.render_frame(cx);
+        let size = window.viewport_size();
+        for id in ["query-act-explain-item-explain", "query-act-explain-item-explain-analyze"] {
+            let item = window.find(id).bounds();
+            assert!(
+                f32::from(item.left()) >= 0. && f32::from(item.right()) <= f32::from(size.width) + 0.5,
+                "{id} 水平越出窗口：{item:?} / {size:?}"
+            );
+            assert!(
+                f32::from(item.top()) >= 0. && f32::from(item.bottom()) <= f32::from(size.height) + 0.5,
+                "{id} 垂直越出窗口：{item:?} / {size:?}"
+            );
+        }
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

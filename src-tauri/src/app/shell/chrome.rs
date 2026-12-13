@@ -382,11 +382,14 @@ impl Workbench {
                         let sidebar = self.explorer(window, cx);
                         let entity = cx.entity();
                         // 覆盖式侧栏下面压一层轻遮罩：零活动栏下从左缘 0px 起铺满，点遮罩收起侧栏。
+                        // 遮罩从内容区工具栏那一行下面开始铺：工具栏（含计划入口的菜单）必须仍然可点，
+                        // 否则覆盖式侧栏打开时工具栏上的点击会被遮罩吞掉（真实渲染器里 occlude 会挡住下层元素），
+                        // 「实际执行分析」在 640 宽度下就打不开。工具栏高度与查询面板的工具栏同源（tabs_h）。
                         let scrim = div()
                             .id("sidebar-scrim")
                             .test_support()
                             .absolute()
-                            .top_0()
+                            .top(px(self.metrics().tabs_h))
                             .bottom_0()
                             .left_0()
                             .right_0()

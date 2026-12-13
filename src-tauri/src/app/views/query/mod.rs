@@ -8902,6 +8902,25 @@ mod tests {
         view
     }
 
+    /// 带问题（建议区非空）的 PostgreSQL 计划：窄窗口下建议区不能把正文（树 + 详情）挤没。
+    fn pg_analyze_plan_with_findings() -> desk::StatementView {
+        let json = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1800,
+            "Actual Total Time": 12.5, "Actual Rows": 1700, "Actual Loops": 3,
+            "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 55.0, "Plan Rows": 5000,
+                       "Filter": "(total > '100'::numeric)",
+                       "Actual Total Time": 4.25, "Actual Rows": 4990, "Actual Loops": 1}]}}]"#;
+        let mut view = result(
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id",
+            "ok",
+            &["QUERY PLAN"],
+            &[],
+            None,
+            "",
+        );
+        view.rows = vec![vec![Some(json.to_owned())]];
+        view
+    }
+
     fn join_plan() -> desk::StatementView {
         let mut view = result("EXPLAIN QUERY PLAN select * from v join t1", "ok", &["id", "parent", "notused", "detail"], &[], None, "");
         view.rows = [("2", "0", "CO-ROUTINE v"), ("5", "2", "SCAN t1"), ("9", "2", "SEARCH t2 USING INTEGER PRIMARY KEY (rowid=?)"), ("20", "0", "SCAN v")]
@@ -9126,6 +9145,34 @@ mod tests {
             })
             .unwrap();
         }
+        // 有建议区（问题）且窗口很矮：正文（树 + 详情）仍要保留可用高度。
+        let (window, pane) = open_sized(cx, 760., 640.);
+        let tab = TabSnap {
+            id: "q".into(),
+            draft: "select 1".into(),
+            connection_id: Some("pg".into()),
+            connection_name: Some("pg".into()),
+            database: Some("shop".into()),
+            engine: Some("postgres".into()),
+        };
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, window, cx);
+                pane.desk.plant_run(vec![pg_analyze_plan_with_findings()]);
+            });
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("query-plan-findings").is_some(), "这条计划带建议区");
+            let body = window.find("query-plan").bounds();
+            let canvas = window.find("query-plan-canvas").bounds();
+            assert!(f32::from(canvas.size.height) > 0., "有建议区时画布高度不应为 0：{canvas:?} / {body:?}");
+            window.click("plan-view-list", cx);
+            window.render_frame(cx);
+            let tree = window.find("query-plan-tree").bounds();
+            assert!(f32::from(tree.size.height) > 0., "有建议区时列表树高度不应为 0：{tree:?} / {body:?}");
+        })
+        .unwrap();
         // 1360 保持左右分栏：详情在树的右侧，两者都有宽度。
         let (window, pane) = open_sized(cx, 1360., 900.);
         cx.update_window(window, |_, window, cx| {

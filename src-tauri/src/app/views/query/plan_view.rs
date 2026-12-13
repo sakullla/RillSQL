@@ -35,6 +35,8 @@ const SHARE_PCT_W: f32 = 34.;
 const DETAIL_W: f32 = 316.;
 /// 窄窗口下详情面板最多占正文高度的比例：计划树与画布因此至少保留一半高度。
 const DETAIL_NARROW_MAX_RATIO: f32 = 0.5;
+/// 窄窗口下正文（计划树/画布 + 详情）的最小高度：有建议区时正文也不会被挤成 0。
+const MAIN_NARROW_MIN_H: f32 = 200.;
 const TREE_MIN_OP_W: f32 = 280.;
 const TREE_MIN_TOTAL_W: f32 = 460.;
 
@@ -830,7 +832,8 @@ impl PlanView<'_> {
             .flex_1()
             .min_h_0()
             .flex()
-            .when(self.narrow, |this| this.flex_col())
+            // 窄窗口：正文（树 + 详情）有真实下限，不会被上面的建议区挤成 0 高度。
+            .when(self.narrow, |this| this.flex_col().min_h(px(MAIN_NARROW_MIN_H)))
             .child(tree)
             .child(detail);
         div()

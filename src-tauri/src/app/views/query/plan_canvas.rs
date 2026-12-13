@@ -617,19 +617,19 @@ fn node_card(node: &PlanNode, kind: NodeKind, share: Option<f32>, time_share: bo
     let rows_badge = rows_badge(node, locale);
     let loops_badge = loops_badge(node, locale);
     let hot = share.is_some_and(|share| share > 0.6);
+    // 角标行放不下时换行而不是截断：实际/预估行数、循环次数与耗时占比都要看得全。
     let badges = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(gap))
         .min_w_0()
-        .h(px(style.text_xs * 1.4))
+        .min_h(px(style.text_xs * 1.4))
         .text_size(px(text_xs))
         .font_features(kit::tabular_figures())
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
+                .flex_none()
                 .text_color(if hot { p.danger } else { p.text_faint })
                 .child(SharedString::from(cost_badge.unwrap_or_default())),
         )
