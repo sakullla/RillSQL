@@ -17447,28 +17447,33 @@ fn rebinding_shows_the_new_chord_in_the_palette_menus_and_help_panel(cx: &mut gp
     })
     .unwrap();
     // 英文界面同样列出命令名称；用完把界面语言改回中文并再画一帧，不把进程内的界面语言留在英文。
-    cx.update(|cx| {
-        view.update(cx, |view, cx| {
-            view.model.shell.locale = Locale::En;
-            cx.notify();
+    // 这个作用域里让当前线程接管界面语言：渲染英文只写线程内的值，断言中途 panic 也不会把进程内的
+    // 界面语言留在英文去污染别的用例；守卫离开作用域（含展开）时交还，之后的延迟渲染也不再把语言带出去。
+    {
+        let _locale = i18n::ThreadInterfaceLocaleGuard::new();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.model.shell.locale = Locale::En;
+                cx.notify();
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let revoked = window.find("settings-keybinding-revoked");
+            assert!(revoked.label().unwrap_or_default().contains("Quick open table"), "英文界面列出被撤销的命令");
         })
-    });
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let revoked = window.find("settings-keybinding-revoked");
-        assert!(revoked.label().unwrap_or_default().contains("Quick open table"), "英文界面列出被撤销的命令");
-    })
-    .unwrap();
-    cx.update(|cx| {
-        view.update(cx, |view, cx| {
-            view.model.shell.locale = Locale::ZhCn;
-            cx.notify();
+        .unwrap();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.model.shell.locale = Locale::ZhCn;
+                cx.notify();
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
         })
-    });
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-    })
-    .unwrap();
+        .unwrap();
+    }
 
     // 改绑表单仍然拒绝同键：把快速打开再改回这个出厂组合键，再在表单里保存这一条的出厂组合键。
     store.set("reveal-active-tab", "Mod+Alt+E").expect("再次改绑，先让出出厂组合键");

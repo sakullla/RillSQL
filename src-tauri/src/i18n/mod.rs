@@ -2132,7 +2132,7 @@ dict! {
     "ui.settings.keyDisplayOnly" => "这条只展示、不可改绑：{value}", "This entry is listed only and cannot be rebound: {value}";
     "ui.settings.keyUnparsable" => "这个组合键无法解析：{value}", "This shortcut could not be parsed: {value}";
     "ui.settings.keyPlain" => "不含修饰键的普通字符键会抢走文本输入：{value}", "A plain character key without modifiers would take typing away: {value}";
-    "ui.settings.keyConflictCommand" => "这个组合键已被另一条命令占用：{value}。改绑与恢复默认都受这一条约束。", "Another command already uses this shortcut: {value}. This applies to rebinding and to restoring defaults.";
+    "ui.settings.keyConflictCommand" => "这个组合键已被另一条命令占用：{value}。改绑不能和另一条命令共用同一个组合键。", "Another command already uses this shortcut: {value}. A rebind cannot share one shortcut with another command.";
     "ui.settings.keyConflictDisplay" => "与一个只展示条目的组合键相同：{value}", "An entry that cannot be rebound already uses this shortcut: {value}";
     "ui.settings.keyRevoked" => "恢复默认已完成。为避免两条命令共用同一个组合键，下面这些命令的改绑被撤销，它们已回到各自的默认组合键：{value}", "Defaults restored. To keep two commands from sharing one shortcut, these custom shortcuts were undone and are back to their defaults: {value}";
     "ui.settings.keyConflictInput" => "与输入框内建的按键相同，会破坏文本输入：{value}", "The text input already uses this key, so typing would break: {value}";
