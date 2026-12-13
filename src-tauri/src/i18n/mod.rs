@@ -1656,6 +1656,13 @@ dict! {
     "export.live.cancelDeleteFailed" => "取消后未能删除未完成的文件", "The unfinished file could not be deleted after cancelling";
     "export.live.xlsxRowLimit" => "xlsx 行数超出上限", "The xlsx row count exceeds the limit";
     "export.live.switchDatabaseFailed" => "导出前切换到来源库失败：{message}", "Switching to the source database before the export failed: {message}";
+    // 全量导出与已读取行导出通道上会到达任务详情与面板通知的会话/流式入口原因。
+    "grid.session.notOpen" => "这条连接还没有打开，没有另开新的连接。", "This connection is not open, and no new connection was opened.";
+    "query.exec.refuseDatabase" => "当前连接打开的是 {current}，没有另开连接执行 {requested}", "This connection has {current} open; {requested} was not run on a separate connection";
+    "session.connectTimeout" => "建立查询执行连接超时", "Timed out establishing the query execution connection";
+    "export.sink.noChannel" => "这个连接没有连着可查询的数据库", "This connection has no queryable database";
+    "export.sink.noTableExport.keyValue" => "Redis 没有表数据导出；请使用键浏览器。", "Redis has no table-data export; use the key browser.";
+    "export.sink.noTableExport.document" => "MongoDB 没有表数据导出；请使用集合文档浏览器。", "MongoDB has no table-data export; use the collection document browser.";
     // export_full 任务回执与取消优先。
     "export.task.cancelledWithState" => "已取消。实际完成范围 {n} 行。原先状态 {status}：{message}", "Cancelled. Actual completed range: {n} rows. Previous state {status}: {message}";
     "export.task.stale" => "这次结果已经过期，没有写回界面。", "This result is stale and was not written back to the interface.";

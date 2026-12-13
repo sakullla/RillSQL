@@ -153,7 +153,7 @@ pub fn database_gate(engine: &str, current: &str, requested: &str) -> DatabaseGa
 }
 
 pub fn refuse_message(current: &str, requested: &str) -> String {
-    format!("当前连接打开的是 {current}，没有另开连接执行 {requested}")
+    crate::i18n::fill(&crate::i18n::text(crate::i18n::interface_locale(), "query.exec.refuseDatabase"), &[("current", current), ("requested", requested)])
 }
 
 pub fn classify_failure(sql: &str, message: String, cancel_requested: bool) -> StatementStop {

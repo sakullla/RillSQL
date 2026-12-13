@@ -19,8 +19,6 @@ use crate::grid::{
 };
 use crate::transaction::{StatementOutcome, TransactionEffect, TransactionSnapshot, TransactionState, UnknownReason};
 
-const NOT_OPEN: &str = "这条连接还没有打开，没有另开新的连接。";
-
 /// 一次读取失败的来源。本地校验/编译错误从未发往数据库，不能改变共享事务状态；
 /// 只有真正执行到数据库的失败才按方言登记（R8）。
 pub(crate) enum ReadFailure<'a> {
@@ -80,7 +78,12 @@ impl Business {
 /// 打开网格业务会话并占住串行执行租约。失败时不另开连接、也不回退到元数据会话。
 async fn business(service: &Service, id: &str) -> Result<Business, String> {
     let coordinator = service.transaction_coordinator(id);
-    let query = service.query_session(id).await?.ok_or_else(|| NOT_OPEN.to_owned())?;
+    // 取不到业务会话时的原因走 i18n；query_session 自己的 Err 只带驱动原文，原样透传。
+    let query = match service.query_session(id).await {
+        Ok(Some(query)) => query,
+        Ok(None) => return Err(crate::i18n::text(crate::i18n::interface_locale(), "grid.session.notOpen")),
+        Err(message) => return Err(message),
+    };
     Ok(Business { session: query.session, _lease: query.lease, coordinator })
 }
 

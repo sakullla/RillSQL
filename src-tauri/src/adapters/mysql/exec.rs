@@ -24,7 +24,7 @@ async fn checkout_mysql_pool(pool: &mysql_async::Pool, wait: Duration) -> Result
     match tokio::time::timeout(wait, pool.get_conn()).await {
         Ok(Ok(conn)) => Ok(conn),
         Ok(Err(err)) => Err(crate::error_text::chain(&err)),
-        Err(_) => Err("建立查询执行连接超时".to_owned()),
+        Err(_) => Err(crate::i18n::text(crate::i18n::interface_locale(), "session.connectTimeout")),
     }
 }
 

@@ -30,7 +30,7 @@ pub(crate) fn cell_text(value: Option<String>) -> Cell {
 }
 
 fn no_channel() -> String {
-    "这个连接没有连着可查询的数据库".to_owned()
+    crate::i18n::text(crate::i18n::interface_locale(), "export.sink.noChannel")
 }
 
 /// 导出逐行写出的接收方。返回 false 表示已经停下（结果记在接收方里）。
@@ -146,8 +146,8 @@ impl CatalogSession {
         match self {
             Self::Scripted => sink.fail(&no_channel()),
             // Redis 不参与五格式导出（capability 门控）；误入时明确拒绝。
-            Self::Redis(_) => sink.fail("Redis 没有表数据导出；请使用键浏览器。"),
-            Self::Mongo(_) => sink.fail("MongoDB 没有表数据导出；请使用集合文档浏览器。"),
+            Self::Redis(_) => sink.fail(&crate::i18n::text(crate::i18n::interface_locale(), "export.sink.noTableExport.keyValue")),
+            Self::Mongo(_) => sink.fail(&crate::i18n::text(crate::i18n::interface_locale(), "export.sink.noTableExport.document")),
             Self::Sqlite { pool, .. } => sqlite::grid_read::stream(pool, sql, known_names, sink).await,
             Self::Mysql(pool) => mysql::grid_read::stream(pool, sql, known_names, sink).await,
             Self::Postgres(client) => postgres::grid_read::stream(client, sql, known_names, sink).await,
