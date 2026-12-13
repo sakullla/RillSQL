@@ -187,6 +187,8 @@ async fn column_count_mismatch_fails_with_a_clear_message() {
     grid_read::stream(&handle, "SELECT 1 AS a", Some(vec!["a".to_owned(), "b".to_owned()]), &mut sink).await;
     assert!(!sink.finished, "列数不一致不能当成功");
     let message = sink.failure.expect("列数不一致要报失败");
-    assert!(message.contains("列数"), "{message}");
+    // 这条原因现在经 i18n 产出（中英双语）：按当前界面语言取同一条文案比对，不写死某一种语言。
+    let expected = crate::i18n::fill(&crate::i18n::text(crate::i18n::interface_locale(), "export.sink.columnCountMismatch"), &[("actual", "1"), ("width", "2")]);
+    assert_eq!(message, expected);
     assert!(sink.rows.is_empty(), "对不上的行不写出去");
 }
