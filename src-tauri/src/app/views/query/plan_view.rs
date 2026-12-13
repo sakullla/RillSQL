@@ -33,7 +33,8 @@ const COL_ROWS_W: f32 = 80.;
 const SHARE_BAR_H: f32 = 6.;
 const SHARE_PCT_W: f32 = 34.;
 const DETAIL_W: f32 = 316.;
-const DETAIL_NARROW_MAX_H: f32 = 240.;
+/// 窄窗口下详情面板最多占正文高度的比例：计划树与画布因此至少保留一半高度。
+const DETAIL_NARROW_MAX_RATIO: f32 = 0.5;
 const TREE_MIN_OP_W: f32 = 280.;
 const TREE_MIN_TOTAL_W: f32 = 460.;
 
@@ -326,7 +327,9 @@ impl PlanView<'_> {
             let mut list = div()
                 .id("query-plan-findings")
                 .test_support()
-                .flex_none()
+                // 窄窗口：建议区同样可收缩（内部滚动），不把计划树挤没；宽窗口保持不收缩。
+                .when(self.narrow, |this| this.min_h_0().flex_shrink_1())
+                .when(!self.narrow, |this| this.flex_none())
                 .max_h(px(FINDINGS_MAX_H))
                 .scroll_area_y()
                 .flex()
@@ -620,15 +623,18 @@ impl PlanView<'_> {
             .id("query-plan-detail")
             .test_support()
             .aria_label(SharedString::from(node_label(&lines, selected)))
-            .flex_none()
             .scroll_area_y()
             .p(px(Space::LG))
             .flex()
             .flex_col()
             .gap(px(Space::MD))
             .bg(p.chrome)
-            .when(self.narrow, |this| this.w_full().max_h(px(DETAIL_NARROW_MAX_H)).border_t_1())
-            .when(!self.narrow, |this| this.w(px(DETAIL_W)).h_full().border_l_1())
+            // 窄窗口：详情面板最多占正文的一半并可收缩（内部滚动），不能独占剩余高度——
+            // 否则计划树与画布被挤成 0 高度，R6 的节点徽标全部不可见。
+            .when(self.narrow, |this| {
+                this.w_full().min_h_0().flex_shrink_1().max_h(relative(DETAIL_NARROW_MAX_RATIO)).border_t_1()
+            })
+            .when(!self.narrow, |this| this.flex_none().w(px(DETAIL_W)).h_full().border_l_1())
             .border_color(p.line_soft);
         if let Some(node) = node {
             let metric_card = |label: SharedString, value: String| {
@@ -827,6 +833,15 @@ impl PlanView<'_> {
             .when(self.narrow, |this| this.flex_col())
             .child(tree)
             .child(detail);
-        div().id("query-plan").flex_1().min_h_0().flex().flex_col().children(advice).child(main).into_any_element()
+        div()
+            .id("query-plan")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(advice)
+            .child(main)
+            .into_any_element()
     }
 }

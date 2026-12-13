@@ -21,7 +21,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    relative, AnyElement, App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    relative, Anchor, AnyElement, App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
@@ -4012,13 +4012,18 @@ impl QueryPane {
         button
             .tooltip(tip)
             .accessibility_label(t("query.editor.menu.plan"))
-            .dropdown_menu(move |menu, _, _| {
+            // 菜单右对齐到按钮右缘（向下、向左展开）：窄窗口里按钮贴着窗口右缘，
+            // 默认的左对齐会把弹层推到窗口外，「实际执行分析」因此不可达。
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let item = |id: &'static str, icon_name: IconName, key: &'static str, hint: Option<SharedString>| {
                     let entity = menu_entity.clone();
                     let label = SharedString::from(i18n::text(locale, key));
                     PopupMenuItem::element(move |_, cx| {
                         let p = Palette::of(cx);
+                        // 带上元素 id 与 test_support：窄窗口下菜单是否留在窗口内由界面测试按 bounds 断言。
                         kit::popup_menu_row(Some(icon_name), label.clone(), hint.clone(), false, &p)
+                            .id(SharedString::from(format!("query-act-explain-item-{id}")))
+                            .test_support()
                     })
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |pane, cx| pane.command(id, cx));
@@ -8877,6 +8882,26 @@ mod tests {
     }
 
     /// 带嵌套的计划：CO-ROUTINE 下挂两个子节点，再并列一个根节点（共 4 个节点、2 条连线）。
+    /// 带回实际指标的 PostgreSQL 计划：详情面板比 SQLite 计划高（多个指标卡片 + 原始属性），
+    /// 用来复现窄窗口下详情面板占满正文、计划树被压成 0 高度的问题。
+    fn pg_analyze_plan() -> desk::StatementView {
+        let json = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1800,
+            "Actual Total Time": 12.5, "Actual Rows": 1700, "Actual Loops": 3,
+            "Hash Cond": "(o.customer_id = c.id)", "Filter": "(total > 100)",
+            "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 55.0, "Plan Rows": 5000,
+                       "Actual Total Time": 4.25, "Actual Rows": 4990, "Actual Loops": 1}]}}]"#;
+        let mut view = result(
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id",
+            "ok",
+            &["QUERY PLAN"],
+            &[],
+            None,
+            "",
+        );
+        view.rows = vec![vec![Some(json.to_owned())]];
+        view
+    }
+
     fn join_plan() -> desk::StatementView {
         let mut view = result("EXPLAIN QUERY PLAN select * from v join t1", "ok", &["id", "parent", "notused", "detail"], &[], None, "");
         view.rows = [("2", "0", "CO-ROUTINE v"), ("5", "2", "SCAN t1"), ("9", "2", "SEARCH t2 USING INTEGER PRIMARY KEY (rowid=?)"), ("20", "0", "SCAN v")]
@@ -9061,6 +9086,98 @@ mod tests {
     }
 
     /// 只读连接上对 SELECT 与 DML 选择实际执行分析都被拒绝且不发送任何语句；可写连接上有后果的语句仍要确认。
+    /// 窄窗口下计划视图不能塌陷：760×820 与 640×800 下画布与列表树都保留可用高度，
+    /// 详情面板最多占正文一半（可收缩、内部滚动）；1360 的左右分栏保持不变。
+    #[gpui_kit::test]
+    fn narrow_plan_view_keeps_the_tree_and_canvas_visible(cx: &mut TestAppContext) {
+        // 760×820 / 640×800（交付核验的两档窄窗口）与更矮的 760×640（详情面板必然放不下）。
+        for (width, height) in [(760., 820.), (640., 800.), (760., 640.)] {
+            let (window, pane) = open_sized(cx, width, height);
+            let tab = TabSnap {
+                id: "q".into(),
+                draft: "select 1".into(),
+                connection_id: Some("pg".into()),
+                connection_name: Some("pg".into()),
+                database: Some("shop".into()),
+                engine: Some("postgres".into()),
+            };
+            cx.update_window(window, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, window, cx);
+                    pane.desk.plant_run(vec![pg_analyze_plan()]);
+                });
+                window.render_frame(cx);
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+                assert!(pane.read(cx).narrow, "{width}px 应进入窄窗口");
+                let body = window.find("query-plan").bounds();
+                let half = f32::from(body.size.height) * 0.5 + 1.;
+                // 画布模式（多节点默认）与列表模式都要看得见节点。
+                let canvas = window.find("query-plan-canvas").bounds();
+                let detail = window.find("query-plan-detail").bounds();
+                assert!(f32::from(canvas.size.height) > 0., "{width}x{height} 画布高度不应为 0：{canvas:?}");
+                assert!(f32::from(detail.size.height) <= half, "{width}x{height} 详情面板不应占满正文：{detail:?} / {body:?}");
+                window.click("plan-view-list", cx);
+                window.render_frame(cx);
+                let tree = window.find("query-plan-tree").bounds();
+                let detail = window.find("query-plan-detail").bounds();
+                assert!(f32::from(tree.size.height) > 0., "{width}x{height} 列表树高度不应为 0：{tree:?}");
+                assert!(f32::from(detail.size.height) <= half, "{width}x{height} 详情面板不应占满正文：{detail:?} / {body:?}");
+            })
+            .unwrap();
+        }
+        // 1360 保持左右分栏：详情在树的右侧，两者都有宽度。
+        let (window, pane) = open_sized(cx, 1360., 900.);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", "select 1")), Some("q"), Locale::ZhCn, window, cx);
+                pane.desk.plant_run(vec![join_plan()]);
+            });
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(!pane.read(cx).narrow, "1360px 不是窄窗口");
+            window.click("plan-view-list", cx);
+            window.render_frame(cx);
+            let tree = window.find("query-plan-tree").bounds();
+            let detail = window.find("query-plan-detail").bounds();
+            assert!(f32::from(tree.size.width) > 0. && f32::from(tree.size.height) > 0., "1360px 树应可见：{tree:?}");
+            assert!(f32::from(detail.left()) >= f32::from(tree.right()) - 1., "1360px 详情在树的右侧：{detail:?} / {tree:?}");
+        })
+        .unwrap();
+    }
+
+    /// 640 宽度下计划入口的两项菜单必须留在窗口内：它是「实际执行分析」的唯一入口，没有快捷键。
+    #[gpui_kit::test]
+    fn the_plan_menu_stays_inside_a_640px_window(cx: &mut TestAppContext) {
+        let (window, pane) = open_sized(cx, 640., 800.);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", "select 1")), Some("q"), Locale::En, window, cx);
+            });
+            window.render_frame(cx);
+            window.click("query-act-explain", cx);
+            window.render_frame(cx);
+            let size = window.viewport_size();
+            let button = window.find("query-act-explain").bounds();
+            for id in ["query-act-explain-item-explain", "query-act-explain-item-explain-analyze"] {
+                let item = window.find(id).bounds();
+                assert!(f32::from(item.left()) >= 0., "{id} 左边界越出窗口：{item:?}");
+                assert!(f32::from(item.right()) <= f32::from(size.width) + 0.5, "{id} 右边界越出窗口：{item:?} / {size:?}");
+                assert!(
+                    f32::from(item.top()) >= 0. && f32::from(item.bottom()) <= f32::from(size.height) + 0.5,
+                    "{id} 垂直越出窗口：{item:?} / {size:?}"
+                );
+                // 菜单右对齐到按钮右缘：按钮贴着窗口右缘时弹层也不会被推到窗口外。
+                assert!(
+                    f32::from(item.right()) <= f32::from(button.right()) + 1.,
+                    "{id} 应右对齐到按钮右缘、不越过它：{item:?} / {button:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
     /// 判定在视图里完成（`begin`：先看连接只读快照，快照没显示只读时按配置库同步判定一次）：
     /// 拒绝时不弹风险确认、不发起执行。
     #[gpui_kit::test]
