@@ -1383,7 +1383,8 @@ impl Workbench {
                     tab.uncommitted_cells = table_dirty
                         && table_spec
                             .as_deref()
-                            .is_some_and(|spec| tab.spec.as_deref() == Some(spec));
+                            // 按对象身份比较：连接改名/环境变化只换展示段，暂存保护不能因此被清掉。
+                            .is_some_and(|spec| tab.spec.as_deref().is_some_and(|tab_spec| same_object_spec(spec, tab_spec)));
                 }
                 WorkItemKind::Query => {
                     if query_dirty {
@@ -1422,6 +1423,12 @@ impl Workbench {
         // 身份而不是完整规格：连接改名/环境变化只改展示字段，同一对象不重绑、不重读、不丢暂存。
         let key = tool_identity(self.model.tool, &spec);
         if self.applied_tool.as_deref() == Some(key.as_str()) {
+            // 展示段跟着最新规格走（改名/换环境后对比入口等仍读到当前连接名），不重绑、不重读、不丢暂存。
+            if let Some(seen) = self.table_view_spec.as_deref() {
+                if same_object_spec(seen, &spec) {
+                    self.table_view_spec = Some(spec);
+                }
+            }
             return;
         }
         self.applied_tool = Some(key);
@@ -1475,10 +1482,12 @@ impl Workbench {
             pane.set_locale(locale);
             pane.set_prod_target(prod);
         });
-        if self.applied_redis.as_deref() == Some(spec.as_str()) {
+        // 连接改名/环境变化只换规格的展示段：同一连接/库/键不重新打开面板，不丢已读键与选择。
+        let key = super::model::item_identity(WorkItemKind::Redis, &spec).unwrap_or_else(|| spec.clone());
+        if self.applied_redis.as_deref() == Some(key.as_str()) {
             return;
         }
-        self.applied_redis = Some(spec.clone());
+        self.applied_redis = Some(key);
         self.redis.update(cx, |pane, cx| pane.open_spec(&spec, cx));
     }
 
@@ -1559,10 +1568,12 @@ impl Workbench {
         let locale = self.model.locale();
         self.mongo.update(cx, |pane, _| pane.set_locale(locale));
         let spec = self.model.mongo_spec.clone().unwrap_or_default();
-        if self.applied_mongo.as_deref() == Some(spec.as_str()) {
+        // 连接改名/环境变化只换规格的展示段：同一连接/库/集合不重新打开面板，不丢未保存的文档编辑。
+        let key = super::model::item_identity(WorkItemKind::Mongo, &spec).unwrap_or_else(|| spec.clone());
+        if self.applied_mongo.as_deref() == Some(key.as_str()) {
             return;
         }
-        self.applied_mongo = Some(spec.clone());
+        self.applied_mongo = Some(key);
         self.mongo.update(cx, |pane, cx| pane.open_spec(&spec, cx));
     }
 
@@ -2457,6 +2468,16 @@ impl Workbench {
             }
             if intent.action == super::conn_modal::ConnectAction::Run {
                 if let Some(origin) = intent.origin.as_ref() {
+                    // 发起项的目标已改到别的连接（例如等待连接期间用户改选了目标）：
+                    // 这次执行意图按旧目标记录，不在新目标上重放。
+                    let same_target = self.model.tabs.iter().any(|tab| {
+                        tab.id == origin.work_item
+                            && tab.epoch == origin.epoch
+                            && tab.connection_id.as_deref() == Some(intent.connection_id.as_str())
+                    });
+                    if !same_target {
+                        continue;
+                    }
                     if self.model.active_tab.as_deref() != Some(origin.work_item.as_str()) {
                         let _ = self.model.activate_item(&origin.work_item);
                     }
@@ -3931,6 +3952,8 @@ impl Workbench {
         // 查询页目标选择器里点了“连接”：同一条按需连接入口，但记下发起它的查询工作项，
         // 连接完成/失败/重试只回送这一项，不绑到当时活动的其他页签。
         if let Some(request) = self.query.update(cx, |pane, _| pane.take_connect_request()) {
+            // 同一工作项改点了另一条要连接的连接：旧的待连接/待重试/待执行动作以新选择为准，先作废。
+            self.model.drop_pending_intents_for(&request.tab_id);
             let mut intent = super::conn_modal::ConnectIntent::new(
                 request.connection_id,
                 super::conn_modal::ConnectAction::ConnectOnly,

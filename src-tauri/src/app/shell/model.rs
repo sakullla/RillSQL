@@ -1251,9 +1251,11 @@ impl WorkbenchModel {
                 } else if let Some(spec) = self
                     .object_spec
                     .clone()
-                    .or_else(|| self.active_tab().and_then(|tab| tab.spec.clone()))
+                    .filter(|spec| ObjectTarget::parse(spec).is_some())
+                    .or_else(|| self.active_tab().and_then(|tab| tab.spec.clone()).filter(|spec| ObjectTarget::parse(spec).is_some()))
                 {
-                    // 树上没有选中的对象节点时回落到活动工作项的目标。
+                    // 树上没有选中的对象节点时回落到活动工作项的目标；只接受能解析成对象的目标，
+                    // Redis/Mongo/概览的专属规格不能新开一个没有对象的结构工作项。
                     self.open_item(WorkItemKind::Structure, spec);
                 } else {
                     self.notice_key = Some("shell.tabs.needObject");
@@ -1435,13 +1437,23 @@ impl WorkbenchModel {
             return true;
         }
         if id == "switch-to-structure" {
-            if let Some(spec) = self.active_tab().and_then(|tab| tab.spec.clone()).or_else(|| self.object_spec.clone()) {
+            if let Some(spec) = self
+                .active_tab()
+                .and_then(|tab| tab.spec.clone())
+                .filter(|spec| ObjectTarget::parse(spec).is_some())
+                .or_else(|| self.object_spec.clone().filter(|spec| ObjectTarget::parse(spec).is_some()))
+            {
                 self.open_item(WorkItemKind::Structure, spec);
             }
             return true;
         }
         if id == "switch-to-data" {
-            if let Some(spec) = self.active_tab().and_then(|tab| tab.spec.clone()).or_else(|| self.object_spec.clone()) {
+            if let Some(spec) = self
+                .active_tab()
+                .and_then(|tab| tab.spec.clone())
+                .filter(|spec| ObjectTarget::parse(spec).is_some())
+                .or_else(|| self.object_spec.clone().filter(|spec| ObjectTarget::parse(spec).is_some()))
+            {
                 self.open_item(WorkItemKind::Table, spec);
             }
             return true;
@@ -1503,10 +1515,17 @@ impl WorkbenchModel {
                 return true;
             }
             let spec = target.spec();
-            if self.active_tab().and_then(|tab| tab.spec.clone()).as_deref() != Some(spec.as_str()) {
+            // 按对象身份判断活动页签是不是这个对象：连接名/环境只是展示段。
+            let already = self
+                .active_tab()
+                .is_some_and(|tab| tab.kind == WorkItemKind::Table && same_item_identity(WorkItemKind::Table, tab.spec.as_deref(), &spec));
+            if !already {
                 self.open_item(WorkItemKind::Table, spec.clone());
             }
-            if self.active_tab().and_then(|tab| tab.spec.as_deref()) == Some(spec.as_str()) {
+            let active_same = self
+                .active_tab()
+                .is_some_and(|tab| tab.kind == WorkItemKind::Table && same_item_identity(WorkItemKind::Table, tab.spec.as_deref(), &spec));
+            if active_same {
                 self.exchange_open = true;
             }
             return true;
@@ -2615,7 +2634,9 @@ impl WorkbenchModel {
         if !self.connect_intents.iter().any(|queued| queued == &intent) {
             self.connect_intents.push(intent);
         }
-        self.connect_retry = None;
+        // 新的连接流程以当前请求为准：同一连接上旧的失败动作（主重试与其余来源动作）一并作废，
+        // 不能挂到之后的密码弹框或重试入口里被重放。
+        self.clear_connect_retries(&id);
         self.connections.selected = Some(id.clone());
         let name = self
             .connections
@@ -2637,6 +2658,28 @@ impl WorkbenchModel {
         // 状态文字与指示点同时出现：颜色不是唯一的信息载体。
         self.notice_key = Some("ui.conn.connecting");
         self.notice_detail = name;
+    }
+
+    /// 清掉某条连接上挂着的失败动作：主重试与其它的来源动作都算。
+    fn clear_connect_retries(&mut self, connection_id: &str) {
+        if self.connect_retry.as_ref().is_some_and(|intent| intent.connection_id == connection_id) {
+            self.connect_retry = None;
+        }
+        self.connect_retry_extra.retain(|intent| intent.connection_id != connection_id);
+    }
+
+    /// 丢掉某个工作项名下仍挂着的待连接/待执行/待重试动作（按 id+epoch 认领来源）。
+    /// 用户改选了目标或把页签换成别的目标后，旧动作不再回写目标，也不再按旧意图重放。
+    pub fn drop_pending_intents_for(&mut self, work_item: &str) {
+        let Some(epoch) = self.tabs.iter().find(|tab| tab.id == work_item).map(|tab| tab.epoch) else { return };
+        let owns = |intent: &ConnectIntent| {
+            intent.origin.as_ref().is_some_and(|origin| origin.work_item == work_item && origin.epoch == epoch)
+        };
+        self.connect_intents.retain(|intent| !owns(intent));
+        self.connect_retry_extra.retain(|intent| !owns(intent));
+        if self.connect_retry.as_ref().is_some_and(owns) {
+            self.connect_retry = None;
+        }
     }
 
     /// 已连上的那些动作：调用方按顺序执行一次，并从队列里移除。
@@ -2751,14 +2794,19 @@ impl WorkbenchModel {
         else {
             return false;
         };
+        // 已经绑在同一条连接上时保留用户选的库：连接只补上“这条连接就绪”，不把库改回默认库。
+        let keep_database = tab.connection_id.as_deref() == Some(connection_id)
+            && tab.database.as_deref().is_some_and(|db| !db.is_empty());
         tab.connection_id = Some(connection_id.to_owned());
         tab.connection_name = Some(name);
-        tab.database = database;
+        if !keep_database {
+            tab.database = database;
+        }
         tab.engine = Some(engine);
         true
     }
 
-    /// 连接改名或环境标签变化后，刷新既有工作项的展示字段（连接名、环境、可解析的目标规格）。
+    /// 连接改名或环境标签变化后，刷新既有工作项的展示字段（连接名、环境、各类页签规格的展示段与标题）。
     /// 只改展示字段，不改身份段、草稿、结果或暂存，也不触发数据重读。
     pub fn refresh_connection_display(&mut self) {
         let rows: Vec<(String, String, String)> = self
@@ -2768,16 +2816,18 @@ impl WorkbenchModel {
             .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
             .collect();
         let lookup = |connection_id: &str| rows.iter().find(|(id, _, _)| id == connection_id).cloned();
-        for tab in &mut self.tabs {
-            let Some(connection_id) = tab.connection_id.clone() else { continue };
-            let Some((_, name, env)) = lookup(&connection_id) else { continue };
-            tab.connection_name = Some(name.clone());
-            // 表/结构/管理的对象规格带连接名与环境两个展示段；Redis/Mongo 等专属页签保留自己的规格形状。
-            if matches!(tab.kind, WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin) {
-                if let Some(updated) = tab.spec.as_deref().and_then(|spec| refresh_display_fields(spec, &name, &env)) {
-                    tab.spec = Some(updated);
-                }
-            }
+        let updates: Vec<(usize, String, String)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                let connection_id = tab.connection_id.clone()?;
+                let (_, name, env) = lookup(&connection_id)?;
+                Some((index, name, env))
+            })
+            .collect();
+        for (index, name, env) in updates {
+            self.refresh_tab_display(index, &name, &env);
         }
         if let Some((_, name, env)) = self
             .object_spec
@@ -2789,11 +2839,63 @@ impl WorkbenchModel {
                 self.object_spec = Some(updated);
             }
         }
-        if matches!(self.tool, WorkTool::Table | WorkTool::Structure | WorkTool::Admin) {
-            if let Some(spec) = self.active_tab().and_then(|tab| tab.spec.clone()) {
-                self.table_spec = Some(spec);
+        // 活动工作项持有的规格副本跟着换展示段；身份没变，不重绑、不重读。
+        if let Some(spec) = self.active_tab().and_then(|tab| tab.spec.clone()) {
+            match self.tool {
+                WorkTool::Table | WorkTool::Structure | WorkTool::Admin => self.table_spec = Some(spec),
+                WorkTool::Redis => self.redis_spec = Some(spec),
+                WorkTool::Mongo => self.mongo_spec = Some(spec),
+                WorkTool::Overview => self.overview_spec = Some(spec),
+                WorkTool::Query => {}
             }
         }
+    }
+
+    /// 用最新连接名与环境刷新一个既有页签的展示段：只改规格里的展示字段、标题与页签的连接名，
+    /// 不动身份段、草稿、结果与暂存。概览的读取状态按规格串做键，跟着改挂到新规格上。
+    fn refresh_tab_display(&mut self, index: usize, connection_name: &str, environment: &str) -> bool {
+        let Some(tab) = self.tabs.get(index) else { return false };
+        let (kind, old_spec) = (tab.kind, tab.spec.clone());
+        let new_spec = old_spec
+            .as_deref()
+            .and_then(|spec| refresh_item_display(kind, spec, connection_name, environment));
+        let mut changed = false;
+        if let Some(new_spec) = new_spec.as_deref() {
+            // 标题取自规格的页签跟着重算（连接名/环境变了，标题与规格不能各说各话）。
+            let title = matches!(kind, WorkItemKind::Redis | WorkItemKind::Mongo | WorkItemKind::Overview)
+                .then(|| self.item_title(kind, new_spec));
+            if let Some(tab) = self.tabs.get_mut(index) {
+                if let Some(title) = title {
+                    tab.title = title;
+                }
+                tab.spec = Some(new_spec.to_owned());
+            }
+            if kind == WorkItemKind::Overview {
+                self.rekey_overview_state(old_spec.as_deref().unwrap_or_default(), new_spec, connection_name, environment);
+            }
+            changed = true;
+        }
+        if !connection_name.is_empty() {
+            if let Some(tab) = self.tabs.get_mut(index) {
+                if tab.connection_name.as_deref() != Some(connection_name) {
+                    tab.connection_name = Some(connection_name.to_owned());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// 概览的读取状态按规格串做键：展示段刷新后把同一份状态改挂到新键，
+    /// 保留筛选、排序、选择与已读行；读取在途时重新排队一次，不卡在读取中。
+    fn rekey_overview_state(&mut self, old_spec: &str, new_spec: &str, connection_name: &str, environment: &str) {
+        let Some(mut state) = self.overviews.remove(old_spec) else { return };
+        state.target.connection_name = connection_name.to_owned();
+        state.target.environment = environment.to_owned();
+        if state.load == crate::app::views::overview::OverviewLoad::Loading {
+            state.reload();
+        }
+        self.overviews.insert(new_spec.to_owned(), state);
     }
 
     /// 模态里这一帧应该存在的全部 Tab 停靠点（真实 Tab 由 GPUI 的 focus trap 在容器内成环）。
@@ -6816,14 +6918,16 @@ impl WorkbenchModel {
     /// Redis 键浏览器的「在新标签中固定打开」（双击、回车、菜单）：规格 `连接|名称|库|键`。
     /// 同一个键已有标签时只切过去；新建的标签固定在左侧。键名里的 `|` 不会被当成引擎段。
     pub fn open_redis_key(&mut self, spec: &str) -> bool {
+        // 键浏览器里的连接名可能还是改名前的展示段：按当前连接清单归一化后再比对固定标签。
+        let spec = self.freshen_spec_display(WorkItemKind::Redis, spec.to_owned());
         let parts: Vec<&str> = spec.splitn(4, '|').collect();
         if parts.len() < 4 || parts[0].trim().is_empty() || parts[3].is_empty() {
             return false;
         }
-        self.open_item(WorkItemKind::Redis, spec.to_owned());
+        self.open_item(WorkItemKind::Redis, spec.clone());
         let Some(id) = self.active_tab.clone() else { return false };
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else { return false };
-        if tab.kind != WorkItemKind::Redis || tab.spec.as_deref() != Some(spec) {
+        if tab.kind != WorkItemKind::Redis || tab.spec.as_deref() != Some(spec.as_str()) {
             return false;
         }
         tab.engine = None;
@@ -6864,27 +6968,38 @@ impl WorkbenchModel {
         }
     }
 
-    /// 打开或聚焦一个异构工作项；同一对象按身份（连接/库/模式/对象名）重复打开只激活已有项，
+    /// 打开或聚焦一个异构工作项；同一对象按身份（对象：连接/库/模式/对象名/引擎；
+    /// Redis：连接/库号/键；Mongo：连接/库/集合；概览：连接/库/模式/引擎）重复打开只激活已有项，
     /// 复用后刷新连接名、环境等展示字段，不复制或重建草稿、结果与暂存。
     pub fn open_item(&mut self, kind: WorkItemKind, spec: String) {
+        // 展示段以当前连接清单为准：目录里带来的旧连接名/环境不能把刚刷新的页签改回去。
+        let spec = self.freshen_spec_display(kind, spec);
         if let Some(index) = self
             .tabs
             .iter()
-            .position(|item| item.kind == kind && same_item_identity(item.spec.as_deref(), &spec))
+            .position(|item| item.kind == kind && same_item_identity(kind, item.spec.as_deref(), &spec))
         {
-            let tab = &mut self.tabs[index];
-            if let Some(target) = ObjectTarget::parse(&spec) {
-                tab.connection_id = Some(target.connection_id);
-                tab.connection_name = Some(target.connection_name);
-                tab.database = (!target.database.is_empty()).then_some(target.database);
-                tab.engine = Some(target.engine);
-                // 表/结构/管理的对象规格按身份重绑，展示段可以跟着新连接名/环境走；
-                // Redis/Mongo/概览的专属规格是它们自己的状态键，不改写，只刷新展示字段。
-                if matches!(kind, WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin) {
-                    tab.spec = Some(spec);
+            match kind {
+                WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => {
+                    let tab = &mut self.tabs[index];
+                    if let Some(target) = ObjectTarget::parse(&spec) {
+                        tab.connection_id = Some(target.connection_id);
+                        tab.connection_name = Some(target.connection_name);
+                        tab.database = (!target.database.is_empty()).then_some(target.database);
+                        tab.engine = Some(target.engine);
+                        // 对象规格按身份重绑，展示段跟着新连接名/环境走。
+                        tab.spec = Some(spec);
+                    }
                 }
+                WorkItemKind::Redis | WorkItemKind::Mongo | WorkItemKind::Overview => {
+                    // 专属规格是它们自己的状态键：只刷新展示段（连接名/环境），不把对象字段写进页签。
+                    if let Some((name, environment)) = item_display(kind, &spec) {
+                        self.refresh_tab_display(index, &name, &environment);
+                    }
+                }
+                WorkItemKind::Query => {}
             }
-            let id = tab.id.clone();
+            let id = self.tabs[index].id.clone();
             let _ = self.activate_item(&id);
             return;
         }
@@ -6904,7 +7019,11 @@ impl WorkbenchModel {
                 .map(|text| text.trim().to_owned())
                 .filter(|text| !text.is_empty())
         };
-        let (connection_id, connection_name, database, engine) = (part(0), part(1), part(2), part(5));
+        let (connection_id, connection_name, database, engine) = match kind {
+            // Redis/Mongo 的规格没有引擎段：键/集合名里带 `|` 时多出来的段不能当引擎。
+            WorkItemKind::Redis | WorkItemKind::Mongo => (part(0), part(1), part(2), None),
+            _ => (part(0), part(1), part(2), part(5)),
+        };
         self.tabs.push(WorkItem {
             id: id.clone(),
             epoch,
@@ -6928,8 +7047,15 @@ impl WorkbenchModel {
         let _ = self.activate_item(&id);
     }
 
+    /// 打开对象的规格展示段以当前连接清单为准（连接名、环境）：清单里没有这条连接或规格识别不了时原样返回。
+    fn freshen_spec_display(&self, kind: WorkItemKind, spec: String) -> String {
+        let Some(connection_id) = item_connection_id(kind, &spec) else { return spec };
+        let Some(row) = self.connections.rows.iter().find(|row| row.saved.id == connection_id) else { return spec };
+        refresh_item_display(kind, &spec, &row.saved.name, &row.saved.env).unwrap_or(spec)
+    }
+
     /// 当前表格尚有暂存单元格时，切到另一个表格类工作项会清空共享网格，
-    /// 因此先要求提交或撤销，避免静默丢修改。
+    /// 因此先要求提交或撤销，避免静默丢修改。按对象身份比较：连接名/环境变化不算换表。
     fn switch_blocked(&self, kind: WorkItemKind, spec: Option<&str>) -> bool {
         let Some(staged) = self
             .tabs
@@ -6940,7 +7066,7 @@ impl WorkbenchModel {
             return false;
         };
         // 只有打开另一张表会重新加载共享网格；结构/管理页不碰网格数据。
-        kind == WorkItemKind::Table && spec != Some(staged.as_str())
+        kind == WorkItemKind::Table && !spec.is_some_and(|spec| same_item_identity(WorkItemKind::Table, Some(&staged), spec))
     }
 
     /// 激活工作项并把视图、工具与目标一起切到该工作项。
@@ -7312,6 +7438,9 @@ impl WorkbenchModel {
     }
 
     pub fn set_query_target(&mut self, id: &str, connection_id: Option<String>, connection_name: Option<String>, database: Option<String>, engine: Option<String>) {
+        // 用户给这个工作项选定了新目标：它名下还挂着的待连接/待重试/待执行动作都按旧目标记录，
+        // 一并作废——连接完成或重试时不会把页签改回旧目标，也不会按旧意图在别的目标上执行。
+        self.drop_pending_intents_for(id);
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.connection_id = connection_id;
             tab.connection_name = connection_name;
@@ -7399,6 +7528,7 @@ impl WorkbenchModel {
             .filter(|tab| tab.kind.is_query() && tab.draft.trim().is_empty() && tab.path.is_none() && !tab.running)
             .map(|tab| tab.id.clone())
         {
+            let mut retargeted = false;
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == blank_id) {
                 tab.draft = sql;
                 tab.path = Some(path_str);
@@ -7410,8 +7540,13 @@ impl WorkbenchModel {
                         tab.connection_name = cname;
                         tab.database = db;
                         tab.engine = eng;
+                        retargeted = true;
                     }
                 }
+            }
+            if retargeted {
+                // 空白查询换了目标：它名下按旧目标挂着的待连接/待执行动作作废。
+                self.drop_pending_intents_for(&blank_id);
             }
             self.activate_item(&blank_id);
         } else {
@@ -8100,34 +8235,124 @@ fn refresh_display_fields(spec: &str, connection_name: &str, environment: &str) 
     }
 }
 
-/// 规格的身份段（连接/库/模式/对象/引擎）：展示用的连接名/环境不参与；
-/// 只有连接/库范围（对象段为空）的 7 段规格也按身份比较。
-fn spec_identity(spec: &str) -> Option<String> {
-    let parts: Vec<&str> = spec.split('|').collect();
-    if parts.len() == 7 {
-        let connection_id = parts[0].trim();
-        if connection_id.is_empty() {
-            return None;
+/// 规格的身份段，按工作项类型解析；展示用的连接名与环境不参与。
+/// 对象：连接/库/模式/对象/引擎；概览：连接/库/模式/引擎；Redis：连接/库号/键（键可含 `|`）；
+/// Mongo：连接/库/集合。识别不了返回 None，由调用方按原串比较。
+pub(crate) fn item_identity(kind: WorkItemKind, spec: &str) -> Option<String> {
+    match kind {
+        WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => ObjectTarget::parse(spec)
+            .map(|target| format!("object|{}|{}|{}|{}|{}", target.connection_id, target.database, target.schema, target.name, target.engine)),
+        WorkItemKind::Overview => crate::app::views::overview::OverviewTarget::parse(spec).map(|target| {
+            format!("overview|{}|{}|{}|{}", target.connection_id, target.database, target.schema, target.engine.as_str())
+        }),
+        WorkItemKind::Redis => {
+            let mut parts = spec.splitn(4, '|');
+            let connection_id = parts.next()?.trim();
+            let _name = parts.next()?;
+            let database = parts.next().unwrap_or("0").trim();
+            if connection_id.is_empty() {
+                return None;
+            }
+            // 库号与 Redis 面板同一套归一化：去掉 db 前缀，空值为 0。
+            let database = database.trim_start_matches("db");
+            let database = if database.is_empty() { "0" } else { database };
+            let key = parts.next().unwrap_or("");
+            Some(format!("redis|{connection_id}|{database}|{key}"))
         }
-        return Some(format!(
-            "{}|{}|{}|{}|{}",
-            connection_id,
-            parts[2].trim(),
-            parts[3].trim(),
-            parts[4].trim(),
-            parts[5].trim()
-        ));
+        WorkItemKind::Mongo => {
+            let mut parts = spec.splitn(4, '|');
+            let connection_id = parts.next()?.trim();
+            let _name = parts.next()?;
+            let database = parts.next()?.trim();
+            let collection = parts.next().unwrap_or("");
+            if connection_id.is_empty() {
+                return None;
+            }
+            Some(format!("mongo|{connection_id}|{database}|{collection}"))
+        }
+        WorkItemKind::Query => None,
     }
-    ObjectTarget::parse(spec).map(|target| {
-        format!("{}|{}|{}|{}|{}", target.connection_id, target.database, target.schema, target.name, target.engine)
-    })
 }
 
-/// 两个规格是否指向同一对象：能取出身份段的按身份比较，
-/// 其余（Redis/Mongo 专属规格）按原字符串比较。
-fn same_item_identity(a: Option<&str>, b: &str) -> bool {
+/// 规格里的连接 id（用于把展示段对齐到当前连接清单）。
+fn item_connection_id(kind: WorkItemKind, spec: &str) -> Option<String> {
+    match kind {
+        WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => ObjectTarget::parse(spec).map(|target| target.connection_id),
+        WorkItemKind::Overview => crate::app::views::overview::OverviewTarget::parse(spec).map(|target| target.connection_id),
+        WorkItemKind::Redis | WorkItemKind::Mongo => {
+            let mut parts = spec.splitn(4, '|');
+            let connection_id = parts.next()?.trim();
+            parts.next()?;
+            parts.next()?;
+            (!connection_id.is_empty()).then(|| connection_id.to_owned())
+        }
+        WorkItemKind::Query => None,
+    }
+}
+
+/// 规格里的展示字段（连接名、环境）；专属页签按自己的规格形状解析，不套用对象字段。
+fn item_display(kind: WorkItemKind, spec: &str) -> Option<(String, String)> {
+    match kind {
+        WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => {
+            ObjectTarget::parse(spec).map(|target| (target.connection_name, target.environment))
+        }
+        WorkItemKind::Overview => {
+            crate::app::views::overview::OverviewTarget::parse(spec).map(|target| (target.connection_name, target.environment))
+        }
+        WorkItemKind::Redis | WorkItemKind::Mongo => {
+            let mut parts = spec.splitn(4, '|');
+            parts.next()?;
+            let name = parts.next()?.trim();
+            parts.next()?;
+            Some((name.to_owned(), String::new()))
+        }
+        WorkItemKind::Query => None,
+    }
+}
+
+/// 按工作项类型重写规格的展示段（连接名、环境），身份段与专属页签的状态段原样保留；
+/// 展示段没有变化或识别不了规格时返回 None。
+fn refresh_item_display(kind: WorkItemKind, spec: &str, connection_name: &str, environment: &str) -> Option<String> {
+    match kind {
+        WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => refresh_display_fields(spec, connection_name, environment),
+        WorkItemKind::Overview => {
+            let mut target = crate::app::views::overview::OverviewTarget::parse(spec)?;
+            let mut changed = false;
+            if target.connection_name != connection_name {
+                target.connection_name = connection_name.to_owned();
+                changed = true;
+            }
+            if target.environment != environment {
+                target.environment = environment.to_owned();
+                changed = true;
+            }
+            changed.then(|| target.spec())
+        }
+        WorkItemKind::Redis | WorkItemKind::Mongo => {
+            let mut parts = spec.splitn(4, '|');
+            let connection_id = parts.next()?;
+            let name = parts.next()?;
+            let rest: Vec<&str> = parts.collect();
+            if rest.is_empty() || name.trim() == connection_name {
+                return None;
+            }
+            // 只换连接名那一段；库号、键/集合（里面的 `|` 原样保留）不动。
+            let mut updated = format!("{connection_id}|{connection_name}");
+            for part in rest {
+                updated.push('|');
+                updated.push_str(part);
+            }
+            Some(updated)
+        }
+        WorkItemKind::Query => None,
+    }
+}
+
+/// 两个规格是否指向同一工作项对象：按工作项类型取身份段比较，
+/// 识别不了规格时按原字符串比较。
+fn same_item_identity(kind: WorkItemKind, a: Option<&str>, b: &str) -> bool {
     let Some(a) = a else { return false };
-    match (spec_identity(a), spec_identity(b)) {
+    match (item_identity(kind, a), item_identity(kind, b)) {
         (Some(left), Some(right)) => left == right,
         _ => a == b,
     }
