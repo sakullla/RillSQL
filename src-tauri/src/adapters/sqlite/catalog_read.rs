@@ -263,7 +263,23 @@ pub(in crate::adapters) async fn text_rows(pool: &sqlx::SqlitePool, sql: &str) -
         .collect())
 }
 
-const SQLITE_SEARCH_KINDS: &[ObjectKind] = &[ObjectKind::Table, ObjectKind::View, ObjectKind::Trigger];
+/// 搜索覆盖的对象种类与对象树一致：表/视图/触发器（没有存储过程与独立函数）。
+pub(in crate::adapters) const SQLITE_SEARCH_KINDS: &[ObjectKind] = &[ObjectKind::Table, ObjectKind::View, ObjectKind::Trigger];
+
+/// 库清单的范围报告：main 与附加库是搜索候选；temp 是连接临时库、按设计不在对象搜索范围，
+/// 如实报告为未搜索范围。
+pub(in crate::adapters) fn sqlite_scope_report(rows: &[(i64, String, String)]) -> (Vec<String>, Vec<UnsearchedScope>) {
+    let mut databases = Vec::new();
+    let mut unsearched = Vec::new();
+    for (_, name, _) in rows {
+        if name == "temp" {
+            unsearched.push(UnsearchedScope::system_database("temp"));
+        } else {
+            databases.push(name.clone());
+        }
+    }
+    (databases, unsearched)
+}
 
 fn sqlite_entry_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -346,15 +362,10 @@ pub(in crate::adapters) async fn search_entries(pool: &sqlx::SqlitePool, pattern
         Ok(rows) => rows,
         Err(error) => return EngineSearchResult::failed(sqlite_search_failure("", &error)),
     };
-    for (_, name, _) in &rows {
-        if name == "temp" {
-            result.unsearched.push(UnsearchedScope::system_database("temp"));
-        } else {
-            result.databases.push(name.clone());
-        }
-    }
+    let (candidates, unsearched) = sqlite_scope_report(&rows);
+    result.unsearched.extend(unsearched);
     let mut fetched = 0usize;
-    for database in result.databases.clone() {
+    for database in candidates {
         let count = match sqlite_entry_count(pool, &database, pattern).await {
             Ok(count) => count,
             Err(failure) => {
@@ -362,6 +373,8 @@ pub(in crate::adapters) async fn search_entries(pool: &sqlx::SqlitePool, pattern
                 continue;
             }
         };
+        // 计数成功的库才算实际搜过：计数或分页失败的库只进 failures，不再夸大 databases。
+        result.databases.push(database.clone());
         let left = SEARCH_PER_CONNECTION.saturating_sub(fetched);
         let take = count.min(SEARCH_PER_DATABASE).min(left);
         if take > 0 {
@@ -399,11 +412,11 @@ pub(in crate::adapters) async fn search_entries_more(
     limit: usize,
 ) -> EngineSearchResult {
     let mut result = EngineSearchResult { kinds: SQLITE_SEARCH_KINDS.to_vec(), ..EngineSearchResult::default() };
-    result.databases.push(database.to_owned());
     let count = match sqlite_entry_count(pool, database, pattern).await {
         Ok(count) => count,
         Err(failure) => return EngineSearchResult::failed(failure),
     };
+    result.databases.push(database.to_owned());
     if offset >= count {
         return result;
     }

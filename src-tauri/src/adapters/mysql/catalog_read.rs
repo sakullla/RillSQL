@@ -374,20 +374,49 @@ pub(in crate::adapters) fn mysql_entry_fetch_sql(pattern: &str, whole: &[&str], 
     format!("SELECT {columns} FROM ({}) r ORDER BY db, grp, obj, objkind, sig, rel, col, typ", parts.join(" UNION ALL "))
 }
 
+/// 计数查询的结果：读得出计数的库与读不出来的逐范围失败。
+#[derive(Default)]
+struct EntryCounts {
+    counts: Vec<(String, usize)>,
+    failures: Vec<SearchFailure>,
+}
+
+/// 计数行归入成功计数或逐范围失败：库名读不出算连接级跳过，计数读不出算该库失败，
+/// 都作为失败报告，不静默当作 0 命中或直接丢弃该库。
+pub(in crate::adapters) fn note_entry_count(
+    counts: &mut Vec<(String, usize)>,
+    failures: &mut Vec<SearchFailure>,
+    database: Result<String, String>,
+    count: Option<i64>,
+) {
+    match (database, count.and_then(|value| usize::try_from(value).ok())) {
+        (Ok(database), Some(count)) => counts.push((database, count)),
+        (Ok(database), None) => failures.push(SearchFailure::undecodable(&database, 1)),
+        (Err(_), _) => failures.push(SearchFailure::undecodable("", 1)),
+    }
+}
+
+/// 实际搜过的库：可访问库里去掉计数行读不出来的库（它们走 failures，不计入 databases）。
+pub(in crate::adapters) fn mysql_searched_databases(candidates: &[String], failures: &[SearchFailure]) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|database| !failures.iter().any(|failure| failure.database == database.as_str()))
+        .cloned()
+        .collect()
+}
+
 async fn mysql_entry_counts(
     conn: &mut mysql_async::Conn,
     pattern: &str,
     databases: &[&str],
-) -> Result<Vec<(String, usize)>, SearchFailure> {
+) -> Result<EntryCounts, SearchFailure> {
     let sql = format!("SELECT db, COUNT(*) FROM ({}) m GROUP BY db ORDER BY db", mysql_entry_union(pattern, databases));
     let rows: Vec<mysql_async::Row> = conn.query(sql).await.map_err(|error| mysql_search_failure("", &error))?;
-    let mut counts = Vec::with_capacity(rows.len());
+    let mut result = EntryCounts::default();
     for row in &rows {
-        let Ok(database) = mysql_string(row, 0) else { continue };
-        let count = mysql_i64(row, 1).and_then(|count| usize::try_from(count).ok()).unwrap_or(0);
-        counts.push((database, count));
+        note_entry_count(&mut result.counts, &mut result.failures, mysql_string(row, 0), mysql_i64(row, 1));
     }
-    Ok(counts)
+    Ok(result)
 }
 
 /// 取回的命中行还原成命中；身份列读不出或还原不出命中的行按库计数，作为该库的逐范围失败报告。
@@ -432,25 +461,27 @@ pub(in crate::adapters) async fn search_entries(pool: &mysql_async::Pool, engine
         Err(error) => return EngineSearchResult::failed(mysql_search_failure("", &error)),
     };
     let pat = mysql_catalog_literal(&pattern.to_lowercase());
-    match conn.query::<mysql_async::Row, _>(metadata_sql().databases).await {
-        Ok(rows) => {
-            result.databases = rows.iter().filter_map(|row| mysql_string(row, 0).ok()).collect();
-        }
+    let candidates: Vec<String> = match conn.query::<mysql_async::Row, _>(metadata_sql().databases).await {
+        Ok(rows) => rows.iter().filter_map(|row| mysql_string(row, 0).ok()).collect(),
         Err(error) => {
             result.failures.push(mysql_search_failure("", &error));
             return result;
         }
-    }
+    };
     for schema in MYSQL_SYSTEM_SCHEMAS {
         result.unsearched.push(UnsearchedScope { database: schema.to_owned(), scope: String::new(), reason: UnsearchedReason::SystemScope });
     }
-    let counts = match mysql_entry_counts(&mut conn, &pat, &[]).await {
-        Ok(counts) => counts,
+    let counted = match mysql_entry_counts(&mut conn, &pat, &[]).await {
+        Ok(counted) => counted,
         Err(failure) => {
             result.failures.push(failure);
             return result;
         }
     };
+    // 只把计数成功的库记为已搜：计数读不出的库走 failures，不再计入 databases。
+    result.databases = mysql_searched_databases(&candidates, &counted.failures);
+    result.failures.extend(counted.failures);
+    let counts = counted.counts;
     let quota = search_quota(&counts, SEARCH_PER_DATABASE, SEARCH_PER_CONNECTION);
     let mut whole = Vec::new();
     let mut partial = Vec::new();
@@ -493,13 +524,23 @@ pub(in crate::adapters) async fn search_entries_more(
         Err(error) => return EngineSearchResult::failed(mysql_search_failure(database, &error)),
     };
     let pat = mysql_catalog_literal(&pattern.to_lowercase());
-    let total = match mysql_entry_counts(&mut conn, &pat, &[database]).await {
-        Ok(counts) => counts.into_iter().find(|(name, _)| name == database).map(|(_, count)| count).unwrap_or(0),
+    let counted = match mysql_entry_counts(&mut conn, &pat, &[database]).await {
+        Ok(counted) => counted,
         Err(mut failure) => {
             failure.database = database.to_owned();
             return EngineSearchResult::failed(failure);
         }
     };
+    if let Some(mut failure) = counted.failures.into_iter().next() {
+        failure.database = database.to_owned();
+        return EngineSearchResult::failed(failure);
+    }
+    let total = counted
+        .counts
+        .iter()
+        .find(|(name, _)| name == database)
+        .map(|(_, count)| *count)
+        .unwrap_or(0);
     result.databases.push(database.to_owned());
     if offset >= total {
         return result;

@@ -519,6 +519,41 @@ async fn sqlserver_entry_page(
     Ok((hits, skipped))
 }
 
+/// 范围报告：可访问库是搜索候选；当前库即使属于系统库清单，也因已被搜索而不再报为未搜；
+/// 其余系统库与当前用户没有权限的库如实报告为未搜索范围；库清单读取失败时只搜当前库并记一条连接级失败。
+pub(in crate::adapters) fn sqlserver_scope_report(
+    current: &str,
+    accessible: Result<Vec<String>, SearchFailure>,
+    no_access: Result<Vec<String>, SearchFailure>,
+) -> (Vec<String>, Vec<UnsearchedScope>, Vec<SearchFailure>) {
+    let mut unsearched = Vec::new();
+    let mut failures = Vec::new();
+    match no_access {
+        Ok(names) => {
+            for name in names.iter().filter(|name| !name.is_empty()) {
+                unsearched.push(UnsearchedScope::no_access(name));
+            }
+        }
+        Err(failure) => failures.push(failure),
+    }
+    let databases = match accessible {
+        Ok(names) => names.into_iter().filter(|name| !name.is_empty()).collect::<Vec<_>>(),
+        Err(failure) => {
+            // 读不到库清单时至少搜当前库，并说明原因（只报一次范围失败）。
+            if failures.is_empty() {
+                failures.push(failure);
+            }
+            vec![current.to_owned()]
+        }
+    };
+    for name in SQLSERVER_SYSTEM_DATABASES {
+        if name != current {
+            unsearched.push(UnsearchedScope::system_database(name));
+        }
+    }
+    (databases, unsearched, failures)
+}
+
 /// 统一对象与列搜索入口：当前库与同一连接上可访问的其他用户库，名额按库分配、失败按库报告；
 /// 系统库与当前用户没有权限的库如实报告为未搜索范围，不伪装成无匹配。
 pub(in crate::adapters) async fn search_entries(client: &TdsHandle, pattern: &str) -> EngineSearchResult {
@@ -527,41 +562,28 @@ pub(in crate::adapters) async fn search_entries(client: &TdsHandle, pattern: &st
         Ok(current) => current,
         Err(failure) => return EngineSearchResult::failed(failure),
     };
-    let mut scope_failure = false;
-    match tds_search_rows(client, SQLSERVER_SEARCH_NO_ACCESS).await {
-        Ok(rows) => {
-            for name in rows.iter().filter_map(|row| row.first()).filter(|name| !name.is_empty()) {
-                result.unsearched.push(UnsearchedScope::no_access(name));
-            }
-        }
-        Err(error) => {
-            result.failures.push(sqlserver_search_failure("", &error));
-            scope_failure = true;
-        }
-    }
-    let databases = match tds_search_rows(client, SQLSERVER_SEARCH_DATABASES).await {
-        Ok(rows) => rows
+    let no_access = match tds_search_rows(client, SQLSERVER_SEARCH_NO_ACCESS).await {
+        Ok(rows) => Ok(rows.iter().filter_map(|row| row.first()).cloned().collect::<Vec<_>>()),
+        Err(error) => Err(sqlserver_search_failure("", &error)),
+    };
+    let accessible = match tds_search_rows(client, SQLSERVER_SEARCH_DATABASES).await {
+        Ok(rows) => Ok(rows
             .into_iter()
             .filter_map(|mut row| if row.is_empty() { None } else { Some(row.swap_remove(0)) })
-            .filter(|name| !name.is_empty())
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            // 读不到库清单时至少搜当前库，并说明原因（只报一次范围失败）。
-            if !scope_failure {
-                result.failures.push(sqlserver_search_failure("", &error));
-            }
-            vec![current.clone()]
-        }
+            .collect::<Vec<_>>()),
+        Err(error) => Err(sqlserver_search_failure("", &error)),
     };
-    for name in SQLSERVER_SYSTEM_DATABASES {
-        result.unsearched.push(UnsearchedScope::system_database(name));
-    }
-    result.databases = databases.clone();
+    let (databases, unsearched, failures) = sqlserver_scope_report(&current, accessible, no_access);
+    result.unsearched.extend(unsearched);
+    result.failures.extend(failures);
     let mut counts = Vec::new();
     for database in &databases {
         match sqlserver_entry_count(client, database, pattern).await {
-            Ok(0) => {}
-            Ok(total) => counts.push((database.clone(), total)),
+            Ok(0) => result.databases.push(database.clone()),
+            Ok(total) => {
+                result.databases.push(database.clone());
+                counts.push((database.clone(), total));
+            }
             Err(failure) => result.failures.push(failure),
         }
     }
@@ -601,11 +623,11 @@ pub(in crate::adapters) async fn search_entries_more(
     limit: usize,
 ) -> EngineSearchResult {
     let mut result = EngineSearchResult { kinds: listed_kinds().to_vec(), ..EngineSearchResult::default() };
-    result.databases.push(database.to_owned());
     let total = match sqlserver_entry_count(client, database, pattern).await {
         Ok(total) => total,
         Err(failure) => return EngineSearchResult::failed(failure),
     };
+    result.databases.push(database.to_owned());
     if offset >= total {
         return result;
     }

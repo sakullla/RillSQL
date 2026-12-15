@@ -361,7 +361,8 @@ pub(in crate::adapters) async fn text_rows(client: &tokio_postgres::Client, sql:
         .collect())
 }
 
-/// 统一对象与列搜索（R2）：当前库用户模式里的表/视图/物化视图/外部表/序列/函数/过程与表/视图列。
+/// 统一对象与列搜索（R2）：当前库用户模式里的表/视图/物化视图/外部表/序列/函数/过程、
+/// 触发器/枚举/域/扩展与表/视图列；对象种类与对象树的 `listed_kinds` 同一口径，不静默漏掉。
 const POSTGRES_ENTRY_OBJECTS: &str = "SELECT 0 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
     c.relname::text AS obj, \
     CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' WHEN 'S' THEN 'sequence' ELSE 'table' END AS objkind, \
@@ -377,6 +378,28 @@ const POSTGRES_ENTRY_ROUTINES: &str = "SELECT 0 AS grp, current_database()::text
     WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
       AND p.prokind IN ('f', 'p') AND p.proname ILIKE $1 ESCAPE '\\'";
 
+const POSTGRES_ENTRY_TRIGGERS: &str = "SELECT 0 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
+    t.tgname::text AS obj, 'trigger'::text AS objkind, ''::text AS sig, c.relname::text AS rel, ''::text AS col, ''::text AS typ \
+    FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
+      AND NOT t.tgisinternal AND t.tgname ILIKE $1 ESCAPE '\\'";
+
+/// 枚举与域都在 pg_type 里：'e' 是枚举、'd' 是域，与对象树 kind_sql 同一口径。
+const POSTGRES_ENTRY_TYPES: &str = "SELECT 0 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
+    t.typname::text AS obj, CASE t.typtype WHEN 'e' THEN 'enum' ELSE 'domain' END AS objkind, \
+    ''::text AS sig, ''::text AS rel, ''::text AS col, ''::text AS typ \
+    FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
+      AND t.typtype IN ('e', 'd') AND t.typname ILIKE $1 ESCAPE '\\'";
+
+/// 扩展按 extnamespace 归属 schema，已安装版本放在签名列（与对象树一致）。
+const POSTGRES_ENTRY_EXTENSIONS: &str = "SELECT 0 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
+    e.extname::text AS obj, 'extension'::text AS objkind, e.extversion::text AS sig, ''::text AS rel, ''::text AS col, ''::text AS typ \
+    FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
+      AND e.extname ILIKE $1 ESCAPE '\\'";
+
 const POSTGRES_ENTRY_COLUMNS: &str = "SELECT 1 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
     c.relname::text AS obj, CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END AS objkind, \
     ''::text AS sig, ''::text AS rel, a.attname::text AS col, \
@@ -387,17 +410,20 @@ const POSTGRES_ENTRY_COLUMNS: &str = "SELECT 1 AS grp, current_database()::text 
       AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND a.attnum > 0 AND NOT a.attisdropped \
       AND a.attname ILIKE $1 ESCAPE '\\'";
 
-const POSTGRES_SEARCH_KINDS: &[ObjectKind] = &[
-    ObjectKind::Table,
-    ObjectKind::View,
-    ObjectKind::Function,
-    ObjectKind::Procedure,
-    ObjectKind::Sequence,
-];
+/// 按设计不在对象搜索范围的系统模式：仍要如实报告为未搜范围。
+const POSTGRES_SYSTEM_SCHEMAS: [&str; 3] = ["pg_catalog", "information_schema", "pg_toast"];
 
-/// 对象、例程与列三段的并集；命中行的 9 个文本格见 [`decode_hit_row`]。
+/// 对象、例程、触发器、枚举/域、扩展与列六段的并集；命中行的 9 个文本格见 [`decode_hit_row`]。
 pub(in crate::adapters) fn postgres_entry_union() -> String {
-    format!("({} UNION ALL {} UNION ALL {}) u", POSTGRES_ENTRY_OBJECTS, POSTGRES_ENTRY_ROUTINES, POSTGRES_ENTRY_COLUMNS)
+    format!(
+        "({} UNION ALL {} UNION ALL {} UNION ALL {} UNION ALL {} UNION ALL {}) u",
+        POSTGRES_ENTRY_OBJECTS,
+        POSTGRES_ENTRY_ROUTINES,
+        POSTGRES_ENTRY_TRIGGERS,
+        POSTGRES_ENTRY_TYPES,
+        POSTGRES_ENTRY_EXTENSIONS,
+        POSTGRES_ENTRY_COLUMNS
+    )
 }
 
 /// 统一对象与列搜索入口：当前库的命中 + 系统模式与其他库的未搜报告。
@@ -407,24 +433,46 @@ pub(in crate::adapters) async fn search_entries(client: &tokio_postgres::Client,
         Ok(db) => db,
         Err(failure) => return EngineSearchResult::failed(failure),
     };
-    let mut result = search_entries_page(client, &db, pattern, 0, SEARCH_PER_DATABASE.min(SEARCH_PER_CONNECTION)).await;
+    let result = search_entries_page(client, &db, pattern, 0, SEARCH_PER_DATABASE.min(SEARCH_PER_CONNECTION)).await;
+    const OTHERS: &str =
+        "SELECT datname::text FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname <> current_database() ORDER BY datname";
+    let others = match client.query(OTHERS, &[]).await {
+        Ok(rows) => Ok(rows.iter().filter_map(|row| row.try_get::<_, String>(0).ok()).collect::<Vec<_>>()),
+        Err(error) => Err(postgres_search_failure("", &error)),
+    };
+    postgres_finish_search(result, &db, others)
+}
+
+/// 把当前库的命中补上范围报告：实际搜过的库、覆盖的对象种类、系统模式与其他库。
+/// 当前库查询本身失败时不算已搜；其他库清单读取失败时记一条连接级失败，
+/// 让覆盖不完整，不能静默当成没有其他库。
+pub(in crate::adapters) fn postgres_finish_search(
+    result: EngineSearchResult,
+    db: &str,
+    others: Result<Vec<String>, SearchFailure>,
+) -> EngineSearchResult {
+    let mut result = result;
     if result.failures.iter().any(|failure| failure.database.is_empty()) {
         return result;
     }
-    result.databases.push(db.clone());
-    result.kinds = POSTGRES_SEARCH_KINDS.to_vec();
-    for scope in ["pg_catalog", "information_schema", "pg_toast"] {
-        result.unsearched.push(UnsearchedScope::system_scope(&db, scope));
+    let current_failed = result
+        .failures
+        .iter()
+        .any(|failure| failure.database == db && failure.kind != SearchFailureKind::Undecodable);
+    if !current_failed {
+        result.databases.push(db.to_owned());
     }
-    // 读不到库清单不影响当前库的命中；只是无法说明还有哪些库没搜。
-    const OTHERS: &str =
-        "SELECT datname::text FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname <> current_database() ORDER BY datname";
-    if let Ok(rows) = client.query(OTHERS, &[]).await {
-        for row in &rows {
-            if let Ok(name) = row.try_get::<_, String>(0) {
+    result.kinds = listed_kinds().to_vec();
+    for scope in POSTGRES_SYSTEM_SCHEMAS {
+        result.unsearched.push(UnsearchedScope::system_scope(db, scope));
+    }
+    match others {
+        Ok(names) => {
+            for name in names {
                 result.unsearched.push(UnsearchedScope::cross_database(&name));
             }
         }
+        Err(failure) => result.failures.push(failure),
     }
     result
 }
@@ -439,13 +487,16 @@ pub(in crate::adapters) async fn search_entries_more(
 ) -> EngineSearchResult {
     match postgres_search_current_database(client).await {
         Ok(current) if current == database => search_entries_page(client, database, pattern, offset, limit).await,
-        Ok(_) => {
-            let mut result = EngineSearchResult::failed(SearchFailure::new(database, SearchFailureKind::Unavailable, None));
-            result.unsearched.push(UnsearchedScope::cross_database(database));
-            result
-        }
+        Ok(_) => postgres_cross_database_more(database),
         Err(failure) => EngineSearchResult::failed(failure),
     }
+}
+
+/// 展开被截断的范围时会话不在目标库：这个库没搜过，不能假装展开，也不能算作无匹配。
+pub(in crate::adapters) fn postgres_cross_database_more(database: &str) -> EngineSearchResult {
+    let mut result = EngineSearchResult::failed(SearchFailure::new(database, SearchFailureKind::Unavailable, None));
+    result.unsearched.push(UnsearchedScope::cross_database(database));
+    result
 }
 
 async fn postgres_search_current_database(client: &tokio_postgres::Client) -> Result<String, SearchFailure> {

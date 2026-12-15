@@ -338,7 +338,7 @@ pub struct EngineSearchResult {
     pub truncated: Vec<TruncatedScope>,
     pub failures: Vec<SearchFailure>,
     pub unsearched: Vec<UnsearchedScope>,
-    /// 实际搜索过的库。
+    /// 实际搜索过的库：元数据计数/查询成功执行的库；没搜成的库只进 `failures`，不计入这里。
     pub databases: Vec<String>,
     /// 本次搜索覆盖到的对象种类。
     pub kinds: Vec<ObjectKind>,
@@ -421,7 +421,7 @@ pub struct ConnectionReport {
     pub searched: bool,
     /// 给出的命中数。
     pub hits: usize,
-    /// 实际搜索过的库。
+    /// 实际搜索过的库（计数/查询成功执行的库；失败的范围在 `failures`）。
     pub databases: Vec<String>,
     pub truncated: Vec<TruncatedScope>,
     pub failures: Vec<SearchFailure>,

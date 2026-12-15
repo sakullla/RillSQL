@@ -853,15 +853,19 @@ fn engine_specific_english_lives_in_the_adapters() {
 /// R2 统一对象与列搜索（ADR-4）：各引擎搜索 SQL 的形状、系统/跨库边界与失败类别映射。
 /// 纯映射测试：不连接数据库，SQL 由通用夹具里的对象/列/库名形状直接断言。
 mod object_search_backend_tests {
-    use crate::adapters::mysql::catalog_read::{mysql_entry_fetch_sql, mysql_entry_union, mysql_failure_kind};
-    use crate::adapters::postgres::catalog_read::{postgres_entry_union, postgres_failure_kind};
-    use crate::adapters::sqlite::catalog_read::{sqlite_entry_union, sqlite_failure_kind};
-    use crate::adapters::sqlserver::catalog_read::{sqlserver_entry_union, sqlserver_failure_kind};
-    use crate::catalog::model::{Engine, ObjectKind};
+    use crate::adapters::mysql::catalog_read::{
+        mysql_entry_fetch_sql, mysql_entry_union, mysql_failure_kind, mysql_searched_databases, note_entry_count,
+    };
+    use crate::adapters::postgres::catalog_read::{
+        postgres_cross_database_more, postgres_entry_union, postgres_failure_kind, postgres_finish_search,
+    };
+    use crate::adapters::sqlite::catalog_read::{sqlite_entry_union, sqlite_failure_kind, sqlite_scope_report, SQLITE_SEARCH_KINDS};
+    use crate::adapters::sqlserver::catalog_read::{sqlserver_entry_union, sqlserver_failure_kind, sqlserver_scope_report};
+    use crate::catalog::model::{listed_kinds, Engine, ObjectKind};
     use crate::catalog::read::{search_catalog_database, search_catalog_objects};
     use crate::catalog::search::{
-        assemble_search_report, search_session, search_session_more, ConnectionSearchOutcome, ConnectionSearchPart, SearchFailureKind, SearchRequest,
-        SearchStatus, UnsearchedReason, UnsearchedScope,
+        assemble_search_report, search_session, search_session_more, CatalogHit, ConnectionSearchOutcome, ConnectionSearchPart,
+        EngineSearchResult, SearchFailure, SearchFailureKind, SearchRequest, SearchStatus, UnsearchedReason, UnsearchedScope,
     };
     use crate::connections::CatalogSession;
 
@@ -871,12 +875,22 @@ mod object_search_backend_tests {
         for fragment in [
             "pg_class",
             "pg_proc",
+            "pg_trigger",
+            "pg_type",
+            "pg_extension",
             "pg_attribute",
             "c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')",
             "CASE c.relkind WHEN 'v' THEN 'view'",
             "CASE p.prokind WHEN 'p' THEN 'procedure'",
             "pg_get_function_identity_arguments",
             "pg_catalog.format_type",
+            "NOT t.tgisinternal",
+            "t.tgname ILIKE $1",
+            "t.typtype IN ('e', 'd')",
+            "CASE t.typtype WHEN 'e' THEN 'enum' ELSE 'domain' END",
+            "e.extversion",
+            "e.extname ILIKE $1",
+            "c.relname::text AS rel",
         ] {
             assert!(union.contains(fragment), "缺少 {fragment}: {union}");
         }
@@ -885,9 +899,113 @@ mod object_search_backend_tests {
         assert!(union.contains("c.relname ILIKE $1"), "对象按名字命中: {union}");
         assert!(union.contains("a.attname ILIKE $1"), "列按名字命中: {union}");
         assert!(union.contains("p.proname ILIKE $1"), "例程按名字命中: {union}");
-        assert_eq!(union.matches("ESCAPE '\\'").count(), 3, "三段都用反斜杠转义通配符: {union}");
+        assert_eq!(union.matches("ESCAPE '\\'").count(), 6, "六段都用反斜杠转义通配符: {union}");
         assert!(!union.contains("ILIKE '%"), "检索词由参数给，不拼进 SQL: {union}");
         assert!(!union.contains("pg_toast"), "系统表不进用户搜索: {union}");
+    }
+
+    /// PostgreSQL 的搜索种类必须与对象树 listed_kinds 一致：树里可见的触发器/枚举/域/扩展不能静默漏掉。
+    #[test]
+    fn postgres_search_kinds_match_the_object_tree() {
+        assert_eq!(
+            listed_kinds(Engine::Postgres),
+            &[
+                ObjectKind::Table,
+                ObjectKind::View,
+                ObjectKind::Function,
+                ObjectKind::Procedure,
+                ObjectKind::Trigger,
+                ObjectKind::Sequence,
+                ObjectKind::Enum,
+                ObjectKind::Domain,
+                ObjectKind::Extension,
+            ]
+        );
+        let finished = postgres_finish_search(EngineSearchResult::default(), "shop", Ok(Vec::new()));
+        assert_eq!(finished.kinds, listed_kinds(Engine::Postgres).to_vec(), "覆盖的种类正好是树里的全部对象种类");
+    }
+
+    /// 当前库算已搜、系统模式按设计排除，其他库跨库未搜是缺口：空命中不能变成无匹配。
+    #[test]
+    fn postgres_scope_report_marks_current_database_and_other_databases() {
+        let finished = postgres_finish_search(EngineSearchResult::default(), "shop", Ok(vec!["other_db".to_owned()]));
+        assert_eq!(finished.databases, vec!["shop".to_owned()]);
+        assert_eq!(finished.kinds, listed_kinds(Engine::Postgres).to_vec());
+        assert!(finished.failures.is_empty(), "{:?}", finished.failures);
+        for scope in ["pg_catalog", "information_schema", "pg_toast"] {
+            assert!(
+                finished
+                    .unsearched
+                    .iter()
+                    .any(|entry| entry.database == "shop" && entry.scope == scope && entry.reason == UnsearchedReason::SystemScope),
+                "系统模式 {scope} 要如实报告未搜: {:?}",
+                finished.unsearched
+            );
+        }
+        let cross = finished
+            .unsearched
+            .iter()
+            .find(|entry| entry.reason == UnsearchedReason::CrossDatabase)
+            .expect("跨库未搜");
+        assert_eq!(cross.database, "other_db");
+
+        let report = assemble_search_report("missing", vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, finished)]);
+        assert!(!report.coverage.complete);
+        assert_eq!(report.status, SearchStatus::Incomplete);
+        assert!(!report.no_match(), "其他库未搜时不能给出无匹配");
+    }
+
+    /// 其他库清单读取失败必须进入 failures：不能静默当成没有其他库后宣称覆盖完整。
+    #[test]
+    fn postgres_other_database_listing_failure_blocks_no_match() {
+        let failure = SearchFailure::new("", SearchFailureKind::Permission, Some("permission denied for pg_database".to_owned()));
+        let finished = postgres_finish_search(EngineSearchResult::default(), "shop", Err(failure));
+        assert_eq!(finished.failures.len(), 1, "其他库清单读不到必须进失败：{finished:?}");
+        assert_eq!(finished.failures[0].database, "", "连库清单是连接级范围失败");
+        let report = assemble_search_report("missing", vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, finished)]);
+        assert!(!report.coverage.complete);
+        assert_eq!(report.status, SearchStatus::Incomplete);
+        assert!(!report.no_match());
+    }
+
+    /// 当前库查询失败时不算已搜；跳过的行只是部分命中，库仍算搜过；不在目标库展开也不是无匹配。
+    #[test]
+    fn postgres_failed_database_is_not_counted_as_searched() {
+        let failed = EngineSearchResult {
+            failures: vec![SearchFailure::new("shop", SearchFailureKind::Permission, Some("permission denied".to_owned()))],
+            ..EngineSearchResult::default()
+        };
+        let finished = postgres_finish_search(failed, "shop", Ok(Vec::new()));
+        assert!(finished.databases.is_empty(), "查询失败的库不算已搜：{finished:?}");
+        assert_eq!(finished.failures.len(), 1);
+        let report = assemble_search_report("missing", vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, finished)]);
+        assert!(!report.coverage.complete);
+        assert_eq!(report.status, SearchStatus::Incomplete);
+
+        let mut skipped = EngineSearchResult {
+            failures: vec![SearchFailure::undecodable("shop", 2)],
+            ..EngineSearchResult::default()
+        };
+        skipped.hits.push(CatalogHit::Object {
+            database: "shop".to_owned(),
+            schema: "public".to_owned(),
+            name: "map_region".to_owned(),
+            kind: ObjectKind::Table,
+            signature: String::new(),
+            relation: String::new(),
+        });
+        let finished = postgres_finish_search(skipped, "shop", Ok(Vec::new()));
+        assert_eq!(finished.databases, vec!["shop".to_owned()], "跳过的行只是部分命中，库仍算搜过");
+
+        let cross_database = postgres_cross_database_more("other_db");
+        assert_eq!(cross_database.failures[0].database, "other_db");
+        assert_eq!(cross_database.unsearched[0].reason, UnsearchedReason::CrossDatabase);
+        let report = assemble_search_report(
+            "missing",
+            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, cross_database)],
+        );
+        assert!(!report.coverage.complete);
+        assert_eq!(report.status, SearchStatus::Incomplete);
     }
 
     #[test]
@@ -937,6 +1055,43 @@ mod object_search_backend_tests {
         assert_eq!(mysql_failure_kind(None), SearchFailureKind::Unavailable);
     }
 
+    /// 计数行读不出来要变成逐范围失败，不能静默丢弃该库或当作 0 命中。
+    #[test]
+    fn mysql_entry_count_decode_failures_become_scope_failures() {
+        let mut counts = Vec::new();
+        let mut failures = Vec::new();
+        note_entry_count(&mut counts, &mut failures, Ok("shop".to_owned()), Some(3));
+        note_entry_count(&mut counts, &mut failures, Ok("shop_archive".to_owned()), None);
+        note_entry_count(&mut counts, &mut failures, Ok("shop_search_a".to_owned()), Some(-1));
+        note_entry_count(&mut counts, &mut failures, Err("bad utf8".to_owned()), Some(7));
+        assert_eq!(counts, vec![("shop".to_owned(), 3)]);
+        assert_eq!(failures.len(), 3, "{failures:?}");
+        assert_eq!(failures[0].database, "shop_archive");
+        assert_eq!(failures[0].kind, SearchFailureKind::Undecodable);
+        assert_eq!(failures[1].database, "shop_search_a", "负计数也读不出，同样进失败");
+        assert_eq!(failures[2].database, "", "库名读不出时记连接级跳过");
+        let report = assemble_search_report(
+            "map",
+            vec![ConnectionSearchPart::searched(
+                "c1",
+                "Demo",
+                Engine::Mysql,
+                EngineSearchResult { failures, ..EngineSearchResult::default() },
+            )],
+        );
+        assert!(!report.coverage.complete);
+        assert_eq!(report.status, SearchStatus::Incomplete, "读不出计数的库不能变成无匹配");
+    }
+
+    /// 实际搜过的库只记计数成功的库：计数行读不出来的库走 failures，不计入 databases。
+    #[test]
+    fn mysql_searched_databases_skip_count_failures() {
+        let candidates = ["shop".to_owned(), "shop_archive".to_owned()];
+        let failures = vec![SearchFailure::undecodable("shop_archive", 1)];
+        assert_eq!(mysql_searched_databases(&candidates, &failures), vec!["shop".to_owned()]);
+        assert_eq!(mysql_searched_databases(&candidates, &[]), candidates.to_vec());
+    }
+
     #[test]
     fn sqlite_entries_cover_objects_columns_and_quote_names() {
         let union = sqlite_entry_union("main");
@@ -967,6 +1122,23 @@ mod object_search_backend_tests {
         );
     }
 
+    /// SQLite 搜索覆盖与对象树一致；temp 临时库按设计排除、不阻止无匹配，附加库是搜索候选。
+    #[test]
+    fn sqlite_search_kinds_and_scope_report_match_the_tree() {
+        assert_eq!(SQLITE_SEARCH_KINDS, listed_kinds(Engine::Sqlite), "搜索覆盖的种类与对象树一致");
+        let rows = [
+            (0, "main".to_owned(), String::new()),
+            (2, "temp".to_owned(), String::new()),
+            (3, "aux".to_owned(), "C:/fixture/aux.db".to_owned()),
+        ];
+        let (databases, unsearched) = sqlite_scope_report(&rows);
+        assert_eq!(databases, vec!["main".to_owned(), "aux".to_owned()]);
+        assert_eq!(unsearched.len(), 1);
+        assert_eq!(unsearched[0].database, "temp");
+        assert_eq!(unsearched[0].reason, UnsearchedReason::SystemScope);
+        assert!(!unsearched[0].reason.blocks_no_match(), "临时库按设计排除，不阻止无匹配");
+    }
+
     #[test]
     fn sqlserver_entries_use_three_part_names_and_report_scopes() {
         let union = sqlserver_entry_union("au]dit", "%map%");
@@ -990,6 +1162,49 @@ mod object_search_backend_tests {
         assert_eq!(sqlserver_failure_kind(Some(262)), SearchFailureKind::Permission);
         assert_eq!(sqlserver_failure_kind(Some(208)), SearchFailureKind::Unrecognized);
         assert_eq!(sqlserver_failure_kind(None), SearchFailureKind::Unavailable);
+    }
+
+    /// SQL Server 搜索覆盖与对象树一致；当前库即使属于系统库清单也不再报未搜，无权限库报未搜；
+    /// 库清单读不到时至少搜当前库并只报一次连接级失败。
+    #[test]
+    fn sqlserver_search_kinds_and_scope_report_match_the_tree() {
+        assert_eq!(
+            listed_kinds(Engine::Sqlserver),
+            &[
+                ObjectKind::Table,
+                ObjectKind::View,
+                ObjectKind::Function,
+                ObjectKind::Procedure,
+                ObjectKind::Trigger,
+                ObjectKind::Sequence,
+            ]
+        );
+        let (databases, unsearched, failures) = sqlserver_scope_report(
+            "master",
+            Ok(vec!["master".to_owned(), "shop".to_owned()]),
+            Ok(vec!["secret".to_owned()]),
+        );
+        assert_eq!(databases, vec!["master".to_owned(), "shop".to_owned()]);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(unsearched
+            .iter()
+            .any(|entry| entry.database == "secret" && entry.reason == UnsearchedReason::NoAccess));
+        assert!(
+            !unsearched.iter().any(|entry| entry.database == "master"),
+            "当前库已被搜索，不能再报成未搜：{unsearched:?}"
+        );
+        for name in ["tempdb", "model", "msdb"] {
+            assert!(
+                unsearched.iter().any(|entry| entry.database == name && entry.reason == UnsearchedReason::SystemScope),
+                "{name}: {unsearched:?}"
+            );
+        }
+
+        let denied = || SearchFailure::new("", SearchFailureKind::Permission, Some("VIEW ANY DATABASE denied".to_owned()));
+        let (databases, unsearched, failures) = sqlserver_scope_report("shop", Err(denied()), Err(denied()));
+        assert_eq!(databases, vec!["shop".to_owned()], "库清单读不到时至少搜当前库");
+        assert_eq!(failures.len(), 1, "两条范围查询都失败时只报一次连接级失败");
+        assert!(unsearched.iter().all(|entry| entry.reason == UnsearchedReason::SystemScope), "{unsearched:?}");
     }
 
     #[tokio::test]
@@ -1102,5 +1317,159 @@ mod object_search_backend_tests {
         assert_eq!(more.truncated.len(), 1);
         assert_eq!(more.truncated[0].remaining, Some(3));
         pool.close().await;
+    }
+
+    /// 端到端（ignored live）：PostgreSQL 通用夹具上的对象与列命中、系统模式与其他库未搜范围。
+    /// 默认跳过：需要 `docker compose -f docker/compose.yaml up -d postgres`，端口可用 RILLSQL_LIVE_POSTGRES_PORT 覆盖。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "需要 docker/compose.yaml 的 PostgreSQL（5432）与 rillsql 夹具"]
+    async fn postgres_live_search_returns_objects_columns_and_scopes() {
+        let port = std::env::var("RILLSQL_LIVE_POSTGRES_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(5432);
+        let mut config = tokio_postgres::Config::new();
+        config.host("127.0.0.1").port(port).user("postgres").password("postgres").dbname("rillsql");
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await.expect("连不上 PostgreSQL 夹具");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let session = CatalogSession::Postgres(std::sync::Arc::new(client));
+
+        let found = search_session(&session, Engine::Postgres, &SearchRequest::new("customer")).await;
+        assert!(found.failures.is_empty(), "{:?}", found.failures);
+        assert!(found.truncated.is_empty(), "{:?}", found.truncated);
+        assert_eq!(found.databases, vec!["rillsql".to_owned()]);
+        assert_eq!(found.kinds, listed_kinds(Engine::Postgres).to_vec(), "PG 搜索覆盖树里的全部对象种类");
+        let objects: Vec<(&str, ObjectKind)> = found
+            .hits
+            .iter()
+            .filter_map(|hit| match hit {
+                CatalogHit::Object { database, name, kind, .. } if database == "rillsql" => Some((name.as_str(), *kind)),
+                _ => None,
+            })
+            .collect();
+        assert!(objects.iter().any(|(name, kind)| *name == "customers" && *kind == ObjectKind::Table), "{objects:?}");
+        let columns: Vec<&str> = found
+            .hits
+            .iter()
+            .filter_map(|hit| match hit {
+                CatalogHit::Column { column, data_type, .. } if !data_type.is_empty() => Some(column.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(columns.contains(&"customer_id"), "列按名字命中并带所属表：{columns:?}");
+        assert!(
+            found
+                .unsearched
+                .iter()
+                .any(|scope| scope.reason == UnsearchedReason::SystemScope && scope.scope == "pg_catalog"),
+            "{:?}",
+            found.unsearched
+        );
+        assert!(
+            found
+                .unsearched
+                .iter()
+                .any(|scope| scope.reason == UnsearchedReason::CrossDatabase && scope.database == "postgres"),
+            "其他库必须如实列为跨库未搜：{:?}",
+            found.unsearched
+        );
+
+        let report = assemble_search_report("customer", vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, found)]);
+        assert_eq!(report.status, SearchStatus::Partial, "其他库没搜过，覆盖不完整：{report:?}");
+        assert!(!report.no_match());
+        assert!(
+            report.hits.iter().any(|hit| hit.path() == "Demo / rillsql / public / customers"),
+            "{:?}",
+            report.hits.iter().map(|hit| hit.path()).collect::<Vec<_>>()
+        );
+
+        // 其他库没搜过时覆盖不完整：查一个不存在的名字也只能是 Incomplete，不能是无匹配。
+        let missing = search_session(&session, Engine::Postgres, &SearchRequest::new("no_such_object_zzz")).await;
+        let report = assemble_search_report(
+            "no_such_object_zzz",
+            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, missing)],
+        );
+        assert!(report.hits.is_empty());
+        assert!(!report.coverage.complete, "{report:?}");
+        assert_eq!(report.status, SearchStatus::Incomplete);
+        assert!(!report.no_match());
+    }
+
+    /// 端到端（ignored live）：SQL Server 通用夹具上的对象与列命中、系统库未搜范围与完整无匹配。
+    /// 默认跳过：需要 `docker compose -f docker/compose.yaml up -d mssql mssql-init`。
+    #[tokio::test]
+    #[ignore = "需要 docker/compose.yaml 的 SQL Server（1433）与 rillsql 夹具"]
+    async fn sqlserver_live_search_returns_objects_columns_and_scopes() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let port = std::env::var("RILLSQL_LIVE_MSSQL_PORT").ok().and_then(|port| port.parse::<u16>().ok()).unwrap_or(1433);
+        let password = std::env::var("RILLSQL_LIVE_MSSQL_PASSWORD").unwrap_or_else(|_| "Rillsql-Passw0rd!".to_owned());
+        let mut config = tiberius::Config::new();
+        config.host("127.0.0.1");
+        config.port(port);
+        config.database("rillsql");
+        config.application_name("RillSQL live");
+        config.authentication(tiberius::AuthMethod::sql_server("sa", password));
+        config.encryption(tiberius::EncryptionLevel::Required);
+        config.trust_cert();
+        let tcp = tokio::net::TcpStream::connect(config.get_addr()).await.expect("连不上 SQL Server 夹具");
+        tcp.set_nodelay(true).expect("set_nodelay");
+        let client = tiberius::Client::connect(config, tcp.compat()).await.expect("TDS 登录失败");
+        let session = CatalogSession::Sqlserver(std::sync::Arc::new(tokio::sync::Mutex::new(client)));
+
+        let found = search_session(&session, Engine::Sqlserver, &SearchRequest::new("customer")).await;
+        assert!(found.failures.is_empty(), "{:?}", found.failures);
+        assert!(found.truncated.is_empty(), "{:?}", found.truncated);
+        assert_eq!(found.databases, vec!["rillsql".to_owned()]);
+        assert_eq!(found.kinds, listed_kinds(Engine::Sqlserver).to_vec(), "SQL Server 搜索覆盖树里的全部对象种类");
+        let objects: Vec<(&str, ObjectKind)> = found
+            .hits
+            .iter()
+            .filter_map(|hit| match hit {
+                CatalogHit::Object { database, name, kind, .. } if database == "rillsql" => Some((name.as_str(), *kind)),
+                _ => None,
+            })
+            .collect();
+        assert!(objects.iter().any(|(name, kind)| *name == "customers" && *kind == ObjectKind::Table), "{objects:?}");
+        let columns: Vec<&str> = found
+            .hits
+            .iter()
+            .filter_map(|hit| match hit {
+                CatalogHit::Column { column, data_type, .. } if !data_type.is_empty() => Some(column.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(columns.contains(&"customer_id"), "列按名字命中并带所属表：{columns:?}");
+        for name in ["master", "tempdb", "model", "msdb"] {
+            assert!(
+                found
+                    .unsearched
+                    .iter()
+                    .any(|scope| scope.reason == UnsearchedReason::SystemScope && scope.database == name),
+                "系统库 {name} 如实报告未搜：{:?}",
+                found.unsearched
+            );
+        }
+        assert!(
+            !found.unsearched.iter().any(|scope| scope.database == "rillsql"),
+            "当前库已被搜索，不能再报成未搜：{:?}",
+            found.unsearched
+        );
+
+        let report = assemble_search_report("customer", vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Sqlserver, found)]);
+        assert_eq!(report.status, SearchStatus::Complete, "系统库按设计排除，可访问用户库都搜过：{report:?}");
+        assert!(report.coverage.complete);
+        assert!(
+            report.hits.iter().any(|hit| hit.path() == "Demo / rillsql / dbo / customers"),
+            "{:?}",
+            report.hits.iter().map(|hit| hit.path()).collect::<Vec<_>>()
+        );
+
+        let missing = search_session(&session, Engine::Sqlserver, &SearchRequest::new("no_such_object_zzz")).await;
+        assert!(missing.failures.is_empty(), "{:?}", missing.failures);
+        let report = assemble_search_report(
+            "no_such_object_zzz",
+            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Sqlserver, missing)],
+        );
+        assert!(report.hits.is_empty());
+        assert_eq!(report.status, SearchStatus::NoMatch, "{report:?}");
     }
 }
