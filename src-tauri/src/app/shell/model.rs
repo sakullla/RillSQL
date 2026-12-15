@@ -861,6 +861,8 @@ pub struct WorkbenchModel {
     pub env_tags: Vec<EnvTag>,
     /// 每次换上新标签表加一：视图据此刷新各页面缓存的生产判断。
     pub env_tags_revision: u64,
+    /// 连接名/环境等展示字段变化时加一：视图据此刷新对象索引里的连接展示名。
+    pub display_revision: u64,
     /// 启动页“再次执行”已把只读语句载入新查询：视图取走后走正常的执行命令（含按需连接）。
     pub rerun_pending: bool,
     /// 用户自定义分组（名称、顺序、折叠），来自配置库而不是会话快照。
@@ -1033,6 +1035,7 @@ impl WorkbenchModel {
             viewport_height: 900,
             env_tags: Vec::new(),
             env_tags_revision: 0,
+            display_revision: 0,
             rerun_pending: false,
             groups: Vec::new(),
             group_members: std::collections::BTreeMap::new(),
@@ -2829,13 +2832,16 @@ impl WorkbenchModel {
             .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
             .collect();
         let lookup = |connection_id: &str| rows.iter().find(|(id, _, _)| id == connection_id).cloned();
-        // 目录快照与对象树里的连接名同步刷新：树节点原地改名（只换展示名与路径），
-        // 保留展开状态与按需读到的子节点，不让树快照里的旧名再被写回页签、概览或新查询。
+        let mut display_changed = false;
+        // 目录快照里的连接名同步刷新：对象树的展示名与路径在读取时按这份快照归一化，
+        // 不改树节点结构，展开状态、按需读到的子节点与列/索引详情都保留。
         for (id, name, _env) in &rows {
             if let Some(source) = self.nav_source.iter_mut().find(|item| &item.id == id) {
-                source.name = name.clone();
+                if source.name != *name {
+                    source.name = name.clone();
+                    display_changed = true;
+                }
             }
-            self.nav.rename_connection(id, name);
         }
         let updates: Vec<(usize, String, String)> = self
             .tabs
@@ -2861,7 +2867,9 @@ impl WorkbenchModel {
                     env_changed = true;
                 }
             }
-            self.refresh_tab_display(index, &name, &env);
+            if self.refresh_tab_display(index, &name, &env) {
+                display_changed = true;
+            }
         }
         if env_changed {
             // 连接的环境标签本身变了（不是标签表变了）：视图据这个版本号重算已打开表数据页、
@@ -2876,17 +2884,38 @@ impl WorkbenchModel {
         {
             if let Some(updated) = self.object_spec.as_deref().and_then(|spec| refresh_display_fields(spec, &name, &env)) {
                 self.object_spec = Some(updated);
+                display_changed = true;
             }
         }
         // 活动工作项持有的规格副本跟着换展示段；身份没变，不重绑、不重读。
         if let Some(spec) = self.active_tab().and_then(|tab| tab.spec.clone()) {
-            match self.tool {
-                WorkTool::Table | WorkTool::Structure | WorkTool::Admin => self.table_spec = Some(spec),
-                WorkTool::Redis => self.redis_spec = Some(spec),
-                WorkTool::Mongo => self.mongo_spec = Some(spec),
-                WorkTool::Overview => self.overview_spec = Some(spec),
-                WorkTool::Query => {}
-            }
+            let changed = match self.tool {
+                WorkTool::Table | WorkTool::Structure | WorkTool::Admin => {
+                    let changed = self.table_spec.as_deref() != Some(spec.as_str());
+                    self.table_spec = Some(spec);
+                    changed
+                }
+                WorkTool::Redis => {
+                    let changed = self.redis_spec.as_deref() != Some(spec.as_str());
+                    self.redis_spec = Some(spec);
+                    changed
+                }
+                WorkTool::Mongo => {
+                    let changed = self.mongo_spec.as_deref() != Some(spec.as_str());
+                    self.mongo_spec = Some(spec);
+                    changed
+                }
+                WorkTool::Overview => {
+                    let changed = self.overview_spec.as_deref() != Some(spec.as_str());
+                    self.overview_spec = Some(spec);
+                    changed
+                }
+                WorkTool::Query => false,
+            };
+            display_changed |= changed;
+        }
+        if display_changed {
+            self.display_revision = self.display_revision.wrapping_add(1);
         }
     }
 
@@ -3812,12 +3841,60 @@ impl WorkbenchModel {
     }
 
     pub fn nav_rows(&self) -> Vec<NavRow> {
-        self.nav.visible()
+        self.nav.visible().into_iter().map(|row| self.normalize_nav_row(row)).collect()
     }
 
     /// 一条连接下面的树行，深度从连接下一层开始，供资源管理器缩进使用。
     pub fn nav_rows_for(&self, connection_id: &str) -> Vec<NavRow> {
-        self.nav.visible_under(&crate::catalog::hierarchy::connection_node_id(connection_id))
+        self.nav
+            .visible_under(&crate::catalog::hierarchy::connection_node_id(connection_id))
+            .into_iter()
+            .map(|row| self.normalize_nav_row(row))
+            .collect()
+    }
+
+    /// 树节点按当前连接清单归一化后的展示副本（连接名、路径与连接根标签）。
+    #[cfg(test)]
+    pub(super) fn nav_node_display(&self, node_id: &str) -> Option<NavNode> {
+        self.nav.node(node_id).map(|node| self.normalize_nav_node(node.clone()))
+    }
+
+    /// 节点展示副本：连接改名/换环境后，树结构保持不动，读出时把展示名与路径对齐到当前连接清单。
+    fn normalize_nav_node(&self, mut node: NavNode) -> NavNode {
+        let Some(current) = self.lookup_connection_name(&node.connection_id) else { return node };
+        if node.connection_name == current {
+            return node;
+        }
+        node.path = rename_nav_path(&node.path, &node.connection_name, &current);
+        if node.kind == NavKind::Connection {
+            node.label = current.clone();
+            node.name = current.clone();
+        }
+        node.connection_name = current;
+        node
+    }
+
+    /// 可见行展示副本：路径里的连接名段与连接根标签按当前连接清单归一化。
+    fn normalize_nav_row(&self, mut row: NavRow) -> NavRow {
+        let Some(node) = self.nav.node(&row.id) else { return row };
+        let Some(current) = self.lookup_connection_name(&node.connection_id) else { return row };
+        if node.connection_name == current {
+            return row;
+        }
+        row.path = rename_nav_path(&row.path, &node.connection_name, &current);
+        if row.kind == NavKind::Connection {
+            row.label = current.clone();
+            row.name = current;
+        }
+        row
+    }
+
+    /// 对象目标里的展示名按当前连接清单归一化（身份段不变）。
+    fn normalize_object_name(&self, mut object: ObjectKey) -> ObjectKey {
+        if let Some(current) = self.lookup_connection_name(&object.connection_id) {
+            object.connection_name = current;
+        }
+        object
     }
 
     /// 资源管理器连接行的展开状态就存在树上：鼠标、键盘和渲染读同一份。
@@ -3914,6 +3991,7 @@ impl WorkbenchModel {
         }
         let mut changed = false;
         for (conn_id, conn_name, engine, hits) in batches {
+            let conn_name = self.lookup_connection_name(&conn_id).unwrap_or(conn_name);
             // 连接刚连上、目录还没读回来：根节点不在树上，先暂存，目录读完后再合入。
             if self.nav.node(&crate::catalog::hierarchy::connection_node_id(&conn_id)).is_none() {
                 self.pending_search_hits.insert(conn_id.clone(), (generation, query.trim().to_owned(), (conn_id, conn_name, engine, hits)));
@@ -3999,6 +4077,7 @@ impl WorkbenchModel {
             return false;
         }
         let (conn_id, conn_name, engine) = connection;
+        let conn_name = self.lookup_connection_name(&conn_id).unwrap_or(conn_name);
         if self.nav_search_report_generation != generation {
             self.begin_nav_search(generation, &[]);
         }
@@ -4070,6 +4149,7 @@ impl WorkbenchModel {
         {
             return false;
         }
+        let current_name = self.lookup_connection_name(&request.connection_id);
         let Some(report) = self.nav_search_reports.iter_mut().find(|item| item.connection_id == request.connection_id) else { return false };
         let added = result.consumed(&request.database);
         let remaining = result.truncated.iter().find(|(database, _)| *database == request.database).map(|(_, remaining)| *remaining);
@@ -4092,7 +4172,7 @@ impl WorkbenchModel {
                 None => {}
             }
         }
-        let name = report.connection_name.clone();
+        let name = current_name.unwrap_or_else(|| report.connection_name.clone());
         let engine = report.engine;
         if !result.hits.is_empty() {
             self.apply_search_hits(request.generation, &request.query, vec![(request.connection_id.clone(), name, engine, result.hits)]);
@@ -4213,6 +4293,7 @@ impl WorkbenchModel {
         };
         match object_node {
             Some(object_node) => {
+                let object_node = self.normalize_nav_node(object_node);
                 let environment = self.nav_environment(&object_node.connection_id);
                 self.object_spec = nav::spec_for(&object_node, &environment);
             }
@@ -4270,12 +4351,12 @@ impl WorkbenchModel {
             .unwrap_or_default()
     }
 
-    fn nav_target(&self, node_id: &str) -> Option<ObjectKey> {
+    pub(super) fn nav_target(&self, node_id: &str) -> Option<ObjectKey> {
         let node = self.nav.node(node_id)?;
         if node.stale {
             return None;
         }
-        match node.kind {
+        let object = match node.kind {
             NavKind::Column | NavKind::Index => node
                 .parent
                 .as_deref()
@@ -4284,7 +4365,8 @@ impl WorkbenchModel {
                 .and_then(|object| self.nav.node(object))
                 .and_then(|object| object.object()),
             _ => node.object(),
-        }
+        }?;
+        Some(self.normalize_object_name(object))
     }
 
     /// 键盘在树上移动与展开；返回需要外壳继续执行的命令。
@@ -4956,7 +5038,7 @@ impl WorkbenchModel {
             if self.nav.empty() {
                 return Vec::new();
             }
-            return self.nav.visible().into_iter().map(ExplorerItem::Nav).collect();
+            return self.nav_rows().into_iter().map(ExplorerItem::Nav).collect();
         }
         let layout = self.group_layout();
         let searching = self.nav_searching();
@@ -5527,6 +5609,7 @@ impl WorkbenchModel {
             }
             _ => node.clone(),
         };
+        let object = self.normalize_nav_node(object);
         let environment = self.nav_environment(&object.connection_id);
         nav::spec_for(&object, &environment)
     }
@@ -5924,7 +6007,7 @@ impl WorkbenchModel {
             self.notice_detail.clear();
             return;
         };
-        let Some(object) = node.object() else { return };
+        let Some(object) = node.object().map(|object| self.normalize_object_name(object)) else { return };
         if !object.engine.is_relational() || !crate::catalog::definition::ddl_available(object.engine, object.kind) {
             self.notice_key = Some("catalog.tree.noDefinition");
             self.notice_detail = node.name.clone();
@@ -6343,20 +6426,25 @@ impl WorkbenchModel {
         }
     }
 
-    fn nav_connection_name(&self, connection_id: &str) -> String {
+    pub(super) fn nav_connection_name(&self, connection_id: &str) -> String {
+        self.lookup_connection_name(connection_id).unwrap_or_else(|| connection_id.to_owned())
+    }
+
+    /// 当前连接清单里的展示名；清单还没同步时退回目录快照。没有可用名字返回 None。
+    fn lookup_connection_name(&self, connection_id: &str) -> Option<String> {
         self.connections
             .rows
             .iter()
             .find(|row| row.saved.id == connection_id)
             .map(|row| row.saved.name.clone())
+            .filter(|name| !name.trim().is_empty())
             .or_else(|| {
-                // 连接列表还没同步时，用目录快照里这条连接的显示名。
                 self.nav_source
                     .iter()
                     .find(|item| item.id == connection_id)
                     .map(|item| item.name.clone())
+                    .filter(|name| !name.trim().is_empty())
             })
-            .unwrap_or_else(|| connection_id.to_owned())
     }
 
     /// 快速打开里的真实表 / 视图。label 用对象名，保证搜索匹配的是对象；
@@ -7712,7 +7800,8 @@ impl WorkbenchModel {
             .selection()
             .iter()
             .filter_map(|id| self.nav.node(id))
-            .filter_map(|node| nav::target_for(node, &self.nav_environment(&node.connection_id)))
+            .map(|node| self.normalize_nav_node(node.clone()))
+            .filter_map(|node| nav::target_for(&node, &self.nav_environment(&node.connection_id)))
             .collect()
     }
 
@@ -8386,6 +8475,17 @@ fn refresh_item_display(kind: WorkItemKind, spec: &str, connection_name: &str, e
             Some(updated)
         }
         WorkItemKind::Query => None,
+    }
+}
+
+/// 对象树展示路径里的连接名段替换成当前名：只换开头那一段，其余路径原样保留。
+fn rename_nav_path(path: &str, old_name: &str, new_name: &str) -> String {
+    if old_name.is_empty() || old_name == new_name {
+        return path.to_owned();
+    }
+    match path.strip_prefix(old_name) {
+        Some(rest) if rest.is_empty() || rest.starts_with(" / ") || rest.starts_with('.') => format!("{new_name}{rest}"),
+        _ => path.to_owned(),
     }
 }
 

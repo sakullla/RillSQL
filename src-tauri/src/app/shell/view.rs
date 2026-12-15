@@ -58,6 +58,8 @@ pub struct Workbench {
     applied_catalog_revision: Option<u64>,
     /// 已按哪一版标签表下发过生产判断；标签改名改色或连接移出标签后重新下发。
     applied_tags_revision: u64,
+    /// 已按哪一版连接展示字段刷新过查询页的对象索引与目标名称。
+    applied_display_revision: u64,
     /// 共享表格网格当前展示的表规格；暂存必须归属到这张表对应的工作项。
     table_view_spec: Option<String>,
     /// 交换面板显式选择的来源；切换工作项后按新工作项重建。
@@ -461,6 +463,7 @@ impl Workbench {
             applied_locale: None,
             applied_catalog_revision: None,
             applied_tags_revision: 0,
+            applied_display_revision: 0,
             table_view_spec: None,
             exchange_kind: ExchangeSourceKind::Table,
             exchange_item: None,
@@ -2157,7 +2160,8 @@ impl Workbench {
     fn sync_navigation_index(&mut self, cx: &mut Context<Self>) {
         let objects = self.model.nav.nodes().filter(|node| node.kind == crate::catalog::hierarchy::NavKind::Object && !node.stale)
             .map(|node| crate::query::assist::TreeObject {
-                connection_id: node.connection_id.clone(), connection_name: node.connection_name.clone(),
+                connection_id: node.connection_id.clone(),
+                connection_name: self.model.nav_connection_name(&node.connection_id),
                 engine: node.engine.as_str().to_owned(), database: node.database.clone(), schema: node.schema.clone(),
                 name: node.name.clone(), kind: crate::catalog::model::kind_name(node.object_kind.unwrap_or(crate::catalog::model::ObjectKind::Table)).to_owned(),
             }).collect();
@@ -4179,6 +4183,10 @@ impl Workbench {
         self.sync_view_settings(cx);
         self.sync_density(cx);
         self.sync_query(cx);
+        if self.applied_display_revision != self.model.display_revision {
+            self.applied_display_revision = self.model.display_revision;
+            self.sync_navigation_index(cx);
+        }
         self.sync_catalog(cx);
         let locale = self.model.locale();
         if self.applied_locale != Some(locale) {

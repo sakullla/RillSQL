@@ -5469,9 +5469,9 @@ fn renaming_a_connection_refreshes_special_tabs_and_their_identity_reuse() {
     assert_eq!(model.overviews.len(), 1, "概览状态不残留旧规格键");
 }
 
-/// 连接改名/环境变化：对象树节点原地换展示名与路径，展开状态、按需读到的分页对象与列详情都保留；
-/// 改名后单击树上的库节点复用已有概览页签与读取状态，不把旧连接名写回、不重置概览；
-/// 从改名后的库节点新建查询带的是新连接名。
+/// 连接改名/环境变化：对象树不改结构，读出时按当前连接清单归一化展示名与路径，
+/// 展开状态、按需读到的分页对象与列详情都保留；改名后单击树上的库节点复用已有概览页签与读取状态，
+/// 不把旧连接名写回、不重置概览；从改名后的库节点新建查询带的是新连接名。
 #[test]
 fn renaming_a_connection_refreshes_the_tree_in_place_and_keeps_overview_state() {
     use crate::app::views::overview::OverviewTarget;
@@ -5508,19 +5508,31 @@ fn renaming_a_connection_refreshes_the_tree_in_place_and_keeps_overview_state() 
     model.connections.rows[0].saved.env = "prod".into();
     model.refresh_connection_display();
 
-    // 树节点原地换名：根/库/模式/对象/列的名字与路径都是新连接名，路径其余部分不变。
-    let root = model.nav.node(&conn).expect("连接节点");
+    // 树节点读出时归一化展示：根/库/模式/对象/列的连接名与路径都是新连接名，路径其余部分不变。
+    let root = model.nav_node_display(&conn).expect("连接节点");
     assert_eq!(root.label, "Renamed");
     assert_eq!(root.connection_name, "Renamed");
     assert_eq!(root.path, "Renamed");
-    assert_eq!(model.nav.node(&db).expect("库节点").path, "Renamed / shop");
-    assert_eq!(model.nav.node(&schema).expect("模式节点").path, "Renamed / shop / public");
-    let object = model.nav.node(&orders_id).expect("对象节点");
+    assert_eq!(model.nav_node_display(&db).expect("库节点").path, "Renamed / shop");
+    assert_eq!(model.nav_node_display(&schema).expect("模式节点").path, "Renamed / shop / public");
+    let object = model.nav_node_display(&orders_id).expect("对象节点");
     assert_eq!(object.path, "Renamed / shop / public / orders");
     assert_eq!(object.connection_name, "Renamed");
-    let column = model.nav.node(&column_id).expect("列节点仍在");
+    let column = model.nav_node_display(&column_id).expect("列节点仍在");
     assert_eq!(column.path, "Renamed / shop / public / orders.id");
     assert_eq!(column.connection_name, "Renamed");
+    let visible = model.nav_rows();
+    assert_eq!(
+        visible.iter().find(|row| row.id == db).map(|row| row.path.as_str()),
+        Some("Renamed / shop"),
+        "可见树行路径也带当前连接名"
+    );
+    assert!(visible.iter().all(|row| !row.path.starts_with("Atlas")), "可见行不能残留旧连接名");
+    assert_eq!(
+        model.nav_target(&orders_id).map(|object| object.connection_name),
+        Some("Renamed".to_owned()),
+        "树节点动作目标带当前连接名"
+    );
     // 展开状态、按需读到的分页对象与列详情都保留，树不重建。
     assert!(model.nav.is_expanded(&conn) && model.nav.is_expanded(&db) && model.nav.is_expanded(&schema));
     assert!(model.nav.node(&extra_id).is_some(), "按需读到的对象不因改名丢失");
