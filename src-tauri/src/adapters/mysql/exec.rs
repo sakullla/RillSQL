@@ -195,7 +195,7 @@ async fn read_warnings(conn: &mut mysql_async::Conn) -> Vec<String> {
 /// 执行一条语句。返回第一个结果集（与流式发布的一致），其余结果集、最后的影响行数和警告放在 ResultExtras。
 /// 失败时同样带回 ResultExtras：CALL 中途失败（例如 SELECT 之后 SIGNAL），已经读到的结果集放在
 /// partial（第一个）与 more（其余）里，语句本身按失败登记，错误原文照旧。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub(in crate::adapters) async fn mysql_run(
     conn: &mut mysql_async::Conn,
     transport: &CancelTransport,
@@ -269,6 +269,7 @@ pub(in crate::adapters) async fn mysql_run(
 /// 第一个结果集：带列时按块流式发布；返回值和“这个结果集是否已经读完”（读完才能继续读后面的结果集）。
 /// CALL 不会被改写加 LIMIT：超出上限时把这个结果集剩余的行读完丢弃（只标截断），后面的结果集才能接着读。
 /// 失败时带回已经读到的行（只对 CALL；普通语句由流式快照保留）。
+#[allow(clippy::result_large_err)]
 async fn mysql_first_set(
     result: &mut mysql_async::QueryResult<'_, '_, mysql_async::TextProtocol>,
     limit: usize,

@@ -135,9 +135,10 @@ pub fn is_write(sql: &str) -> bool {
     )
 }
 
-/// 事务控制语句的开头关键字。
+/// 事务控制语句的开头关键字。`SAVE` 是 T-SQL 的 `SAVE TRANSACTION` 保存点：
+/// 它与 `SAVEPOINT` 同为保存点，归入事务控制（断连同样无法确认结局），不按只读会话语句放行。
 const TRANSACTION_CONTROL_LEADS: &[&str] =
-    &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE"];
+    &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "SAVE"];
 
 /// 事务控制语句。断连时这些语句的最终结果同样无法确认，不能因为它们不是数据写入
 /// 就当成普通失败；`END` 是 SQLite/PostgreSQL 的提交别名，T-SQL 的 `BEGIN` 也按控制语句保守处理。
@@ -268,6 +269,11 @@ fn control_offender(words: &[(String, usize, usize)], dialect: &[&str]) -> Optio
 /// 切分被拒绝、没有语句、含歧义反斜杠转义同样按可能写入处理。
 pub fn statement_effect(engine: &str, sql: &str) -> crate::error_info::StatementEffect {
     use crate::error_info::StatementEffect;
+    // 没有 SQL 方言的工作台（键值/文档引擎）的命令不走 SQL 语句词法：
+    // 由适配器按各自的命令白名单给出效果，认不出的命令一律按可能写入（R6、R8）。
+    if let Some(effect) = crate::adapters::query::command_engine_effect(engine, sql) {
+        return effect;
+    }
     let report = split_sql(engine, sql);
     if report.refusal.is_some() || report.pieces.is_empty() {
         return StatementEffect::MayWrite;
@@ -281,7 +287,7 @@ pub fn statement_effect(engine: &str, sql: &str) -> crate::error_info::Statement
         if scan.mode_dependent {
             return StatementEffect::MayWrite;
         }
-        match piece_effect(&scan.words, &dialect) {
+        match piece_effect(&piece.text, &scan.words, &dialect) {
             StatementEffect::MayWrite => return StatementEffect::MayWrite,
             StatementEffect::TransactionControl => effect = StatementEffect::TransactionControl,
             StatementEffect::ProvenReadOnly => {}
@@ -291,11 +297,22 @@ pub fn statement_effect(engine: &str, sql: &str) -> crate::error_info::Statement
 }
 
 /// 一条语句（全层级代码词）的保守效果。明确的事务控制语句单独归类，其余可放行的只读语句为 ProvenReadOnly。
-fn piece_effect(words: &[(String, usize, usize)], dialect: &[&str]) -> crate::error_info::StatementEffect {
+fn piece_effect(
+    text: &str,
+    words: &[(String, usize, usize)],
+    dialect: &[&str],
+) -> crate::error_info::StatementEffect {
     use crate::error_info::StatementEffect;
     let Some((lead, _, _)) = words.first() else { return StatementEffect::MayWrite };
-    if TRANSACTION_CONTROL_LEADS.contains(&lead.as_str()) && control_offender(words, dialect).is_none() {
+    let lead = lead.as_str();
+    if TRANSACTION_CONTROL_LEADS.contains(&lead) && control_offender(words, dialect).is_none() {
         return StatementEffect::TransactionControl;
+    }
+    // 不执行内层写语句的只读入口：不带 ANALYZE 的 EXPLAIN 只取执行计划、HELP 只读帮助、
+    // 已列出的只读元数据过程（`EXEC sp_help` 等）只读元数据。它们与风险判定同一结论：
+    // 证明只读，写入未知判定不误报，只读守卫也按已证明只读放行。
+    if plain_read_only_entry(text, lead, words, dialect) {
+        return StatementEffect::ProvenReadOnly;
     }
     if guarded_piece_is_read_only(words, dialect) {
         StatementEffect::ProvenReadOnly
@@ -304,12 +321,107 @@ fn piece_effect(words: &[(String, usize, usize)], dialect: &[&str]) -> crate::er
     }
 }
 
+/// 只读入口（R5、R6）：这些语句按其形态已证明不修改数据，不套用「含写入词即可能写入」的通用规则。
+fn plain_read_only_entry(text: &str, lead: &str, words: &[(String, usize, usize)], dialect: &[&str]) -> bool {
+    match lead {
+        // 不带 ANALYZE/ANALYSE 的 EXPLAIN 只取执行计划，不执行内层语句（`EXPLAIN ANALYZE …` 会真的执行，不在此列）。
+        "EXPLAIN" => !words
+            .iter()
+            .any(|(word, _, _)| matches!(word.as_str(), "ANALYZE" | "ANALYSE")),
+        // HELP 只返回帮助文本。
+        "HELP" => true,
+        // 只读元数据过程：过程名必须在只读名单里，且整条语句没有写入词或方言副作用词
+        // （`EXEC sp_help; DROP …` 已按语句切分；这里防 T-SQL 批次里无分号相接的另一条语句）。
+        "EXEC" | "EXECUTE" => {
+            let Some((_, _, lead_end)) = words.first() else { return false };
+            if words
+                .iter()
+                .skip(1)
+                .any(|(word, _, _)| WRITE_WORDS.contains(&word.as_str()) || dialect.contains(&word.as_str()))
+            {
+                return false;
+            }
+            read_call_name(text, *lead_end).is_some_and(|(name, _)| read_only_procedure(&name))
+        }
+        _ => false,
+    }
+}
+
+/// `EXEC`/`EXECUTE` 后的过程名（可带模式前缀；裸词、引号标识符与方括号标识符都认）。返回最后一段名字与结束位置。
+fn read_call_name(text: &str, from: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut at = skip_noise(text, from, false);
+    let mut name = read_name_segment(text, &mut at)?;
+    loop {
+        let after = skip_noise(text, at, false);
+        if bytes.get(after) != Some(&b'.') {
+            break;
+        }
+        at = after + 1;
+        name = read_name_segment(text, &mut at)?;
+    }
+    Some((name, at))
+}
+
+/// 过程名的一段：裸词、引号标识符或方括号标识符；前进到这一段之后。
+fn read_name_segment(text: &str, at: &mut usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    *at = skip_noise(text, *at, false);
+    let token = *bytes.get(*at)?;
+    if token == b'[' || token == b'"' || token == 0x60 {
+        let close = if token == b'[' { b']' } else { token };
+        let start = *at + 1;
+        let end = start + text[start..].find(close as char)?;
+        *at = end + 1;
+        return Some(text[start..end].to_owned());
+    }
+    if token.is_ascii_alphabetic() || token == b'_' {
+        let (word, end) = read_word(text, *at);
+        *at = end;
+        return Some(word);
+    }
+    None
+}
+
+/// 只读的元数据存储过程：这些名字只读元数据，不修改数据（名字可带模式前缀或引号）。
+/// 其余 EXEC 无法在客户端判断过程体后果，按可能写入处理。
+pub(crate) fn read_only_procedure(name: &str) -> bool {
+    let bare = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim_matches(|ch| ch == '"' || ch == '\u{60}' || ch == '[' || ch == ']')
+        .to_ascii_lowercase();
+    matches!(
+        bare.as_str(),
+        "sp_help"
+            | "sp_helptext"
+            | "sp_helpdb"
+            | "sp_helpindex"
+            | "sp_helpconstraint"
+            | "sp_columns"
+            | "sp_tables"
+            | "sp_who"
+            | "sp_who2"
+            | "sp_lock"
+            | "sp_spaceused"
+            | "sp_databases"
+            | "sp_server_info"
+            | "xp_msver"
+            | "sp_helpfile"
+            | "sp_helpuser"
+            | "sp_statistics"
+    )
+}
+
 /// 只读连接守卫用的只读判定（R1）。
 ///
 /// 使用与风险判定、写入未知判定相同的保守效果分类 [`statement_effect`]：只放行已证明只读的语句
 /// 与明确的事务控制语句（`BEGIN`/`COMMIT`、`USE`、不含 `GLOBAL`/`PERSIST` 的会话 `SET`、
-/// `VALUES` / `TABLE` 查询、`ANALYZE` 后接只读查询）。其余一律按「会写入或无法判定」处理：
-/// `PRAGMA`、`EXEC`、`CALL`、切分被拒、含歧义反斜杠转义、任意层级出现写入词。判定不出时调用方按拦截处理。
+/// `VALUES` / `TABLE` 查询、`ANALYZE` 后接只读查询），以及不执行内层写语句的只读入口
+/// （不带 ANALYZE 的 EXPLAIN、`HELP`、只读元数据过程）。其余一律按「会写入或无法判定」处理：
+/// `PRAGMA`、未列入只读名单的 `EXEC`、`CALL`、切分被拒、含歧义反斜杠转义、任意层级出现写入词。
+/// 判定不出时调用方按拦截处理。
 pub fn is_guarded_read_only(engine: &str, sql: &str) -> bool {
     !matches!(statement_effect(engine, sql), crate::error_info::StatementEffect::MayWrite)
 }

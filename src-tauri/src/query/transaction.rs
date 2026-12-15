@@ -224,10 +224,10 @@ impl StatementTrial {
             Err(StatementStop::Error { at, code, .. }) => {
                 (info_at.or(at).or(failure_at), info_code.or(code).or(failure_code), extras.partial.take())
             }
-            // 未知与取消同样保留驱动给出的码与位置（不再因为结局不同而丢掉）。
+            // 未知与取消同样保留驱动给出的码、位置与已经读到的结果集（不再因为结局不同而丢掉）：
+            // 已读到的结果与未完成状态都要可辨认（R4、R6）。其余结果集（extras.more）原样保留。
             Err(StatementStop::Unknown { .. } | StatementStop::Cancelled { .. }) => {
-                extras = ResultExtras::default();
-                (info_at.or(failure_at), info_code.or(failure_code), None)
+                (info_at.or(failure_at), info_code.or(failure_code), extras.partial.take())
             }
         };
         let mut error = ran.error;

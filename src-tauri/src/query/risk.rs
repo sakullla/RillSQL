@@ -250,7 +250,7 @@ fn classify_at(engine: &str, lead: &str, inner: &str) -> Vec<Consequence> {
         "ATTACH" | "DETACH" => out.push(consequence(RiskKind::ServerState, object_after(text, &words, 0, OBJECT_PREFIX_SKIP))),
         "EXEC" | "EXECUTE" => {
             let proc = object_after(text, &words, 0, OBJECT_PREFIX_SKIP);
-            if !proc.as_deref().is_some_and(read_only_procedure) {
+            if !proc.as_deref().is_some_and(split::read_only_procedure) {
                 out.push(consequence(RiskKind::ServerState, proc));
             }
         }
@@ -390,67 +390,14 @@ fn is_ddl(lead: &str) -> bool {
 
 /// 这条语句是否只读（不产生任何后果，直接执行）。
 ///
-/// 与只读守卫、写入未知判定共用 [`split::statement_effect`] 的保守效果分类；
-/// 另外放行确定不执行内层写入的只读入口：不带 ANALYZE 的 EXPLAIN、只读元数据过程与 HELP。
+/// 只读守卫、风险判定与写入未知判定共用 [`split::statement_effect`] 的同一个保守效果分类：
+/// 已证明只读与明确的事务控制/会话语句、只读元数据入口（不带 ANALYZE 的 EXPLAIN、`HELP`、
+/// 只读元数据过程）直通；可能写入或无法判定的语句按后果确认。风险判定不再另设一套只读规则。
 fn readonly(engine: &str, text: &str) -> bool {
-    let lead = split::first_keyword(text);
-    if lead.is_empty() {
+    if split::first_keyword(text).is_empty() {
         return true;
     }
-    match lead.as_str() {
-        "HELP" => return true,
-        // 不带 ANALYZE 的 EXPLAIN 不执行内层语句（`EXPLAIN (ANALYZE, …)` 的选项在括号里，按任意层级代码词判断）。
-        // 只有真的会执行内层语句时才交给保守的效果分类。
-        "EXPLAIN" => {
-            let executes = split::all_code_words(engine, text)
-                .iter()
-                .any(|(word, _, _)| matches!(word.as_str(), "ANALYZE" | "ANALYSE"));
-            if !executes {
-                return true;
-            }
-        }
-        "EXEC" | "EXECUTE" => {
-            let words = Words::of(engine, text);
-            if object_after(text, &words, 0, OBJECT_PREFIX_SKIP).as_deref().is_some_and(read_only_procedure) {
-                return true;
-            }
-        }
-        _ => {}
-    }
-    // 事务控制、会话语句（会话级 SET、USE）、只读查询与 VALUES/TABLE：与只读守卫同一结论——
-    // 整段只能是它自己的合法词（`SET GLOBAL`、`BEGIN … DBCC … END` 等一律按可能写入）。
     !matches!(split::statement_effect(engine, text), crate::error_info::StatementEffect::MayWrite)
-}
-
-/// 只读的元数据存储过程：这些名字只读元数据，不修改数据。
-/// 其余 EXEC 无法在客户端判断过程体后果，按服务端状态处理。
-fn read_only_procedure(name: &str) -> bool {
-    let bare = name
-        .trim_matches(|ch| ch == '"' || ch == '\u{60}' || ch == '[' || ch == ']')
-        .rsplit('.')
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase();
-    matches!(
-        bare.as_str(),
-        "sp_help"
-            | "sp_helptext"
-            | "sp_helpdb"
-            | "sp_helpindex"
-            | "sp_helpconstraint"
-            | "sp_columns"
-            | "sp_tables"
-            | "sp_who"
-            | "sp_who2"
-            | "sp_lock"
-            | "sp_spaceused"
-            | "sp_databases"
-            | "sp_server_info"
-            | "xp_msver"
-            | "sp_helpfile"
-            | "sp_helpuser"
-            | "sp_statistics"
-    )
 }
 
 /// 内层写语句：EXPLAIN ANALYZE DELETE ...、EXPLAIN (ANALYZE, FORMAT JSON) UPDATE ...、

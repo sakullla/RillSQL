@@ -222,6 +222,38 @@ fn sqlite_storage_name(row: &sqlx::sqlite::SqliteRow, index: usize) -> Option<St
     if name.is_empty() || name == "NULL" { None } else { Some(name) }
 }
 
+fn sqlite_text(row: &sqlx::sqlite::SqliteRow, index: usize) -> Option<String> {
+    let storage = {
+        let raw = row.try_get_raw(index).ok()?;
+        let name = raw.type_info().name().to_owned();
+        drop(raw);
+        name
+    };
+    match storage.as_str() {
+        "NULL" => None,
+        "INTEGER" | "INT4" | "BOOLEAN" => {
+            if let Ok(value) = row.try_get::<Option<i64>, _>(index) {
+                return value.map(|number| number.to_string());
+            }
+            row.try_get::<Option<String>, _>(index).ok().flatten()
+        }
+        // 浮点（含 avg()、带小数的表达式）：按 f64 读，不再落到文本解码而被当成 NULL。
+        "REAL" | "FLOAT" | "DOUBLE" => {
+            if let Ok(value) = row.try_get::<Option<f64>, _>(index) {
+                return value.map(|number| number.to_string());
+            }
+            row.try_get::<Option<String>, _>(index).ok().flatten()
+        }
+        "BLOB" => row.try_get::<Option<Vec<u8>>, _>(index).ok().flatten().map(to_hex),
+        _ => row
+            .try_get::<Option<String>, _>(index)
+            .ok()
+            .flatten()
+            // 声明类型与存储类不一致时（如 TEXT 列里存了数字），按实际值再读一次，不静默变成 NULL。
+            .or_else(|| row.try_get_unchecked::<Option<String>, _>(index).ok().flatten()),
+    }
+}
+
 #[cfg(test)]
 mod sqlite_error_signal_tests {
     use super::*;
@@ -252,37 +284,5 @@ mod sqlite_error_signal_tests {
         assert_eq!((category, inferred), (ErrorCategory::ReadOnly, true));
         let (_, category, inferred) = sqlite_signal_parts(Some("1"), ErrorKind::Other, "unknown database problem");
         assert_eq!((category, inferred), (ErrorCategory::Unrecognized, false));
-    }
-}
-
-fn sqlite_text(row: &sqlx::sqlite::SqliteRow, index: usize) -> Option<String> {
-    let storage = {
-        let raw = row.try_get_raw(index).ok()?;
-        let name = raw.type_info().name().to_owned();
-        drop(raw);
-        name
-    };
-    match storage.as_str() {
-        "NULL" => None,
-        "INTEGER" | "INT4" | "BOOLEAN" => {
-            if let Ok(value) = row.try_get::<Option<i64>, _>(index) {
-                return value.map(|number| number.to_string());
-            }
-            row.try_get::<Option<String>, _>(index).ok().flatten()
-        }
-        // 浮点（含 avg()、带小数的表达式）：按 f64 读，不再落到文本解码而被当成 NULL。
-        "REAL" | "FLOAT" | "DOUBLE" => {
-            if let Ok(value) = row.try_get::<Option<f64>, _>(index) {
-                return value.map(|number| number.to_string());
-            }
-            row.try_get::<Option<String>, _>(index).ok().flatten()
-        }
-        "BLOB" => row.try_get::<Option<Vec<u8>>, _>(index).ok().flatten().map(to_hex),
-        _ => row
-            .try_get::<Option<String>, _>(index)
-            .ok()
-            .flatten()
-            // 声明类型与存储类不一致时（如 TEXT 列里存了数字），按实际值再读一次，不静默变成 NULL。
-            .or_else(|| row.try_get_unchecked::<Option<String>, _>(index).ok().flatten()),
     }
 }

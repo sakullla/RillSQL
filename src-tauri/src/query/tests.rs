@@ -161,6 +161,13 @@ fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermine
         ("postgres", "TABLE orders"),
         ("mariadb", "ANALYZE FORMAT=JSON SELECT 1"),
         ("mariadb", "ANALYZE SELECT * FROM orders"),
+        // 不执行内层写语句的只读入口：不带 ANALYZE 的 EXPLAIN、HELP 与只读元数据过程。
+        ("postgres", "EXPLAIN DELETE FROM orders"),
+        ("postgres", "EXPLAIN (FORMAT JSON) UPDATE orders SET total = 0"),
+        ("mysql", "HELP SELECT"),
+        ("sqlserver", "EXEC sp_help"),
+        ("sqlserver", "EXEC dbo.sp_help"),
+        ("sqlserver", "EXEC [dbo].[sp_help]"),
         // 事务控制、会话设置与切换库不改变服务器数据：整条语句只能由它自己的合法词构成。
         ("postgres", "BEGIN"),
         ("postgres", "START TRANSACTION"),
@@ -200,7 +207,9 @@ fn guarded_read_only_allows_session_statements_and_blocks_everything_undetermine
         ("sqlite", "PRAGMA journal_mode = WAL"),
         ("sqlite", "PRAGMA table_info(t)"),
         ("sqlserver", "EXEC dbo.purge_orders"),
-        ("sqlserver", "EXEC sp_help"),
+        // 只读元数据过程后面还接着别的语句（T-SQL 批次可以无分号相接）：按拦截处理。
+        ("sqlserver", "EXEC sp_help KILL 53"),
+        ("sqlserver", "EXEC sp_help; DROP TABLE orders"),
         ("postgres", "CALL refresh_rollups()"),
         ("postgres", "SELECT 'unterminated"),
         ("postgres", "   -- only a comment"),
@@ -498,7 +507,15 @@ fn statement_effect_is_shared_by_guard_risk_and_write_unknown() {
         ("mysql", "SET SESSION max_connections = 50", StatementEffect::ProvenReadOnly),
         ("postgres", "BEGIN", StatementEffect::TransactionControl),
         ("postgres", "COMMIT", StatementEffect::TransactionControl),
-        ("sqlserver", "SAVE TRANSACTION [before_import]", StatementEffect::ProvenReadOnly),
+        // 保存点（T-SQL 的 SAVE TRANSACTION 与其它方言的 SAVEPOINT）同为事务控制，断连同样无法确认结局。
+        ("sqlserver", "SAVE TRANSACTION [before_import]", StatementEffect::TransactionControl),
+        ("postgres", "SAVEPOINT before_import", StatementEffect::TransactionControl),
+        // 不执行内层写语句的只读入口与风险判定同一结论：证明只读，断连不误报写入未知。
+        ("postgres", "EXPLAIN DELETE FROM t", StatementEffect::ProvenReadOnly),
+        ("postgres", "EXPLAIN ANALYZE DELETE FROM t", StatementEffect::MayWrite),
+        ("mysql", "HELP SELECT", StatementEffect::ProvenReadOnly),
+        ("sqlserver", "EXEC sp_help", StatementEffect::ProvenReadOnly),
+        ("sqlserver", "EXEC dbo.sp_help", StatementEffect::ProvenReadOnly),
         ("postgres", "UPDATE t SET n = 1", StatementEffect::MayWrite),
         ("postgres", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", StatementEffect::MayWrite),
         ("sqlserver", "SELECT * INTO new_table FROM orders", StatementEffect::MayWrite),
@@ -520,13 +537,115 @@ fn statement_effect_is_shared_by_guard_risk_and_write_unknown() {
     assert!(!super::risk::assess("mysql", "SET GLOBAL max_connections = 50").statements.is_empty());
     assert!(super::risk::assess("postgres", "UPDATE t SET n = 1 WHERE id = 1").statements.is_empty(), "有 WHERE 的普通写入不命中具体后果，直通行为不变");
     // 写入未知：同一批语句里只读语句为普通错误，可能写入/事务控制为未知。
-    for sql in ["UPDATE t SET n = 1", "INSERT INTO t VALUES (1)", "DELETE FROM t", "COMMIT", "BEGIN\nUPDATE t SET n = 1\nEND"] {
+    for sql in [
+        "UPDATE t SET n = 1",
+        "INSERT INTO t VALUES (1)",
+        "DELETE FROM t",
+        "COMMIT",
+        "BEGIN\nUPDATE t SET n = 1\nEND",
+        "EXPLAIN ANALYZE DELETE FROM t",
+        "SAVE TRANSACTION sp1",
+    ] {
         let stop = classify_failure(sql, "connection reset by peer".to_owned(), false);
         assert!(matches!(stop, StatementStop::Unknown { .. }), "{sql} 断连应为未知，实际 {stop:?}");
     }
-    for sql in ["SELECT 1", "SHOW TABLES", "VALUES (1)"] {
+    for sql in [
+        "SELECT 1",
+        "SHOW TABLES",
+        "VALUES (1)",
+        "EXPLAIN DELETE FROM t",
+        "HELP SELECT",
+        "EXEC sp_help",
+    ] {
         let stop = classify_failure(sql, "connection reset by peer".to_owned(), false);
         assert!(matches!(stop, StatementStop::Error { .. }), "{sql} 断连不应误报写入未知，实际 {stop:?}");
+    }
+    // 风险判定与效果分类同一结论：这些只读入口直通，不需要确认。
+    for (engine, sql) in [
+        ("postgres", "EXPLAIN DELETE FROM t"),
+        ("postgres", "EXPLAIN (FORMAT JSON) UPDATE t SET n = 1"),
+        ("mysql", "HELP SELECT"),
+        ("sqlserver", "EXEC sp_help"),
+    ] {
+        assert!(!super::risk::assess(engine, sql).needs_confirmation(), "{engine}: {sql} 已证明只读，不应要求确认");
+    }
+}
+
+/// 评审复现（A2）：没有 SQL 方言的工作台命令不套用 SQL 语句词法（R6、R8）。
+/// 查询台的写入命令（Redis 的 `SET k v`）按可能写入处理：断连/超时结果为未知、写入结果未知、不提供重试；
+/// 只读命令（`GET`、`KEYS`）按已证明只读处理：普通错误，写入结果不适用，不误报写入未知。
+#[test]
+fn non_sql_workbench_commands_do_not_use_sql_statement_words() {
+    use crate::error_info::{ErrorCategory, FailureSource, RecoveryAction, StatementEffect, WriteOutcome};
+
+    for (sql, expected) in [
+        ("GET k", StatementEffect::ProvenReadOnly),
+        ("KEYS user:*", StatementEffect::ProvenReadOnly),
+        ("GET a\nGET b", StatementEffect::ProvenReadOnly),
+        ("SET k v", StatementEffect::MayWrite),
+        ("GET a\nSET b c", StatementEffect::MayWrite),
+        ("DEL k", StatementEffect::MayWrite),
+        ("MULTI", StatementEffect::MayWrite),
+    ] {
+        assert_eq!(split::statement_effect("redis", sql), expected, "{sql}");
+        let guarded = !matches!(expected, StatementEffect::MayWrite);
+        assert_eq!(split::is_guarded_read_only("redis", sql), guarded, "{sql}");
+    }
+    // 文档工作台没有命令查询台：一律按可能写入。
+    assert_eq!(split::statement_effect("mongodb", "SELECT 1"), StatementEffect::MayWrite);
+
+    let disconnect = exec::Failure::plain("connection reset by peer");
+    // 写入命令：结果未知，写入结果未知，不提供自动重试。
+    let (stop, info) = exec::classify_failure_with("redis", "SET k v", &disconnect, false);
+    assert!(matches!(stop, StatementStop::Unknown { .. }), "{stop:?}");
+    assert_eq!(info.effect, StatementEffect::MayWrite);
+    assert_eq!(info.write_outcome, WriteOutcome::Unknown);
+    let actions = info.recovery_actions();
+    assert!(!actions.contains(&RecoveryAction::Retry), "可能写入的命令结果未知时不能提供重试");
+    assert!(actions.contains(&RecoveryAction::ShowTransaction), "写入结果未知时要让用户手动核对");
+    // 只读命令：普通错误，不误报写入未知，不提示核对事务。
+    let (stop, info) = exec::classify_failure_with("redis", "GET k", &disconnect, false);
+    assert!(matches!(stop, StatementStop::Error { .. }), "{stop:?}");
+    assert_eq!(info.effect, StatementEffect::ProvenReadOnly);
+    assert_eq!(info.write_outcome, WriteOutcome::NotApplicable);
+    let actions = info.recovery_actions();
+    assert!(actions.contains(&RecoveryAction::Retry), "已证明只读的命令失败可以重试");
+    assert!(!actions.contains(&RecoveryAction::ShowTransaction));
+    assert_eq!((info.source, info.category), (FailureSource::Transport, ErrorCategory::ConnectionLost));
+}
+
+/// 评审复现（A2）：风险判定放行的只读入口（不带 ANALYZE 的 EXPLAIN、`EXEC sp_help`、`HELP`）
+/// 与效果分类、写入未知判定同一结论；`SAVE TRANSACTION` 与 `SAVEPOINT` 同为事务控制。
+#[test]
+fn read_only_entries_and_savepoints_share_one_conclusion() {
+    use crate::error_info::{RecoveryAction, StatementEffect, WriteOutcome};
+
+    let disconnect = exec::Failure::plain("connection reset by peer");
+    for (engine, sql, expected) in [
+        ("postgres", "EXPLAIN DELETE FROM t", StatementEffect::ProvenReadOnly),
+        ("postgres", "EXPLAIN (FORMAT JSON) UPDATE orders SET total = 0", StatementEffect::ProvenReadOnly),
+        ("sqlserver", "EXEC sp_help", StatementEffect::ProvenReadOnly),
+        ("mysql", "HELP SELECT", StatementEffect::ProvenReadOnly),
+        ("sqlserver", "EXEC sp_help; DROP TABLE orders", StatementEffect::MayWrite),
+    ] {
+        assert_eq!(split::statement_effect(engine, sql), expected, "{engine}: {sql}");
+    }
+    for (engine, sql) in [("postgres", "EXPLAIN DELETE FROM t"), ("sqlserver", "EXEC sp_help")] {
+        let (stop, info) = exec::classify_failure_with(engine, sql, &disconnect, false);
+        assert!(matches!(stop, StatementStop::Error { .. }), "{engine}: {sql} 断连不应报写入未知：{stop:?}");
+        assert_eq!(info.write_outcome, WriteOutcome::NotApplicable, "{engine}: {sql}");
+        let actions = info.recovery_actions();
+        assert!(actions.contains(&RecoveryAction::Retry), "{engine}: {sql} 已证明只读可重试");
+        assert!(!actions.contains(&RecoveryAction::ShowTransaction), "{engine}: {sql}");
+    }
+    // T-SQL 保存点与其它方言的 SAVEPOINT 同为事务控制：断连无法确认结局。
+    for (engine, sql) in [
+        ("sqlserver", "SAVE TRANSACTION [before_import]"),
+        ("postgres", "SAVEPOINT before_import"),
+    ] {
+        assert_eq!(split::statement_effect(engine, sql), StatementEffect::TransactionControl, "{sql}");
+        let (stop, _) = exec::classify_failure_with(engine, sql, &disconnect, false);
+        assert!(matches!(stop, StatementStop::Unknown { .. }), "{sql} 断连应保留未知：{stop:?}");
     }
 }
 
@@ -3466,6 +3585,55 @@ async fn a_procedure_failing_midway_is_an_error_that_keeps_its_result_sets() {
     assert_eq!(call.extras.more.len(), 1, "其余已读到的结果集保留");
     assert!(call.extras.partial.is_none(), "partial 已经并入语句本身");
     assert_eq!(report.statements[1].status, "skipped", "失败之后的语句不执行");
+}
+
+/// 评审复现（A2）：未知结局（可能写入的语句在语句超时/断连后结果无法确认）同样保留已经读到的结果集，
+/// 不因为语句按 unknown 登记就把第一个结果集与其余已读结果集丢掉（R4、R6）。
+#[tokio::test]
+async fn an_unknown_statement_keeps_the_result_sets_already_read() {
+    use crate::error_info::WriteOutcome;
+
+    struct TimedOutCall;
+
+    #[async_trait::async_trait]
+    impl StatementDriver for TimedOutCall {
+        async fn run(&self, sql: &str, _limit: usize, _cancel: &Arc<AtomicBool>) -> exec::DriverReport {
+            let set = |name: &str, value: &str| exec::StatementValue {
+                columns: vec![name.to_owned()],
+                column_types: vec!["INT".to_owned()],
+                rows: vec![vec![Some(value.to_owned())]],
+                truncated: false,
+                affected: None,
+            };
+            let message = "Query execution was interrupted, maximum statement execution time exceeded".to_owned();
+            let failure = exec::Failure::plain(message)
+                .with_signal(crate::error_info::FailureSource::Timeout, crate::error_info::ErrorCategory::Timeout);
+            let (stop, info) = exec::classify_failure_with("mysql", sql, &failure, false);
+            exec::DriverReport {
+                sent: exec::CappedSql::unchanged(sql),
+                outcome: Err(stop),
+                failure: Some(failure),
+                extras: exec::ResultExtras {
+                    partial: Some(set("first", "1")),
+                    more: vec![set("second", "2")],
+                    ..Default::default()
+                },
+                error: Some(info),
+            }
+        }
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let report = run_batch(&[piece("CALL shop.check_orders()")], 100, &flag, false, &TimedOutCall, None).await;
+    assert_eq!(report.status, "unknown");
+    let call = &report.statements[0];
+    assert_eq!(call.status, "unknown", "可能写入的过程调用超时按未知登记");
+    assert_eq!(call.columns, vec!["first".to_owned()], "第一个结果集保留");
+    assert_eq!(call.rows, vec![vec![Some("1".to_owned())]]);
+    assert_eq!(call.extras.more.len(), 1, "其余已读到的结果集保留");
+    assert!(call.extras.partial.is_none(), "partial 已经并入语句本身");
+    let info = call.error.as_ref().expect("未知语句同样带共享诊断");
+    assert_eq!(info.write_outcome, WriteOutcome::Unknown, "写入结果未知与未完成状态可同时辨认");
 }
 
 // ---------------------------------------------------------------- 执行计划画布（R11）：JOIN 建模与节点类型

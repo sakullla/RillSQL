@@ -163,7 +163,7 @@ impl Attached {
 
     /// 与 run 相同，另外带回第一个结果集之外的东西（存储过程的其余结果集、警告等，见 ResultExtras）。
     /// 失败时同样带回 ResultExtras：存储过程中途失败时，已经读到的结果集在里面（partial / more）。
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub async fn run_full(
         &mut self,
         transport: &CancelTransport,

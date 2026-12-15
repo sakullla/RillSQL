@@ -89,6 +89,24 @@ pub fn workbench_named(engine: &str) -> Option<Workbench> {
     registry::parse(engine).map(|engine| adapter(engine).meta().workbench())
 }
 
+/// 没有 SQL 方言的工作台（键值/文档引擎）的命令效果（R6、R8）：这些命令不是 SQL 语句，
+/// 不套用 SQL 词法（Redis 的 `SET k v` 是写入、`GET k` 是读取）。
+///
+/// 查询台执行的命令按适配器自己的只读命令白名单判定：白名单内已证明只读，其余（含认不出的）一律按可能写入。
+/// 没有命令查询台的文档工作台一律按可能写入。有 SQL 方言的引擎返回 None，由调用方按 SQL 语句分类。
+pub fn command_engine_effect(engine: &str, sql: &str) -> Option<crate::error_info::StatementEffect> {
+    use crate::error_info::StatementEffect;
+    match workbench_named(engine) {
+        Some(Workbench::Redis) => Some(if crate::adapters::redis::exec::read_only_console_script(sql).is_ok() {
+            StatementEffect::ProvenReadOnly
+        } else {
+            StatementEffect::MayWrite
+        }),
+        Some(Workbench::Mongo) => Some(StatementEffect::MayWrite),
+        _ => None,
+    }
+}
+
 /// 用于切分/大纲/高亮的方言 id：有 SQL 方言的引擎原样返回，其余（未绑定、未知、键值/文档引擎）按未绑定方言。
 pub fn sql_dialect_id(engine: &str) -> &'static str {
     adapter(registry::sql_engine(engine)).meta().id()
