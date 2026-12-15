@@ -658,6 +658,84 @@ pub struct SharedGrid {
 ///
 /// 只保存呈现和编辑上下文，不复制当前窗口的数据行；离开当前窗口但仍被暂存引用的行
 /// 以及尚未写入的新增行随快照保留引用，恢复时仍能重放暂存与预览。
+/// 可比较的结构快照：结构只在内存里重建，不保存借用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SchemaColumnSnapshot {
+    name: String,
+    type_name: String,
+    nullable: bool,
+    primary: bool,
+    unique: bool,
+    auto: bool,
+    default: Option<String>,
+    generated: bool,
+    choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableSchemaSnapshot {
+    engine: Engine,
+    schema: String,
+    name: String,
+    kind: String,
+    columns: Vec<SchemaColumnSnapshot>,
+    key: Vec<String>,
+}
+
+impl TableSchemaSnapshot {
+    fn of(schema: &TableSchema) -> Self {
+        Self {
+            engine: schema.engine,
+            schema: schema.schema.clone(),
+            name: schema.name.clone(),
+            kind: schema.kind.to_owned(),
+            columns: schema
+                .columns
+                .iter()
+                .map(|column| SchemaColumnSnapshot {
+                    name: column.name.clone(),
+                    type_name: column.type_name.clone(),
+                    nullable: column.nullable,
+                    primary: column.primary,
+                    unique: column.unique,
+                    auto: column.auto,
+                    default: column.default.clone(),
+                    generated: column.generated,
+                    choices: column.choices.clone(),
+                })
+                .collect(),
+            key: schema.key.clone(),
+        }
+    }
+
+    fn restore(&self) -> TableSchema {
+        TableSchema {
+            engine: self.engine,
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            kind: if self.kind == "view" { "view" } else { "table" },
+            columns: self
+                .columns
+                .iter()
+                .map(|column| crate::grid::Column {
+                    name: column.name.clone(),
+                    type_name: column.type_name.clone(),
+                    nullable: column.nullable,
+                    primary: column.primary,
+                    unique: column.unique,
+                    auto: column.auto,
+                    default: column.default.clone(),
+                    generated: column.generated,
+                    choices: column.choices.clone(),
+                })
+                .collect(),
+            key: self.key.clone(),
+        }
+    }
+}
+
+type RowLocation = (String, bool, Vec<(String, Option<String>)>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridContextSnapshot {
     mode: GridMode,
@@ -691,7 +769,14 @@ pub struct GridContextSnapshot {
     column_order: Vec<String>,
     frozen: Option<String>,
     user_widths: BTreeSet<String>,
-    column_widths: Vec<(String, f32)>,
+    /// 列元数据、宽度与编辑属性（editable/primary/unique/default/generated/choices 等）。
+    columns: Vec<GridColumn>,
+    /// 定位完成后真实表结构与编辑元数据；恢复时一起还原，离线/未重跑 locate 也能保持可写与正确表名。
+    schema: Option<TableSchemaSnapshot>,
+    /// 真实外键（外键导航与完整值读取共用）。
+    foreign_keys: Vec<ForeignKeyInfo>,
+    /// 基础行的定位状态与定位值（按稳定行 id）；真实结果恢复后提交预览仍能定位。
+    row_locations: Vec<RowLocation>,
     overlays: Vec<Overlay>,
     /// 当前窗口外仍被暂存引用的行。
     retained: Vec<Arc<GridRow>>,
@@ -3871,6 +3956,7 @@ impl SharedGrid {
     }
 
     /// 当前非新增数据行（语句/表返回的原始行）的内容指纹：用于拒绝把旧上下文套到新批次上。
+    /// 只算稳定身份与数据内容；定位后补全的 target.table/schema 不参与（切回结果时它们可能尚未重跑 locate）。
     fn data_signature(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -3878,8 +3964,7 @@ impl SharedGrid {
         self.sql.hash(&mut hasher);
         self.target.connection_id.hash(&mut hasher);
         self.target.database.hash(&mut hasher);
-        self.target.schema.hash(&mut hasher);
-        self.target.table.hash(&mut hasher);
+        self.target.engine.hash(&mut hasher);
         for column in &self.columns {
             column.name.hash(&mut hasher);
         }
@@ -3926,7 +4011,15 @@ impl SharedGrid {
             column_order: self.column_order.clone(),
             frozen: self.frozen.clone(),
             user_widths: self.user_widths.clone(),
-            column_widths: self.columns.iter().map(|column| (column.name.clone(), column.width)).collect(),
+            columns: self.columns.clone(),
+            schema: self.schema.as_ref().map(TableSchemaSnapshot::of),
+            foreign_keys: self.keys.clone(),
+            row_locations: self
+                .source
+                .iter()
+                .filter(|row| !row.inserted)
+                .map(|row| (row.id.clone(), row.located, row.locator.clone()))
+                .collect(),
             overlays: self.overlays.clone(),
             retained: self.retained.clone(),
             inserted_rows: self
@@ -3954,13 +4047,16 @@ impl SharedGrid {
 
     /// 把快照恢复回当前网格。目标、语句、列清单或数据内容不同则拒绝，避免把旧上下文
     /// 重新解释到另一份结果上；拒绝时当前状态完全不动。
+    /// 查询结果定位后补全的 target.table/schema 属于同一结果的元数据：不参与稳定身份比较，
+    /// 恢复时按快照还原，保证离线/未重跑定位也能保持正确表名与可写/可解锁状态。
     pub fn restore_context(&mut self, snapshot: &GridContextSnapshot) -> bool {
-        if self.mode != snapshot.mode
-            || self.target.connection_id != snapshot.target.connection_id
-            || self.target.database != snapshot.target.database
-            || self.target.schema != snapshot.target.schema
-            || self.target.table != snapshot.target.table
-            || self.target.engine != snapshot.target.engine
+        let target_matches = self.mode == snapshot.mode
+            && self.target.connection_id == snapshot.target.connection_id
+            && self.target.database == snapshot.target.database
+            && self.target.engine == snapshot.target.engine
+            && (self.mode != GridMode::Table
+                || (self.target.schema == snapshot.target.schema && self.target.table == snapshot.target.table));
+        if !target_matches
             || self.sql != snapshot.sql
             || self.columns.len() != snapshot.column_names.len()
             || self.columns.iter().zip(&snapshot.column_names).any(|(column, name)| column.name != *name)
@@ -3983,16 +4079,28 @@ impl SharedGrid {
         if snapshot.overlays.iter().any(|overlay| !overlay.column_name.is_empty() && !snapshot.column_names.iter().any(|name| name == &overlay.column_name)) {
             return false;
         }
+        // 定位后补全的真实表名/模式、结构与列编辑元数据：切换回来即使后台 locate 尚未重跑也能继续编辑/提交。
+        if !snapshot.target.schema.is_empty() {
+            self.target.schema = snapshot.target.schema.clone();
+        }
+        if !snapshot.target.table.is_empty() {
+            self.target.table = snapshot.target.table.clone();
+        }
+        self.columns = snapshot.columns.clone();
+        self.schema = snapshot.schema.as_ref().map(TableSchemaSnapshot::restore);
+        self.keys = snapshot.foreign_keys.clone();
+        for row in self.source.iter_mut().filter(|row| !row.inserted) {
+            if let Some((_, located, locator)) = snapshot.row_locations.iter().find(|(id, _, _)| id == &row.id) {
+                let row = Arc::make_mut(row);
+                row.located = *located;
+                row.locator = locator.clone();
+            }
+        }
         // 列状态。
         self.hidden = snapshot.hidden.clone();
         self.column_order = snapshot.column_order.clone();
         self.frozen = snapshot.frozen.clone();
         self.user_widths = snapshot.user_widths.clone();
-        for column in &mut self.columns {
-            if let Some((_, width)) = snapshot.column_widths.iter().find(|(name, _)| name == &column.name) {
-                column.width = *width;
-            }
-        }
         // 查找、筛选、排序。
         self.search = snapshot.search.clone();
         self.find_scope = snapshot.find_scope;
@@ -4746,39 +4854,28 @@ impl SharedGrid {
         Some(localize_validation_message(&message, self.locale))
     }
 
-    /// 测试用：把当前查询结果结果集直接变成可写（带主键定位），用于验证结果上下文快照
-    /// 对暂存/预览状态的保存与恢复，不依赖真实数据库会话。
+    /// 测试用：模拟真实“解锁编辑”路径——按单表证明读结构并通过 finish_locate 完成定位，
+    /// 从而补全 target.table/schema、结构、列编辑元数据与行 locator（不绕过真实定位逻辑）。
     #[cfg(test)]
     pub(crate) fn unlock_query_for_test(&mut self, key: &str) {
+        let Ok(proof) = prove_single_table(&self.target.engine, &self.sql) else {
+            return;
+        };
+        let table = if proof.table.trim().is_empty() { "query_result".to_owned() } else { proof.table };
+        let schema_name = proof.schema.unwrap_or_else(|| self.target.schema.clone());
         let columns: Vec<Column> = self
             .columns
             .iter()
             .map(|column| column_of(&column.name, if column.type_name.is_empty() { "text" } else { &column.type_name }, column.name == key))
             .collect();
-        let table = if self.target.table.is_empty() { "query_result" } else { self.target.table.as_str() };
-        let Some(schema) = schema_from_parts("sqlite", &self.target.schema, table, "table", columns, vec![key.to_owned()]).ok() else {
+        let Some(schema) = schema_from_parts(&self.target.engine, &schema_name, &table, "table", columns, vec![key.to_owned()]).ok() else {
             return;
         };
-        for column in &mut self.columns {
-            column.editable = true;
-            if column.name == key {
-                column.primary = true;
-                column.unique = true;
-                column.nullable = false;
-            }
+        let token = self.token;
+        if self.begin_unlock(true).is_err() {
+            return;
         }
-        self.schema = Some(schema);
-        self.readonly_reason.clear();
-        self.query_located = true;
-        let key_index = self.columns.iter().position(|column| column.name == key).unwrap_or(0);
-        for row in self.source.iter_mut().chain(self.rows.iter_mut()).chain(self.retained.iter_mut()) {
-            let row = Arc::make_mut(row);
-            if let Some(value) = row.values.get(key_index) {
-                row.locator = vec![(key.to_owned(), value.clone())];
-                row.located = value.is_some();
-            }
-        }
-        self.recompute();
+        let _ = self.finish_locate(token, schema);
     }
 
     fn committable(&self) -> Vec<ChangeArg> {

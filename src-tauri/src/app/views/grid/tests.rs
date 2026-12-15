@@ -1085,7 +1085,7 @@ fn query_schema() -> crate::grid::TableSchema {
         session::column_of("name", "text", false),
         session::column_of("note", "text", false),
     ];
-    session::schema_from_parts("sqlite", "", "people", "table", columns, vec!["id".to_owned()]).unwrap()
+    session::schema_from_parts("sqlite", "main", "people", "table", columns, vec!["id".to_owned()]).unwrap()
 }
 
 fn unlocked_query_grid(rows: Vec<Vec<Option<String>>>) -> (SharedGrid, u64) {
@@ -1131,8 +1131,25 @@ fn grid_context_snapshot_round_trips_selection_scroll_filters_sort_columns_and_s
     let snapshot = grid.snapshot_context();
     assert!(snapshot.has_uncommitted());
 
-    let (mut restored, _) = unlocked_query_grid(sample_query_rows());
-    assert!(restored.restore_context(&snapshot), "同一结果必须能恢复上下文");
+    // 真实切换路径：新建结果时 QueryPane 给的目标 table/schema 还是空的，后台 locate 尚未重跑；
+    // 快照必须把 finish_locate 补全的真实表名/模式、结构、列编辑元数据与行 locator 一起恢复。
+    let mut restored = SharedGrid::new();
+    restored.target = target("people");
+    restored.target.table.clear();
+    restored.target.schema.clear();
+    let _ = restored.show_query_sheet_typed(
+        "SELECT id, name, note FROM people",
+        vec!["id".into(), "name".into(), "note".into()],
+        vec!["integer".into(), "text".into(), "text".into()],
+        sample_query_rows(),
+        false,
+        None,
+    );
+    assert!(restored.restore_context(&snapshot), "同一结果必须能恢复上下文（定位补全的 target 字段不阻断恢复）");
+    assert_eq!(restored.target.table, "people", "恢复真实表名，预览提交/写入不产生空表名");
+    assert_eq!(restored.target.schema, "main", "恢复定位补全的真实模式");
+    assert!(restored.writable(), "恢复已解锁结果的结构与列编辑元数据后保持可写");
+    assert!(!restored.unlockable(), "已解锁结果不应退回未解锁状态");
     assert!(restored.uncommitted(), "暂存覆盖层按行 id/列名恢复");
     assert_eq!(restored.cell_label(0, 1), "甲改");
     assert!(restored.preview_open(), "暂存与预览状态一起恢复");
@@ -1147,6 +1164,17 @@ fn grid_context_snapshot_round_trips_selection_scroll_filters_sort_columns_and_s
     assert_eq!(restored.selection_ids(), grid.selection_ids());
     assert_eq!(restored.visible_bounds(), grid.visible_bounds());
     assert_eq!(restored.loaded_len(), grid.loaded_len());
+    let request = restored.confirm_request().expect("恢复后的预览可直接确认写入");
+    assert_eq!((request.table.schema.as_str(), request.table.table.as_str()), ("main", "people"), "确认请求使用真实表名/模式");
+    assert_eq!(request.changes.len(), 1);
+    assert_eq!(request.changes[0].locator.len(), 1);
+    assert_eq!(request.changes[0].locator[0].column, "id");
+    assert_eq!(request.changes[0].locator[0].value.as_deref(), Some("1"), "恢复行 locator");
+    // 取消后仍能按恢复的列元数据重新暂存/预览（不依赖后台 locate 重跑）。
+    restored.cancel_preview();
+    assert_eq!(restored.stage_text(1, 2, Some("二改".into())), Gate::Writable, "恢复后可继续编辑");
+    let sql = restored.open_preview().expect("重新生成预览");
+    assert!(sql.iter().any(|statement| statement.contains("people") && statement.contains("main")), "{sql:?}");
 
     // 同一语句的新批次数据不同：旧快照不能套到新结果上。
     let (mut changed, _) = unlocked_query_grid(vec![

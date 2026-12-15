@@ -2374,6 +2374,10 @@ fn inactive_query_tab_uncommitted_triggers_close_confirmation(cx: &mut gpui_kit:
         view.update(cx, |view, cx| view.perform("new-query", cx));
         window.render_frame(cx);
         let first = view.read(cx).model.active_tab.clone().expect("第一个查询页签");
+        view.update(cx, |view, cx| {
+            view.model.set_query_target(&first, Some("notes".into()), Some("笔记".into()), Some("main".into()), Some("sqlite".into()));
+            view.settle(cx);
+        });
         let query = view.read(cx).query.clone();
         query.update(cx, |pane, cx| {
             pane.plant_run(vec![statement()], cx);

@@ -10360,6 +10360,9 @@ mod tests {
                     });
                     cx.notify();
                 });
+                assert_eq!(pane.grid.read(cx).session_target().table, "item", "真实 finish_locate 补全目标表名");
+                let preview_sql = pane.grid.update(cx, |grid, cx| grid.preview(cx)).expect("打开变更预览");
+                assert!(pane.grid.read(cx).preview_open());
                 let state_a = pane.grid.update(cx, |grid, _| {
                     grid.with_session(|session| {
                         (
@@ -10371,11 +10374,17 @@ mod tests {
                             session.uncommitted(),
                             session.cell_label(0, 1),
                             session.loaded_len(),
+                            session.preview_open(),
+                            session.preview_sql().to_vec(),
+                            session.target.table.clone(),
                         )
                     })
                 });
                 assert_eq!(state_a.6, "A改");
                 assert!(state_a.5);
+                assert!(state_a.8);
+                assert_eq!(state_a.9, preview_sql);
+                assert_eq!(state_a.10, "item");
 
                 // 切换语句到结果 B：首次进入保持默认状态；B 自己的状态独立保存。
                 pane.command("statement:1", cx);
@@ -10403,6 +10412,7 @@ mod tests {
                 // 切回结果 A：选择/筛选/排序/列状态/滚动/暂存全部恢复。
                 pane.command("statement:0", cx);
                 assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+                assert_eq!(pane.grid.read(cx).session_target().table, "item", "切回后目标表名恢复");
                 let restored_a = pane.grid.update(cx, |grid, _| {
                     grid.with_session(|session| {
                         (
@@ -10414,10 +10424,24 @@ mod tests {
                             session.uncommitted(),
                             session.cell_label(0, 1),
                             session.loaded_len(),
+                            session.preview_open(),
+                            session.preview_sql().to_vec(),
+                            session.target.table.clone(),
                         )
                     })
                 });
                 assert_eq!(restored_a, state_a, "结果 A 的完整编辑上下文按结果键恢复");
+                // 恢复后即使后台 locate 没有重跑：可写/不可退回未解锁，预览确认使用真实表名与还原的行 locator。
+                let restored_flags = pane.grid.update(cx, |grid, _| grid.with_session(|session| (session.writable(), session.unlockable())));
+                assert_eq!(restored_flags, (true, false), "恢复后的已解锁结果状态正确");
+                let confirm = pane
+                    .grid
+                    .update(cx, |grid, _| grid.with_session(|session| session.confirm_request()))
+                    .expect("恢复后的预览可直接确认写入");
+                assert_eq!(confirm.table.table, "item", "预览提交不能构造空表名");
+                assert_eq!(confirm.changes.len(), 1);
+                assert_eq!(confirm.changes[0].locator[0].column, "id");
+                assert_eq!(confirm.changes[0].locator[0].value.as_deref(), Some("1"), "恢复后仍带正确行定位");
                 pane.command("statement:1", cx);
                 let restored_b = pane.grid.update(cx, |grid, _| {
                     grid.with_session(|session| {
