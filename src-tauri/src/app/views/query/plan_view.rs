@@ -271,6 +271,7 @@ impl PlanView<'_> {
         );
         div()
             .id("query-plan-head")
+            .test_support()
             .flex_none()
             .min_h(px(self.metrics.bar_h()))
             .px(px(Space::LG))

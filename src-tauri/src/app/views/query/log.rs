@@ -10,12 +10,12 @@ use gpui_kit::{
 
 use crate::i18n::{self, Locale};
 use crate::query::commands::StatementState;
-use crate::query::desk::LogEntry;
+use crate::query::desk::{LogEntry, StatementView};
 use crate::ui::kit::{self, Metrics, Palette, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
 use crate::ui::kit::Tip as _;
 
-use super::{elapsed_label, rewrite_note, QueryPane};
+use super::{diagnostic, elapsed_label, rewrite_note, QueryPane};
 
 /// 一条记录的状态文案。
 pub fn status_text(locale: Locale, entry: &LogEntry) -> String {
@@ -31,18 +31,9 @@ pub fn status_text(locale: Locale, entry: &LogEntry) -> String {
     i18n::text(locale, key)
 }
 
-/// 一条记录在消息页里的标题：稳定语句序号 + 多结果集序号（1/2 等）。
+/// 一条记录在消息页里的标题：与结果卡/上下文栏共用同一份语句序号与多结果集序号（1/2 等）。
 pub fn entry_title(locale: Locale, entry: &LogEntry) -> String {
-    match entry.statement {
-        Some(index) => {
-            let base = format!("{} {}", i18n::text(locale, "query.results.statement"), index + 1);
-            match entry.result_set {
-                Some((at, total)) if total > 1 => format!("{base} {}/{}", at + 1, total),
-                _ => base,
-            }
-        }
-        None => i18n::text(locale, "query.log.run"),
-    }
+    diagnostic::statement_identity(locale, entry.statement, entry.result_set)
 }
 
 /// 一条记录在消息页里的完整说明：状态、第几条、行数或影响行数、耗时和错误。
@@ -75,6 +66,11 @@ pub fn entry_text(locale: Locale, entry: &LogEntry) -> String {
 
 pub struct LogPanel<'a> {
     pub entries: &'a [LogEntry],
+    /// 同一批结果：失败记录从对应语句结果取结构化错误码与引擎位置，和结果卡共用一份诊断。
+    pub results: &'a [StatementView],
+    pub engine: &'a str,
+    pub draft_matches: bool,
+    pub focus: &'a gpui_kit::FocusHandle,
     pub summary: Option<String>,
     pub batch: u64,
     pub locale: Locale,
@@ -100,6 +96,8 @@ impl LogPanel<'_> {
             .test_support()
             .role(gpui_kit::Role::List)
             .aria_label(SharedString::from(heading.clone()))
+            .track_focus(self.focus)
+            .tab_index(0)
             .flex_1()
             .min_h_0()
             .scroll_area_y()
@@ -122,6 +120,9 @@ impl LogPanel<'_> {
         for (index, entry) in self.entries.iter().enumerate() {
             let failed = entry.failed();
             let unknown = entry.is_unknown();
+            let matched = entry.page.and_then(|page| self.results.get(page));
+            let info = diagnostic::derive_entry_info(entry, matched, self.engine);
+            let locatable = self.draft_matches && entry.page.is_some() && matched.is_some_and(super::error_mark_locatable);
             let color = match entry.state() {
                 StatementState::Ok => p.ok,
                 StatementState::Error => p.danger,
@@ -174,7 +175,7 @@ impl LogPanel<'_> {
                             open.update(cx, |pane, cx| pane.command(&command, cx));
                         })
                     })
-                    .child(div().flex_none().pt(px(5.)).child(kit::status_dot(color)))
+                    .child(div().flex_none().pt(px(kit::Space::SM)).child(kit::status_dot(color)))
                     .child(
                         div()
                             .flex_1()
@@ -244,7 +245,39 @@ impl LogPanel<'_> {
                                         )
                                     }),
                             )
-                            .when(!entry.message.is_empty() && entry.state() != StatementState::Skipped, |this| {
+                            .when_some(info.as_ref(), |this, info| {
+                                let raw_id = format!("query-log-msg-text-{index}");
+                                let meta_id = format!("query-log-meta-{index}");
+                                let locate_id = format!("query-log-locate-{index}");
+                                let copy_id = format!("query-log-copy-msg-{index}");
+                                let prefix = format!("query-log-action-{index}");
+                                let body = diagnostic::render_body(
+                                    info,
+                                    entry.statement,
+                                    locatable,
+                                    self.draft_matches,
+                                    &raw_id,
+                                    &meta_id,
+                                    &locate_id,
+                                    &copy_id,
+                                    &prefix,
+                                    locale,
+                                    p,
+                                    self.metrics,
+                                    entity,
+                                );
+                                this.child(
+                                    div()
+                                        .id(SharedString::from(format!("query-log-diagnostic-{index}")))
+                                        .test_support()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(kit::Space::SM))
+                                        .min_w_0()
+                                        .child(body),
+                                )
+                            })
+                            .when(info.is_none() && !entry.message.is_empty() && entry.state() != StatementState::Skipped, |this| {
                                 let text = copy_msg_text.clone();
                                 this.child(
                                     div()

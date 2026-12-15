@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use gpui_kit::component::input;
 use gpui_kit::{KeyBinding, Unbind};
 
-gpui_kit::actions!(rillsql_keymap, [Suppressed]);
+gpui_kit::actions!(rillsql_keymap, [Suppressed, ShowErrorDetails]);
 
 use super::{
     CloseTab, CommandPalette, CommitEdit, Dismiss, ExecuteCurrent, ExecuteQuery, ExecuteScript, ExplainSql, FocusExplorerSearch, FormatSql, NewQuery,
@@ -233,6 +233,10 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("switch-pane-focus", "editor", "F6", "shell.shortcuts.switchPaneFocus")
         .command("switch-pane-focus")
         .binds(&[global!(SwitchPaneFocus)]),
+    // 查询失败时打开完整错误诊断（结果语句卡/消息页）；不抢占现有组合键，可在设置里改绑。
+    Shortcut::new("show-error-details", "editor", "Mod+Alt+D", "shell.shortcuts.showErrorDetails")
+        .command("query-view:diagnostic")
+        .binds(&[global!(ShowErrorDetails)]),
     Shortcut::new("leave-editor", "editor", "Tab", "shell.shortcuts.leaveEditor"),
     Shortcut::new("move-cells", "table", "↑ ↓ ← →", "shell.shortcuts.moveCells"),
     Shortcut::new("select-all-cells", "table", "Mod+A", "shell.shortcuts.selectAllCells"),

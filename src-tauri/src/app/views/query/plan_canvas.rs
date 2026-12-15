@@ -897,9 +897,6 @@ impl CanvasView<'_> {
         let tools = div()
             .id("query-plan-canvas-tools")
             .test_support()
-            .absolute()
-            .top(px(Space::MD))
-            .right(px(Space::MD))
             .flex()
             .items_center()
             .gap(px(Space::XXS))
@@ -934,7 +931,7 @@ impl CanvasView<'_> {
         let down_entity = entity.clone();
         let move_entity = entity.clone();
         let up_entity = entity.clone();
-        div()
+        let viewport = div()
             .id("query-plan-canvas")
             .test_support()
             .role(gpui_kit::Role::Tree)
@@ -992,8 +989,32 @@ impl CanvasView<'_> {
             .overflow_hidden()
             .bg(p.chrome)
             .child(wires_layer)
-            .child(anchor)
-            .child(tools)
+            .child(anchor);
+        // 工具条放在画布视口外的顶部行：缩小或窄窗口时不会压住任何节点卡片（历史 760 重叠缺陷）。
+        div()
+            .id("query-plan-canvas-wrap")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("query-plan-canvas-toolbar")
+                    .test_support()
+                    .flex_none()
+                    .w_full()
+                    .px(px(Space::MD))
+                    .py(px(Space::XXS))
+                    .flex()
+                    .justify_end()
+                    .bg(p.chrome)
+                    .border_b_1()
+                    .border_color(p.line_soft)
+                    .child(tools),
+            )
+            .child(viewport)
             .into_any_element()
     }
 }

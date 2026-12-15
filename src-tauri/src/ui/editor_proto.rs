@@ -405,8 +405,10 @@ pub struct SqlEditor {
     error_gutter: GutterDecorationCollection,
     /// 当前错误标记的范围；下一次编辑或重新执行时清除。
     errors: Vec<Range<usize>>,
-    /// 当前执行错误（行尾标记与非遮挡错误详情条读取）；与 errors 同时清除。
+    /// 当前执行错误（行尾标记与非遮挡错误摘要条读取）；与 errors 同时清除。
     exec_errors: Vec<ExecError>,
+    /// 用户在摘要条里点了“查看错误详情”：由查询页在下一帧消费并把焦点送进输出区诊断。
+    detail_requested: Option<usize>,
     /// 点击行尾错误 chip 后展开的非遮挡错误详情条索引（再点一次、Esc 或关闭按钮收起）。
     lens_pinned: Option<usize>,
     /// 标记错误时的草稿全文；下一次编辑与它比较，只清除被改动语句的标记。
@@ -430,24 +432,30 @@ pub struct SqlEditor {
     _typing: gpui_kit::Subscription,
 }
 
-/// 一条执行错误：标记位置、所在语句、错误码与服务器原文。
+/// 一条执行错误：标记位置、所在语句、错误码、摘要与原文。
+/// 编辑器只呈现标记、摘要与动作；完整原文在结果语句卡/消息页里显示一次。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecError {
     /// 错误位置（驱动给的偏移/行；没有时是整条语句）。
     pub range: Range<usize>,
     /// 出错语句在草稿里的范围；铺语句底色用。
     pub statement: Option<Range<usize>>,
-    /// 驱动给出的错误码（如 1064 / 42601）；认不出时为 None。
+    /// 驱动给出的错误码（如 1064 / 42601）；只取结构化字段，不从消息猜。
     pub code: Option<String>,
     pub message: String,
+    /// 本地化的类别摘要（如“语法错误”“未识别错误”）；空时退回截断后的原文。
+    pub summary: String,
 }
 
 impl ExecError {
-    /// 复制按钮写入剪贴板的完整文本：错误码 + 原文。
+    /// 复制按钮写入剪贴板的完整文本：统一使用原始消息，不拼接错误码（错误码单独显示）。
     pub fn copy_text(&self) -> String {
-        match self.code.as_deref() {
-            Some(code) if !self.message.contains(code) => format!("[{code}] {}", self.message),
-            _ => self.message.clone(),
+        if !self.message.trim().is_empty() {
+            self.message.clone()
+        } else if let Some(code) = self.code.as_deref().filter(|code| !code.trim().is_empty()) {
+            code.to_owned()
+        } else {
+            self.summary.clone()
         }
     }
 
@@ -459,6 +467,15 @@ impl ExecError {
             out.push('…');
         }
         out
+    }
+
+    /// 编辑器和诊断弹层显示的简明摘要：本地化类别优先，没有摘要时退回截断的短文本。
+    pub fn summary_text(&self) -> String {
+        if !self.summary.trim().is_empty() {
+            self.summary.clone()
+        } else {
+            self.short()
+        }
     }
 }
 
@@ -508,9 +525,10 @@ pub fn lens_label(first: &ExecError, count: usize, locale: Locale) -> String {
     if count > 1 {
         return i18n::fill(&i18n::text(locale, "query.errors.lineCount"), &[("count", &count.to_string())]);
     }
+    let summary = first.summary_text();
     match first.code.as_deref() {
-        Some(code) => format!("{code} · {}", first.short()),
-        None => first.short(),
+        Some(code) => format!("{code} · {summary}"),
+        None => summary,
     }
 }
 
@@ -552,14 +570,15 @@ fn diagnostic_markdown(message: &str, locale: Locale) -> String {
     format!("**{}**\n\n{}", i18n::text(locale, "query.log.error"), escape_markdown(message))
 }
 
-/// 执行错误在诊断弹层里的说明：标题带错误码，正文是服务器原文。
+/// 执行错误在诊断弹层里的说明：只显示标题、错误码与简明摘要；完整原文在结果/消息区查看。
 fn exec_error_markdown(error: &ExecError, locale: Locale) -> String {
     let title = i18n::text(locale, "query.log.error");
     let title = match error.code.as_deref() {
         Some(code) => format!("{title} · {}", code_span(code)),
         None => title,
     };
-    let body = if error.message.trim().is_empty() { String::new() } else { escape_markdown(&error.message) };
+    let summary = error.summary_text();
+    let body = if summary.trim().is_empty() { String::new() } else { escape_markdown(&summary) };
     format!("**{title}**\n\n{body}")
 }
 
@@ -670,9 +689,10 @@ impl SqlEditor {
                     return;
                 }
                 let _ = this.update(cx, |editor, cx| {
-                    // 错误卡片：Esc 收起（标记保留）。
+                    // 错误摘要条：Esc 收起（标记保留），焦点回到编辑器。
                     if editor.error_popover_open().is_some() && !editor.completion_open(cx) {
                         editor.dismiss_error_popover(cx);
+                        editor.state.update(cx, |state, cx| state.focus(window, cx));
                         return;
                     }
                     if editor.signature.is_some() && editor.is_focused(window, cx) && !editor.completion_open(cx) {
@@ -741,6 +761,7 @@ impl SqlEditor {
             error_gutter,
             errors: Vec::new(),
             exec_errors: Vec::new(),
+            detail_requested: None,
             lens_pinned: None,
             marked_text: None,
             facts,
@@ -931,7 +952,7 @@ impl SqlEditor {
         }
     }
 
-    /// 收起错误详情条（Esc、关闭按钮）；错误标记本身保留。
+    /// 收起错误摘要条（Esc、关闭按钮）；错误标记本身保留。
     pub fn dismiss_error_popover(&mut self, cx: &mut Context<Self>) -> bool {
         if self.lens_pinned.is_none() {
             return false;
@@ -941,7 +962,26 @@ impl SqlEditor {
         true
     }
 
-    /// 展开指定索引对应的非遮挡错误详情条（与结果区错误定位/查看联动）。
+    /// 摘要条里点了“查看错误详情”：查询页下一帧取走请求，把输出区切到诊断并聚焦。
+    pub fn take_detail_request(&mut self) -> Option<usize> {
+        self.detail_requested.take()
+    }
+
+    /// 是否有待消费的“查看错误详情”请求（观察者据此触发重绘）。
+    pub fn detail_request_pending(&self) -> bool {
+        self.detail_requested.is_some()
+    }
+
+    /// 行尾错误标记的点击/键盘切换：展开或收起底部摘要条，并收起编辑器诊断弹层避免重叠。
+    fn toggle_error_detail(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.lens_pinned = if self.lens_pinned == Some(index) { None } else { Some(index) };
+        if self.lens_pinned.is_some() {
+            self.state.update(cx, |state, cx| state.clear_diagnostic_popover(cx));
+        }
+        cx.notify();
+    }
+
+    /// 展开指定索引对应的非遮挡错误摘要条（与结果区错误定位/查看联动）。
     pub fn open_error_detail(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.exec_errors.len() {
             return;
@@ -977,6 +1017,7 @@ impl SqlEditor {
         }
         self.errors.clear();
         self.exec_errors.clear();
+        self.detail_requested = None;
         self.marked_text = None;
         self.reset_lens();
         self.facts.borrow_mut().errors.clear();
@@ -1696,9 +1737,14 @@ impl SqlEditor {
             let error = &self.exec_errors[index];
             let label = lens_label(error, members.len(), locale);
             let active = shown == Some(index);
+            let ring = p.danger;
             let chip = div()
                 .id(("sql-error-lens-chip", index))
                 .test_support()
+                .role(gpui_kit::Role::Button)
+                .aria_label(SharedString::from(label.clone()))
+                .tab_index(0)
+                .focus_visible(move |style| style.border_color(ring))
                 .flex()
                 .items_center()
                 .gap(px(Space::XS))
@@ -1712,12 +1758,13 @@ impl SqlEditor {
                 .cursor_pointer()
                 .occlude()
                 .tooltip_text(toggle_tip.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.lens_pinned = if this.lens_pinned == Some(index) { None } else { Some(index) };
-                    if this.lens_pinned.is_some() {
-                        this.state.update(cx, |state, cx| state.clear_diagnostic_popover(cx));
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_error_detail(index, cx)))
+                .on_key_down(cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if !mods.control && !mods.alt && !mods.platform && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.toggle_error_detail(index, cx);
                     }
-                    cx.notify();
                 }))
                 .child(kit_icon_alert(p.danger))
                 .child(SharedString::from(label));
@@ -1795,9 +1842,10 @@ impl SqlEditor {
                         div()
                             .id(("sql-error-detail-message", slot))
                             .test_support()
+                            .aria_label(SharedString::from(error.summary_text()))
                             .text_size(px(TypeScale::SM))
                             .text_color(p.text)
-                            .child(crate::ui::kit::selectable_text(("sql-error-detail-text", slot), error.message.clone())),
+                            .child(SharedString::from(error.summary_text())),
                     ),
             );
         }
@@ -1806,6 +1854,18 @@ impl SqlEditor {
             .flex()
             .items_center()
             .gap(px(Space::XS))
+            .child(
+                crate::ui::kit::tool_button(
+                    ("sql-error-detail-details", index),
+                    Some(gpui_kit::assets::IconName::CircleAlert),
+                    SharedString::from(i18n::text(locale, "query.error.showDetails")),
+                    cx.listener(move |this, _, _, cx| {
+                        this.detail_requested = Some(index);
+                        this.dismiss_error_popover(cx);
+                    }),
+                )
+                .xsmall(),
+            )
             .child(
                 crate::ui::kit::tool_button(
                     ("sql-error-detail-locate", index),
@@ -3106,8 +3166,8 @@ select 1;";
             window.render_frame(cx);
             let bad = sql.find("bad").unwrap();
             let statement = sql.find("select bad").unwrap()..sql.len();
-            let error = ExecError { range: bad..bad + 3, statement: Some(statement), code: Some("1054".to_owned()), message: "Unknown column 'bad' in 'field list'".to_owned() };
-            assert_eq!(error.copy_text(), "[1054] Unknown column 'bad' in 'field list'");
+            let error = ExecError { range: bad..bad + 3, statement: Some(statement), code: Some("1054".to_owned()), message: "Unknown column 'bad' in 'field list'".to_owned(), ..ExecError::default() };
+            assert_eq!(error.copy_text(), "Unknown column 'bad' in 'field list'", "复制统一使用原始消息，不拼接错误码");
             assert_eq!(error.short(), "Unknown column 'bad' in 'field list'");
             editor.update(cx, |editor, cx| editor.mark_exec_errors(vec![error.clone()], cx));
             window.render_frame(cx);
@@ -3157,7 +3217,7 @@ select 1;";
     fn error_lenses_stay_under_shell_overlays(cx: &mut TestAppContext) {
         let (window, editor) = open(cx);
         let sql = "select * from missing_table;";
-        let error = ExecError { range: 14..27, statement: Some(0..28), code: Some("42P01".to_owned()), message: "relation \"missing_table\" does not exist".to_owned() };
+        let error = ExecError { range: 14..27, statement: Some(0..28), code: Some("42P01".to_owned()), message: "relation \"missing_table\" does not exist".to_owned(), ..ExecError::default() };
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |editor, cx| editor.set_sql(sql, window, cx));
             window.render_frame(cx);
@@ -3182,7 +3242,7 @@ select 1;";
         let (first, first_editor) = open(cx);
         let (second, second_editor) = open(cx);
         let sql = "select * from missing_table;";
-        let error = ExecError { range: 14..27, statement: Some(0..28), code: Some("42P01".to_owned()), message: "relation \"missing_table\" does not exist".to_owned() };
+        let error = ExecError { range: 14..27, statement: Some(0..28), code: Some("42P01".to_owned()), message: "relation \"missing_table\" does not exist".to_owned(), ..ExecError::default() };
         for (window, editor) in [(first, &first_editor), (second, &second_editor)] {
             cx.update_window(window, |_, window, cx| {
                 editor.update(cx, |editor, cx| editor.set_sql(sql, window, cx));
@@ -3216,7 +3276,7 @@ select 1;";
         let sql = "select 1;\ninsert into orders(id, name)\nvalues (1, 'a'),\n       (1, 'b');\nselect 2;";
         let start = sql.find("insert").unwrap();
         let end = sql.find("'b');").unwrap() + "'b');".len();
-        let error = ExecError { range: start..end, statement: Some(start..end), code: Some("23505".to_owned()), message: "duplicate key value violates unique constraint \"orders_pkey\"".to_owned() };
+        let error = ExecError { range: start..end, statement: Some(start..end), code: Some("23505".to_owned()), message: "duplicate key value violates unique constraint \"orders_pkey\"".to_owned(), ..ExecError::default() };
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.set_sql(sql, window, cx);
@@ -3270,7 +3330,7 @@ select 1;";
             let start = at(needle);
             let statement = before[..start].rfind('s').unwrap();
             let end = before[start..].find(';').map(|end| start + end + 1).unwrap();
-            ExecError { range: start..start + needle.len(), statement: Some(statement..end), code: None, message: needle.to_owned() }
+            ExecError { range: start..start + needle.len(), statement: Some(statement..end), code: None, message: needle.to_owned(), ..ExecError::default() }
         };
         let errors = vec![error("bad1"), error("bad2"), error("bad3")];
         // 改第二条：只丢 bad2；bad3 在编辑之后，平移。
@@ -3304,9 +3364,9 @@ select 1;";
         let third = third_start..sql.len();
         let range = |needle: &str| sql.find(needle).unwrap()..sql.find(needle).unwrap() + needle.len();
         let errors = vec![
-            ExecError { range: range("bad1"), statement: Some(first.clone()), code: Some("1054".to_owned()), message: "Unknown column 'bad1'".to_owned() },
-            ExecError { range: range("bad2"), statement: Some(first.clone()), code: Some("1054".to_owned()), message: "Unknown column 'bad2'".to_owned() },
-            ExecError { range: range("bad3"), statement: Some(third.clone()), code: Some("1054".to_owned()), message: "Unknown column 'bad3'".to_owned() },
+            ExecError { range: range("bad1"), statement: Some(first.clone()), code: Some("1054".to_owned()), message: "Unknown column 'bad1'".to_owned(), ..ExecError::default() },
+            ExecError { range: range("bad2"), statement: Some(first.clone()), code: Some("1054".to_owned()), message: "Unknown column 'bad2'".to_owned(), ..ExecError::default() },
+            ExecError { range: range("bad3"), statement: Some(third.clone()), code: Some("1054".to_owned()), message: "Unknown column 'bad3'".to_owned(), ..ExecError::default() },
         ];
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |editor, cx| {
@@ -3505,5 +3565,63 @@ select 1;";
         // 带 schema 前缀的对象在输入裸表名前缀时高亮表名段而非 schema 段。
         let pg_item = CompletionItem { label: "public.orders".into(), ..Default::default() };
         assert_eq!(highlight_sql_completion("ord", &pg_item).as_slice(), std::slice::from_ref(&(7..10)));
+    }
+
+    /// R5：编辑器只显示标记与摘要，摘要条不重复完整原文；查看详情发出请求，Esc 关闭后焦点回到编辑器。
+    #[gpui_kit::test]
+    fn editor_summary_only_requests_details_and_restores_focus_on_escape(cx: &mut TestAppContext) {
+        let (window, editor) = open(cx);
+        let sql = "select * from missing_table;";
+        let raw = "relation \"missing_table\" does not exist";
+        let error = ExecError {
+            range: 14..27,
+            statement: Some(0..28),
+            code: Some("42P01".to_owned()),
+            message: raw.to_owned(),
+            summary: "对象不存在".to_owned(),
+        };
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_sql(sql, window, cx);
+                editor.focus(window, cx);
+                editor.mark_exec_errors(vec![error.clone()], cx);
+            });
+            window.render_frame(cx);
+            let chip = window.find(("sql-error-lens-chip", 0usize));
+            assert_eq!(chip.role(), Some(gpui_kit::Role::Button), "标记是真实可聚焦按钮");
+            let label = chip.label().unwrap_or_default().to_owned();
+            assert!(label.contains("42P01") && label.contains("对象不存在"), "标记带错误码与摘要：{label}");
+            assert!(!label.contains(raw), "标记不显示完整原文：{label}");
+            // 悬停/诊断弹层只显示摘要。
+            let hover = editor.read(cx).hover_text(14, cx).expect("悬停诊断");
+            assert!(hover.contains("对象不存在"), "{hover}");
+            assert!(!hover.contains(raw), "悬停不重复完整原文：{hover}");
+            // 点击标记展开摘要条（不遮挡代码），摘要条不显示原文。
+            window.click(("sql-error-lens-chip", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.find("sql-error-detail-bar").visible());
+            let summary = window.find(("sql-error-detail-message", 0usize)).label().unwrap_or_default().to_owned();
+            assert_eq!(summary, "对象不存在");
+            assert!(!summary.contains(raw));
+            // 复制统一用原始消息。
+            window.click(("sql-error-detail-copy", 0usize), cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(raw.to_owned()));
+            // 查看详情请求交给查询页，摘要条收起。
+            window.click(("sql-error-detail-details", 0usize), cx);
+            window.render_frame(cx);
+            assert!(editor.read(cx).detail_request_pending(), "查看详情请求已挂起");
+            assert_eq!(editor.update(cx, |editor, _| editor.take_detail_request()), Some(0));
+            assert!(window.try_find("sql-error-detail-bar").is_none(), "请求详情后收起摘要条避免遮挡");
+            // 再展开后按 Esc：关闭摘要条并把焦点还给编辑器。
+            editor.update(cx, |editor, cx| editor.open_error_detail(0, cx));
+            window.render_frame(cx);
+            assert!(editor.read(cx).error_popover_open().is_some());
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(editor.read(cx).error_popover_open().is_none(), "Esc 关闭摘要条");
+            assert!(editor.read(cx).is_focused(window, cx), "Esc 关闭后焦点回到编辑器");
+            assert_eq!(editor.read(cx).exec_errors().len(), 1, "关闭摘要条不清除标记");
+        })
+        .unwrap();
     }
 }

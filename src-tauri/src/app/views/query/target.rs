@@ -11,6 +11,9 @@ use gpui_kit::{
 
 use crate::i18n::{self, Locale};
 use crate::ui::kit::{self, Metrics, Palette, Radius, TypeScale};
+
+const ZERO_PX: f32 = 0.;
+const TARGET_DB_MAX_W: f32 = 140.;
 use crate::ui::kit::ScrollAreaExt as _;
 
 use super::QueryPane;
@@ -118,7 +121,7 @@ pub type ButtonBounds = std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<Pixe
 pub fn anchor_for(bounds: Option<gpui_kit::Bounds<Pixels>>) -> Point<Pixels> {
     match bounds {
         Some(area) => gpui_kit::point(area.origin.x, area.origin.y + area.size.height),
-        None => gpui_kit::point(px(0.), px(0.)),
+        None => gpui_kit::point(px(ZERO_PX), px(ZERO_PX)),
     }
 }
 
@@ -211,7 +214,7 @@ pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: 
                         .items_center()
                         .gap(px(kit::Space::XS))
                         .child(div().flex_none().child(kit::icon(IconName::Database, 12., p.text_muted)))
-                        .child(div().min_w_0().flex_shrink(1.).max_w(px(140.)).truncate().text_color(if database.is_empty() { p.text_faint } else { p.text }).child(if database.is_empty() { t("ui.query.chooseDatabase") } else { SharedString::from(database.to_owned()) })),
+                        .child(div().min_w_0().flex_shrink(1.).max_w(px(TARGET_DB_MAX_W)).truncate().text_color(if database.is_empty() { p.text_faint } else { p.text }).child(if database.is_empty() { t("ui.query.chooseDatabase") } else { SharedString::from(database.to_owned()) })),
                 )
                 .when_some(env_badge, |this, tag| {
                     this.child(tag)

@@ -2,6 +2,7 @@
 //! 方言规则在 query::assist / query::desk；这里只提交任务和显示。
 
 mod batch;
+mod diagnostic;
 mod log;
 mod plan_canvas;
 mod plan_view;
@@ -112,12 +113,16 @@ const SPLIT_MIN_RESULTS_H: f32 = 90.;
 const SPLIT_MIN_HORIZONTAL_W: f32 = 240.;
 const SPLIT_LINE_REST_PX: f32 = 1.;
 const SPLIT_LINE_ACTIVE_PX: f32 = 2.;
+const ZERO_PX: f32 = 0.;
+const NOTICE_MAX_W: f32 = 520.;
+const VARIABLE_INPUT_W: f32 = 180.;
+const PIN_RENAME_W: f32 = 148.;
 
 struct SplitGhost;
 
 impl Render for SplitGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size(px(0.))
+        div().size(px(ZERO_PX))
     }
 }
 
@@ -269,6 +274,10 @@ pub struct QueryPane {
     plan_canvas: plan_canvas::CanvasState,
     /// 计划树容器的焦点：整棵树只占一个 Tab 停靠点，只有它持有焦点时才处理导航键。
     plan_focus: gpui_kit::FocusHandle,
+    /// 错误诊断详情（结果语句卡/消息页）的焦点；命令或编辑器动作打开详情后把焦点送进来，
+    /// Esc 关闭详情并把焦点还给编辑器。
+    diagnostic_focus: gpui_kit::FocusHandle,
+    focus_diagnostic: bool,
     /// 风险确认模态框的焦点；打开时聚焦一次（risk_focused），关闭后焦点回到编辑器。
     /// 切换活动标签时重置 risk_focused：回到仍在等待确认的标签，焦点重新落在模态框而不是被盖住的编辑器。
     risk_focus: gpui_kit::FocusHandle,
@@ -420,16 +429,20 @@ pub fn error_marks(draft: &str, results: &[desk::StatementView]) -> Vec<(Range<u
     marks
 }
 
-/// 编辑器要呈现的执行错误：错误位置、出错语句范围（语句底色）、错误码与原文。
-pub fn exec_errors(draft: &str, results: &[desk::StatementView]) -> Vec<crate::ui::ExecError> {
+/// 编辑器要呈现的执行错误：错误位置、出错语句范围（语句底色）、引擎给出的错误码、摘要与原文。
+/// 错误码只取驱动结构化字段，不从原始消息里猜；摘要来自共享诊断，原文只留给结果/消息区展示与复制。
+pub fn exec_errors(draft: &str, results: &[desk::StatementView], engine: &str, locale: Locale) -> Vec<crate::ui::ExecError> {
     results
         .iter()
-        .filter_map(|view| {
+        .enumerate()
+        .filter_map(|(index, view)| {
             let (range, message) = error_marks(draft, std::slice::from_ref(view)).into_iter().next()?;
             let statement = view.range.map(|(start, end)| start..end).filter(|range| range.start < range.end && range.end <= draft.len());
-            // 驱动结构化给出的错误码优先（PostgreSQL 的 SQLSTATE 只在这里有）；没有再从文本里识别。
-            let code = view.error_code.clone().or_else(|| crate::adapters::query::error_code(&view.message));
-            Some(crate::ui::ExecError { range, statement, code, message })
+            let code = view.error_code.clone().filter(|code| !code.trim().is_empty());
+            let summary = diagnostic::derive_info(view, Some(index), engine)
+                .map(|info| diagnostic::summary(locale, &info))
+                .unwrap_or_else(|| statement_message(locale, &view.status, &view.message));
+            Some(crate::ui::ExecError { range, statement, code, message, summary })
         })
         .collect()
 }
@@ -524,7 +537,7 @@ fn statement_sql_block(result: &desk::StatementView, failed: bool, locale: Local
         .test_support()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(Space::SM))
         .child(
             div()
                 .id("query-rewrite-note")
@@ -532,10 +545,10 @@ fn statement_sql_block(result: &desk::StatementView, failed: bool, locale: Local
                 .aria_label(SharedString::from(note.clone()))
                 .flex()
                 .items_start()
-                .gap(px(6.))
+                .gap(px(Space::SM))
                 .text_size(px(TypeScale::SM))
                 .text_color(p.text_muted)
-                .child(div().flex_none().pt(px(2.)).child(kit::icon(IconName::Info, 13., p.text_faint)))
+                .child(div().flex_none().pt(px(Space::XXS)).child(kit::icon(IconName::Info, 13., p.text_faint)))
                 .child(div().flex_1().min_w_0().child(SharedString::from(note))),
         )
         .child(sql_block("query-rewrite-sql", sent, mono, p))
@@ -719,6 +732,15 @@ impl QueryPane {
                     pane.update(cx, |pane, cx| pane.cancel_pin_rename(cx));
                     return;
                 }
+                if pane.read(cx).diagnostic_focus.is_focused(window) {
+                    cx.stop_propagation();
+                    pane.update(cx, |pane, cx| {
+                        pane.focus_diagnostic = false;
+                        pane.focus_editor = true;
+                        cx.notify();
+                    });
+                    return;
+                }
                 if pane.read(cx).narrow && pane.read(cx).side_open() && pane.read(cx).target_picker.anchor.is_none() {
                     cx.stop_propagation();
                     pane.update(cx, |pane, cx| pane.command("close-side", cx));
@@ -815,6 +837,8 @@ impl QueryPane {
             plan_selected: 0,
             plan_canvas: plan_canvas::CanvasState::default(),
             plan_focus: cx.focus_handle().tab_stop(true),
+            diagnostic_focus: cx.focus_handle(),
+            focus_diagnostic: false,
             risk_focus: cx.focus_handle(),
             risk_focused: false,
             risk_flash: false,
@@ -1573,8 +1597,11 @@ impl QueryPane {
             return;
         }
         if id == "copy-error" {
-            // 错误原文常要贴给同事或搜索：复制服务器给的完整消息，不带界面上的状态前缀。
-            let text = self.failure_view().map(|view| failure_summary(self.locale, view));
+            // 统一复制语义：服务器原文逐字复制，本地错误复制本地化摘要，不拼接错误码。
+            let engine = self.diagnostic_engine();
+            let text = self
+                .failure_view()
+                .and_then(|view| diagnostic::derive_info(view, None, &engine).map(|info| diagnostic::copy_text(self.locale, &info)));
             match text {
                 Some(text) => {
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
@@ -1597,6 +1624,10 @@ impl QueryPane {
                 self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
             }
             cx.notify();
+            return;
+        }
+        if id == "query-view:diagnostic" {
+            self.show_error_details(cx);
             return;
         }
         if let Some(index) = id.strip_prefix("statement:") {
@@ -1798,6 +1829,10 @@ impl QueryPane {
     /// 把外壳标签和编辑器草稿对齐。不创建编辑器，所以命令层没有 Window 也能调用。
     /// context 由外壳给出：只有查询工作项处于活动状态且在工作区时才是 true。
     pub fn prepare(&mut self, tabs: &[TabSnap], active: Option<&str>, locale: Locale, context: bool, cx: &mut Context<Self>) -> SyncEffect {
+        if self.locale != locale {
+            // 编辑器里的错误摘要按界面语言生成；语言切换后重画既有标记与摘要。
+            self.marks_seen.clear();
+        }
         self.locale = locale;
         let previous_tab_ids = self.desk.tab_ids();
         let next = active.map(str::to_owned);
@@ -1956,12 +1991,14 @@ impl QueryPane {
             };
             let last_caret = std::cell::Cell::new(read_caret(editor.read(cx)));
             let version = std::cell::Cell::new(editor.read(cx).version());
+            let detail_pending = std::cell::Cell::new(editor.read(cx).detail_request_pending());
             let watch = cx.observe(&editor, move |_, editor, cx| {
                 let editor = editor.read(cx);
                 let caret = read_caret(editor);
                 let caret_changed = last_caret.replace(caret) != caret;
                 let changed = version.replace(editor.version()) != editor.version();
-                if caret_changed || changed {
+                let detail_requested = detail_pending.replace(editor.detail_request_pending()) != editor.detail_request_pending();
+                if caret_changed || changed || detail_requested {
                     cx.notify();
                 }
             });
@@ -2227,6 +2264,224 @@ impl QueryPane {
         }
     }
 
+    /// 当前显示的结果在 results 里的页下标；消息页或来源不明时为 None。
+    fn shown_statement_index(&self) -> Option<usize> {
+        match self.desk.result_view() {
+            ResultView::Current => {
+                let shown = self.desk.shown_result()?;
+                self.desk.results().iter().position(|view| std::ptr::eq(view, shown))
+            }
+            ResultView::Pinned(id) => self.desk.pinned().iter().find(|pin| pin.id == id).map(|pin| pin.statement),
+            ResultView::Messages => None,
+        }
+    }
+
+    /// 当前结果所属的引擎（固定结果按它的来源目标，不跟当前标签目标走）。
+    fn diagnostic_engine(&self) -> String {
+        let target = match self.desk.shown_pinned_target() {
+            Some(pinned) => pinned,
+            None => self.desk.results_target().or_else(|| self.desk.target()),
+        };
+        target.map(|target| target.engine).unwrap_or_default()
+    }
+
+    /// 活动编辑器当前文本；编辑器还没建时退回标签草稿。
+    fn active_draft_text(&self, cx: &App) -> String {
+        match self.desk.active_id() {
+            Some(id) => self
+                .editors
+                .get(id)
+                .map(|editor| editor.read(cx).value(cx))
+                .or_else(|| self.desk.tab_draft(id))
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    /// 错误定位是否仍指向当前草稿（执行后改过草稿就不再定位）。
+    fn diagnostic_draft_matches(&self, cx: &App) -> bool {
+        self.desk.error_draft_matches(self.active_draft_text(cx).as_str())
+    }
+
+    /// 结果来自执行快照，但当前草稿已经与执行时不同：明确提示，不把旧结果当新草稿的结果。
+    fn results_draft_changed(&self, cx: &App) -> bool {
+        let Some(id) = self.desk.active_id() else {
+            return false;
+        };
+        let Some(executed) = self.desk.executed_sql(id) else {
+            return false;
+        };
+        !self.desk.results().is_empty() && self.active_draft_text(cx) != executed
+    }
+
+    /// 当前显示结果的目标：固定结果用自己的快照，其余用批次来源。
+    fn shown_result_target(&self) -> Option<Target> {
+        match self.desk.shown_pinned_target() {
+            Some(pinned) => pinned,
+            None => self.desk.results_target(),
+        }
+    }
+
+    /// 结果动作不可用的原因：固定（结果按钮与上下文栏共用）。
+    fn pin_blocked(&self) -> Option<diagnostic::ActionBlocked> {
+        use diagnostic::ActionBlocked;
+        let has_results = !self.desk.results().is_empty();
+        if !has_results {
+            return None;
+        }
+        if self.running() {
+            return Some(ActionBlocked::Running);
+        }
+        if self.desk.result_view() != ResultView::Current {
+            return Some(ActionBlocked::NotCurrent);
+        }
+        if !self.desk.can_pin() {
+            return Some(ActionBlocked::AlreadyPinned);
+        }
+        None
+    }
+
+    /// 加载更多不可用的原因：当前页是截断结果却不能再读取时说明具体原因。
+    fn load_more_blocked(&self) -> Option<diagnostic::ActionBlocked> {
+        use diagnostic::ActionBlocked;
+        if self.desk.result_view() != ResultView::Current {
+            return None;
+        }
+        let results = self.desk.results();
+        if results.is_empty() {
+            return None;
+        }
+        let truncated_any = results.iter().any(|result| result.truncated);
+        if !truncated_any {
+            return None;
+        }
+        if self.running() {
+            return Some(ActionBlocked::Running);
+        }
+        if results.len() != 1 {
+            return Some(ActionBlocked::MultipleStatements);
+        }
+        let result = &results[0];
+        if result.truncated && !is_pageable(result) {
+            return Some(ActionBlocked::NotPageable);
+        }
+        if result.truncated && is_pageable(result) && !self.load_more_allowed() {
+            return Some(ActionBlocked::TargetChanged);
+        }
+        None
+    }
+
+    /// 全屏按钮不可用的原因。
+    fn maximize_blocked(&self) -> Option<diagnostic::ActionBlocked> {
+        (!self.has_result_content()).then_some(diagnostic::ActionBlocked::NoResult)
+    }
+
+    /// 失败诊断里定位动作不可用的原因：草稿变了或引擎没有给出位置。
+    fn locate_blocked(&self, view: &desk::StatementView, cx: &App) -> Option<diagnostic::ActionBlocked> {
+        use diagnostic::ActionBlocked;
+        if self.desk.result_view() != ResultView::Current {
+            return Some(ActionBlocked::DraftChanged);
+        }
+        let text = self.active_draft_text(cx);
+        if !self.desk.error_draft_matches(text.as_str()) {
+            return Some(ActionBlocked::DraftChanged);
+        }
+        if error_marks(&text, std::slice::from_ref(view)).is_empty() {
+            return Some(ActionBlocked::NoPosition);
+        }
+        None
+    }
+
+    /// 错误详情命令/动作：把输出区切到失败语句（或消息页）并把焦点送进诊断。
+    pub(crate) fn show_error_details(&mut self, cx: &mut Context<Self>) {
+        let failure = self.desk.results().iter().position(|view| diagnostic::derive_info(view, None, &self.diagnostic_engine()).is_some());
+        if let Some(index) = failure {
+            if self.desk.result_view() != ResultView::Current || self.desk.statement() != index {
+                self.desk.set_statement(index);
+                self.desk.set_result_view(ResultView::Current);
+                self.rebind_grid(cx);
+            }
+            self.focus_diagnostic = true;
+            self.focus_editor = false;
+            cx.notify();
+            return;
+        }
+        if self.desk.log().iter().any(|entry| entry.failed() || entry.is_unknown()) {
+            self.desk.set_result_view(ResultView::Messages);
+            self.focus_diagnostic = true;
+            self.focus_editor = false;
+            cx.notify();
+            return;
+        }
+        self.desk.set_active_note(&i18n::text(self.locale, "query.diagnostic.none"));
+        cx.notify();
+    }
+
+    /// 诊断卡/消息条目的动作。所有动作都由用户显式触发，不自动重放。
+    pub(crate) fn perform_diagnostic_action(
+        &mut self,
+        action: crate::error_info::RecoveryAction,
+        statement: Option<usize>,
+        copy: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::error_info::RecoveryAction;
+        match action {
+            RecoveryAction::Locate => {
+                let Some(index) = statement else {
+                    self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
+                    cx.notify();
+                    return;
+                };
+                if !self.jump_to_error(index, cx) {
+                    self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
+                }
+            }
+            RecoveryAction::CopyRaw => {
+                if let Some(text) = copy {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                    self.desk.set_active_note(&i18n::text(self.locale, "query.errors.copied"));
+                }
+            }
+            RecoveryAction::ShowExecutedSql => {
+                if let Some(index) = statement {
+                    self.desk.set_statement(index);
+                    self.desk.set_result_view(ResultView::Current);
+                    self.outcome_sql_open = Some(self.outcome_key());
+                    self.rebind_grid(cx);
+                }
+            }
+            RecoveryAction::Retry => {
+                // 仅当 ErrorInfo 证明无副作用或明确未发送时才会出现；这里仍要求草稿匹配。
+                let Some(index) = statement else {
+                    return;
+                };
+                if !self.jump_to_error(index, cx) {
+                    self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
+                    cx.notify();
+                    return;
+                }
+                self.start(RunScope::Auto, None, cx);
+            }
+            RecoveryAction::Reconnect => {
+                if let Some(target) = self.shown_result_target().or_else(|| self.desk.target()) {
+                    // 只触发重新连接，不重放失败语句。
+                    self.delegate_shell_command(&format!("nav-connect-retry:{}", target.connection_id), cx);
+                }
+            }
+            RecoveryAction::EditTarget => self.open_target_picker(cx),
+            RecoveryAction::EditConnection => {
+                if let Some(target) = self.desk.target() {
+                    self.delegate_shell_command(&format!("nav-connect-edit:{}", target.connection_id), cx);
+                }
+            }
+            RecoveryAction::ShowTransaction => {
+                self.desk.set_active_note(&i18n::text(self.locale, "query.diagnostic.transactionHint"));
+            }
+        }
+        cx.notify();
+    }
+
     fn jump_to_failure(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(view) = self.failure_view() else {
             return false;
@@ -2284,7 +2539,8 @@ impl QueryPane {
         if !self.desk.error_draft_matches(text.as_str()) {
             return;
         }
-        let errors = exec_errors(&text, self.desk.results());
+        let engine = self.diagnostic_engine();
+        let errors = exec_errors(&text, self.desk.results(), &engine, self.locale);
         if !errors.is_empty() {
             editor.update(cx, |editor, cx| editor.mark_exec_errors(errors, cx));
         }
@@ -3618,6 +3874,16 @@ impl QueryPane {
         self.request_statement_metadata(cx);
         self.ensure_known_objects(cx);
         let id = self.desk.active_id().map(str::to_owned);
+        if let Some(editor) = id.as_deref().and_then(|id| self.editors.get(id)).cloned() {
+            if editor.update(cx, |editor, _| editor.take_detail_request()).is_some() {
+                self.show_error_details(cx);
+            }
+        }
+        if self.focus_diagnostic {
+            self.focus_diagnostic = false;
+            self.focus_editor = false;
+            window.focus(&self.diagnostic_focus, cx);
+        }
         if let Some(editor) = id.as_deref().and_then(|id| self.editors.get(id)) {
             let (revision, target, provider) = self.desk.completion_stamp();
             let stamp = (id.clone().unwrap_or_default(), revision, target, provider);
@@ -3902,6 +4168,7 @@ impl Render for QueryPane {
         // 各区域在各自不内联的函数里搭建：未优化构建不复用栈槽，整页写在一个函数里时单帧近 800 KB，
         // 叠上外壳与布局递归会撑爆 Windows 主线程默认 1 MB 栈（调试版启动即崩）。
         let toolbar = self.render_toolbar(running, &p, metrics, &entity, cx);
+        let context_bar = self.render_context_bar(running, &p, metrics, &entity, cx);
         let layout = self.result_layout();
         // 三种结果布局按标签各自保存：全屏时不画编辑器，收起时只画编辑器和底部细栏。
         // 结果表格始终是同一个实体，切换布局时滚动位置与选区不丢。
@@ -3931,7 +4198,13 @@ impl Render for QueryPane {
             .flex()
             .flex_col()
             .size_full()
+            .on_action(cx.listener(|pane, _: &crate::app::keymap::ShowErrorDetails, window, cx| {
+                if pane.context_active && !crate::ui::ShellOverlayOpen::is_covered(window, cx) && pane.desk.pending_risks().is_none() {
+                    pane.show_error_details(cx);
+                }
+            }))
             .child(toolbar)
+            .child(context_bar)
             .child(div().id("query-body").flex_1().min_h_0().child(body))
             .children(risks)
     }
@@ -3948,6 +4221,152 @@ impl QueryPane {
     const TARGET_MAX_W_MEDIUM: f32 = 220.;
     const TARGET_MAX_W_NARROW: f32 = 240.;
     const TARGET_MAX_W_NARROW_TX: f32 = 160.;
+    const ERROR_SUMMARY_MAX_W: f32 = 360.;
+    const CONTEXT_REASON_MAX_W: f32 = 280.;
+
+    /// 查询上下文栏：目标、结果来源、语句/结果集身份、运行/取消状态、草稿变化与结果动作不可用的原因。
+    /// 外层 `query-context-bar` 同批事实与结果头/语句卡/消息页共用，窄宽度自动换行不重叠。
+    #[inline(never)]
+    fn render_context_bar(&self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
+        let _ = entity;
+        let _ = metrics;
+        let locale = self.locale;
+        let target = self.desk.target();
+        let results_exist = !self.desk.results().is_empty() || !self.desk.pinned().is_empty();
+        let source = self.shown_result_target();
+        let target_line = match target.as_ref() {
+            Some(target) => i18n::fill(&i18n::text(locale, "query.context.target"), &[("target", &diagnostic::target_text(Some(target)))]),
+            None => i18n::text(locale, "query.context.noTarget"),
+        };
+        let mut source_text = String::new();
+        let mut source_changed = false;
+        if results_exist {
+            if let Some(source) = source.as_ref() {
+                if diagnostic::target_differs(Some(source), target.as_ref()) {
+                    source_changed = true;
+                    source_text = i18n::fill(
+                        &i18n::text(locale, "query.context.sourceChanged"),
+                        &[
+                            ("current", &diagnostic::target_text(target.as_ref())),
+                            ("source", &diagnostic::target_text(Some(source))),
+                        ],
+                    );
+                } else {
+                    source_text = i18n::fill(&i18n::text(locale, "query.context.source"), &[("target", &diagnostic::target_text(Some(source)))]);
+                }
+            }
+        }
+        let state = self.desk.batch_state();
+        let batch = self.desk.log_batch();
+        let status_empty = self.desk.status().trim().is_empty();
+        let mut state_text = if status_empty {
+            i18n::text(locale, "query.diagnostic.state.ready")
+        } else {
+            i18n::text(locale, diagnostic::batch_status_key(state, running))
+        };
+        if batch > 0 {
+            state_text = format!("{} · {}", i18n::fill(&i18n::text(locale, "query.context.batch"), &[("batch", &batch.to_string())]), state_text);
+        }
+        let state_color = if status_empty {
+            p.text_faint
+        } else if state.is_unknown() || state == BatchState::Error {
+            p.danger
+        } else if running {
+            p.accent_text
+        } else {
+            p.text_muted
+        };
+        let cancel = self.desk.cancel_summary().map(|summary| (diagnostic::cancel_summary_label(locale, &summary), summary.failed()));
+        let mut identity_text = String::new();
+        if results_exist && self.desk.result_view() != ResultView::Messages {
+            let logical_total = self
+                .desk
+                .results()
+                .iter()
+                .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
+                .count();
+            let shown_result_set = self.desk.shown_result().and_then(|view| view.result_set);
+            if let Some(statement) = self.shown_statement_index() {
+                if logical_total > 1 || shown_result_set.is_some_and(|(_, total)| total > 1) {
+                    let identity = diagnostic::statement_identity(locale, Some(statement), shown_result_set);
+                    identity_text = if logical_total > 1 {
+                        format!("{} · {identity}", i18n::fill(&i18n::text(locale, "query.context.statement"), &[("index", &(statement + 1).to_string()), ("total", &logical_total.to_string())]))
+                    } else {
+                        identity
+                    };
+                }
+            }
+        }
+        let draft_changed = self.results_draft_changed(cx);
+        let mut reasons: Vec<String> = Vec::new();
+        if let Some(blocked) = self.pin_blocked() {
+            reasons.push(format!("{}: {}", i18n::text(locale, "query.results.pinShort"), diagnostic::reason_text(locale, blocked)));
+        }
+        if let Some(blocked) = self.load_more_blocked() {
+            reasons.push(format!("{}: {}", i18n::text(locale, "query.results.loadMore"), diagnostic::reason_text(locale, blocked)));
+        }
+        if let Some(view) = self.failure_view() {
+            if let Some(blocked) = self.locate_blocked(view, cx) {
+                reasons.push(format!(
+                    "{}: {}",
+                    i18n::text(locale, "query.diagnostic.action.locate"),
+                    diagnostic::reason_text(locale, blocked)
+                ));
+            }
+        }
+        let reasons_text = reasons.join(" · ");
+        let item = |id: &'static str, text: String, color: gpui_kit::Hsla| {
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(SharedString::from(text.clone()))
+                .min_w_0()
+                .truncate()
+                .text_size(px(TypeScale::XS))
+                .text_color(color)
+                .tooltip_text(SharedString::from(text.clone()))
+                .child(SharedString::from(text))
+                .into_any_element()
+        };
+        let mut bar = div()
+            .id("query-context-bar")
+            .test_support()
+            .role(gpui_kit::Role::Complementary)
+            .aria_label(SharedString::from(i18n::text(locale, "query.context.title")))
+            .flex_none()
+            .min_w_0()
+            .px(px(Space::LG))
+            .py(px(Space::XXS))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(Space::SM))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.line_soft)
+            .child(item("query-context-target", target_line, p.text_muted));
+        if !source_text.is_empty() {
+            bar = bar.child(item("query-context-source", source_text, if source_changed { p.warn } else { p.text_muted }));
+        }
+        bar = bar.child(item("query-context-state", state_text, state_color));
+        if let Some((label, failed)) = cancel {
+            bar = bar.child(item("query-context-cancel", label, if failed { p.danger } else { p.warn }));
+        }
+        if !identity_text.is_empty() {
+            bar = bar.child(item("query-context-identity", identity_text, p.text_muted));
+        }
+        if draft_changed {
+            bar = bar.child(item(
+                "query-context-draft-changed",
+                i18n::text(locale, "query.context.draftChanged"),
+                p.warn,
+            ));
+        }
+        if !reasons_text.is_empty() {
+            bar = bar.child(item("query-action-reasons", reasons_text, p.text_faint));
+        }
+        bar.into_any_element()
+    }
 
     /// 单行高信噪比控制条：
     /// 左侧主动作（溪流青蓝运行/停止 + 运行全部）+ 紧凑目标选择胶囊（含生产标）+ 活动事务显式控件；
@@ -4534,7 +4953,7 @@ impl QueryPane {
         if let Some(row) = self.render_variables(p, metrics, entity, window, cx) {
             results_panel = results_panel.child(row);
         }
-        results_panel.child(self.render_results_body(running, p, metrics, mono, entity)).into_any_element()
+        results_panel.child(self.render_results_body(running, p, metrics, mono, entity, cx)).into_any_element()
     }
 
     /// 页签头：页签条里是固定结果与当前结果的各条语句，之后是消息页签、固定按钮与状态。
@@ -4741,21 +5160,34 @@ impl QueryPane {
         .disabled(self.narrow)
         .into_any_element();
         let pin_entity = entity.clone();
-        // 固定当前结果：行内命中档，没有可固定的结果时禁用（不挂点击、不进 Tab 序列）。
+        // 固定当前结果：行内命中档，没有可固定的结果时禁用（不挂点击、不进 Tab 序列）；禁用原因进悬停与上下文栏。
+        let pin_blocked = self.pin_blocked();
+        let pin_tip = pin_blocked
+            .map(|blocked| diagnostic::reason_text(locale, blocked))
+            .unwrap_or_else(|| i18n::text(locale, "query.results.pin"));
         let pin = kit::icon_button("query-act-pin", IconName::Bookmark, t("query.results.pin"), move |_, _, cx| {
             pin_entity.update(cx, |pane, cx| pane.command("pin-result", cx));
         })
         .xsmall()
+        .tooltip(SharedString::from(pin_tip))
         .disabled(!self.desk.can_pin())
         .into_any_element();
         // 全屏 / 退出全屏：没有结果时禁用；收起：结果区收成底部细栏，编辑器占满。
         let maximized = self.result_layout() == ResultLayout::Maximized;
         let max_entity = entity.clone();
         let (max_icon, max_key) = if maximized { (IconName::Minimize2, "query.results.menu.restore") } else { (IconName::Maximize2, "query.results.menu.maximize") };
+        let maximize_tip = if !maximized {
+            self.maximize_blocked()
+                .map(|blocked| diagnostic::reason_text(locale, blocked))
+                .unwrap_or_else(|| i18n::text(locale, max_key))
+        } else {
+            i18n::text(locale, max_key)
+        };
         let maximize = kit::icon_button("query-act-result-maximize", max_icon, t(max_key), move |_, _, cx| {
             max_entity.update(cx, |pane, cx| pane.command("result-maximize", cx));
         })
         .xsmall()
+        .tooltip(SharedString::from(maximize_tip))
         .selected(maximized)
         .disabled(!maximized && !self.has_result_content())
         .into_any_element();
@@ -4794,7 +5226,7 @@ impl QueryPane {
                     .id("query-elapsed-running")
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_muted)
                     .children(self.frame_spinner(0))
@@ -4803,36 +5235,18 @@ impl QueryPane {
             );
         }
         if timing == ResultTiming::Cancelled {
-            items.push(div().id("query-elapsed-cancelled").px(px(6.)).text_size(px(TypeScale::SM)).text_color(p.warn).child(t("query.status.cancelled")).into_any_element());
+            items.push(div().id("query-elapsed-cancelled").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.warn).child(t("query.status.cancelled")).into_any_element());
         }
         if let Some(summary) = self.desk.cancel_summary() {
-            let label = if summary.current_completed {
-                if summary.not_sent > 0 {
-                    format!(
-                        "{} · {} {}",
-                        i18n::text(locale, "query.log.ok"),
-                        summary.not_sent,
-                        i18n::text(locale, "query.log.skipped")
-                    )
-                } else {
-                    i18n::text(locale, "query.log.ok")
-                }
-            } else if summary.failed() || summary.terminal == Some(BatchState::Error) {
-                i18n::text(locale, "query.log.error")
-            } else if summary.pending() {
-                format!("{}…", i18n::text(locale, "query.run.cancel"))
-            } else if summary.confirmed() || summary.terminal == Some(BatchState::Cancelled) {
-                i18n::text(locale, "query.status.cancelled")
-            } else {
-                i18n::text(locale, "query.log.unknown")
-            };
+            let label = diagnostic::cancel_summary_label(locale, &summary);
             let tooltip = if summary.message.trim().is_empty() { label.clone() } else { summary.message.clone() };
             items.push(
                 div()
                     .id("query-cancel-summary")
                     .test_support()
                     .debug_selector(|| "query-cancel-summary".to_owned())
-                    .px(px(6.))
+                    .aria_label(SharedString::from(label.clone()))
+                    .px(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .text_color(if summary.failed() { p.danger } else { p.warn })
                     .tooltip_text(SharedString::from(tooltip))
@@ -4914,7 +5328,7 @@ impl QueryPane {
                     .test_support()
                     .debug_selector(|| "query-unknown-status".to_owned())
                     .aria_label(SharedString::from(label.clone()))
-                    .px(px(6.))
+                    .px(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.warn)
                     .tooltip_text(SharedString::from(detail))
@@ -4965,9 +5379,9 @@ impl QueryPane {
                     .test_support()
                     .aria_label(SharedString::from(note.clone()))
                     .min_w_0()
-                    .max_w(px(520.))
+                    .max_w(px(NOTICE_MAX_W))
                     .truncate()
-                    .px(px(6.))
+                    .px(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .text_color(if failed_note { p.danger } else { p.text_muted })
                     .tooltip_text(SharedString::from(note.clone()))
@@ -4993,6 +5407,23 @@ impl QueryPane {
         }
         if let Some(more) = self.render_load_more(running, p, metrics, entity) {
             items.push(more);
+        } else if let Some(blocked) = self.load_more_blocked() {
+            let reason = diagnostic::reason_text(locale, blocked);
+            items.push(
+                div()
+                    .id("query-load-more-reason")
+                    .test_support()
+                    .aria_label(SharedString::from(reason.clone()))
+                    .flex_none()
+                    .max_w(px(Self::CONTEXT_REASON_MAX_W))
+                    .truncate()
+                    .px(px(Space::SM))
+                    .text_size(px(TypeScale::XS))
+                    .text_color(p.text_faint)
+                    .tooltip_text(SharedString::from(format!("{}: {reason}", i18n::text(locale, "query.results.loadMore"))))
+                    .child(SharedString::from(reason))
+                    .into_any_element(),
+            );
         }
         items
     }
@@ -5003,7 +5434,7 @@ impl QueryPane {
         let locale = self.locale;
         // 执行中每帧都会重绘：这时不取结果快照、不做可统计判断，只画纯文本。
         if running || self.desk.result_view() != ResultView::Current {
-            return div().id("query-row-summary").px(px(6.)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(SharedString::from(summary)).into_any_element();
+            return div().id("query-row-summary").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(SharedString::from(summary)).into_any_element();
         }
         let results = self.desk.results();
         let countable = results.len() == 1
@@ -5011,7 +5442,7 @@ impl QueryPane {
             && is_pageable(&results[0])
             && self.load_more_allowed();
         if !countable {
-            return div().id("query-row-summary").px(px(6.)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(SharedString::from(summary)).into_any_element();
+            return div().id("query-row-summary").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(SharedString::from(summary)).into_any_element();
         }
         let loaded = results[0].rows.len() as i64;
         let loaded_text = crate::app::views::grid::group_digits(loaded);
@@ -5037,10 +5468,10 @@ impl QueryPane {
             .aria_label(SharedString::from(tip.clone()))
             .tooltip_text(SharedString::from(tip))
             .h(px(metrics.control_h))
-            .px(px(8.))
+            .px(px(Space::MD))
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(Space::SM))
             .rounded(px(Radius::CONTROL))
             .text_size(px(TypeScale::SM))
             .text_color(tone)
@@ -5073,10 +5504,10 @@ impl QueryPane {
                     .role(gpui_kit::Role::Button)
                     .aria_label(SharedString::from(i18n::text(locale, "query.results.loadMore")))
                     .h(px(metrics.control_h - 2.))
-                    .px(px(8.))
+                    .px(px(Space::MD))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(Space::XS))
                     .rounded(px(Radius::CONTROL))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.accent_text)
@@ -5092,7 +5523,7 @@ impl QueryPane {
             None => div()
                 .id("query-load-more-done")
                 .h(px(metrics.control_h))
-                .px(px(8.))
+                .px(px(Space::MD))
                 .flex()
                 .items_center()
                 .text_size(px(TypeScale::SM))
@@ -5163,11 +5594,11 @@ impl QueryPane {
                     cancel_entity.update(cx, |pane, cx| pane.command("cancel-variables", cx));
                 }
             })
-            .child(div().flex().items_center().gap(px(6.)).h(px(metrics.bar_h() - 4.)).child(kit::icon(IconName::Braces, 14., p.accent_text)).child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(t("query.variables.title"))));
+            .child(div().flex().items_center().gap(px(Space::SM)).h(px(metrics.bar_h() - 4.)).child(kit::icon(IconName::Braces, 14., p.accent_text)).child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(t("query.variables.title"))));
         for field in &variables {
             let value = self.variable_values.get(&field.key).cloned().unwrap_or_default();
             let input = self.variable_input(&field.key, &value, window, cx);
-            row = row.child(div().w(px(180.)).child(kit::form_row(SharedString::from(field.label.clone()), kit::text_input(SharedString::from(format!("query-var-{}", field.key)), &input, SharedString::from(field.label.clone())).small(), p)));
+            row = row.child(div().w(px(VARIABLE_INPUT_W)).child(kit::form_row(SharedString::from(field.label.clone()), kit::text_input(SharedString::from(format!("query-var-{}", field.key)), &input, SharedString::from(field.label.clone())).small(), p)));
         }
         row = row
             .child(kit::primary_button("query-act-confirm-variables", Some(IconName::Play), t("query.variables.proceed"), pane_act("confirm-variables", entity)))
@@ -5177,12 +5608,27 @@ impl QueryPane {
 
     /// 结果区主体：消息页、空结果、无列语句的状态，或结果表格。
     #[inline(never)]
-    fn render_results_body(&mut self, running: bool, p: &Palette, metrics: Metrics, mono: &SharedString, entity: &Entity<QueryPane>) -> AnyElement {
+    fn render_results_body(&mut self, running: bool, p: &Palette, metrics: Metrics, mono: &SharedString, entity: &Entity<QueryPane>, cx: &mut Context<Self>) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let engine = self.diagnostic_engine();
+        let draft_matches = self.diagnostic_draft_matches(cx);
+        let focus = self.diagnostic_focus.clone();
         if self.desk.result_view() == ResultView::Messages {
+            let results = self.desk.results().to_vec();
             let log = self.desk.log();
-            let panel = log::LogPanel { entries: log, summary: self.batch_summary(), batch: self.desk.log_batch(), locale, metrics, mono: mono.clone() };
+            let panel = log::LogPanel {
+                entries: log,
+                results: &results,
+                engine: &engine,
+                draft_matches,
+                focus: &focus,
+                summary: self.batch_summary(),
+                batch: self.desk.log_batch(),
+                locale,
+                metrics,
+                mono: mono.clone(),
+            };
             #[cfg(test)]
             {
                 self.drawn_colors = Some((p.surface, p.chrome));
@@ -5235,6 +5681,13 @@ impl QueryPane {
                 )
                 .into_any_element();
         };
+        let statement = self.shown_statement_index();
+        let logical_total = self
+            .desk
+            .results()
+            .iter()
+            .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
+            .count();
         if result.columns.is_empty() {
             let progress = if self.desk.result_view() == ResultView::Current {
                 statement_progress(result, running)
@@ -5245,10 +5698,30 @@ impl QueryPane {
             // “已取消：未执行任何语句”只说这次没执行，不属于上一条语句的结果：单独显示在状态里，不当作卡片说明。
             let note = self.desk.active_note();
             let note = if note == risk_panel::cancelled_note(locale) { String::new() } else { note };
-            return statement_outcome(result, progress, &note, locale, mono, p, metrics, entity, self.frame_spinner(2), sql_expanded);
+            let info = diagnostic::derive_info(result, statement, &engine);
+            return statement_outcome(
+                result,
+                progress,
+                &note,
+                locale,
+                mono,
+                p,
+                metrics,
+                entity,
+                self.frame_spinner(2),
+                sql_expanded,
+                info.as_ref(),
+                statement,
+                logical_total,
+                draft_matches,
+                &focus,
+            );
         }
+        let info = diagnostic::derive_info(result, statement, &engine);
+        let diagnostic_card = info.as_ref().map(|info| {
+            statement_diagnostic_card(info, result, statement, logical_total, draft_matches, locale, mono, p, metrics, entity, &focus)
+        });
         // 结果是执行计划：画成计划视图（摘要、问题与建议、计划树、节点详情）；“原始结果”仍是网格。
-        let engine = self.desk.target().map(|target| target.engine).unwrap_or_default();
         let sent = result.sent_sql.clone().unwrap_or_else(|| result.sql.clone());
         if let Some(plan) = crate::query::plan::parse(&engine, &sent, &result.columns, &result.rows) {
             // 新的结果（换标签、再次执行、换语句或固定页）从第一个节点开始看，画布重新适配；
@@ -5313,7 +5786,7 @@ impl QueryPane {
             return div().flex_1().min_h_0().flex().flex_col().child(header).child(body).into_any_element();
         }
         let grid_entity = entity.clone();
-        div()
+        let grid = div()
             .id("query-grid")
             .test_support()
             .flex_1()
@@ -5322,7 +5795,11 @@ impl QueryPane {
                 grid_entity.update(cx, |pane, _| pane.grid_menu_requested = true);
             })
             .child(self.grid.clone())
-            .into_any_element()
+            .into_any_element();
+        match diagnostic_card {
+            Some(card) => div().flex_1().min_h_0().flex().flex_col().child(div().flex_none().p(px(Space::MD)).child(card)).child(grid).into_any_element(),
+            None => grid,
+        }
     }
 }
 
@@ -5377,7 +5854,7 @@ fn pinned_tab(
         let cancel = entity.clone();
         tab = tab.child(
             div()
-                .w(px(148.))
+                .w(px(PIN_RENAME_W))
                 .on_key_down(move |event: &gpui_kit::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape"
                         && !event.keystroke.modifiers.control
@@ -5440,22 +5917,24 @@ fn pinned_tab(
 /// 头部再堆一遍同一段长错误就是重复。完整原文留在悬停提示里，需要时悬停即可读到。
 #[inline(never)]
 fn failure_status(result: &desk::StatementView, with_jump: bool, locale: Locale, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> Vec<AnyElement> {
-    let detail = failure_summary(locale, result);
     let label = i18n::text(locale, "query.log.error");
+    let detail = diagnostic::derive_info(result, None, "")
+        .map(|info| diagnostic::summary(locale, &info))
+        .unwrap_or_else(|| label.clone());
     let jump = entity.clone();
     let mut items = vec![
         div()
             .id("query-error-summary")
             .test_support()
-            // 读屏也只读这句短状态；完整原文在下面的语句面板和消息页里各出现一次。
+            // 读屏也只读这句短状态；完整原文只出现在下方诊断卡或消息页里一次。
             .aria_label(SharedString::from(label.clone()))
             .min_w_0()
-            .max_w(px(360.))
+            .max_w(px(QueryPane::ERROR_SUMMARY_MAX_W))
             .truncate()
-            .px(px(6.))
+            .px(px(Space::SM))
             .text_size(px(TypeScale::SM))
             .text_color(p.danger)
-            .tooltip_text(SharedString::from(detail))
+            .tooltip_text(SharedString::from(format!("{label} · {detail}")))
             .child(SharedString::from(label))
             .into_any_element(),
     ];
@@ -5500,24 +5979,10 @@ fn statement_failed(view: &desk::StatementView) -> bool {
     view.state() == StatementState::Error
 }
 
-fn failure_summary(locale: Locale, result: &desk::StatementView) -> String {
-    let message = statement_message(locale, &result.status, &result.message);
-    if message.trim().is_empty() { i18n::text(locale, "query.log.error") } else { message }
-}
-
 fn error_jump_button(id: &'static str, locale: Locale, _p: &Palette, _metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
     let entity = entity.clone();
     kit::danger_soft_button(id, Some(IconName::Crosshair), i18n::text(locale, "query.errors.locate"), move |_, _, cx| {
         entity.update(cx, |pane, cx| pane.command("jump-error", cx));
-    })
-    .into_any_element()
-}
-
-/// 复制错误原文：次要动作，用中性描边按钮，不和“定位”抢红色。
-fn error_copy_button(locale: Locale, _p: &Palette, _metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
-    let entity = entity.clone();
-    kit::secondary_button("query-error-copy", Some(IconName::Copy), i18n::text(locale, "query.errors.copy"), move |_, _, cx| {
-        entity.update(cx, |pane, cx| pane.command("copy-error", cx));
     })
     .into_any_element()
 }
@@ -5637,6 +6102,73 @@ fn collapsible_sql(result: &desk::StatementView, expanded: bool, locale: Locale,
         .into_any_element()
 }
 
+/// 结果语句卡里的完整诊断块：共用 [diagnostic] 的元信息、原文与动作，附语句/结果集身份与实际 SQL。
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn statement_diagnostic_card(
+    info: &crate::error_info::ErrorInfo,
+    result: &desk::StatementView,
+    statement: Option<usize>,
+    logical_total: usize,
+    draft_matches: bool,
+    locale: Locale,
+    mono: &SharedString,
+    p: &Palette,
+    metrics: Metrics,
+    entity: &Entity<QueryPane>,
+    focus: &gpui_kit::FocusHandle,
+) -> AnyElement {
+    let failed = result.state() == StatementState::Error;
+    let locatable = draft_matches && error_mark_locatable(result);
+    let accent = p.accent;
+    let card = div()
+        .id("query-diagnostic-card")
+        .test_support()
+        .role(gpui_kit::Role::Group)
+        .aria_label(SharedString::from(diagnostic::summary(locale, info)))
+        .track_focus(focus)
+        .tab_index(0)
+        .focus_visible(move |style| style.border_color(accent))
+        .flex()
+        .flex_col()
+        .gap(px(Space::MD))
+        .p(px(Space::LG))
+        .rounded(px(Radius::PANEL))
+        .border_1()
+        .border_color(if failed { p.danger } else { p.line_soft })
+        .bg(p.surface)
+        .min_w_0();
+    let identity = (logical_total > 1 || result.result_set.is_some_and(|(_, total)| total > 1))
+        .then(|| diagnostic::statement_identity(locale, statement, result.result_set));
+    card.when_some(identity, |this, identity| this.child(kit::eyebrow(SharedString::from(identity), p)))
+        .child(diagnostic::render_body(
+            info,
+            statement,
+            locatable,
+            draft_matches,
+            "query-error-message",
+            "query-diagnostic-meta",
+            "query-error-jump-panel",
+            "query-error-copy",
+            "query-error",
+            locale,
+            p,
+            metrics,
+            entity,
+        ))
+        .child(statement_sql_block(result, failed, locale, mono, p))
+        .into_any_element()
+}
+
+/// 这条失败语句在当前草稿里是否有可定位范围（引擎位置或整条语句范围；不伪造精确位置）。
+pub(super) fn error_mark_locatable(result: &desk::StatementView) -> bool {
+    match result.error_mark {
+        Some(ErrorMark::Offset(_) | ErrorMark::Line(_)) => result.range.is_some(),
+        Some(ErrorMark::Statement) => result.range.is_some(),
+        None => result.error_at.is_some() && result.range.is_some(),
+    }
+}
+
 /// 没有结果列的语句（DDL/DML/失败/跳过）：状态图标、说明、语句文本，失败时可以定位。
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -5651,6 +6183,11 @@ fn statement_outcome(
     entity: &Entity<QueryPane>,
     spinner: Option<AnyElement>,
     sql_expanded: bool,
+    diagnostic: Option<&crate::error_info::ErrorInfo>,
+    statement: Option<usize>,
+    logical_total: usize,
+    draft_matches: bool,
+    focus: &gpui_kit::FocusHandle,
 ) -> AnyElement {
     if progress != Progress::Done {
         // 执行中：正在跑的这一条转圈，排在后面的写“等待执行”，都不能画成成功的对勾。
@@ -5717,6 +6254,8 @@ fn statement_outcome(
     if succeeded {
         // 成功：摘要卡片（语句类型 · 对象 · 影响行数 · 耗时），完整 SQL 默认折叠。
         let summary = outcome_summary_line(locale, result);
+        let identity = (logical_total > 1 || result.result_set.is_some_and(|(_, total)| total > 1))
+            .then(|| diagnostic::statement_identity(locale, statement, result.result_set));
         return div()
             .id("query-statement-outcome")
             .test_support()
@@ -5738,6 +6277,7 @@ fn statement_outcome(
                     .border_color(p.line_soft)
                     .bg(p.surface)
                     .min_w_0()
+                    .when_some(identity, |this, identity| this.child(kit::eyebrow(SharedString::from(identity), p)))
                     .child(
                         div()
                             .id("query-error-message")
@@ -5769,6 +6309,41 @@ fn statement_outcome(
             )
             .into_any_element();
     }
+    if let Some(info) = diagnostic {
+        let note_child = (!note.is_empty() && info.raw_message.trim().is_empty()).then(|| {
+            div()
+                .id("query-error-note")
+                .test_support()
+                .text_size(px(TypeScale::SM))
+                .text_color(p.warn)
+                .child(SharedString::from(note.to_owned()))
+        });
+        return div()
+            .id("query-statement-outcome")
+            .test_support()
+            .flex_1()
+            .p(px(Space::XL))
+            .flex()
+            .flex_col()
+            .gap(px(Space::LG))
+            .child(
+                div().flex().flex_col().gap(px(Space::SM)).min_w_0().child(statement_diagnostic_card(
+                    info,
+                    result,
+                    statement,
+                    logical_total,
+                    draft_matches,
+                    locale,
+                    mono,
+                    p,
+                    metrics,
+                    entity,
+                    focus,
+                )),
+            )
+            .children(note_child)
+            .into_any_element();
+    }
     let icon = if failed {
         kit::icon(IconName::CircleAlert, 16., p.danger).into_any_element()
     } else if skipped || cancelled {
@@ -5797,18 +6372,6 @@ fn statement_outcome(
                 .child(icon)
                 .child(SharedString::from(message)),
         )
-        // 按钮按内容取宽，不被纵向排布拉成一整条红色横幅。
-        .when(failed, |this| {
-            this.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::MD))
-                    .child(error_jump_button("query-error-jump-panel", locale, p, metrics, entity))
-                    .child(error_copy_button(locale, p, metrics, entity)),
-            )
-        })
-        // 失败且被自动改写时，说明改写并给出真正执行过的语句；手写 LIMIT 没有这一段。
         .child(statement_sql_block(result, failed, locale, mono, p))
         .into_any_element()
 }
@@ -7323,13 +7886,17 @@ mod tests {
         let whole = error_ranges(draft, &[failed(ErrorMark::Statement)]);
         assert_eq!(whole, vec![second..end]);
         // 编辑器呈现用的执行错误：位置、出错语句（铺底色）与从原文读出的错误码。
-        let coded = desk::StatementView { message: "1146 (42S02): Table 'shop.missing' doesn't exist".to_owned(), ..failed(ErrorMark::Offset(at)) };
-        let errors = exec_errors(draft, &[coded]);
+        let coded = desk::StatementView { message: "1146 (42S02): Table 'shop.missing' doesn't exist".to_owned(), error_code: Some("1146".to_owned()), ..failed(ErrorMark::Offset(at)) };
+        let errors = exec_errors(draft, &[coded], "", Locale::ZhCn);
         assert_eq!(errors.len(), 1);
         assert_eq!(&draft[errors[0].range.clone()], "missing");
         assert_eq!(errors[0].statement, Some(second..end));
         assert_eq!(errors[0].code.as_deref(), Some("1146"));
         assert!(errors[0].message.contains("doesn't exist"));
+        // 文本里的码不猜成结构化错误码。
+        let textual = desk::StatementView { message: "1146 (42S02): Table 'shop.missing' doesn't exist".to_owned(), ..failed(ErrorMark::Offset(at)) };
+        let errors = exec_errors(draft, &[textual], "", Locale::ZhCn);
+        assert_eq!(errors[0].code, None);
         // PostgreSQL 的错误文本里没有 SQLSTATE：用驱动结构化给出的错误码，文本里识别不到也有码。
         let pg = desk::StatementView {
             message: "duplicate key value violates unique constraint \"orders_pkey\"\nDETAIL: Key (id)=(1) already exists.".to_owned(),
@@ -7337,7 +7904,7 @@ mod tests {
             ..failed(ErrorMark::Statement)
         };
         assert_eq!(crate::adapters::query::error_code(&pg.message), None, "文本里本来没有错误码");
-        let errors = exec_errors(draft, &[pg]);
+        let errors = exec_errors(draft, &[pg], "", Locale::ZhCn);
         assert_eq!(errors[0].code.as_deref(), Some("23505"));
         assert_eq!(errors[0].statement, Some(second..end));
         // 成功的语句没有标记。
@@ -7471,8 +8038,9 @@ mod tests {
             window.render_frame(cx);
             let editor = pane.read(cx).editors.get("q").cloned().unwrap();
             assert_eq!(editor.read(cx).selected_text(cx), "select missing;");
-            let hover = editor.read(cx).hover_text(draft.find("missing").unwrap(), cx).expect("悬停错误原文");
-            assert!(hover.contains("no such table: missing"), "{hover}");
+            let hover = editor.read(cx).hover_text(draft.find("missing").unwrap(), cx).expect("悬停摘要");
+            assert!(hover.contains(i18n::text(Locale::ZhCn, "query.diagnostic.category.unrecognized").as_str()), "{hover}");
+            assert!(!hover.contains("no such table: missing"), "悬停只显示摘要，不重复完整原文：{hover}");
             // 错误原文可以一键复制，只复制服务器给的消息。
             window.click("query-error-copy", cx);
             let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
@@ -10531,5 +11099,277 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    /// R3/R4：上下文栏、结果来源、草稿变化提示与动作不可用原因来自同一批事实。
+    #[gpui_kit::test]
+    fn context_bar_tracks_source_target_draft_and_action_reasons(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "SELECT * FROM item";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                pane.desk.plant_run(vec![sheet(draft, true, "ok")]);
+                pane.desk.remember_executed_draft();
+            });
+            window.render_frame(cx);
+            assert!(window.find("query-context-bar").visible(), "上下文栏可见");
+            let target = window.find("query-context-target").label().unwrap_or_default().to_owned();
+            assert!(target.contains("笔记") && target.contains("main"), "显示当前目标：{target}");
+            let source = window.find("query-context-source").label().unwrap_or_default().to_owned();
+            assert!(source.contains("结果来源") && source.contains("笔记") && source.contains("main"), "显示结果来源：{source}");
+            assert!(window.find("query-load-more").visible(), "同一目标上的截断结果可以加载更多");
+            assert!(window.try_find("query-context-identity").is_none(), "单条语句不额外标注身份");
+            assert_eq!(pane.read(cx).desk.executed_sql("q").as_deref(), Some(draft), "plant_run 记录执行草稿");
+
+            // 切换目标：结果仍标明来源，并明确提示当前目标已不同；加载更多不可用且给出原因。
+            pane.update(cx, |pane, cx| pane.command("database:other", cx));
+            assert_eq!(pane.read(cx).desk.executed_sql("q").as_deref(), Some(draft), "切换库保留执行草稿");
+            window.render_frame(cx);
+            let source = window.find("query-context-source").label().unwrap_or_default().to_owned();
+            assert!(source.contains("当前目标已改为") && source.contains("other") && source.contains("结果仍来自"), "{source}");
+            assert!(window.try_find("query-load-more").is_none(), "换库后不能在新目标上续读旧结果");
+            let reason = window.find("query-load-more-reason").label().unwrap_or_default().to_owned();
+            assert!(reason.contains("当前目标") && reason.contains("旧结果"), "不可用原因要显示：{reason}");
+
+            // 编辑草稿：结果仍来自已执行 SQL 快照，并显示草稿变化提示。
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            editor.update(cx, |editor, cx| editor.set_sql("SELECT changed", window, cx));
+            pane.update(cx, |pane, cx| {
+                pane.capture(cx);
+                cx.notify();
+            });
+            assert_eq!(editor.read(cx).value(cx), "SELECT changed");
+            assert_eq!(pane.read(cx).desk.executed_sql("q").as_deref(), Some(draft));
+            assert!(pane.read(cx).results_draft_changed(cx), "草稿已经变了");
+            window.render_frame(cx);
+            let hint = window.find("query-context-draft-changed").label().unwrap_or_default().to_owned();
+            assert!(hint.contains("草稿在执行后已更改") && hint.contains("已执行的 SQL 快照"), "{hint}");
+        })
+        .unwrap();
+    }
+
+    /// R3/R4：取消摘要、上下文栏与结果头使用同一类型化状态，确认取消不丢失语句终态。
+    #[gpui_kit::test]
+    fn cancel_summary_matches_between_context_bar_and_results_head(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "SELECT * FROM thread_items; SELECT 2";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let ticket = run_in(pane);
+                assert!(pane.apply_run_snapshot(&ticket, Ok(two_statement_run("running", "running")), cx));
+                pane.command("request-cancel", cx);
+                assert!(!pane.apply_run_snapshot(&ticket, Ok(two_statement_run("cancelled", "cancelled")), cx));
+            });
+            window.render_frame(cx);
+            let head = window.find("query-cancel-summary").label().unwrap_or_default().to_owned();
+            let context = window.find("query-context-cancel").label().unwrap_or_default().to_owned();
+            assert!(!head.is_empty(), "结果头显示取消摘要");
+            assert_eq!(head, context, "上下文栏与结果头使用同一取消摘要文案");
+            let summary = pane.read(cx).desk.cancel_summary().expect("取消摘要");
+            assert_eq!(head, diagnostic::cancel_summary_label(Locale::ZhCn, &summary));
+            assert_eq!(pane.read(cx).desk.results()[0].state(), StatementState::Ok, "当前语句已完成保留成功");
+            assert_eq!(pane.read(cx).desk.results()[1].state(), StatementState::Cancelled);
+        })
+        .unwrap();
+    }
+
+    /// R5：ErrorInfo 字段完整呈现、原文只出现一次、复制用原始消息；动作/命令打开详情，Esc 回焦编辑器。
+    #[gpui_kit::test]
+    fn diagnostics_render_error_info_once_and_editor_actions_open_details_with_escape_focus(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "SELECT 1;\nSELECT * FROM missing;";
+        let failed_sql = "SELECT * FROM missing;";
+        let raw = "relation \"missing\" does not exist";
+        let at = failed_sql.find("missing").unwrap();
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let start = draft.find(failed_sql).unwrap();
+                let mut failed = result(failed_sql, "error", &[], &[], None, raw);
+                failed.range = Some((start, start + failed_sql.len()));
+                failed.error_mark = Some(ErrorMark::Offset(start + at));
+                failed.error_at = Some(crate::query::exec::ErrorAt::Char(at));
+                failed.error_code = Some("42P01".to_owned());
+                pane.desk.plant_run(vec![result("SELECT 1;", "ok", &["n"], &["1"], None, ""), failed]);
+                pane.desk.set_statement(1);
+                pane.desk.remember_executed_draft();
+            });
+            window.render_frame(cx);
+            assert!(window.find("query-diagnostic-card").visible(), "失败结果卡显示完整诊断");
+            assert_eq!(window.find("query-error-message").label(), Some(raw), "原始消息逐字呈现");
+            let meta = window.find("query-diagnostic-meta").label().unwrap_or_default().to_owned();
+            assert!(meta.contains("42P01") && meta.contains("来源：") && meta.contains("写入结果："), "{meta}");
+            let pos = diagnostic::position_text(Locale::ZhCn, Some(crate::query::exec::ErrorAt::Char(at)));
+            assert!(meta.contains(&pos), "只显示引擎给出的位置：{meta} / {pos}");
+            assert!(meta.contains("未识别错误"), "无法确定类别时不猜测：{meta}");
+            assert!(window.try_find("query-error-jump-panel").is_some(), "定位动作可达");
+            assert!(window.try_find("query-error-copy").is_some(), "复制动作可达");
+            assert!(window.try_find("query-error-retry").is_some(), "只读语句在安全时可重试");
+            // 复制统一使用原始消息，不带错误码前缀。
+            window.click("query-error-copy", cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(raw));
+            assert_eq!(pane.read(cx).desk.active_note(), "已复制错误信息");
+
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            assert_eq!(editor.read(cx).error_ranges(cx).len(), 1);
+            window.render_frame(cx);
+            let chip = window.find(("sql-error-lens-chip", 0usize));
+            assert_eq!(chip.role(), Some(gpui_kit::Role::Button), "行尾标记可聚焦");
+            let chip_label = chip.label().unwrap_or_default().to_owned();
+            assert!(!chip_label.contains(raw), "编辑器只显示标记与摘要：{chip_label}");
+            let hover = editor.read(cx).hover_text(draft.rfind("missing").unwrap(), cx).unwrap_or_default();
+            assert!(!hover.contains(raw), "悬停只显示摘要，不重复完整原文：{hover}");
+            // 点击标记展开摘要条：不展示完整原文，动作可聚焦；查看详情打开输出区诊断并把焦点送进去。
+            window.click(("sql-error-lens-chip", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.find("sql-error-detail-bar").visible());
+            let summary = window.find(("sql-error-detail-message", 0usize)).label().unwrap_or_default().to_owned();
+            assert!(!summary.contains(raw), "编辑器摘要条不重复完整原文：{summary}");
+            assert!(window.try_find(("sql-error-detail-details", 0usize)).is_some(), "查看详情动作可达");
+            window.click(("sql-error-detail-details", 0usize), cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(pane.read(cx).diagnostic_focus.is_focused(window), "查看详情后焦点进入结果区诊断");
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(editor.read(cx).is_focused(window, cx), "Esc 关闭详情后焦点回到编辑器");
+        })
+        .unwrap();
+    }
+
+    /// R5/R4：快捷键与命令都能打开错误详情；Esc 关闭并把焦点还给编辑器。
+    #[gpui_kit::test]
+    fn show_error_details_command_and_shortcut_focus_diagnostic_then_escape_returns_to_editor(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "SELECT * FROM missing;";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let mut failed = result(draft, "error", &[], &[], None, "no such table: missing");
+                failed.range = Some((0, draft.len()));
+                failed.error_mark = Some(ErrorMark::Statement);
+                pane.desk.plant_run(vec![failed]);
+                pane.desk.remember_executed_draft();
+                pane.request_focus();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(crate::app::keymap::apply);
+        let chord = crate::app::keymap::keystrokes(crate::app::keymap::shortcut("show-error-details").expect("shortcut").chord(), cfg!(target_os = "macos"))
+            .into_iter()
+            .next()
+            .expect("chord");
+        cx.update_window(window, |_, window, cx| {
+            window.press(&chord, cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(pane.read(cx).diagnostic_focus.is_focused(window), "快捷键把焦点送进诊断");
+            window.press("escape", cx);
+            window.render_frame(cx);
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            assert!(editor.read(cx).is_focused(window, cx), "Esc 关闭详情后回到编辑器");
+            // 命令入口与快捷键走同一个动作。
+            pane.update(cx, |pane, cx| pane.command("query-view:diagnostic", cx));
+            window.render_frame(cx);
+            assert!(pane.read(cx).diagnostic_focus.is_focused(window), "命令打开诊断并聚焦");
+        })
+        .unwrap();
+    }
+
+    /// R4/R5：草稿变化后不伪造定位，定位动作给出原因；本地拦截/风险取消不发送 SQL。
+    #[gpui_kit::test]
+    fn changed_draft_disables_locate_with_reason_and_local_gate_or_risk_cancel_never_sends(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "SELECT * FROM missing;";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let mut failed = result(draft, "error", &[], &[], None, "no such table: missing");
+                failed.range = Some((0, draft.len()));
+                failed.error_mark = Some(ErrorMark::Statement);
+                pane.desk.plant_run(vec![failed]);
+                pane.desk.remember_executed_draft();
+            });
+            window.render_frame(cx);
+            assert!(window.find("query-error-jump-panel").visible());
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            editor.update(cx, |editor, cx| editor.set_sql("SELECT 2;", window, cx));
+            let before_range = editor.read(cx).selected_range(cx);
+            window.render_frame(cx);
+            let reasons = window.find("query-action-reasons").label().unwrap_or_default().to_owned();
+            assert!(reasons.contains("草稿在执行后已更改"), "定位不可用原因显示在上下文栏：{reasons}");
+            assert!(window.find("query-error-jump-panel").disabled() == Some(true), "草稿变了以后定位动作禁用");
+            assert!(pane.read(cx).locate_blocked(&pane.read(cx).desk.results()[0], cx).is_some());
+            // 定位命令也不跳：不把错误标记套到新草稿上。
+            let before = pane.read(cx).desk.executions();
+            pane.update(cx, |pane, cx| pane.command("jump-error", cx));
+            window.render_frame(cx);
+            assert_eq!(editor.read(cx).selected_range(cx), before_range, "不改动新草稿的选区");
+            assert!(!pane.read(cx).executed(), "没有真正执行");
+            // 本地守卫拒绝不发送 SQL、不清掉草稿；仍不增加执行次数。
+            assert_eq!(pane.read(cx).desk.executions(), before);
+        })
+        .unwrap();
+    }
+
+    /// R4/R5：结果区、上下文栏与计划视图在 640/760/900/1360 和窄侧栏覆盖下不重叠；
+    /// 画布工具条位于视口外，窄宽时不再压住计划节点。
+    #[gpui_kit::test]
+    fn results_and_plan_views_stay_unoverlapped_at_all_widths_and_with_side_overlay(cx: &mut TestAppContext) {
+        for (width, height) in [(640., 800.), (760., 820.), (900., 900.), (1360., 900.)] {
+            let (window, pane) = open_sized(cx, width, height);
+            let tab = TabSnap {
+                id: "q".into(),
+                draft: "select 1".into(),
+                connection_id: Some("pg".into()),
+                connection_name: Some("pg".into()),
+                database: Some("shop".into()),
+                engine: Some("postgres".into()),
+            };
+            cx.update_window(window, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, window, cx);
+                    pane.desk.plant_run(vec![pg_analyze_plan()]);
+                });
+                window.render_frame(cx);
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+                let within = |window: &gpui_kit::Window, id: &str| {
+                    let element = window.find(gpui_kit::SharedString::from(id.to_owned()));
+                    assert!(element.visible(), "{width}x{height}: {id} 应可见");
+                    let b = element.bounds();
+                    assert!(f32::from(b.left()) >= -0.5 && f32::from(b.top()) >= -0.5, "{width}x{height}: {id} 越界 {b:?}");
+                    assert!(f32::from(b.right()) <= width + 0.5 && f32::from(b.bottom()) <= height + 0.5, "{width}x{height}: {id} 越界 {b:?}");
+                    b
+                };
+                let context = within(window, "query-context-bar");
+                let results = within(window, "query-results");
+                let plan_head = within(window, "query-plan-head");
+                let plan_body = within(window, "query-plan");
+                let tools = within(window, "query-plan-canvas-tools");
+                let canvas = within(window, "query-plan-canvas");
+                assert!(f32::from(context.bottom()) <= f32::from(results.top()) + 0.5 || f32::from(context.top()) >= f32::from(results.bottom()) - 0.5, "{width}: 上下文栏与结果区不重叠");
+                assert!(f32::from(plan_head.bottom()) <= f32::from(plan_body.top()) + 0.5, "{width}: 计划头与计划主体不重叠");
+                assert!(f32::from(tools.bottom()) <= f32::from(canvas.top()) + 0.5, "{width}: 画布工具条在视口外，不压住节点 {tools:?} / {canvas:?}");
+                // 打开右侧面板：窄宽是覆盖层，不改变结果区/计划布局；宽屏并排不重叠。
+                window.click("query-side-toggle", cx);
+                window.render_frame(cx);
+                let side = within(window, "query-side-panel");
+                if pane.read(cx).narrow {
+                    assert!(window.try_find("query-side-overlay").is_some(), "{width}: 窄宽侧栏为覆盖层");
+                    assert_eq!(window.find("query-plan-canvas").bounds().origin.x, canvas.origin.x, "{width}: 覆盖侧栏不改计划布局");
+                } else {
+                    let editor = within(window, "query-editor");
+                    assert!(f32::from(side.left()) + 0.5 >= f32::from(editor.right()), "{width}: 宽屏侧栏不盖住编辑器");
+                }
+                window.click("query-side-close", cx);
+                window.render_frame(cx);
+                assert!(window.try_find("query-side-panel").is_none());
+            })
+            .unwrap();
+        }
     }
 }

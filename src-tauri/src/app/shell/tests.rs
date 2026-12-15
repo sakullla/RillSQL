@@ -7540,7 +7540,7 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
     // 后台读取跑在进程级 tokio runtime 上，上一例的收尾任务可能在渲染期间回写；
     // 这里和 sqlite_notes_workbench 一样允许真实等待，避免把别人的尾活算成本例的不确定性。
     cx.executor().allow_parking();
-    for (width, height) in [(1360., 900.), (900., 900.), (640., 900.)] {
+    for (width, height) in [(1360., 900.), (900., 900.), (760., 900.), (640., 900.)] {
         let dir = std::env::temp_dir().join(format!("rillsql-shell-matrix-{}-{}", std::process::id(), width as i32));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::i18n::{self, Locale};
 use crate::query::assist::{self, OutlineItem};
 use crate::query::desk::ObjectInfo;
-use crate::ui::kit::{self, Metrics, Palette, Radius, Tip as _, TypeScale};
+use crate::ui::kit::{self, Metrics, Palette, Radius, Space, Tip as _, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
 
 use super::QueryPane;
@@ -24,6 +24,7 @@ pub const NARROW_WIDTH: f32 = 800.;
 pub const PANEL_WIDTH: f32 = 240.;
 pub const PANEL_MIN: f32 = 180.;
 pub const PANEL_MAX: f32 = 400.;
+const SIDE_RUN_HIT: f32 = 18.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SideMode {
@@ -219,11 +220,11 @@ fn outline_row(item: &OutlineItem, current: bool, locale: Locale, metrics: Metri
         })
         .flex_none()
         .min_h(px(metrics.tree_row_h))
-        .px(px(6.))
+        .px(px(Space::SM))
         .rounded(px(Radius::CONTROL))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(Space::SM))
         .text_size(px(TypeScale::SM))
         .when(current, |this| this.bg(p.accent_soft))
         .when(!current, |this| this.hover(|style| style.bg(p.hover)))
@@ -253,7 +254,7 @@ fn outline_row(item: &OutlineItem, current: bool, locale: Locale, metrics: Metri
                 .aria_label(SharedString::from(i18n::text(locale, "query.outline.run")))
                 .tooltip_text(SharedString::from(i18n::text(locale, "query.outline.run")))
                 .flex_none()
-                .size(px(18.))
+                .size(px(SIDE_RUN_HIT))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -324,8 +325,8 @@ fn object_column(
         .tooltip_text(SharedString::from(column_text(locale, column)))
         .flex_none()
         .min_h(px(metrics.row_h))
-        .px(px(12.))
-        .py(px(3.))
+        .px(px(Space::LG))
+        .py(px(Space::XS))
         .flex()
         .flex_col()
         .justify_center()
@@ -362,7 +363,7 @@ fn object_column(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(Space::SM))
                 .when(column.primary, |this| this.child(kit::icon(IconName::Key, 12., p.warn)))
                 .when(column.foreign_key, |this| this.child(kit::icon(IconName::Link, 12., p.accent)))
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_color(p.text).child(SharedString::from(column.name.clone())))
@@ -403,7 +404,7 @@ fn object(
             .id("query-side-object")
             .test_support()
             .flex_1()
-            .p(px(12.))
+            .p(px(Space::LG))
             .child(
                 div()
                     .id("query-side-object-none")
@@ -481,7 +482,7 @@ fn object(
                 }),
         );
     if info.columns.is_empty() {
-        body = body.child(div().px(px(12.)).text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(i18n::text(locale, "query.side.noColumns"))));
+        body = body.child(div().px(px(Space::LG)).text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(i18n::text(locale, "query.side.noColumns"))));
     } else {
         if let Some(filter_state) = column_filter {
             body = body.child(

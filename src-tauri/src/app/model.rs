@@ -272,6 +272,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "theme-system", label_key: "shell.command.themeSystem", icon: "monitor" },
     CommandSpec { id: "help", label_key: "shell.command.help", icon: "keyboard" },
     CommandSpec { id: "check-updates-show", label_key: "shell.command.checkUpdates", icon: "download" },
+    CommandSpec { id: "query-view:diagnostic", label_key: "shell.command.showErrorDetails", icon: "code" },
 ];
 
 const ICONS: &[&str] = &[
@@ -864,6 +865,7 @@ mod tests {
                 "theme-system",
                 "help",
                 "check-updates-show",
+                "query-view:diagnostic",
             ]
         );
         for command in COMMANDS {
