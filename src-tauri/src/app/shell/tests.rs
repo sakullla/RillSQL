@@ -4903,6 +4903,214 @@ fn same_named_objects_in_one_connection_stay_apart_per_database() {
     assert!(super::view::spec_matches_table(&archive_spec, &table));
 }
 
+/// 目标选择器里对未打开连接发起连接：待连接状态与连接结果只回发起它的查询工作项，
+/// 切到其他页签再连上也不会把目标绑到别的页签；查询目标仍只有连接 + 库。
+#[test]
+fn pending_target_connect_binds_only_the_originating_query_tab() {
+    use crate::app::shell::conn_modal::{ConnectAction, ConnectIntent};
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres), record_for("my", "Hermes", Engine::Mysql)]);
+    model.open_bound_query(String::new(), None, None, None, None);
+    let first = model.active_tab().cloned().expect("第一个查询工作项");
+    model.open_bound_query(String::new(), None, None, None, None);
+    let second = model.active_tab().cloned().expect("第二个查询工作项");
+    assert_ne!(first.id, second.id);
+
+    // 第一个工作项发起连接：此刻活动的是第二个工作项，待连接不显示、不绑定到它。
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::ConnectOnly, None).with_origin(first.id.clone(), first.epoch));
+    assert_eq!(model.pending_target_connection(), None, "切到其他页签后不显示别人的待连接");
+    model.activate_item(&first.id);
+    assert_eq!(model.pending_target_connection().as_deref(), Some("pg"), "切回发起项才显示正在连接");
+    model.activate_item(&second.id);
+
+    // 连接完成：意图只带着发起项的来源，绑定也只落到发起项。
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    let ready = model.take_ready_intents();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].action, ConnectAction::ConnectOnly);
+    let origin = ready[0].origin.clone().expect("动作记住发起它的工作项");
+    assert_eq!((origin.work_item.as_str(), origin.epoch), (first.id.as_str(), first.epoch));
+    assert!(model.bind_query_target_from_connection(&origin, "pg"));
+    let bound = model.tabs.iter().find(|tab| tab.id == first.id).unwrap();
+    assert_eq!(bound.connection_id.as_deref(), Some("pg"));
+    assert_eq!(bound.connection_name.as_deref(), Some("Atlas"));
+    assert_eq!(bound.database.as_deref(), Some("app"), "连上后落到这条连接的默认库");
+    assert_eq!(bound.engine.as_deref(), Some("postgres"));
+    let untouched = model.tabs.iter().find(|tab| tab.id == second.id).unwrap();
+    assert_eq!(untouched.connection_id, None, "另一个查询页签不串台");
+    assert_eq!(model.pending_target_connection(), None, "绑完不再挂着待连接");
+}
+
+/// 发起连接的工作项在连上前被关闭：动作作废，不落到仍开着的其他页签；标签 id 被复用的新项也不算原发起项。
+#[test]
+fn closing_the_origin_tab_drops_the_pending_connect_without_touching_other_tabs() {
+    use crate::app::shell::conn_modal::{ConnectAction, ConnectIntent, IntentOrigin};
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    model.open_bound_query(String::new(), None, None, None, None);
+    let origin = model.active_tab().cloned().expect("发起项");
+    model.open_bound_query(String::new(), None, None, None, None);
+    let other = model.active_tab().cloned().expect("其他查询项");
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::ConnectOnly, None).with_origin(origin.id.clone(), origin.epoch));
+    assert_eq!(model.connect_intents.len(), 1);
+
+    model.request_close_tab(&origin.id);
+    assert!(model.tabs.iter().all(|tab| tab.id != origin.id), "发起项已关闭");
+    assert!(model.connect_intents.is_empty(), "关闭页签时丢掉它名下等待连接的动作");
+
+    // 即便动作还在（例如别的路径留下），连接完成也不会绑到别的页签。
+    let stale = IntentOrigin { work_item: origin.id.clone(), epoch: origin.epoch };
+    assert!(!model.origin_alive(&stale));
+    assert!(!model.bind_query_target_from_connection(&stale, "pg"));
+    assert_eq!(model.tabs.iter().find(|tab| tab.id == other.id).unwrap().connection_id, None);
+
+    // 重新打开的工作项可能复用同一个标签 id，但 epoch 不同，旧动作仍然过期。
+    model.open_bound_query(String::new(), None, None, None, None);
+    let reused = model.active_tab().cloned().expect("新工作项");
+    if reused.id == origin.id {
+        assert_ne!(reused.epoch, origin.epoch);
+        assert!(!model.origin_alive(&stale), "id 被复用后旧动作仍作废");
+        assert!(!model.bind_query_target_from_connection(&stale, "pg"));
+        assert_eq!(reused.connection_id, None);
+    }
+}
+
+/// 连接失败后重试保留原动作与来源工作项；同一连接上两个工作项的待连接动作各有归属，不合并成 Expand。
+#[test]
+fn failed_pending_actions_keep_their_original_action_and_origin_for_retry() {
+    use crate::app::shell::conn_modal::{ConnectAction, ConnectIntent};
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    model.open_bound_query("select 1".into(), Some("pg".into()), Some("Atlas".into()), Some("app".into()), Some("postgres".into()));
+    let first = model.active_tab().cloned().expect("查询项");
+    assert!(model.gate_on_demand("execute-query"), "未连接时先建连");
+    let queued = model.connect_intents.iter().find(|intent| intent.connection_id == "pg").cloned().expect("排队执行");
+    assert_eq!(queued.action, ConnectAction::Run);
+    assert_eq!(queued.replay.as_deref(), Some("execute-query"));
+    assert_eq!(queued.origin.as_ref().map(|origin| (origin.work_item.as_str(), origin.epoch)), Some((first.id.as_str(), first.epoch)));
+
+    // 第二个工作项也在这条连接上等着绑定目标。
+    model.open_bound_query(String::new(), None, None, None, None);
+    let second = model.active_tab().cloned().expect("第二个查询项");
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::ConnectOnly, None).with_origin(second.id.clone(), second.epoch));
+    assert_eq!(model.connect_intents.len(), 2, "每个工作项各自排队，同一个连接不合并来源");
+
+    // 连接失败：两个动作都留下各自的来源与动作。
+    model.connections.status.insert("pg".into(), LinkStatus::Failed);
+    model.fail_pending_intents();
+    let retry = model.connect_retry.clone().expect("主重试动作");
+    assert_eq!(retry.action, ConnectAction::Run, "重试保留原动作而不是换成 Expand");
+    assert_eq!(retry.replay.as_deref(), Some("execute-query"));
+    assert_eq!(retry.origin.as_ref().map(|origin| origin.work_item.clone()), Some(first.id.clone()));
+    assert_eq!(model.connect_retry_extra.len(), 1, "同一连接上另一项动作也保留");
+    assert_eq!(model.connect_retry_extra[0].action, ConnectAction::ConnectOnly);
+    assert_eq!(model.connect_retry_extra[0].origin.as_ref().map(|origin| origin.work_item.clone()), Some(second.id.clone()));
+
+    assert!(model.retry_pending_connect());
+    assert_eq!(model.connect_intents.len(), 2, "重试带着两个原动作一起回来");
+    assert!(model.connect_intents.iter().any(|intent| intent.action == ConnectAction::Run && intent.replay.as_deref() == Some("execute-query")));
+    assert!(model.connect_intents.iter().any(|intent| intent.action == ConnectAction::ConnectOnly));
+
+    // 连上后按来源回送：绑定只落到第二个工作项，第一个的 Run 动作仍属于它。
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    let ready = model.take_ready_intents();
+    assert_eq!(ready.len(), 2);
+    for intent in &ready {
+        if intent.action == ConnectAction::ConnectOnly {
+            assert!(model.bind_query_target_from_connection(intent.origin.as_ref().unwrap(), &intent.connection_id));
+        }
+    }
+    let bound = model.tabs.iter().find(|tab| tab.id == second.id).unwrap();
+    assert_eq!(bound.connection_id.as_deref(), Some("pg"), "目标只绑到发起连接的工作项");
+    let run_tab = model.tabs.iter().find(|tab| tab.id == first.id).unwrap();
+    assert_eq!(run_tab.database.as_deref(), Some("app"), "执行动作的工作项保留自己的目标，不被别人的绑定改写");
+}
+
+/// 连接改名与环境标签变化：既有页签的展示字段跟着刷新；同对象按身份复用并刷新，
+/// 不同库/模式/连接的同名对象仍是独立工作项，草稿与身份不被改写。
+#[test]
+fn renaming_or_retagging_a_connection_refreshes_tabs_and_object_opens_reuse_by_identity() {
+    use crate::app::shell::conn_modal::{ConnectAction, ConnectIntent};
+    use crate::app::model::ObjectTarget;
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    let old = ObjectTarget::new("pg", "Atlas", "app", "public", "orders", "postgres", "dev");
+    model.open_item(WorkItemKind::Table, old.spec());
+    let table_id = model.active_tab().cloned().expect("表数据工作项").id;
+    model.open_bound_query("select 1".into(), Some("pg".into()), Some("Atlas".into()), Some("app".into()), Some("postgres".into()));
+    let query_id = model.active_tab().cloned().expect("查询工作项").id;
+    // 另一个连接/库的同名对象必须先独立。
+    let other_db = ObjectTarget::new("pg", "Atlas", "warehouse", "public", "orders", "postgres", "dev");
+    model.open_item(WorkItemKind::Table, other_db.spec());
+    assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table).count(), 2, "同连接跨库同名对象各自独立");
+
+    // 连接改名 + 环境标签变化：既有工作项的展示字段刷新，不改身份段。
+    model.connections.rows[0].saved.name = "Renamed".into();
+    model.connections.rows[0].saved.env = "prod".into();
+    model.refresh_connection_display();
+    let table = model.tabs.iter().find(|tab| tab.id == table_id).unwrap();
+    assert_eq!(table.connection_name.as_deref(), Some("Renamed"));
+    let refreshed = ObjectTarget::parse(table.spec.as_deref().unwrap()).expect("表页签规格仍可解析");
+    assert_eq!((refreshed.connection_id.as_str(), refreshed.database.as_str(), refreshed.schema.as_str(), refreshed.name.as_str()), ("pg", "app", "public", "orders"));
+    assert_eq!(refreshed.connection_name, "Renamed");
+    assert_eq!(refreshed.environment, "prod");
+    let query = model.tabs.iter().find(|tab| tab.id == query_id).unwrap();
+    assert_eq!(query.connection_name.as_deref(), Some("Renamed"));
+    assert_eq!(query.database.as_deref(), Some("app"), "只刷新展示名，不改查询目标");
+
+    // 用改名后的展示字段再打开同一个对象：按身份复用原页签，不新开，展示字段刷新到新名。
+    let renamed = ObjectTarget::new("pg", "Renamed", "app", "public", "orders", "postgres", "prod");
+    model.open_item(WorkItemKind::Table, renamed.spec());
+    assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table).count(), 2, "同名同身份的旧页签被复用");
+    let active = model.active_tab().cloned().expect("复用后的表页签");
+    assert_eq!(active.id, table_id);
+    assert_eq!(active.spec.as_deref(), Some(renamed.spec().as_str()));
+    assert_eq!(active.connection_name.as_deref(), Some("Renamed"));
+
+    // 不同模式仍然是另一个对象。
+    let other_schema = ObjectTarget::new("pg", "Renamed", "app", "archive", "orders", "postgres", "prod");
+    model.open_item(WorkItemKind::Table, other_schema.spec());
+    assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table).count(), 3);
+
+    // 环境标签移出连接：标签表刷新后既有页签的环境展示段跟着变。
+    model.finish_tag_job(&super::model::TagJob::Untag { connection: "pg".to_owned() }, Ok(Vec::new()));
+    let table = model.tabs.iter().find(|tab| tab.id == table_id).unwrap();
+    let after = ObjectTarget::parse(table.spec.as_deref().unwrap()).expect("规格仍可解析");
+    assert_eq!(after.environment, crate::connections::model::ENV_NONE);
+    assert_eq!(after.connection_name, "Renamed");
+
+    // 待连接动作带着的展示规格不改写来源身份。
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::ConnectOnly, None));
+    assert_eq!(model.connect_intents.len(), 1);
+}
+
+/// 树焦点离开对象节点（落到连接/库/模式）时清掉陈旧的 object_spec；
+/// 之后没有树上活动对象的结构命令回落到活动工作项的目标，不借用上次点过的对象。
+#[test]
+fn leaving_the_object_node_clears_the_stale_target_and_structure_falls_back_to_the_active_item() {
+    let (mut model, orders) = pg_orders_model();
+    // 从对象打开表数据页签：成为活动工作项。
+    assert!(model.open_nav_menu(&orders));
+    assert!(model.dispatch("tree-open-data").is_some());
+    let active = model.active_tab().cloned().expect("表数据工作项");
+    assert_eq!(active.kind, WorkItemKind::Table);
+    let spec = active.spec.clone().expect("表页签带对象规格");
+
+    // 焦点在对象节点：保留该对象目标。
+    assert!(model.open_nav_menu(&orders));
+    assert!(model.object_spec.is_some(), "对象节点上的动作仍以这一行为准");
+    model.close_menu();
+
+    // 焦点移到连接节点：旧对象目标必须清掉，不能继续冒充选中对象。
+    let root = crate::catalog::hierarchy::connection_node_id("pg");
+    assert!(model.open_nav_menu(&root));
+    assert_eq!(model.object_spec, None, "离开对象节点后不再保留陈旧的对象目标");
+    model.close_menu();
+
+    // 结构命令没有树上的活动对象：回落到活动工作项的目标，而不是报缺对象或弹别的对象。
+    assert!(model.dispatch("open-structure").is_some());
+    let structure = model.tabs.iter().find(|tab| tab.kind == WorkItemKind::Structure).expect("按活动工作项打开结构页");
+    assert_eq!(structure.spec.as_deref(), Some(spec.as_str()));
+    // 查询目标语义不变：结构工作项沿用对象完整身份，不会给查询项注入 schema。
+    assert!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Query).all(|tab| tab.database.is_some() || tab.spec.is_none()));
+}
+
 #[test]
 fn low_frequency_navigation_moves_to_the_palette_with_context() {
     let mut model = WorkbenchModel::new(Shell::default());

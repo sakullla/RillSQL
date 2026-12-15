@@ -45,8 +45,6 @@ pub struct TargetPicker {
     /// 当前由上下方向键导航的栏（左栏连接 / 右栏数据库）。
     pub column: TargetColumn,
     pub search: Option<Entity<InputState>>,
-    /// 等着连接成功后再绑定的连接。
-    pub pending: Option<String>,
     pub conn_scroll: gpui_kit::ScrollHandle,
     pub db_scroll: gpui_kit::ScrollHandle,
 }
@@ -59,7 +57,6 @@ impl Default for TargetPicker {
             db_index: 0,
             column: TargetColumn::Databases,
             search: None,
-            pending: None,
             conn_scroll: gpui_kit::ScrollHandle::new(),
             db_scroll: gpui_kit::ScrollHandle::new(),
         }
@@ -241,7 +238,7 @@ pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: 
         .into_any_element()
 }
 
-/// 双栏弹层。filter 已转小写。
+/// 双栏弹层。filter 已转小写；connecting 是当前查询工作项正在等待连接的那条连接（只属于发起项）。
 #[allow(clippy::too_many_arguments)]
 pub fn popover(
     picker: &TargetPicker,
@@ -254,6 +251,7 @@ pub fn popover(
     p: &Palette,
     entity: &Entity<QueryPane>,
     connecting_spinner: Option<AnyElement>,
+    connecting: Option<&str>,
 ) -> Option<AnyElement> {
     let anchor = picker.anchor?;
     let t = |key: &str| SharedString::from(i18n::text(locale, key));
@@ -353,7 +351,7 @@ pub fn popover(
         }
         None => {}
         Some(choice) if !choice.connected => {
-            let pending = picker.pending.as_deref() == Some(choice.id.as_str());
+            let pending = connecting == Some(choice.id.as_str());
             let owner = entity.clone();
             let id = choice.id.clone();
             right = right.child(

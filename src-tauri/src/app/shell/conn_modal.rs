@@ -502,24 +502,40 @@ pub enum ConnectAction {
     Run,
 }
 
+/// 发起续接动作的工作项身份。标签 id 会被回收，epoch 不会：工作项关闭或 id 被新项复用后，
+/// 旧动作靠这两段判定过期，不再落到别的页签。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntentOrigin {
+    pub work_item: String,
+    pub epoch: u64,
+}
+
 /// 一个等待连接的续接动作。spec 是触发时的对象规格，replay 是连上后要重放的命令：
 /// 都按触发那一刻记下来，避免连接期间换了焦点就打开/执行别的对象。
+/// origin 是发起动作的工作项：连接完成、失败或取消都只回送这一项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectIntent {
     pub connection_id: String,
     pub action: ConnectAction,
     pub spec: Option<String>,
     pub replay: Option<String>,
+    pub origin: Option<IntentOrigin>,
 }
 
 impl ConnectIntent {
     pub fn new(connection_id: impl Into<String>, action: ConnectAction, spec: Option<String>) -> Self {
-        Self { connection_id: connection_id.into(), action, spec, replay: None }
+        Self { connection_id: connection_id.into(), action, spec, replay: None, origin: None }
     }
 
     /// 连上后要重放的执行命令（只有 Run 用得到）。
     pub fn with_replay(mut self, command: impl Into<String>) -> Self {
         self.replay = Some(command.into());
+        self
+    }
+
+    /// 记下发起动作的工作项；连接结果只回送这个工作项，不落到当时活动的其他页签。
+    pub fn with_origin(mut self, work_item: impl Into<String>, epoch: u64) -> Self {
+        self.origin = Some(IntentOrigin { work_item: work_item.into(), epoch });
         self
     }
 

@@ -354,12 +354,16 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
             if owner == "connections" && model.connections.accept_list(&services.tasks, token, snapshot.rows) {
                 model.connections.recent_ids = snapshot.recent;
                 model.welcome.has_connections = !model.connections.rows.is_empty();
+                // 连接清单换了：已有工作项页签上的连接名/环境显示跟着刷新（不改草稿、结果与暂存）。
+                model.refresh_connection_display();
             }
         }
         JobDone::Saved(token, id, Ok(snapshot)) => {
             if owner == "connections" && model.connections.accept_list(&services.tasks, token, snapshot.rows) {
                 model.connections.recent_ids = snapshot.recent;
                 model.welcome.has_connections = !model.connections.rows.is_empty();
+                // 保存（含改名/改环境标签）后，既有工作项的展示字段同步到最新名称与环境。
+                model.refresh_connection_display();
                 model.connections.selected = Some(id.clone());
                 if let Some(editor) = model.connections.editor.as_mut() {
                     editor.id = Some(id.clone());
@@ -430,6 +434,7 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
             if owner == "connections" && model.connections.accept_list(&services.tasks, token, snapshot.rows) {
                 model.connections.recent_ids = snapshot.recent;
                 model.welcome.has_connections = !model.connections.rows.is_empty();
+                model.refresh_connection_display();
                 model.import_notes = skipped.clone();
                 // 「保持只读」等说明单独归类：不放在跳过清单里，免得被读成这条连接被跳过。
                 model.import_notices = notes.clone();

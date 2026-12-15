@@ -27,7 +27,7 @@ use crate::state::{AppState, Platform, SessionState, SessionTab, ShellSettings, 
 use crate::transaction::{TransactionEffect, TransactionState};
 
 use super::close::{draft_pending_with_saved, evaluate, message_key, update_block_key, CloseFacts, CloseKind, CloseScope};
-use super::conn_modal::{ConnectAction, ConnectIntent, ConnectionModal, ModalControl};
+use super::conn_modal::{ConnectAction, ConnectIntent, ConnectionModal, IntentOrigin, ModalControl};
 use super::explorer::{focus_rows, ExplorerItem, ExplorerRow};
 use super::layout::{
     clamp_history_preview, clamp_sidebar, layout_with_sidebar, painted_frame_with_sidebar, unbreakable_px, ChromeLayout, PaintedFrame, HISTORY_PREVIEW_DEFAULT,
@@ -896,6 +896,8 @@ pub struct WorkbenchModel {
     pub connect_intents: Vec<ConnectIntent>,
     /// 上一次连接失败时还挂着的动作：重试按钮重放它，不会丢掉用户想打开的对象。
     pub connect_retry: Option<ConnectIntent>,
+    /// 同一次失败里其余工作项挂着的动作（同一连接）：随重试一起按各自来源重放。
+    pub connect_retry_extra: Vec<ConnectIntent>,
     /// “保存并连接”刚存下的那次输入机密（连接 id + 机密）：紧接着的 OpenConnection
     /// 用它连接，而不是用被 close_connection_modal 清空后的空机密。连上或重新打开表单即清。
     pub pending_open_secrets: Option<(String, Secrets)>,
@@ -1049,6 +1051,7 @@ impl WorkbenchModel {
             conn_modal: ConnectionModal::default(),
             connect_intents: Vec::new(),
             connect_retry: None,
+            connect_retry_extra: Vec::new(),
             pending_open_secrets: None,
             password_prompt: None,
             password_prompt_epoch: 0,
@@ -1245,7 +1248,12 @@ impl WorkbenchModel {
                     self.notice_key = Some("catalog.tree.noStructure");
                     self.notice_detail = self.nav.focus_node().map(|node| node.name.clone()).unwrap_or_default();
                     self.shell.page = page_before;
-                } else if let Some(spec) = self.object_spec.clone() {
+                } else if let Some(spec) = self
+                    .object_spec
+                    .clone()
+                    .or_else(|| self.active_tab().and_then(|tab| tab.spec.clone()))
+                {
+                    // 树上没有选中的对象节点时回落到活动工作项的目标。
                     self.open_item(WorkItemKind::Structure, spec);
                 } else {
                     self.notice_key = Some("shell.tabs.needObject");
@@ -2567,13 +2575,14 @@ impl WorkbenchModel {
         }
         // 执行查询：活动查询项绑定的连接还没打开时，先连上再重放这次执行，
         // 而不是让查询页回答“这条连接还没有打开”（run-current/选区同一条路）。
+        // 动作记在发起它的查询工作项名下：连接期间切了页签或关闭，也只回这一项。
         if crate::app::views::query::runs_query(id) {
             let tab = self.active_tab().filter(|tab| tab.kind.is_query())?;
             let connection = tab.connection_id.clone()?;
             if !self.connections.rows.iter().any(|row| row.saved.id == connection) {
                 return None;
             }
-            return Some(ConnectIntent::new(connection, ConnectAction::Run, None).with_replay(id));
+            return Some(ConnectIntent::new(connection, ConnectAction::Run, None).with_replay(id).with_origin(tab.id.clone(), tab.epoch));
         }
         let action = match id {
             "tree-open-data" => ConnectAction::OpenData,
@@ -2643,6 +2652,7 @@ impl WorkbenchModel {
     }
 
     /// 连接失败：动作留到重试里，不丢用户想打开的对象。
+    /// 同一连接上多个工作项挂着的动作各自保留来源，重试时按发起项逐个回送。
     pub fn fail_pending_intents(&mut self) {
         let failed: Vec<ConnectIntent> = self
             .connect_intents
@@ -2651,24 +2661,139 @@ impl WorkbenchModel {
             .cloned()
             .collect();
         self.connect_intents.retain(|intent| self.connections.row_status(&intent.connection_id) != LinkStatus::Failed);
-        if let Some(intent) = failed.into_iter().next() {
-            self.notice_key = Some("connections.status.error");
-            self.notice_detail = self
-                .connections
-                .rows
-                .iter()
-                .find(|row| row.saved.id == intent.connection_id)
-                .map(|row| row.saved.name.clone())
-                .unwrap_or_default();
-            self.connect_retry = Some(intent);
-        }
+        let Some((intent, rest)) = failed.split_first() else { return };
+        self.notice_key = Some("connections.status.error");
+        self.notice_detail = self
+            .connections
+            .rows
+            .iter()
+            .find(|row| row.saved.id == intent.connection_id)
+            .map(|row| row.saved.name.clone())
+            .unwrap_or_default();
+        self.connect_retry = Some((*intent).clone());
+        self.connect_retry_extra = rest.iter().filter(|other| other.connection_id == intent.connection_id).cloned().collect();
     }
 
-    /// 重试上一次失败的续接动作。
+    /// 重试上一次失败的续接动作；同一连接上其他发起项的原动作一并保留。
     pub fn retry_pending_connect(&mut self) -> bool {
-        let Some(intent) = self.connect_retry.take() else { return false };
-        self.queue_connect(intent);
+        let Some(connection) = self.connect_retry.as_ref().map(|intent| intent.connection_id.clone()) else { return false };
+        let retries = self.take_connect_retries(&connection);
+        for intent in retries {
+            self.queue_connect(intent);
+        }
         true
+    }
+
+    /// 取出某条连接上挂着的失败动作（主重试在前，其余按原顺序）；各动作各自保留来源工作项。
+    fn take_connect_retries(&mut self, connection_id: &str) -> Vec<ConnectIntent> {
+        let mut taken = Vec::new();
+        if self.connect_retry.as_ref().is_some_and(|intent| intent.connection_id == connection_id) {
+            if let Some(intent) = self.connect_retry.take() {
+                taken.push(intent);
+            }
+        }
+        let mut keep = Vec::new();
+        for intent in self.connect_retry_extra.drain(..) {
+            if intent.connection_id == connection_id {
+                taken.push(intent);
+            } else {
+                keep.push(intent);
+            }
+        }
+        self.connect_retry_extra = keep;
+        taken
+    }
+
+    /// 工作项身份引用（id + epoch）：续接动作据此认回发起它的那一项。
+    pub fn intent_origin(&self, work_item: &str) -> Option<IntentOrigin> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == work_item)
+            .map(|tab| IntentOrigin { work_item: tab.id.clone(), epoch: tab.epoch })
+    }
+
+    /// 发起动作的工作项是否还在（id 可能被回收，按 epoch 核对）；没有来源的动作始终有效。
+    pub fn origin_alive(&self, origin: &IntentOrigin) -> bool {
+        self.tabs.iter().any(|tab| tab.id == origin.work_item && tab.epoch == origin.epoch)
+    }
+
+    pub fn intent_origin_alive(&self, intent: &ConnectIntent) -> bool {
+        intent.origin.as_ref().is_none_or(|origin| self.origin_alive(origin))
+    }
+
+    /// 活动查询工作项正在等待连接的目标连接（只认发起项是当前工作项的，切页签不串台）。
+    /// 只把“正在连接”算作待连接：失败后的重试由重试入口承担，取消或关闭后不再挂着。
+    pub fn pending_target_connection(&self) -> Option<String> {
+        let tab = self.active_tab()?;
+        self.connect_intents
+            .iter()
+            .find(|intent| {
+                intent.action == ConnectAction::ConnectOnly
+                    && intent.origin.as_ref().is_some_and(|origin| origin.work_item == tab.id && origin.epoch == tab.epoch)
+                    && self.connections.row_status(&intent.connection_id) == LinkStatus::Connecting
+            })
+            .map(|intent| intent.connection_id.clone())
+    }
+
+    /// 连接建好后把目标绑回发起它的查询工作项：只改这一项的目标（连接 + 默认库），
+    /// 不给查询注入 schema，也不碰其他页签。发起项已关闭或 id 被复用时不绑定。
+    pub fn bind_query_target_from_connection(&mut self, origin: &IntentOrigin, connection_id: &str) -> bool {
+        let (name, engine, database) = {
+            let Some(row) = self.connections.rows.iter().find(|row| row.saved.id == connection_id) else {
+                return false;
+            };
+            (row.saved.name.clone(), row.saved.engine.as_str().to_owned(), self.default_query_database(&row.saved))
+        };
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == origin.work_item && tab.epoch == origin.epoch && tab.kind.is_query())
+        else {
+            return false;
+        };
+        tab.connection_id = Some(connection_id.to_owned());
+        tab.connection_name = Some(name);
+        tab.database = database;
+        tab.engine = Some(engine);
+        true
+    }
+
+    /// 连接改名或环境标签变化后，刷新既有工作项的展示字段（连接名、环境、可解析的目标规格）。
+    /// 只改展示字段，不改身份段、草稿、结果或暂存，也不触发数据重读。
+    pub fn refresh_connection_display(&mut self) {
+        let rows: Vec<(String, String, String)> = self
+            .connections
+            .rows
+            .iter()
+            .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
+            .collect();
+        let lookup = |connection_id: &str| rows.iter().find(|(id, _, _)| id == connection_id).cloned();
+        for tab in &mut self.tabs {
+            let Some(connection_id) = tab.connection_id.clone() else { continue };
+            let Some((_, name, env)) = lookup(&connection_id) else { continue };
+            tab.connection_name = Some(name.clone());
+            // 表/结构/管理的对象规格带连接名与环境两个展示段；Redis/Mongo 等专属页签保留自己的规格形状。
+            if matches!(tab.kind, WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin) {
+                if let Some(updated) = tab.spec.as_deref().and_then(|spec| refresh_display_fields(spec, &name, &env)) {
+                    tab.spec = Some(updated);
+                }
+            }
+        }
+        if let Some((_, name, env)) = self
+            .object_spec
+            .as_deref()
+            .and_then(ObjectTarget::parse)
+            .and_then(|target| lookup(&target.connection_id))
+        {
+            if let Some(updated) = self.object_spec.as_deref().and_then(|spec| refresh_display_fields(spec, &name, &env)) {
+                self.object_spec = Some(updated);
+            }
+        }
+        if matches!(self.tool, WorkTool::Table | WorkTool::Structure | WorkTool::Admin) {
+            if let Some(spec) = self.active_tab().and_then(|tab| tab.spec.clone()) {
+                self.table_spec = Some(spec);
+            }
+        }
     }
 
     /// 模态里这一帧应该存在的全部 Tab 停靠点（真实 Tab 由 GPUI 的 focus trap 在容器内成环）。
@@ -3915,34 +4040,42 @@ impl WorkbenchModel {
     }
 
     fn sync_object_spec_from_focus(&mut self) {
-        let Some(id) = self.nav.focus().map(str::to_owned) else { return };
-        let Some(node) = self.nav.node(&id).cloned() else { return };
-        match node.kind {
-            NavKind::Object | NavKind::Column | NavKind::Index => {
-                let object_node = if node.kind == NavKind::Object {
-                    Some(node.clone())
-                } else {
+        // 焦点离开对象节点（落到连接/库/模式/分组或树外）时清掉旧的对象目标：
+        // 之后的结构/打开命令回落到活动工作项的目标，不再借用上一次点过的对象。
+        let Some(id) = self.nav.focus().map(str::to_owned) else {
+            self.object_spec = None;
+            return;
+        };
+        let Some(node) = self.nav.node(&id).cloned() else {
+            self.object_spec = None;
+            return;
+        };
+        if !matches!(node.kind, NavKind::Object | NavKind::Column | NavKind::Index) {
+            self.object_spec = None;
+            return;
+        }
+        let object_node = if node.kind == NavKind::Object {
+            Some(node.clone())
+        } else {
+            node.parent
+                .as_deref()
+                .and_then(|parent| self.nav.node(parent))
+                .filter(|parent| parent.kind == NavKind::Object)
+                .or_else(|| {
                     node.parent
                         .as_deref()
-                        .and_then(|parent| self.nav.node(parent))
-                        .filter(|parent| parent.kind == NavKind::Object)
-                        .or_else(|| {
-                            node.parent
-                                .as_deref()
-                                .and_then(|group| self.nav.node(group))
-                                .and_then(|group| group.parent.as_deref())
-                                .and_then(|object| self.nav.node(object))
-                        })
-                        .cloned()
-                };
-                if let Some(object_node) = object_node {
-                    let environment = self.nav_environment(&object_node.connection_id);
-                    if let Some(spec) = nav::spec_for(&object_node, &environment) {
-                        self.object_spec = Some(spec);
-                    }
-                }
+                        .and_then(|group| self.nav.node(group))
+                        .and_then(|group| group.parent.as_deref())
+                        .and_then(|object| self.nav.node(object))
+                })
+                .cloned()
+        };
+        match object_node {
+            Some(object_node) => {
+                let environment = self.nav_environment(&object_node.connection_id);
+                self.object_spec = nav::spec_for(&object_node, &environment);
             }
-            _ => {}
+            None => self.object_spec = None,
         }
     }
 
@@ -4464,6 +4597,8 @@ impl WorkbenchModel {
             }
             prompt.apply_tags(Some(&self.env_tags));
         }
+        // 环境标签改名、换色或连接移出标签：既有工作项的展示字段跟上新的连接名/环境。
+        self.refresh_connection_display();
     }
 
     /// 这条连接此刻是否按生产处理：按连接当前的标签和标签表的色调现算，不用打开时的旧值。
@@ -4543,15 +4678,15 @@ impl WorkbenchModel {
                 };
                 self.pending_open_secrets = Some((prompt.id.clone(), secrets));
                 self.connections.selected = Some(prompt.id.clone());
-                // 失败时挂起的那个动作（展开、打开表、运行查询）随这次连接一起重放。
-                let intent = match self.connect_retry.take() {
-                    Some(intent) if intent.connection_id == prompt.id => intent,
-                    other => {
-                        self.connect_retry = other;
-                        super::conn_modal::ConnectIntent::new(prompt.id.clone(), super::conn_modal::ConnectAction::Expand, None)
-                    }
-                };
-                self.queue_connect(intent);
+                // 失败时挂起的动作（展开、打开表、运行查询）随这次连接一起重放；
+                // 同一连接上各工作项挂着的动作各按自己的来源与动作重放，不合并成 Expand。
+                let mut intents = self.take_connect_retries(&prompt.id);
+                if intents.is_empty() {
+                    intents.push(super::conn_modal::ConnectIntent::new(prompt.id.clone(), super::conn_modal::ConnectAction::Expand, None));
+                }
+                for intent in intents {
+                    self.queue_connect(intent);
+                }
             }
             "password-cancel" => {
                 self.password_prompt = None;
@@ -6484,6 +6619,17 @@ impl WorkbenchModel {
     fn remove_tab(&mut self, id: &str) {
         let index = self.tabs.iter().position(|tab| tab.id == id);
         let removed = self.tabs.iter().find(|tab| tab.id == id).cloned();
+        // 工作项关闭：它名下等待连接/重试的动作一并作废，连接结果不再落到任何其他页签。
+        if let Some(epoch) = removed.as_ref().map(|tab| tab.epoch) {
+            let owns = |intent: &ConnectIntent| {
+                intent.origin.as_ref().is_some_and(|origin| origin.work_item == id && origin.epoch == epoch)
+            };
+            self.connect_intents.retain(|intent| !owns(intent));
+            self.connect_retry_extra.retain(|intent| !owns(intent));
+            if self.connect_retry.as_ref().is_some_and(owns) {
+                self.connect_retry = None;
+            }
+        }
         self.tabs.retain(|tab| tab.id != id);
         self.relabel_query_tabs();
         if self.active_tab.as_deref() != Some(id) {
@@ -6718,14 +6864,27 @@ impl WorkbenchModel {
         }
     }
 
-    /// 打开或聚焦一个异构工作项；同一目标重复打开只激活已有项，不复制状态。
+    /// 打开或聚焦一个异构工作项；同一对象按身份（连接/库/模式/对象名）重复打开只激活已有项，
+    /// 复用后刷新连接名、环境等展示字段，不复制或重建草稿、结果与暂存。
     pub fn open_item(&mut self, kind: WorkItemKind, spec: String) {
-        if let Some(existing) = self
+        if let Some(index) = self
             .tabs
             .iter()
-            .find(|item| item.kind == kind && item.spec.as_deref() == Some(spec.as_str()))
+            .position(|item| item.kind == kind && same_item_identity(item.spec.as_deref(), &spec))
         {
-            let id = existing.id.clone();
+            let tab = &mut self.tabs[index];
+            if let Some(target) = ObjectTarget::parse(&spec) {
+                tab.connection_id = Some(target.connection_id);
+                tab.connection_name = Some(target.connection_name);
+                tab.database = (!target.database.is_empty()).then_some(target.database);
+                tab.engine = Some(target.engine);
+                // 表/结构/管理的对象规格按身份重绑，展示段可以跟着新连接名/环境走；
+                // Redis/Mongo/概览的专属规格是它们自己的状态键，不改写，只刷新展示字段。
+                if matches!(kind, WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin) {
+                    tab.spec = Some(spec);
+                }
+            }
+            let id = tab.id.clone();
             let _ = self.activate_item(&id);
             return;
         }
@@ -7920,6 +8079,58 @@ fn session_to_item(tab: &SessionTab) -> Option<WorkItem> {
         // 固定状态记在 SessionState.pinned，由 restore_session 补上。
         pinned: false,
     })
+}
+
+/// 规格的展示段（连接名、环境）：只在能解析出完整对象身份时重写，身份段原样保留。
+fn refresh_display_fields(spec: &str, connection_name: &str, environment: &str) -> Option<String> {
+    let mut target = ObjectTarget::parse(spec)?;
+    let mut changed = false;
+    if target.connection_name != connection_name {
+        target.connection_name = connection_name.to_owned();
+        changed = true;
+    }
+    if target.environment != environment {
+        target.environment = environment.to_owned();
+        changed = true;
+    }
+    if changed {
+        Some(target.spec())
+    } else {
+        None
+    }
+}
+
+/// 规格的身份段（连接/库/模式/对象/引擎）：展示用的连接名/环境不参与；
+/// 只有连接/库范围（对象段为空）的 7 段规格也按身份比较。
+fn spec_identity(spec: &str) -> Option<String> {
+    let parts: Vec<&str> = spec.split('|').collect();
+    if parts.len() == 7 {
+        let connection_id = parts[0].trim();
+        if connection_id.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{}|{}|{}|{}|{}",
+            connection_id,
+            parts[2].trim(),
+            parts[3].trim(),
+            parts[4].trim(),
+            parts[5].trim()
+        ));
+    }
+    ObjectTarget::parse(spec).map(|target| {
+        format!("{}|{}|{}|{}|{}", target.connection_id, target.database, target.schema, target.name, target.engine)
+    })
+}
+
+/// 两个规格是否指向同一对象：能取出身份段的按身份比较，
+/// 其余（Redis/Mongo 专属规格）按原字符串比较。
+fn same_item_identity(a: Option<&str>, b: &str) -> bool {
+    let Some(a) = a else { return false };
+    match (spec_identity(a), spec_identity(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => a == b,
+    }
 }
 
 fn field_slot(draft: &mut crate::connections::model::ConnectionDraft, field: DraftField) -> &mut String {

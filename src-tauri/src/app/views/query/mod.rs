@@ -77,6 +77,13 @@ pub struct TargetRequest {
     pub engine: Option<String>,
 }
 
+/// 目标选择器里点了“连接”的一条未打开连接。带上发起它的查询工作项：
+/// 外壳把待连接状态与连接结果只回送这一项，切页签或关闭后不串到别的标签。
+pub struct TargetConnectRequest {
+    pub tab_id: String,
+    pub connection_id: String,
+}
+
 pub struct SyncEffect {
     pub drafts: Vec<(String, String)>,
     pub running: Vec<String>,
@@ -168,6 +175,8 @@ pub struct QueryPane {
     run_effects: HashMap<String, Vec<Option<crate::transaction::TransactionEffect>>>,
     /// 每个查询标签绑定的连接：事务提交/回滚后按连接把对应结果标记为可能过期。
     tab_connections: HashMap<String, String>,
+    /// 外壳下发的最新连接展示名（连接改名后页签上的目标按钮跟着显示新名，不改执行目标身份）。
+    tab_connection_names: HashMap<String, String>,
     /// 事务结束后结果可能已过期的查询标签；重新执行该标签后清除。
     stale_results: HashSet<String>,
     /// 执行中按固定间隔重绘耗时；没有执行时自己结束。
@@ -280,7 +289,9 @@ pub struct QueryPane {
     /// 目标选择器：候选连接（含未打开的）与弹层状态；选未打开的连接时请外壳先连接。
     target_choices: Vec<target::TargetChoice>,
     target_picker: target::TargetPicker,
-    connect_request: Option<String>,
+    connect_request: Option<TargetConnectRequest>,
+    /// 活动查询工作项正在等待连接的目标（由外壳按发起工作项下发，不是页面全局的待连接状态）。
+    pending_target: Option<String>,
     /// 统计绑定结果代次和来源；同一 SQL 再执行或切换目标后不复用旧计数。
     row_count: Option<(CountIdentity, RowCount)>,
     /// 等待应用的行注释切换（Ctrl/⌘+/）：命令层没有窗口，交给下一帧的 apply_pending 执行。
@@ -726,6 +737,7 @@ impl QueryPane {
             run_transactions: HashMap::new(),
             run_effects: HashMap::new(),
             tab_connections: HashMap::new(),
+            tab_connection_names: HashMap::new(),
             stale_results: HashSet::new(),
             run_ticker: None,
             links: HashMap::new(),
@@ -803,6 +815,7 @@ impl QueryPane {
             target_choices: Vec::new(),
             target_picker: target::TargetPicker::default(),
             connect_request: None,
+            pending_target: None,
             pending_comment: None,
             pending_block_comment: false,
             format_failure: None,
@@ -1726,6 +1739,14 @@ impl QueryPane {
                 self.desk.follow_target(&tab.id, target_of(tab));
             }
             self.tab_connections.insert(tab.id.clone(), tab.connection_id.clone().unwrap_or_default());
+            match tab.connection_name.as_deref().filter(|name| !name.is_empty()) {
+                Some(name) => {
+                    self.tab_connection_names.insert(tab.id.clone(), name.to_owned());
+                }
+                None => {
+                    self.tab_connection_names.remove(&tab.id);
+                }
+            }
             if !self.links.contains_key(&tab.id) {
                 self.links.insert(
                     tab.id.clone(),
@@ -1769,6 +1790,7 @@ impl QueryPane {
         self.run_transactions.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.run_effects.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.tab_connections.retain(|id, _| ids.iter().any(|keep| keep == id));
+        self.tab_connection_names.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.stale_results.retain(|id| ids.iter().any(|keep| keep == id));
         self.links.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.side.retain(|id, _| ids.iter().any(|keep| keep == id));
@@ -2766,14 +2788,6 @@ impl QueryPane {
                 target::TargetChoice { id: connection.id.clone(), name: connection.name.clone(), engine: connection.engine.as_str().to_owned(), connected, databases }
             })
             .collect();
-        // 在选择器里点了“连接”的那条连上了：直接绑到它的默认库，弹层留着可以再换库。
-        if let Some(pending) = self.target_picker.pending.clone() {
-            if self.target_choices.iter().any(|choice| choice.id == pending && choice.connected) {
-                self.target_picker.pending = None;
-                self.target_picker.focus = Some(pending.clone());
-                self.queue_connection(&pending);
-            }
-        }
         cx.notify();
     }
 
@@ -2865,10 +2879,13 @@ impl QueryPane {
         cx.notify();
     }
 
-    /// 选择器里连接一条未打开的连接：请外壳按需连接，连上后由 adopt_navigation 绑定。
+    /// 选择器里连接一条未打开的连接：请外壳按需连接，并把发起它的查询工作项一并交给外壳；
+    /// 连接完成/失败/重试只回这个工作项，连上后由外壳把默认库绑回它。
     pub fn connect_target(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.connect_request = Some(id.to_owned());
-        self.target_picker.pending = Some(id.to_owned());
+        let Some(tab_id) = self.desk.active_id().map(str::to_owned) else { return };
+        self.connect_request = Some(TargetConnectRequest { tab_id, connection_id: id.to_owned() });
+        // 立即显示“正在连接”；下一帧以外壳按发起工作项下发的待连接为准。
+        self.pending_target = Some(id.to_owned());
         cx.notify();
     }
 
@@ -2884,8 +2901,17 @@ impl QueryPane {
         });
     }
 
-    pub fn take_connect_request(&mut self) -> Option<String> {
+    pub fn take_connect_request(&mut self) -> Option<TargetConnectRequest> {
         self.connect_request.take()
+    }
+
+    /// 外壳下发的待连接目标（只属于当前活动查询工作项）；用于目标弹层里的“正在连接/等待密码”。
+    pub fn set_pending_target(&mut self, connection: Option<&str>, cx: &mut Context<Self>) {
+        let next = connection.map(str::to_owned);
+        if self.pending_target != next {
+            self.pending_target = next;
+            cx.notify();
+        }
     }
 
     /// 选定“连接 + 库”：换连接时先绑连接，再落到所选的库；完成后关闭弹层。
@@ -4081,9 +4107,16 @@ impl QueryPane {
         // 一个“实例 › 库”按钮，点开是双栏弹层（连接 | 库）；弹层是 deferred 浮层，挂在哪儿都画在最上面。
         let metrics = self.density.metrics();
         let target = self.desk.target();
-        let (connection_id, connection_name, database, engine) = target
+        let (connection_id, database, engine) = target
             .as_ref()
-            .map(|target| (target.connection_id.clone(), target.connection_name.clone(), target.database.clone(), target.engine.clone()))
+            .map(|target| (target.connection_id.clone(), target.database.clone(), target.engine.clone()))
+            .unwrap_or_default();
+        // 连接改名后外壳下发新展示名：目标按钮用最新名字，执行目标身份（连接 + 库）不变。
+        let connection_name = self
+            .desk
+            .active_id()
+            .and_then(|id| self.tab_connection_names.get(id).cloned())
+            .or_else(|| target.as_ref().map(|target| target.connection_name.clone()))
             .unwrap_or_default();
         let env = self.desk.environment_of(&connection_id);
         let (env_tone, env_label) = self.resolve_env_display(&env).unwrap_or_default();
@@ -4100,6 +4133,7 @@ impl QueryPane {
             p,
             entity,
             self.frame_spinner(4),
+            self.pending_target.as_deref(),
         ) {
             items.push(popover);
         }
@@ -8682,6 +8716,36 @@ mod tests {
             assert_eq!(pane.read(cx).desk.active_note(), "");
         })
         .unwrap();
+    }
+
+    /// 选择器里对未打开连接点“连接”：请求带着发起它的查询工作项一起交给外壳，
+    /// 页面只按外壳下发的活动项待连接显示“正在连接”，不是页面全局的待连接状态。
+    #[gpui_kit::test]
+    fn connecting_an_unopened_target_asks_the_shell_for_the_originating_tab(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", "select 1")), Some("q"), Locale::ZhCn, window, cx);
+                pane.target_choices = vec![super::target::TargetChoice {
+                    id: "pg".into(),
+                    name: "Atlas".into(),
+                    engine: "postgres".into(),
+                    connected: false,
+                    databases: Vec::new(),
+                }];
+                pane.connect_target("pg", cx);
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let request = pane.update(cx, |pane, _| pane.take_connect_request()).expect("向外壳请求连接");
+            assert_eq!(request.tab_id, "q", "请求带着发起连接的工作项");
+            assert_eq!(request.connection_id, "pg");
+            assert_eq!(pane.read(cx).pending_target.as_deref(), Some("pg"), "发起项显示正在连接");
+            // 外壳下发的待连接只属于当前活动项；切走后下发 None，页面不再替别人显示“正在连接”。
+            pane.update(cx, |pane, cx| pane.set_pending_target(None, cx));
+            assert_eq!(pane.read(cx).pending_target, None);
+        });
     }
 
     /// 一条连接都没有时，选择器说清楚“还没有连接”并给出新建入口，而不是“没有匹配的连接”。

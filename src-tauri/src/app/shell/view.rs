@@ -1283,10 +1283,13 @@ impl Workbench {
         // 密度和语言一样每帧下发：消息页、右侧面板的行高与控件高度立即跟着变。
         let density = self.model.shell.density;
         let env_tags = self.model.env_tags.clone();
+        // 待连接目标按发起它的活动查询工作项取：切到别的页签不会显示或绑定到别人的连接。
+        let pending_target = self.model.pending_target_connection();
         let effect = self.query.update(cx, |pane, cx| {
             pane.remember_environments(environments);
             pane.remember_env_tags(env_tags);
             pane.set_query_timeout_sec(timeout);
+            pane.set_pending_target(pending_target.as_deref(), cx);
             if pane.set_density(density) {
                 cx.notify();
             }
@@ -1416,7 +1419,8 @@ impl Workbench {
             .active_tab()
             .map(|tab| format!("{}#{}", tab.id, tab.epoch))
             .unwrap_or_default();
-        let key = format!("{:?}:{spec}", self.model.tool);
+        // 身份而不是完整规格：连接改名/环境变化只改展示字段，同一对象不重绑、不重读、不丢暂存。
+        let key = tool_identity(self.model.tool, &spec);
         if self.applied_tool.as_deref() == Some(key.as_str()) {
             return;
         }
@@ -1428,7 +1432,7 @@ impl Workbench {
         match self.model.tool {
             WorkTool::Table => {
                 // 同一张表在结构/查询间来回切换时不要重新拉取：重开会清空尚未提交的暂存。
-                if self.table_view_spec.as_deref() != Some(spec.as_str()) {
+                if !self.table_view_spec.as_deref().is_some_and(|seen| same_object_spec(seen, &spec)) {
                     self.table_view_spec = Some(spec.clone());
                     let page_size = u64::try_from(self.model.settings.page_size.max(1)).unwrap_or(1);
                     let prod = self.prod_for(&target);
@@ -2431,11 +2435,32 @@ impl Workbench {
     }
 
     /// 连接成功的续接动作执行一次；连接失败的留在重试入口里，不丢用户想打开的对象。
+    /// 动作只回发起它的工作项：发起项已关闭（或标签 id 被新工作项回收）就丢弃，
+    /// 不落回当时活动的其他页签；需要重放的执行先切回原查询工作项。
     fn run_connect_intents(&mut self, cx: &mut Context<Self>) {
         for intent in self.model.take_ready_intents() {
+            if !self.model.intent_origin_alive(&intent) {
+                continue;
+            }
             if let Some(spec) = intent.spec.clone() {
                 // 按排队时的对象重放，不重新读当前焦点。
                 self.model.object_spec = Some(spec);
+            }
+            if intent.action == super::conn_modal::ConnectAction::ConnectOnly {
+                // 目标选择器里点“连接”：只绑回发起连接的工作项（连接 + 默认库）。
+                if let Some(origin) = intent.origin.as_ref() {
+                    if self.model.bind_query_target_from_connection(origin, &intent.connection_id) {
+                        cx.notify();
+                    }
+                }
+                continue;
+            }
+            if intent.action == super::conn_modal::ConnectAction::Run {
+                if let Some(origin) = intent.origin.as_ref() {
+                    if self.model.active_tab.as_deref() != Some(origin.work_item.as_str()) {
+                        let _ = self.model.activate_item(&origin.work_item);
+                    }
+                }
             }
             self.model.connections.selected = Some(intent.connection_id.clone());
             match intent.action {
@@ -3903,9 +3928,18 @@ impl Workbench {
             self.model.queue_connect(super::conn_modal::ConnectIntent::new(id, super::conn_modal::ConnectAction::Expand, None));
         }
         // 表数据页的“重试”在连接没打开时同样走按需连接；连上后 refresh_tree_on_connect 触发重读。
-        // 查询页目标选择器里点了“连接”：同一条按需连接入口。
-        if let Some(id) = self.query.update(cx, |pane, _| pane.take_connect_request()) {
-            self.model.queue_connect(super::conn_modal::ConnectIntent::new(id, super::conn_modal::ConnectAction::ConnectOnly, None));
+        // 查询页目标选择器里点了“连接”：同一条按需连接入口，但记下发起它的查询工作项，
+        // 连接完成/失败/重试只回送这一项，不绑到当时活动的其他页签。
+        if let Some(request) = self.query.update(cx, |pane, _| pane.take_connect_request()) {
+            let mut intent = super::conn_modal::ConnectIntent::new(
+                request.connection_id,
+                super::conn_modal::ConnectAction::ConnectOnly,
+                None,
+            );
+            if let Some(origin) = self.model.intent_origin(&request.tab_id) {
+                intent = intent.with_origin(origin.work_item, origin.epoch);
+            }
+            self.model.queue_connect(intent);
         }
         if let Some(id) = self.structure.update(cx, |pane, _| pane.take_connect_request()) {
             self.model.queue_connect(super::conn_modal::ConnectIntent::new(id, super::conn_modal::ConnectAction::Expand, None));
@@ -4154,6 +4188,25 @@ const AUTO_UPDATE_DELAY: std::time::Duration = std::time::Duration::from_secs(20
 enum UpdateMessage {
     Progress(u64, Option<u64>),
     Downloaded(Box<Result<crate::release::check::VerifiedPackage, String>>),
+}
+
+/// 表数据/结构/管理工作项的重绑键：同一对象（连接/库/模式/对象/引擎）只算一次，
+/// 连接名与环境只是展示字段，改名不触发重新绑定或重读。
+fn tool_identity(tool: WorkTool, spec: &str) -> String {
+    match ObjectTarget::parse(spec) {
+        Some(target) => format!(
+            "{:?}:{}|{}|{}|{}|{}",
+            tool, target.connection_id, target.database, target.schema, target.name, target.engine
+        ),
+        None => format!("{:?}:{spec}", tool),
+    }
+}
+
+fn same_object_spec(a: &str, b: &str) -> bool {
+    match (ObjectTarget::parse(a), ObjectTarget::parse(b)) {
+        (Some(a), Some(b)) => a.same_target(&b),
+        _ => a == b,
+    }
 }
 
 /// 网格里的实际表是否就是这条规格指向的对象。MySQL 的对象没有 schema，
