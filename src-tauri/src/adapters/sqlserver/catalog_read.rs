@@ -6,6 +6,9 @@ use crate::catalog::read::{
     definition_failure, finish_kinds, read_failure, requested_limit, search_quota, unloaded_database, CatalogSearch, ObjectPageBody, ObjectWindow,
     SEARCH_PER_CONNECTION, SEARCH_PER_DATABASE,
 };
+use crate::catalog::search::{
+    decode_hit_row, CatalogHit, EngineSearchResult, SearchFailure, SearchFailureKind, TruncatedScope, UnsearchedScope,
+};
 
 use super::catalog::{kind_sql, listed_kinds, metadata_sql, sqlserver_qualified};
 
@@ -393,6 +396,256 @@ pub(in crate::adapters) async fn text_rows(client: &TdsHandle, sql: &str) -> Res
         );
     }
     Ok(rows)
+}
+
+const SQLSERVER_SEARCH_DATABASES: &str =
+    "SELECT name FROM sys.databases WHERE state = 0 AND (database_id > 4 OR name = DB_NAME()) AND HAS_DBACCESS(name) = 1 ORDER BY name";
+const SQLSERVER_SEARCH_NO_ACCESS: &str =
+    "SELECT name FROM sys.databases WHERE state = 0 AND database_id > 4 AND COALESCE(HAS_DBACCESS(name), 0) = 0 ORDER BY name";
+const SQLSERVER_SYSTEM_DATABASES: [&str; 4] = ["master", "tempdb", "model", "msdb"];
+const SQLSERVER_ENTRY_OBJECT_TYPES: &str = "'U', 'V', 'FN', 'IF', 'TF', 'AF', 'FT', 'P', 'PC', 'TR', 'SO'";
+
+fn sqlserver_literal(value: &str) -> String {
+    format!("N'{}'", value.replace('\'', "''"))
+}
+
+/// 统一对象与列搜索的并集：一个库里的表/视图/函数/过程/触发器/序列与表/视图列。
+/// 目录视图都按三段名限定，在同一条会话上读别的库，不发 USE；库名只作为标识符与字面量出现。
+pub(in crate::adapters) fn sqlserver_entry_union(database: &str, pattern: &str) -> String {
+    let db = sqlserver_bracket(database);
+    let db_name = sqlserver_literal(database);
+    let pattern = sqlserver_literal(pattern);
+    let objects = format!(
+        "SELECT 0 AS grp, {db_name} AS db, s.name AS sch, o.name AS obj, \
+            CASE o.type WHEN 'V' THEN 'view' WHEN 'P' THEN 'procedure' WHEN 'PC' THEN 'procedure' WHEN 'SO' THEN 'sequence' \
+                WHEN 'TR' THEN 'trigger' WHEN 'FN' THEN 'function' WHEN 'IF' THEN 'function' WHEN 'TF' THEN 'function' \
+                WHEN 'AF' THEN 'function' WHEN 'FT' THEN 'function' ELSE 'table' END AS objkind, \
+            N'' AS sig, \
+            CASE WHEN o.type = 'TR' THEN (SELECT p.name FROM {db}.sys.objects p WHERE p.object_id = o.parent_object_id) ELSE N'' END AS rel, \
+            N'' AS col, N'' AS typ \
+            FROM {db}.sys.objects o JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+            WHERE o.is_ms_shipped = 0 AND o.type IN ({SQLSERVER_ENTRY_OBJECT_TYPES}) \
+              AND LOWER(o.name) LIKE LOWER({pattern}) ESCAPE '\\'"
+    );
+    let columns = format!(
+        "SELECT 1 AS grp, {db_name} AS db, s.name AS sch, o.name AS obj, \
+            CASE o.type WHEN 'V' THEN 'view' ELSE 'table' END AS objkind, \
+            N'' AS sig, N'' AS rel, c.name AS col, ty.name AS typ \
+            FROM {db}.sys.columns c JOIN {db}.sys.objects o ON o.object_id = c.object_id \
+            JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+            JOIN {db}.sys.types ty ON ty.user_type_id = c.user_type_id \
+            WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V') \
+              AND LOWER(c.name) LIKE LOWER({pattern}) ESCAPE '\\'"
+    );
+    format!("{objects} UNION ALL {columns}")
+}
+
+/// 执行一条目录搜索语句并收齐所有文本格；保留驱动错误，供失败分类使用。
+async fn tds_search_rows(client: &TdsHandle, sql: &str) -> Result<Vec<Vec<String>>, tiberius::error::Error> {
+    use futures::TryStreamExt;
+    let params: &[&dyn tiberius::ToSql] = &[];
+    let mut locked = client.lock().await;
+    let mut stream = locked.query(sql, params).await?;
+    let mut rows = Vec::new();
+    while let Some(item) = stream.try_next().await? {
+        let Some(row) = item.into_row() else { continue };
+        let width = row.len();
+        let mut cells = Vec::with_capacity(width);
+        for index in 0..width {
+            let text = match row.try_get::<&str, _>(index) {
+                Ok(Some(value)) => value.to_owned(),
+                _ => row
+                    .try_get::<i64, _>(index)
+                    .ok()
+                    .flatten()
+                    .map(|value| value.to_string())
+                    .or_else(|| row.try_get::<i32, _>(index).ok().flatten().map(|value| value.to_string()))
+                    .unwrap_or_default(),
+            };
+            cells.push(text);
+        }
+        rows.push(cells);
+    }
+    Ok(rows)
+}
+
+async fn sqlserver_search_current(client: &TdsHandle) -> Result<String, SearchFailure> {
+    let rows = tds_search_rows(client, "SELECT DB_NAME()")
+        .await
+        .map_err(|error| sqlserver_search_failure("", &error))?;
+    rows.first()
+        .and_then(|row| row.first())
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .ok_or_else(|| SearchFailure::new("", SearchFailureKind::Unavailable, None))
+}
+
+async fn sqlserver_entry_count(client: &TdsHandle, database: &str, pattern: &str) -> Result<usize, SearchFailure> {
+    let sql = format!("SELECT COUNT(*) FROM ({}) u", sqlserver_entry_union(database, pattern));
+    let rows = tds_search_rows(client, &sql)
+        .await
+        .map_err(|error| sqlserver_search_failure(database, &error))?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0))
+}
+
+/// 一个库从 `offset` 起取 `take` 条对象或列命中，并报告读不出的行数。
+async fn sqlserver_entry_page(
+    client: &TdsHandle,
+    database: &str,
+    pattern: &str,
+    offset: usize,
+    take: usize,
+) -> Result<(Vec<CatalogHit>, usize), SearchFailure> {
+    let sql = format!(
+        "SELECT grp, db, sch, obj, objkind, sig, rel, col, typ FROM ({}) u \
+         ORDER BY db, grp, sch, obj, objkind, sig, rel, col, typ OFFSET {offset} ROWS FETCH NEXT {take} ROWS ONLY",
+        sqlserver_entry_union(database, pattern)
+    );
+    let rows = tds_search_rows(client, &sql)
+        .await
+        .map_err(|error| sqlserver_search_failure(database, &error))?;
+    let mut hits = Vec::new();
+    let mut skipped = 0usize;
+    for cells in rows {
+        match decode_hit_row(&cells) {
+            Some(hit) => hits.push(hit),
+            None => skipped += 1,
+        }
+    }
+    Ok((hits, skipped))
+}
+
+/// 统一对象与列搜索入口：当前库与同一连接上可访问的其他用户库，名额按库分配、失败按库报告；
+/// 系统库与当前用户没有权限的库如实报告为未搜索范围，不伪装成无匹配。
+pub(in crate::adapters) async fn search_entries(client: &TdsHandle, pattern: &str) -> EngineSearchResult {
+    let mut result = EngineSearchResult { kinds: listed_kinds().to_vec(), ..EngineSearchResult::default() };
+    let current = match sqlserver_search_current(client).await {
+        Ok(current) => current,
+        Err(failure) => return EngineSearchResult::failed(failure),
+    };
+    let mut scope_failure = false;
+    match tds_search_rows(client, SQLSERVER_SEARCH_NO_ACCESS).await {
+        Ok(rows) => {
+            for name in rows.iter().filter_map(|row| row.first()).filter(|name| !name.is_empty()) {
+                result.unsearched.push(UnsearchedScope::no_access(name));
+            }
+        }
+        Err(error) => {
+            result.failures.push(sqlserver_search_failure("", &error));
+            scope_failure = true;
+        }
+    }
+    let databases = match tds_search_rows(client, SQLSERVER_SEARCH_DATABASES).await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|mut row| if row.is_empty() { None } else { Some(row.swap_remove(0)) })
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            // 读不到库清单时至少搜当前库，并说明原因（只报一次范围失败）。
+            if !scope_failure {
+                result.failures.push(sqlserver_search_failure("", &error));
+            }
+            vec![current.clone()]
+        }
+    };
+    for name in SQLSERVER_SYSTEM_DATABASES {
+        result.unsearched.push(UnsearchedScope::system_database(name));
+    }
+    result.databases = databases.clone();
+    let mut counts = Vec::new();
+    for database in &databases {
+        match sqlserver_entry_count(client, database, pattern).await {
+            Ok(0) => {}
+            Ok(total) => counts.push((database.clone(), total)),
+            Err(failure) => result.failures.push(failure),
+        }
+    }
+    let quota = search_quota(&counts, SEARCH_PER_DATABASE, SEARCH_PER_CONNECTION);
+    for ((database, total), (_, take)) in counts.iter().zip(&quota) {
+        if *take > 0 {
+            match sqlserver_entry_page(client, database, pattern, 0, *take).await {
+                Ok((hits, skipped)) => {
+                    result.hits.extend(hits);
+                    if skipped > 0 {
+                        result.failures.push(SearchFailure::undecodable(database, skipped));
+                    }
+                }
+                Err(failure) => {
+                    result.failures.push(failure);
+                    continue;
+                }
+            }
+        }
+        if *take < *total {
+            result.truncated.push(TruncatedScope {
+                database: database.clone(),
+                fetched: *take,
+                remaining: Some(total - take),
+            });
+        }
+    }
+    result
+}
+
+/// 展开一个被截断的库：按名字顺序从 `offset` 起再取 `limit` 条，并给出之后还剩多少。
+pub(in crate::adapters) async fn search_entries_more(
+    client: &TdsHandle,
+    database: &str,
+    pattern: &str,
+    offset: usize,
+    limit: usize,
+) -> EngineSearchResult {
+    let mut result = EngineSearchResult { kinds: listed_kinds().to_vec(), ..EngineSearchResult::default() };
+    result.databases.push(database.to_owned());
+    let total = match sqlserver_entry_count(client, database, pattern).await {
+        Ok(total) => total,
+        Err(failure) => return EngineSearchResult::failed(failure),
+    };
+    if offset >= total {
+        return result;
+    }
+    let take = limit.min(total - offset);
+    match sqlserver_entry_page(client, database, pattern, offset, take).await {
+        Ok((hits, skipped)) => {
+            result.hits = hits;
+            if skipped > 0 {
+                result.failures.push(SearchFailure::undecodable(database, skipped));
+            }
+        }
+        Err(failure) => return EngineSearchResult::failed(failure),
+    }
+    let remaining = total.saturating_sub(offset + take);
+    if remaining > 0 {
+        result.truncated.push(TruncatedScope {
+            database: database.to_owned(),
+            fetched: take,
+            remaining: Some(remaining),
+        });
+    }
+    result
+}
+
+/// 服务器拒绝读取元数据时的类别：229/230/262/297 是权限不足；
+/// 其它服务器错误号算无法确定，没有服务器错误号（IO/协议层）算连接不可用。
+pub(in crate::adapters) fn sqlserver_failure_kind(code: Option<i64>) -> SearchFailureKind {
+    match code {
+        Some(229 | 230 | 262 | 297) => SearchFailureKind::Permission,
+        Some(_) => SearchFailureKind::Unrecognized,
+        None => SearchFailureKind::Unavailable,
+    }
+}
+
+fn sqlserver_search_failure(database: &str, error: &tiberius::error::Error) -> SearchFailure {
+    let code = match error {
+        tiberius::error::Error::Server(token) => Some(i64::from(token.code())),
+        _ => None,
+    };
+    SearchFailure::new(database, sqlserver_failure_kind(code), Some(crate::error_text::chain(error)))
 }
 
 #[cfg(test)]

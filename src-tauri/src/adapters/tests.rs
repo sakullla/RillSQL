@@ -849,3 +849,258 @@ fn engine_specific_english_lives_in_the_adapters() {
         "the primary key's CLUSTERED / NONCLUSTERED option (SQL Server's default is assumed)"
     );
 }
+
+/// R2 统一对象与列搜索（ADR-4）：各引擎搜索 SQL 的形状、系统/跨库边界与失败类别映射。
+/// 纯映射测试：不连接数据库，SQL 由通用夹具里的对象/列/库名形状直接断言。
+mod object_search_backend_tests {
+    use crate::adapters::mysql::catalog_read::{mysql_entry_fetch_sql, mysql_entry_union, mysql_failure_kind};
+    use crate::adapters::postgres::catalog_read::{postgres_entry_union, postgres_failure_kind};
+    use crate::adapters::sqlite::catalog_read::{sqlite_entry_union, sqlite_failure_kind};
+    use crate::adapters::sqlserver::catalog_read::{sqlserver_entry_union, sqlserver_failure_kind};
+    use crate::catalog::model::{Engine, ObjectKind};
+    use crate::catalog::read::{search_catalog_database, search_catalog_objects};
+    use crate::catalog::search::{
+        assemble_search_report, search_session, search_session_more, ConnectionSearchOutcome, ConnectionSearchPart, SearchFailureKind, SearchRequest,
+        SearchStatus, UnsearchedReason, UnsearchedScope,
+    };
+    use crate::connections::CatalogSession;
+
+    #[test]
+    fn postgres_entries_cover_objects_and_columns_without_system_schemas() {
+        let union = postgres_entry_union();
+        for fragment in [
+            "pg_class",
+            "pg_proc",
+            "pg_attribute",
+            "c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')",
+            "CASE c.relkind WHEN 'v' THEN 'view'",
+            "CASE p.prokind WHEN 'p' THEN 'procedure'",
+            "pg_get_function_identity_arguments",
+            "pg_catalog.format_type",
+        ] {
+            assert!(union.contains(fragment), "缺少 {fragment}: {union}");
+        }
+        assert!(union.contains("n.nspname NOT LIKE 'pg_%'"), "系统模式不搜: {union}");
+        assert!(union.contains("n.nspname <> 'information_schema'"), "{union}");
+        assert!(union.contains("c.relname ILIKE $1"), "对象按名字命中: {union}");
+        assert!(union.contains("a.attname ILIKE $1"), "列按名字命中: {union}");
+        assert!(union.contains("p.proname ILIKE $1"), "例程按名字命中: {union}");
+        assert_eq!(union.matches("ESCAPE '\\'").count(), 3, "三段都用反斜杠转义通配符: {union}");
+        assert!(!union.contains("ILIKE '%"), "检索词由参数给，不拼进 SQL: {union}");
+        assert!(!union.contains("pg_toast"), "系统表不进用户搜索: {union}");
+    }
+
+    #[test]
+    fn postgres_failure_and_scope_mapping() {
+        assert_eq!(postgres_failure_kind(Some("42501")), SearchFailureKind::Permission);
+        assert_eq!(postgres_failure_kind(Some("42P01")), SearchFailureKind::Unrecognized);
+        assert_eq!(postgres_failure_kind(None), SearchFailureKind::Unavailable);
+        let other = UnsearchedScope::cross_database("other_db");
+        assert_eq!(other.reason, UnsearchedReason::CrossDatabase);
+        assert!(other.reason.blocks_no_match(), "跨库未搜不能当成无匹配");
+        let system = UnsearchedScope::system_scope("shop", "pg_catalog");
+        assert_eq!(system.reason, UnsearchedReason::SystemScope);
+        assert!(!system.reason.blocks_no_match());
+    }
+
+    #[test]
+    fn mysql_entries_cover_objects_columns_and_skip_system_schemas() {
+        let pattern = "CONVERT(X'256d617025' USING utf8mb4)";
+        let union = mysql_entry_union(pattern, &[]);
+        for fragment in [
+            "information_schema.tables",
+            "information_schema.routines",
+            "information_schema.triggers",
+            "information_schema.events",
+            "information_schema.columns",
+            "JOIN information_schema.tables t ON t.table_schema = c.table_schema",
+        ] {
+            assert!(union.contains(fragment), "缺少 {fragment}: {union}");
+        }
+        assert_eq!(
+            union.matches("NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')").count(),
+            5,
+            "五段都排除系统库: {union}"
+        );
+        assert!(union.contains("LOWER(c.column_name) LIKE CONVERT"), "列按名字命中: {union}");
+        assert!(union.contains("'trigger'") && union.contains("LOWER(status)"), "触发器与事件覆盖: {union}");
+
+        let fetch = mysql_entry_fetch_sql(pattern, &["shop_archive"], &[("shop'x", 10, 5)]);
+        assert!(fetch.contains("LIMIT 5 OFFSET 10"), "{fetch}");
+        assert_eq!(fetch.matches("LIMIT ").count(), 1, "完整的库不加 LIMIT: {fetch}");
+        assert!(!fetch.contains("shop'x") && !fetch.contains("shop_archive"), "库名只以十六进制出现: {fetch}");
+        assert!(!fetch.to_lowercase().contains("over ("), "不用窗口函数: {fetch}");
+
+        assert_eq!(mysql_failure_kind(Some(1142)), SearchFailureKind::Permission);
+        assert_eq!(mysql_failure_kind(Some(1044)), SearchFailureKind::Permission);
+        assert_eq!(mysql_failure_kind(Some(1054)), SearchFailureKind::Unrecognized);
+        assert_eq!(mysql_failure_kind(None), SearchFailureKind::Unavailable);
+    }
+
+    #[test]
+    fn sqlite_entries_cover_objects_columns_and_quote_names() {
+        let union = sqlite_entry_union("main");
+        for fragment in [
+            "\"main\".sqlite_master",
+            "type IN ('table', 'view', 'trigger')",
+            "name NOT LIKE 'sqlite_%'",
+            "pragma_table_info(m.name, 'main')",
+            "m.type IN ('table', 'view')",
+        ] {
+            assert!(union.contains(fragment), "缺少 {fragment}: {union}");
+        }
+        assert!(union.contains("LOWER(p.name) LIKE LOWER(?1)"), "列按名字命中: {union}");
+        assert!(union.contains("CASE m.type WHEN 'view' THEN 'view' ELSE 'table' END"), "{union}");
+        assert!(sqlite_entry_union("").contains("\"main\".sqlite_master WHERE"), "空库名按 main");
+
+        let attached = sqlite_entry_union("aux'x");
+        assert!(attached.contains("\"aux'x\".sqlite_master"), "库名按标识符加引号: {attached}");
+        assert!(attached.contains("'aux''x'"), "库名字面量按单引号转义: {attached}");
+
+        assert_eq!(sqlite_failure_kind(Some("23"), ""), SearchFailureKind::Permission);
+        assert_eq!(sqlite_failure_kind(Some("1"), "no such table: map"), SearchFailureKind::Unrecognized);
+        assert_eq!(sqlite_failure_kind(None, "disk I/O error"), SearchFailureKind::Unavailable);
+        assert_eq!(
+            sqlite_failure_kind(Some("1"), "not authorized"),
+            SearchFailureKind::Permission,
+            "没有授权码时按固定的授权拒绝文案回退"
+        );
+    }
+
+    #[test]
+    fn sqlserver_entries_use_three_part_names_and_report_scopes() {
+        let union = sqlserver_entry_union("au]dit", "%map%");
+        assert!(union.contains("[au]]dit].sys.objects"), "三段名并转义方括号: {union}");
+        assert!(union.contains("[au]]dit].sys.columns"), "{union}");
+        assert!(union.contains("[au]]dit].sys.types"), "列类型从目标库的类型表读: {union}");
+        assert!(!union.contains("TYPE_NAME("), "TYPE_NAME 只认当前库，不用: {union}");
+        assert!(
+            union.contains("o.type IN ('U', 'V', 'FN', 'IF', 'TF', 'AF', 'FT', 'P', 'PC', 'TR', 'SO')"),
+            "对象种类与树一致: {union}"
+        );
+        assert!(union.contains("LOWER(o.name) LIKE LOWER(N'%map%') ESCAPE '\\'"), "{union}");
+        assert!(union.contains("LOWER(c.name) LIKE LOWER(N'%map%') ESCAPE '\\'"), "{union}");
+        assert!(union.contains("o.is_ms_shipped = 0"), "系统对象不搜: {union}");
+        assert!(union.contains("CASE WHEN o.type = 'TR' THEN (SELECT p.name FROM [au]]dit].sys.objects p"), "触发器带所属表: {union}");
+        let quoted = sqlserver_entry_union("shop", "o'brien");
+        assert!(quoted.contains("LOWER(N'o''brien')"), "模式里的单引号翻倍: {quoted}");
+        assert!(quoted.contains("N'shop' AS db"), "命中的库名作为字面量: {quoted}");
+
+        assert_eq!(sqlserver_failure_kind(Some(229)), SearchFailureKind::Permission);
+        assert_eq!(sqlserver_failure_kind(Some(262)), SearchFailureKind::Permission);
+        assert_eq!(sqlserver_failure_kind(Some(208)), SearchFailureKind::Unrecognized);
+        assert_eq!(sqlserver_failure_kind(None), SearchFailureKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn search_without_a_session_is_reported_and_never_becomes_no_match() {
+        let request = SearchRequest::new("map");
+        let result = search_session(&CatalogSession::Scripted, Engine::Sqlite, &request).await;
+        assert!(result.hits.is_empty());
+        assert!(
+            result.failures.iter().any(|failure| failure.kind == SearchFailureKind::Unavailable),
+            "探针会话没有可查询的数据库: {result:?}"
+        );
+        let report = assemble_search_report(
+            "map",
+            vec![ConnectionSearchPart {
+                connection_id: "c1".to_owned(),
+                connection: "Demo".to_owned(),
+                engine: Engine::Sqlite,
+                outcome: ConnectionSearchOutcome::Searched(result),
+            }],
+        );
+        assert_eq!(report.status, SearchStatus::Incomplete);
+        assert!(!report.no_match(), "失败的搜索不能变成无匹配");
+        assert!(!report.coverage.complete);
+    }
+
+    #[tokio::test]
+    async fn non_relational_engines_are_never_searched_for_objects() {
+        let request = SearchRequest::new("map");
+        let result = search_session(&CatalogSession::Scripted, Engine::Redis, &request).await;
+        assert!(result.hits.is_empty());
+        assert_eq!(result.unsearched.len(), 1);
+        assert_eq!(result.unsearched[0].reason, UnsearchedReason::UnsupportedEngine);
+        let report = assemble_search_report("map", vec![ConnectionSearchPart::searched("c3", "Cache", Engine::Mongodb, result)]);
+        assert!(report.hits.is_empty());
+        assert_eq!(report.coverage.unsearched_connections.len(), 1);
+        assert_eq!(report.coverage.unsearched_connections[0].reason, UnsearchedReason::UnsupportedEngine);
+        assert!(!report.connections[0].searched);
+        assert_eq!(report.status, SearchStatus::Incomplete);
+        assert!(!report.no_match());
+    }
+
+    #[tokio::test]
+    async fn legacy_tree_search_interface_still_answers_and_reports_failure() {
+        let legacy = search_catalog_objects(&CatalogSession::Scripted, Engine::Postgres, "map").await;
+        assert!(legacy.hits.is_empty());
+        assert!(!legacy.failures.is_empty(), "旧树搜索接口保留，探针会话按失败报告：{legacy:?}");
+        let expanded = search_catalog_database(&CatalogSession::Scripted, Engine::Postgres, "map", "shop", 0).await;
+        assert!(expanded.hits.is_empty());
+        assert!(!expanded.failures.is_empty(), "旧树搜索按库展开仍可调用并按失败报告：{expanded:?}");
+    }
+
+    /// 端到端：真实 SQLite 会话上的对象与列命中、完整路径、覆盖完整时的无匹配与按库展开。
+    #[tokio::test]
+    async fn sqlite_search_session_returns_objects_and_columns_with_coverage() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let session = CatalogSession::Sqlite { pool: pool.clone(), foreign_keys: None };
+        for sql in [
+            "CREATE TABLE map_region (map_id INTEGER, region_name TEXT)",
+            "CREATE TABLE order_item (order_id INTEGER, map_key TEXT)",
+            "CREATE VIEW map_view AS SELECT map_id FROM map_region",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned())).execute(&pool).await.unwrap();
+        }
+        let request = SearchRequest::new("map");
+        let result = search_session(&session, Engine::Sqlite, &request).await;
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        assert!(result.truncated.is_empty(), "{:?}", result.truncated);
+        assert_eq!(result.databases, vec!["main".to_owned()]);
+        assert_eq!(result.kinds, vec![ObjectKind::Table, ObjectKind::View, ObjectKind::Trigger]);
+
+        let report = assemble_search_report("map", vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Sqlite, result)]);
+        assert_eq!(report.status, SearchStatus::Complete, "{report:?}");
+        assert!(report.coverage.complete);
+        let objects: Vec<&str> = report.hits.iter().filter(|hit| hit.column().is_none()).map(|hit| hit.name()).collect();
+        let columns: Vec<&str> = report.hits.iter().filter_map(|hit| hit.column()).collect();
+        assert!(objects.contains(&"map_region") && objects.contains(&"map_view"), "{objects:?}");
+        assert!(columns.contains(&"map_id") && columns.contains(&"map_key"), "{columns:?}");
+        assert_eq!(objects.len() + columns.len(), report.hits.len(), "五条命中：两个对象、三列");
+        let column_hit = report.hits.iter().find(|hit| hit.column() == Some("map_key")).expect("列命中");
+        assert_eq!(column_hit.object_name(), "order_item");
+        assert_eq!(column_hit.kind(), ObjectKind::Table);
+        assert_eq!(column_hit.path(), "Demo / main / order_item / map_key");
+        assert!(
+            matches!(column_hit, crate::catalog::search::SearchHit::Column { data_type, .. } if data_type == "TEXT"),
+            "列类型来自元数据：{column_hit:?}"
+        );
+
+        // 覆盖完整且确实没有命中才是 NoMatch；不匹配的检索词不会报错。
+        let empty = search_session(&session, Engine::Sqlite, &SearchRequest::new("no_such_object_zzz")).await;
+        assert!(empty.failures.is_empty(), "{:?}", empty.failures);
+        let report = assemble_search_report(
+            "no_such_object_zzz",
+            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Sqlite, empty)],
+        );
+        assert!(report.hits.is_empty());
+        assert_eq!(report.status, SearchStatus::NoMatch, "{report:?}");
+
+        // 按库展开一页：偏移接着上一次取到的走，并报告之后还剩多少。
+        let more = search_session_more(&session, Engine::Sqlite, &request, "main", 1, 1).await;
+        assert!(more.failures.is_empty(), "{:?}", more.failures);
+        assert_eq!(more.hits.len(), 1);
+        match &more.hits[0] {
+            crate::catalog::search::CatalogHit::Object { name, .. } => assert_eq!(name, "map_view", "排序后第二行是 map_view 对象"),
+            other => panic!("排序后第二行应是 map_view 对象：{other:?}"),
+        }
+        assert_eq!(more.truncated.len(), 1);
+        assert_eq!(more.truncated[0].remaining, Some(3));
+        pool.close().await;
+    }
+}

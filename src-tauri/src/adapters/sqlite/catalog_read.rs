@@ -7,6 +7,9 @@ use crate::catalog::read::{
     definition_failure, empty_page, read_failure, requested_limit, CatalogSearch, ConnectionBody, ObjectPageBody, ObjectWindow, SEARCH_PER_CONNECTION,
     SEARCH_PER_DATABASE,
 };
+use crate::catalog::search::{
+    decode_hit_row, CatalogHit, EngineSearchResult, SearchFailure, SearchFailureKind, TruncatedScope, UnsearchedScope,
+};
 
 use super::catalog::{listed_kinds, quote_sqlite, sqlite_kind_count_sql, sqlite_kind_page_sql, sqlite_object_page_sql};
 
@@ -258,4 +261,193 @@ pub(in crate::adapters) async fn text_rows(pool: &sqlx::SqlitePool, sql: &str) -
             (0..width).map(|index| sqlite_row(&row, index)).collect()
         })
         .collect())
+}
+
+const SQLITE_SEARCH_KINDS: &[ObjectKind] = &[ObjectKind::Table, ObjectKind::View, ObjectKind::Trigger];
+
+fn sqlite_entry_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// 统一对象与列搜索的并集：这个库的表/视图/触发器与表/视图列。
+/// 库名只作为标识符（按 SQLite 规则加引号）与字符串字面量出现；列用 pragma_table_info 表值函数读元数据。
+pub(in crate::adapters) fn sqlite_entry_union(database: &str) -> String {
+    let database = sqlite_database_or_main(database);
+    let schema = quote_sqlite(database);
+    let literal = sqlite_entry_literal(database);
+    format!(
+        "SELECT 0 AS grp, {literal} AS db, '' AS sch, name AS obj, type AS objkind, '' AS sig, \
+            COALESCE(tbl_name, '') AS rel, '' AS col, '' AS typ \
+            FROM {schema}.sqlite_master \
+            WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite_%' \
+              AND LOWER(name) LIKE LOWER(?1) ESCAPE '\\' \
+         UNION ALL \
+         SELECT 1, {literal}, '', m.name, CASE m.type WHEN 'view' THEN 'view' ELSE 'table' END, '', '', p.name, COALESCE(p.type, '') \
+            FROM {schema}.sqlite_master m JOIN pragma_table_info(m.name, {literal}) p \
+            WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' \
+              AND LOWER(p.name) LIKE LOWER(?1) ESCAPE '\\'"
+    )
+}
+
+async fn sqlite_entry_count(pool: &sqlx::SqlitePool, database: &str, pattern: &str) -> Result<usize, SearchFailure> {
+    let sql = format!("SELECT COUNT(*) FROM ({}) u", sqlite_entry_union(database));
+    let count: Result<i64, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(pattern).fetch_one(pool).await;
+    match count {
+        Ok(value) => Ok(usize::try_from(value).unwrap_or(0)),
+        Err(error) => Err(sqlite_search_failure(database, &error)),
+    }
+}
+
+/// 一个库从 `offset` 起取 `limit` 条对象或列命中，并报告读不出的行数。
+async fn sqlite_entry_page(
+    pool: &sqlx::SqlitePool,
+    database: &str,
+    pattern: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<CatalogHit>, usize), SearchFailure> {
+    let sql = format!(
+        "SELECT grp, db, sch, obj, objkind, sig, rel, col, typ FROM ({}) u \
+         ORDER BY grp, db, sch, obj, objkind, sig, rel, col, typ LIMIT ?2 OFFSET ?3",
+        sqlite_entry_union(database)
+    );
+    let rows: Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(pattern)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await;
+    let rows = rows.map_err(|error| sqlite_search_failure(database, &error))?;
+    let mut hits = Vec::new();
+    let mut skipped = 0usize;
+    for row in &rows {
+        let Some(group) = sqlite_row(row, 0) else {
+            skipped += 1;
+            continue;
+        };
+        let mut cells = vec![group];
+        for index in 1..9 {
+            cells.push(sqlite_row(row, index).unwrap_or_default());
+        }
+        match decode_hit_row(&cells) {
+            Some(hit) => hits.push(hit),
+            None => skipped += 1,
+        }
+    }
+    Ok((hits, skipped))
+}
+
+/// 统一对象与列搜索入口：逐个库（main 与附加库）检索对象与列，名额按库分配、失败按库报告；
+/// temp 是连接临时库，按设计不在对象搜索范围，如实报告为未搜索范围。
+pub(in crate::adapters) async fn search_entries(pool: &sqlx::SqlitePool, pattern: &str) -> EngineSearchResult {
+    let mut result = EngineSearchResult { kinds: SQLITE_SEARCH_KINDS.to_vec(), ..EngineSearchResult::default() };
+    let rows: Result<Vec<(i64, String, String)>, sqlx::Error> = sqlx::query_as("PRAGMA database_list").fetch_all(pool).await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return EngineSearchResult::failed(sqlite_search_failure("", &error)),
+    };
+    for (_, name, _) in &rows {
+        if name == "temp" {
+            result.unsearched.push(UnsearchedScope::system_database("temp"));
+        } else {
+            result.databases.push(name.clone());
+        }
+    }
+    let mut fetched = 0usize;
+    for database in result.databases.clone() {
+        let count = match sqlite_entry_count(pool, &database, pattern).await {
+            Ok(count) => count,
+            Err(failure) => {
+                result.failures.push(failure);
+                continue;
+            }
+        };
+        let left = SEARCH_PER_CONNECTION.saturating_sub(fetched);
+        let take = count.min(SEARCH_PER_DATABASE).min(left);
+        if take > 0 {
+            match sqlite_entry_page(pool, &database, pattern, 0, take).await {
+                Ok((hits, skipped)) => {
+                    result.hits.extend(hits);
+                    if skipped > 0 {
+                        result.failures.push(SearchFailure::undecodable(&database, skipped));
+                    }
+                }
+                Err(failure) => {
+                    result.failures.push(failure);
+                    continue;
+                }
+            }
+            fetched += take;
+        }
+        if take < count {
+            result.truncated.push(TruncatedScope {
+                database: database.clone(),
+                fetched: take,
+                remaining: Some(count - take),
+            });
+        }
+    }
+    result
+}
+
+/// 展开一个被截断的库：按名字顺序从 `offset` 起再取 `limit` 条，并给出之后还剩多少。
+pub(in crate::adapters) async fn search_entries_more(
+    pool: &sqlx::SqlitePool,
+    database: &str,
+    pattern: &str,
+    offset: usize,
+    limit: usize,
+) -> EngineSearchResult {
+    let mut result = EngineSearchResult { kinds: SQLITE_SEARCH_KINDS.to_vec(), ..EngineSearchResult::default() };
+    result.databases.push(database.to_owned());
+    let count = match sqlite_entry_count(pool, database, pattern).await {
+        Ok(count) => count,
+        Err(failure) => return EngineSearchResult::failed(failure),
+    };
+    if offset >= count {
+        return result;
+    }
+    let take = limit.min(count - offset);
+    match sqlite_entry_page(pool, database, pattern, offset, take).await {
+        Ok((hits, skipped)) => {
+            result.hits = hits;
+            if skipped > 0 {
+                result.failures.push(SearchFailure::undecodable(database, skipped));
+            }
+        }
+        Err(failure) => return EngineSearchResult::failed(failure),
+    }
+    let remaining = count.saturating_sub(offset + take);
+    if remaining > 0 {
+        result.truncated.push(TruncatedScope {
+            database: database.to_owned(),
+            fetched: take,
+            remaining: Some(remaining),
+        });
+    }
+    result
+}
+
+/// 服务器/驱动拒绝读取元数据时的类别：23（SQLITE_AUTH）是权限不足；驱动没有更细的结构化信号时
+/// 按授权拒绝的固定消息回退（标注为回退，不覆盖码）。其余带码的算无法确定，不带码的算连接不可用。
+pub(in crate::adapters) fn sqlite_failure_kind(code: Option<&str>, message: &str) -> SearchFailureKind {
+    let lowered = message.to_lowercase();
+    if code == Some("23") || lowered.contains("authorization denied") || lowered.contains("not authorized") {
+        SearchFailureKind::Permission
+    } else if code.is_some() {
+        SearchFailureKind::Unrecognized
+    } else {
+        SearchFailureKind::Unavailable
+    }
+}
+
+fn sqlite_search_failure(database: &str, error: &sqlx::Error) -> SearchFailure {
+    let raw = crate::error_text::chain(error);
+    match error {
+        sqlx::Error::Database(inner) => {
+            let code = inner.code().map(|code| code.to_string());
+            SearchFailure::new(database, sqlite_failure_kind(code.as_deref(), &raw), Some(raw))
+        }
+        _ => SearchFailure::new(database, SearchFailureKind::Unavailable, Some(raw)),
+    }
 }

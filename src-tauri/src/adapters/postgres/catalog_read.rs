@@ -3,7 +3,10 @@
 use crate::catalog::model::{known_row_estimate, parse_kind, DatabaseNode, ObjectKind, ObjectRow, SchemaNode};
 use crate::catalog::read::{
     assemble_postgres, definition_failure, empty_page, finish_kinds, other_database_message, read_failure, requested_limit, CatalogSearch,
-    ObjectPageBody, ObjectWindow, SEARCH_PER_DATABASE,
+    ObjectPageBody, ObjectWindow, SEARCH_PER_CONNECTION, SEARCH_PER_DATABASE,
+};
+use crate::catalog::search::{
+    decode_hit_row, EngineSearchResult, SearchFailure, SearchFailureKind, TruncatedScope, UnsearchedScope,
 };
 
 use super::catalog::{kind_sql, listed_kinds, metadata_sql};
@@ -356,4 +359,181 @@ pub(in crate::adapters) async fn text_rows(client: &tokio_postgres::Client, sql:
                 .collect()
         })
         .collect())
+}
+
+/// 统一对象与列搜索（R2）：当前库用户模式里的表/视图/物化视图/外部表/序列/函数/过程与表/视图列。
+const POSTGRES_ENTRY_OBJECTS: &str = "SELECT 0 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
+    c.relname::text AS obj, \
+    CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' WHEN 'S' THEN 'sequence' ELSE 'table' END AS objkind, \
+    ''::text AS sig, ''::text AS rel, ''::text AS col, ''::text AS typ \
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND c.relname ILIKE $1 ESCAPE '\\'";
+
+const POSTGRES_ENTRY_ROUTINES: &str = "SELECT 0 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
+    p.proname::text AS obj, CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END AS objkind, \
+    pg_get_function_identity_arguments(p.oid) AS sig, ''::text AS rel, ''::text AS col, ''::text AS typ \
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
+      AND p.prokind IN ('f', 'p') AND p.proname ILIKE $1 ESCAPE '\\'";
+
+const POSTGRES_ENTRY_COLUMNS: &str = "SELECT 1 AS grp, current_database()::text AS db, n.nspname::text AS sch, \
+    c.relname::text AS obj, CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END AS objkind, \
+    ''::text AS sig, ''::text AS rel, a.attname::text AS col, \
+    COALESCE(pg_catalog.format_type(a.atttypid, a.atttypmod), '') AS typ \
+    FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' \
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND a.attnum > 0 AND NOT a.attisdropped \
+      AND a.attname ILIKE $1 ESCAPE '\\'";
+
+const POSTGRES_SEARCH_KINDS: &[ObjectKind] = &[
+    ObjectKind::Table,
+    ObjectKind::View,
+    ObjectKind::Function,
+    ObjectKind::Procedure,
+    ObjectKind::Sequence,
+];
+
+/// 对象、例程与列三段的并集；命中行的 9 个文本格见 [`decode_hit_row`]。
+pub(in crate::adapters) fn postgres_entry_union() -> String {
+    format!("({} UNION ALL {} UNION ALL {}) u", POSTGRES_ENTRY_OBJECTS, POSTGRES_ENTRY_ROUTINES, POSTGRES_ENTRY_COLUMNS)
+}
+
+/// 统一对象与列搜索入口：当前库的命中 + 系统模式与其他库的未搜报告。
+/// 会话只能读自己所在的库：同一连接的其他库如实列为未搜索，不假装搜过。
+pub(in crate::adapters) async fn search_entries(client: &tokio_postgres::Client, pattern: &str) -> EngineSearchResult {
+    let db = match postgres_search_current_database(client).await {
+        Ok(db) => db,
+        Err(failure) => return EngineSearchResult::failed(failure),
+    };
+    let mut result = search_entries_page(client, &db, pattern, 0, SEARCH_PER_DATABASE.min(SEARCH_PER_CONNECTION)).await;
+    if result.failures.iter().any(|failure| failure.database.is_empty()) {
+        return result;
+    }
+    result.databases.push(db.clone());
+    result.kinds = POSTGRES_SEARCH_KINDS.to_vec();
+    for scope in ["pg_catalog", "information_schema", "pg_toast"] {
+        result.unsearched.push(UnsearchedScope::system_scope(&db, scope));
+    }
+    // 读不到库清单不影响当前库的命中；只是无法说明还有哪些库没搜。
+    const OTHERS: &str =
+        "SELECT datname::text FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname <> current_database() ORDER BY datname";
+    if let Ok(rows) = client.query(OTHERS, &[]).await {
+        for row in &rows {
+            if let Ok(name) = row.try_get::<_, String>(0) {
+                result.unsearched.push(UnsearchedScope::cross_database(&name));
+            }
+        }
+    }
+    result
+}
+
+/// 展开一个被截断的范围：当前库里从 `offset` 起再取 `limit` 条。别的库没有搜过，不能假装展开。
+pub(in crate::adapters) async fn search_entries_more(
+    client: &tokio_postgres::Client,
+    database: &str,
+    pattern: &str,
+    offset: usize,
+    limit: usize,
+) -> EngineSearchResult {
+    match postgres_search_current_database(client).await {
+        Ok(current) if current == database => search_entries_page(client, database, pattern, offset, limit).await,
+        Ok(_) => {
+            let mut result = EngineSearchResult::failed(SearchFailure::new(database, SearchFailureKind::Unavailable, None));
+            result.unsearched.push(UnsearchedScope::cross_database(database));
+            result
+        }
+        Err(failure) => EngineSearchResult::failed(failure),
+    }
+}
+
+async fn postgres_search_current_database(client: &tokio_postgres::Client) -> Result<String, SearchFailure> {
+    let rows = client
+        .query("SELECT current_database()", &[])
+        .await
+        .map_err(|error| postgres_search_failure("", &error))?;
+    let row = rows.first().ok_or_else(|| SearchFailure::new("", SearchFailureKind::Unavailable, None))?;
+    row.try_get::<_, String>(0)
+        .map_err(|error| postgres_search_failure("", &error))
+}
+
+/// 当前库一页对象/列命中，并报告剩余数量与读不出的行。
+async fn search_entries_page(
+    client: &tokio_postgres::Client,
+    database: &str,
+    pattern: &str,
+    offset: usize,
+    limit: usize,
+) -> EngineSearchResult {
+    let mut result = EngineSearchResult::default();
+    let count_sql = format!("SELECT COUNT(*) FROM {}", postgres_entry_union());
+    let count_params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&pattern];
+    let total = match client.query_one(&count_sql, &count_params).await {
+        Ok(row) => match row.try_get::<_, i64>(0) {
+            Ok(value) => usize::try_from(value).unwrap_or(0),
+            Err(error) => {
+                result.failures.push(postgres_search_failure(database, &error));
+                return result;
+            }
+        },
+        Err(error) => {
+            result.failures.push(postgres_search_failure(database, &error));
+            return result;
+        }
+    };
+    if offset >= total {
+        return result;
+    }
+    let take = limit.min(total - offset);
+    let take_i = i64::try_from(take).unwrap_or(i64::MAX);
+    let offset_i = i64::try_from(offset).unwrap_or(i64::MAX);
+    let page_sql = format!(
+        "SELECT grp::text AS g, db, sch, obj, objkind, sig, rel, col, typ FROM {} \
+         ORDER BY g, db, sch, obj, objkind, sig, rel, col, typ LIMIT $2 OFFSET $3",
+        postgres_entry_union()
+    );
+    let page_params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&pattern, &take_i, &offset_i];
+    let rows = match client.query(&page_sql, &page_params).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            result.failures.push(postgres_search_failure(database, &error));
+            return result;
+        }
+    };
+    let mut skipped = 0usize;
+    for row in &rows {
+        let cells: Vec<String> = (0..9).map(|index| pg_text(row, index)).collect();
+        match decode_hit_row(&cells) {
+            Some(hit) => result.hits.push(hit),
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        result.failures.push(SearchFailure::undecodable(database, skipped));
+    }
+    let remaining = total.saturating_sub(offset + take);
+    if remaining > 0 {
+        result.truncated.push(TruncatedScope {
+            database: database.to_owned(),
+            fetched: take,
+            remaining: Some(remaining),
+        });
+    }
+    result
+}
+
+/// 服务器拒绝读取元数据时的类别：SQLSTATE 42501 是权限不足；有服务器码但没映射到的算无法确定，
+/// 没有服务器码（IO/协议层）算连接不可用。
+pub(in crate::adapters) fn postgres_failure_kind(code: Option<&str>) -> SearchFailureKind {
+    match code {
+        Some("42501") => SearchFailureKind::Permission,
+        Some(_) => SearchFailureKind::Unrecognized,
+        None => SearchFailureKind::Unavailable,
+    }
+}
+
+fn postgres_search_failure(database: &str, error: &tokio_postgres::Error) -> SearchFailure {
+    let kind = postgres_failure_kind(error.code().map(|state| state.code()));
+    SearchFailure::new(database, kind, Some(crate::error_text::chain(error)))
 }

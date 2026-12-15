@@ -7,6 +7,9 @@ use crate::catalog::read::{
     definition_failure, finish_kinds, read_failure, read_limit, requested_limit, search_quota, CatalogSearch, ObjectPageBody, ObjectWindow,
     SEARCH_PER_CONNECTION, SEARCH_PER_DATABASE,
 };
+use crate::catalog::search::{
+    decode_hit_row, EngineSearchResult, SearchFailure, SearchFailureKind, TruncatedScope, UnsearchedReason, UnsearchedScope,
+};
 use crate::connections::model::Engine;
 
 use super::catalog::{kind_sql, listed_kinds, metadata_sql};
@@ -303,6 +306,236 @@ fn note_undecodable(list: &mut Vec<(String, usize)>, database: &str) {
         Some((_, count)) => *count += 1,
         None => list.push((database.to_owned(), 1)),
     }
+}
+
+/// 系统库按设计不在对象搜索范围，但要如实报告为未搜索范围。
+const MYSQL_SYSTEM_SCHEMAS: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
+
+/// 统一对象与列搜索的并集：表/视图/序列、例程、触发器、事件与表/视图列。
+/// `databases` 非空时只在这个库范围内搜；库名只以十六进制字面量出现，不拼进 SQL 文本。
+pub(in crate::adapters) fn mysql_entry_union(pattern: &str, databases: &[&str]) -> String {
+    let scope = |column: &str| -> String {
+        if databases.is_empty() {
+            String::new()
+        } else {
+            let list = databases.iter().map(|db| mysql_catalog_literal(db)).collect::<Vec<_>>().join(", ");
+            format!("AND {column} IN ({list})")
+        }
+    };
+    let (tables, routines, triggers, events, columns) = (
+        scope("table_schema"),
+        scope("routine_schema"),
+        scope("trigger_schema"),
+        scope("event_schema"),
+        scope("c.table_schema"),
+    );
+    format!(
+        "SELECT 0 AS grp, table_schema AS db, '' AS sch, table_name AS obj, \
+            CASE table_type WHEN 'VIEW' THEN 'view' WHEN 'SEQUENCE' THEN 'sequence' ELSE 'table' END AS objkind, \
+            '' AS sig, '' AS rel, '' AS col, '' AS typ \
+            FROM information_schema.tables \
+            WHERE table_schema NOT IN {SYSTEM_SCHEMAS} {tables} AND LOWER(table_name) LIKE {pattern} ESCAPE '\\\\' \
+         UNION ALL \
+         SELECT 0, routine_schema, '', routine_name, LOWER(routine_type), '', '', '', '' \
+            FROM information_schema.routines \
+            WHERE routine_schema NOT IN {SYSTEM_SCHEMAS} {routines} AND LOWER(routine_name) LIKE {pattern} ESCAPE '\\\\' \
+         UNION ALL \
+         SELECT 0, trigger_schema, '', trigger_name, 'trigger', '', event_object_table, '', '' \
+            FROM information_schema.triggers \
+            WHERE trigger_schema NOT IN {SYSTEM_SCHEMAS} {triggers} AND LOWER(trigger_name) LIKE {pattern} ESCAPE '\\\\' \
+         UNION ALL \
+         SELECT 0, event_schema, '', event_name, 'event', LOWER(status), '', '', '' \
+            FROM information_schema.events \
+            WHERE event_schema NOT IN {SYSTEM_SCHEMAS} {events} AND LOWER(event_name) LIKE {pattern} ESCAPE '\\\\' \
+         UNION ALL \
+         SELECT 1, c.table_schema, '', c.table_name, \
+            CASE WHEN t.table_type = 'VIEW' THEN 'view' ELSE 'table' END, '', '', c.column_name, c.column_type \
+            FROM information_schema.columns c \
+            JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
+                AND t.table_type IN ('BASE TABLE', 'VIEW') \
+            WHERE c.table_schema NOT IN {SYSTEM_SCHEMAS} {columns} AND LOWER(c.column_name) LIKE {pattern} ESCAPE '\\\\'"
+    )
+}
+
+/// 按名额取命中：命中数不超过名额的库一起取；超过名额的库各取一段（按名字排序）。
+/// 不用窗口函数，MySQL 5.7 也能执行。
+pub(in crate::adapters) fn mysql_entry_fetch_sql(pattern: &str, whole: &[&str], partial: &[(&str, usize, usize)]) -> String {
+    let columns = "grp, db, sch, obj, objkind, sig, rel, col, typ";
+    let mut parts = Vec::new();
+    if !whole.is_empty() {
+        parts.push(format!("SELECT {columns} FROM ({}) w", mysql_entry_union(pattern, whole)));
+    }
+    for (database, offset, take) in partial {
+        parts.push(format!(
+            "(SELECT {columns} FROM ({}) p ORDER BY db, grp, obj, objkind, sig, rel, col, typ LIMIT {take} OFFSET {offset})",
+            mysql_entry_union(pattern, &[database])
+        ));
+    }
+    format!("SELECT {columns} FROM ({}) r ORDER BY db, grp, obj, objkind, sig, rel, col, typ", parts.join(" UNION ALL "))
+}
+
+async fn mysql_entry_counts(
+    conn: &mut mysql_async::Conn,
+    pattern: &str,
+    databases: &[&str],
+) -> Result<Vec<(String, usize)>, SearchFailure> {
+    let sql = format!("SELECT db, COUNT(*) FROM ({}) m GROUP BY db ORDER BY db", mysql_entry_union(pattern, databases));
+    let rows: Vec<mysql_async::Row> = conn.query(sql).await.map_err(|error| mysql_search_failure("", &error))?;
+    let mut counts = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let Ok(database) = mysql_string(row, 0) else { continue };
+        let count = mysql_i64(row, 1).and_then(|count| usize::try_from(count).ok()).unwrap_or(0);
+        counts.push((database, count));
+    }
+    Ok(counts)
+}
+
+/// 取回的命中行还原成命中；身份列读不出或还原不出命中的行按库计数，作为该库的逐范围失败报告。
+fn mysql_entry_rows(rows: &[mysql_async::Row], result: &mut EngineSearchResult) {
+    let mut undecodable: Vec<(String, usize)> = Vec::new();
+    for row in rows {
+        let database = mysql_string(row, 1).unwrap_or_default();
+        let mut cells = Vec::with_capacity(9);
+        let mut head_ok = true;
+        for index in 0..5 {
+            match mysql_string(row, index) {
+                Ok(text) => cells.push(text),
+                Err(_) => {
+                    head_ok = false;
+                    break;
+                }
+            }
+        }
+        if !head_ok {
+            note_undecodable(&mut undecodable, &database);
+            continue;
+        }
+        for index in 5..9 {
+            cells.push(mysql_text(row, index));
+        }
+        match decode_hit_row(&cells) {
+            Some(hit) => result.hits.push(hit),
+            None => note_undecodable(&mut undecodable, &database),
+        }
+    }
+    for (database, count) in undecodable {
+        result.failures.push(SearchFailure::undecodable(&database, count));
+    }
+}
+
+/// 统一对象与列搜索入口：可访问非系统库的对象与列，名额按库分配；
+/// 系统库作为未搜索范围如实报告，连接、查询或解码失败按连接/库报告。
+pub(in crate::adapters) async fn search_entries(pool: &mysql_async::Pool, engine: Engine, pattern: &str) -> EngineSearchResult {
+    let mut result = EngineSearchResult { kinds: listed_kinds(engine).to_vec(), ..EngineSearchResult::default() };
+    let mut conn = match pool.get_conn().await {
+        Ok(conn) => conn,
+        Err(error) => return EngineSearchResult::failed(mysql_search_failure("", &error)),
+    };
+    let pat = mysql_catalog_literal(&pattern.to_lowercase());
+    match conn.query::<mysql_async::Row, _>(metadata_sql().databases).await {
+        Ok(rows) => {
+            result.databases = rows.iter().filter_map(|row| mysql_string(row, 0).ok()).collect();
+        }
+        Err(error) => {
+            result.failures.push(mysql_search_failure("", &error));
+            return result;
+        }
+    }
+    for schema in MYSQL_SYSTEM_SCHEMAS {
+        result.unsearched.push(UnsearchedScope { database: schema.to_owned(), scope: String::new(), reason: UnsearchedReason::SystemScope });
+    }
+    let counts = match mysql_entry_counts(&mut conn, &pat, &[]).await {
+        Ok(counts) => counts,
+        Err(failure) => {
+            result.failures.push(failure);
+            return result;
+        }
+    };
+    let quota = search_quota(&counts, SEARCH_PER_DATABASE, SEARCH_PER_CONNECTION);
+    let mut whole = Vec::new();
+    let mut partial = Vec::new();
+    for ((database, count), (_, take)) in counts.iter().zip(&quota) {
+        if take == count {
+            whole.push(database.as_str());
+        } else {
+            if *take > 0 {
+                partial.push((database.as_str(), 0, *take));
+            }
+            result.truncated.push(TruncatedScope {
+                database: database.clone(),
+                fetched: *take,
+                remaining: Some(count - take),
+            });
+        }
+    }
+    if whole.is_empty() && partial.is_empty() {
+        return result;
+    }
+    match conn.query::<mysql_async::Row, _>(mysql_entry_fetch_sql(&pat, &whole, &partial)).await {
+        Ok(rows) => mysql_entry_rows(&rows, &mut result),
+        Err(error) => result.failures.push(mysql_search_failure("", &error)),
+    }
+    result
+}
+
+/// 展开一个被截断的库：按名字顺序从 `offset` 起再取 `limit` 条，并给出之后还剩多少。
+pub(in crate::adapters) async fn search_entries_more(
+    pool: &mysql_async::Pool,
+    engine: Engine,
+    pattern: &str,
+    database: &str,
+    offset: usize,
+    limit: usize,
+) -> EngineSearchResult {
+    let mut result = EngineSearchResult { kinds: listed_kinds(engine).to_vec(), ..EngineSearchResult::default() };
+    let mut conn = match pool.get_conn().await {
+        Ok(conn) => conn,
+        Err(error) => return EngineSearchResult::failed(mysql_search_failure(database, &error)),
+    };
+    let pat = mysql_catalog_literal(&pattern.to_lowercase());
+    let total = match mysql_entry_counts(&mut conn, &pat, &[database]).await {
+        Ok(counts) => counts.into_iter().find(|(name, _)| name == database).map(|(_, count)| count).unwrap_or(0),
+        Err(mut failure) => {
+            failure.database = database.to_owned();
+            return EngineSearchResult::failed(failure);
+        }
+    };
+    result.databases.push(database.to_owned());
+    if offset >= total {
+        return result;
+    }
+    let take = limit.min(total - offset);
+    match conn.query::<mysql_async::Row, _>(mysql_entry_fetch_sql(&pat, &[], &[(database, offset, take)])).await {
+        Ok(rows) => mysql_entry_rows(&rows, &mut result),
+        Err(error) => result.failures.push(mysql_search_failure(database, &error)),
+    }
+    let remaining = total.saturating_sub(offset + take);
+    if remaining > 0 {
+        result.truncated.push(TruncatedScope {
+            database: database.to_owned(),
+            fetched: take,
+            remaining: Some(remaining),
+        });
+    }
+    result
+}
+
+/// 服务器拒绝读取元数据时的类别：1044/1045/1142/1143/1227/1370 是权限不足；
+/// 其它服务器码算无法确定，没有服务器码（驱动/IO 层）算连接不可用。
+pub(in crate::adapters) fn mysql_failure_kind(code: Option<u16>) -> SearchFailureKind {
+    match code {
+        Some(1044 | 1045 | 1142 | 1143 | 1227 | 1370) => SearchFailureKind::Permission,
+        Some(_) => SearchFailureKind::Unrecognized,
+        None => SearchFailureKind::Unavailable,
+    }
+}
+
+fn mysql_search_failure(database: &str, error: &mysql_async::Error) -> SearchFailure {
+    let code = match error {
+        mysql_async::Error::Server(server) => Some(server.code),
+        _ => None,
+    };
+    SearchFailure::new(database, mysql_failure_kind(code), Some(crate::error_text::chain(error)))
 }
 
 /// 资源管理器全局搜索：跨库检索表、视图、序列与例程的名字。
@@ -740,5 +973,53 @@ mod search_live_tests {
         assert!(!sql.to_lowercase().contains("over ("), "不用窗口函数");
         let count = mysql_search_count_sql(&pat, &[]);
         assert!(count.contains("GROUP BY s"));
+    }
+
+    /// 统一对象与列搜索（R2）在 MySQL 通用夹具上的验收：对象命中带类型与库，列命中带所属表与类型；
+    /// 系统库如实报告为未搜范围，非系统库全部搜过。
+    #[tokio::test]
+    #[ignore = "需要 docker/compose.yaml 的 MySQL（3306）与 mysql-ux-round3 夹具"]
+    async fn unified_object_and_column_search_finds_objects_and_columns() {
+        use crate::catalog::search::CatalogHit;
+        let pool = pool();
+        let objects = search_entries(&pool, Engine::Mysql, &pattern("map")).await;
+        assert!(objects.failures.is_empty(), "{:?}", objects.failures);
+        assert!(objects.truncated.is_empty(), "{:?}", objects.truncated);
+        let tables: BTreeSet<(String, String)> = objects
+            .hits
+            .iter()
+            .filter_map(|hit| match hit {
+                CatalogHit::Object { database, name, kind, .. } if *kind == ObjectKind::Table => {
+                    Some((database.clone(), name.clone()))
+                }
+                _ => None,
+            })
+            .filter(|(database, _)| FIXTURE.contains(&database.as_str()))
+            .collect();
+        assert!(tables.len() >= 51, "夹具里含 map 的表应被搜到：{}", tables.len());
+        let searched = objects.databases.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        assert!(FIXTURE.iter().all(|database| searched.contains(database)), "{:?}", objects.databases);
+        assert!(
+            objects.unsearched.iter().any(|scope| scope.reason == UnsearchedReason::SystemScope),
+            "系统库报告为未搜范围：{:?}",
+            objects.unsearched
+        );
+
+        let columns = search_entries(&pool, Engine::Mysql, &pattern("col_0")).await;
+        assert!(columns.failures.is_empty(), "{:?}", columns.failures);
+        let found = columns
+            .hits
+            .iter()
+            .filter_map(|hit| match hit {
+                CatalogHit::Column { database, object, column, object_kind, data_type, .. }
+                    if *object_kind == ObjectKind::Table && !data_type.is_empty() =>
+                {
+                    Some(format!("{database}.{object}.{column}"))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(found.iter().any(|entry| entry == "shop.wide_orders.col_01_int"), "{found:?}");
+        pool.disconnect().await.unwrap();
     }
 }

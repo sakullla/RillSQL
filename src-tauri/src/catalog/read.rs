@@ -128,7 +128,8 @@ pub async fn read_navigation_kind_page(
     catalog_of(engine).read_navigation_kind_page(session, database, schema, kind, offset, limit).await
 }
 
-fn escape_like(value: &str) -> String {
+/// 搜索的统一 LIKE 模式：两端加 `%`，值里的 `%`/`_`/`\` 以反斜杠转义（配合 `ESCAPE '\'`）。
+pub(crate) fn like_pattern(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('%');
     for ch in value.chars() {
@@ -211,7 +212,7 @@ pub async fn search_catalog_objects(session: &CatalogSession, engine: Engine, qu
     if trimmed.is_empty() {
         return CatalogSearch::default();
     }
-    let pattern = escape_like(trimmed);
+    let pattern = like_pattern(trimmed);
     catalog_of(engine).search_objects(session, &pattern).await
 }
 
@@ -221,7 +222,7 @@ pub async fn search_catalog_database(session: &CatalogSession, engine: Engine, q
     if trimmed.is_empty() {
         return CatalogSearch::default();
     }
-    let pattern = escape_like(trimmed);
+    let pattern = like_pattern(trimmed);
     catalog_of(engine).search_database_objects(session, database, &pattern, offset, SEARCH_PER_DATABASE).await
 }
 

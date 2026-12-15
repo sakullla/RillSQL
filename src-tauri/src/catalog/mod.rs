@@ -8,6 +8,7 @@ pub mod model;
 pub mod nav_read;
 pub(crate) mod objects;
 pub mod read;
+pub mod search;
 pub mod stats;
 pub mod tree;
 
@@ -55,6 +56,11 @@ pub fn module_id() -> &'static str {
         std::any::type_name_of_val(&read::read_object_page),
         std::any::type_name_of_val(&read::read_definition),
         std::any::type_name_of_val(&kind_sql),
+        std::any::type_name_of_val(&search::search_session),
+        std::any::type_name_of_val(&search::search_session_more),
+        std::any::type_name_of_val(&search::assemble_search_report),
+        std::any::type_name_of_val(&search::decode_hit_row),
+        std::any::type_name_of_val(&search::engine_in_scope),
         std::any::type_name_of_val(&read_extras),
         std::any::type_name_of_val(&hierarchy::object_node_id),
         std::any::type_name_of_val(&read_object_details),

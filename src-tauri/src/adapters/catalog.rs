@@ -8,6 +8,9 @@ use crate::catalog::hierarchy::{ColumnInfo, IndexInfo};
 use crate::catalog::model::{KindSql, MetadataSql, ObjectKind, ObjectRow, SchemaNode};
 use crate::catalog::objects::ExtrasBody;
 use crate::catalog::read::{empty_page, read_failure, CatalogSearch, ConnectionBody, ObjectPageBody, ObjectWindow};
+use crate::catalog::search::{
+    EngineSearchResult, SearchFailure, SearchFailureKind, UnsearchedScope,
+};
 use crate::connections::CatalogSession;
 use crate::diagram::Diagram;
 use crate::query::assist::ColumnMeta;
@@ -344,4 +347,64 @@ impl CatalogDialect for NoCatalog {}
 /// 门面：引擎的目录方言。
 pub fn catalog_of(engine: Engine) -> &'static dyn CatalogDialect {
     adapter(engine).catalog().unwrap_or(&NoCatalog)
+}
+
+/// 统一对象与列搜索（R2 / ADR-4）：按已打开的会话调用对应适配器的搜索入口，
+/// SQL 与结果解析都在 `adapters/<engine>/catalog_read.rs`。
+/// 只在现有会话上查询，不自动连接、不执行写操作；旧的树搜索（[`CatalogDialect::search_objects`]）
+/// 保留到 UI 切换到新模型。
+pub async fn search_entries(session: &CatalogSession, engine: Engine, pattern: &str) -> EngineSearchResult {
+    match (session, engine) {
+        (CatalogSession::Postgres(client), Engine::Postgres) => {
+            super::postgres::catalog_read::search_entries(client, pattern).await
+        }
+        (CatalogSession::Mysql(pool), Engine::Mysql | Engine::Mariadb) => {
+            super::mysql::catalog_read::search_entries(pool, engine, pattern).await
+        }
+        (CatalogSession::Sqlite { pool, .. }, Engine::Sqlite) => {
+            super::sqlite::catalog_read::search_entries(pool, pattern).await
+        }
+        (CatalogSession::Sqlserver(client), Engine::Sqlserver) => {
+            super::sqlserver::catalog_read::search_entries(client, pattern).await
+        }
+        // 键值、文档引擎不在对象搜索范围：如实报告未搜索，不假装搜过。
+        (CatalogSession::Redis(_) | CatalogSession::Mongo(_), _) => EngineSearchResult {
+            unsearched: vec![UnsearchedScope::unsupported_engine()],
+            ..EngineSearchResult::default()
+        },
+        // 探针会话没有可查询的数据库；会话与引擎对不上时也不编造结果。
+        (CatalogSession::Scripted, _) => EngineSearchResult::failed(SearchFailure::new("", SearchFailureKind::Unavailable, None)),
+        (_, _) => EngineSearchResult::failed(SearchFailure::new("", SearchFailureKind::Unavailable, None)),
+    }
+}
+
+/// 展开一个截断的范围：同样的检索词，在一个库上从 `offset` 起再取 `limit` 条。
+/// `database` 是搜索报告里截断范围的库名（单库引擎是当前库）。
+pub async fn search_entries_more(
+    session: &CatalogSession,
+    engine: Engine,
+    pattern: &str,
+    database: &str,
+    offset: usize,
+    limit: usize,
+) -> EngineSearchResult {
+    match (session, engine) {
+        (CatalogSession::Postgres(client), Engine::Postgres) => {
+            super::postgres::catalog_read::search_entries_more(client, database, pattern, offset, limit).await
+        }
+        (CatalogSession::Mysql(pool), Engine::Mysql | Engine::Mariadb) => {
+            super::mysql::catalog_read::search_entries_more(pool, engine, pattern, database, offset, limit).await
+        }
+        (CatalogSession::Sqlite { pool, .. }, Engine::Sqlite) => {
+            super::sqlite::catalog_read::search_entries_more(pool, database, pattern, offset, limit).await
+        }
+        (CatalogSession::Sqlserver(client), Engine::Sqlserver) => {
+            super::sqlserver::catalog_read::search_entries_more(client, database, pattern, offset, limit).await
+        }
+        (CatalogSession::Redis(_) | CatalogSession::Mongo(_), _) => EngineSearchResult {
+            unsearched: vec![UnsearchedScope::unsupported_engine()],
+            ..EngineSearchResult::default()
+        },
+        (_, _) => EngineSearchResult::failed(SearchFailure::new(database, SearchFailureKind::Unavailable, None)),
+    }
 }
