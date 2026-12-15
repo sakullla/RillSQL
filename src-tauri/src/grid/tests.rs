@@ -103,6 +103,47 @@ fn delete_stops_when_the_locator_matches_two_rows() {
     assert_eq!(store.rows.len(), 2);
 }
 
+#[test]
+fn local_commit_failures_and_driver_errors_keep_structured_write_facts() {
+    use crate::error_info::{ErrorCategory, FailureSource, StatementEffect, WriteOutcome};
+
+    let mut store = customers_fixture(2);
+    let mut rename = std::collections::BTreeMap::new();
+    rename.insert("name".to_owned(), Cell::Text("已改".to_owned()));
+    let mut clash = std::collections::BTreeMap::new();
+    clash.insert("email".to_owned(), Cell::Text("u1@example.com".to_owned()));
+    let report = commit_changes(
+        &mut store,
+        &[
+            Change::Update { id: "u:1".to_owned(), row_id: "1".to_owned(), sets: rename },
+            Change::Update { id: "u:2".to_owned(), row_id: "2".to_owned(), sets: clash },
+        ],
+    );
+    assert_eq!(report.applied[0].affected, Some(1), "本地提交回执也给出单行影响数");
+    let failed = report.failed.expect("duplicate email");
+    assert_eq!(failed.id, "u:2");
+    assert!(!failed.database_error);
+    assert_eq!(failed.error.source, FailureSource::LocalValidation);
+    assert_eq!(failed.error.write_outcome, WriteOutcome::NotSent);
+    assert_eq!(failed.error.effect, StatementEffect::MayWrite);
+    assert!(failed.error.raw_message.is_empty(), "本地校验不伪造服务器原文");
+
+    // 网格执行通道的驱动原文仍按共享保守规则分类：断连写入是未知，明确拒绝是可确认拒绝。
+    let lost = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", "connection closed");
+    assert_eq!(lost.source, FailureSource::Transport);
+    assert_eq!(lost.category, ErrorCategory::ConnectionLost);
+    assert_eq!(lost.write_outcome, WriteOutcome::Unknown);
+    assert!(lost.inferred, "没有结构化信号时文本回退要明确标注");
+    let rejected = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", "UNIQUE constraint failed: customers.email");
+    assert_eq!(rejected.source, FailureSource::Server);
+    assert_eq!(rejected.category, ErrorCategory::Unrecognized);
+    assert_eq!(rejected.write_outcome, WriteOutcome::Rejected);
+    assert_eq!(rejected.raw_message, "UNIQUE constraint failed: customers.email");
+    let mismatch = crate::grid::unknown_write_failure_info("UPDATE customers SET name = 'x' WHERE id = 1");
+    assert!(mismatch.raw_message.is_empty(), "影响行数不符是本地结果判断，不伪造服务器原文");
+    assert_eq!(mismatch.write_outcome, WriteOutcome::Unknown);
+}
+
 /// 导出通道的提示现在跟随界面语言：断言同时接受中英文写法，不依赖测试进程当前的界面语言。
 fn message_has_any(message: &str, fragments: &[&str]) -> bool {
     fragments.iter().any(|fragment| message.contains(fragment))
@@ -420,8 +461,13 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     .unwrap();
     assert!(!report.rolled_back);
     assert_eq!(report.applied.len(), 1);
+    assert_eq!(report.applied[0].affected, Some(1), "成功回执保留驱动影响行数");
     assert!(!report.applied[0].sql.contains("BEGIN"));
-    assert!(report.failed.unwrap().message.to_ascii_lowercase().contains("unique"));
+    let failed = report.failed.unwrap();
+    assert!(failed.message.to_ascii_lowercase().contains("unique"));
+    assert_eq!(failed.error.source, crate::error_info::FailureSource::Server);
+    assert_eq!(failed.error.write_outcome, crate::error_info::WriteOutcome::Rejected);
+    assert!(failed.error.raw_message.to_ascii_lowercase().contains("unique"));
     let kept = live::query_page(&session, "main", "", "customers", "sqlite", &[filt("id", FilterOp::Eq, Some("1"))], None, 0, 5).await.unwrap();
     assert_eq!(kept.rows[0].cells.get("name"), Some(&Cell::Text("已改".to_owned())));
     let email = live::query_page(&session, "main", "", "customers", "sqlite", &[filt("id", FilterOp::Eq, Some("2"))], None, 0, 5).await.unwrap();
@@ -446,6 +492,7 @@ async fn open_session_reads_writes_and_exports_without_a_second_connection() {
     .await
     .unwrap();
     assert!(fresh.failed.is_none());
+    assert_eq!(fresh.applied[0].affected, Some(1));
     let saved = live::query_page(&session, "main", "", "customers", "sqlite", &[filt("email", FilterOp::Eq, Some("fresh@example.com"))], None, 0, 5).await.unwrap();
     assert_eq!(saved.rows.len(), 1);
     assert!(saved.rows[0].located);

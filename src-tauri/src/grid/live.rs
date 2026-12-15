@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::adapters::grid::ExportSink;
 use crate::connections::CatalogSession;
+use crate::error_info::ErrorInfo;
 use crate::i18n::{fill, interface_locale, text, Locale};
 
 use super::sql;
@@ -287,56 +288,65 @@ pub async fn commit_with_preview(
     for (index, change) in changes.iter().enumerate() {
         let pending: Vec<String> = changes.iter().skip(index).map(|item| item.id.clone()).collect();
         if schema.kind != "table" {
-            return Ok(fail(applied, &change.id, String::new(), "只有数据表可以新增、修改或删除，视图不行", pending));
+            return Ok(fail(applied, change, String::new(), "只有数据表可以新增、修改或删除，视图不行", pending));
         }
         match change.kind {
             MutationKind::Update => {
                 if let Some(message) = reject_sets(&schema, &change.sets, &change.resolved, preview_bytes) {
-                    return Ok(fail(applied, &change.id, String::new(), message, pending));
+                    return Ok(fail(applied, change, String::new(), message, pending));
                 }
                 let sql = match located_sql(&schema, &change.locator, true) {
                     Ok(locator) => sql::update_sql(&schema, &change.sets, locator),
-                    Err(message) => return Ok(fail(applied, &change.id, String::new(), message, pending)),
+                    Err(message) => return Ok(fail(applied, change, String::new(), message, pending)),
                 };
                 if change.sets.is_empty() {
-                    return Ok(fail(applied, &change.id, sql, "没有要修改的列", pending));
+                    return Ok(fail(applied, change, sql, "没有要修改的列", pending));
                 }
-                if let Err((message, database_error)) = expect_one(session, &schema, &change.locator).await {
-                    return Ok(fail_with(applied, &change.id, sql, message, pending, database_error));
+                if let Err(stage) = expect_one(session, &schema, &change.locator).await {
+                    return Ok(fail_stage(applied, change, sql, stage, pending));
                 }
                 match execute_sql(session, &sql).await {
-                    Ok(affected) if update_affected_ok(schema.engine, affected) => applied.push(Applied { id: change.id.clone(), sql }),
-                    Ok(affected) => {
-                        return Ok(fail(applied, &change.id, sql, format!("影响 {affected} 行，已停止。已成功的语句不撤销。"), pending));
+                    Ok(affected) if update_affected_ok(schema.engine, affected) => {
+                        applied.push(Applied { id: change.id.clone(), sql, affected: Some(affected) });
                     }
-                    Err(message) => return Ok(fail_database(applied, &change.id, sql, message, pending)),
+                    Ok(affected) => {
+                        let message = format!("影响 {affected} 行，已停止。已成功的语句不撤销。");
+                        let error = crate::grid::unknown_write_failure_info(&sql);
+                        return Ok(fail_with_info(applied, change, sql, message, pending, false, error));
+                    }
+                    Err(message) => return Ok(fail_database(applied, change, sql, message, pending)),
                 }
             }
             MutationKind::Delete => {
                 let sql = match located_sql(&schema, &change.locator, false) {
                     Ok(locator) => sql::delete_sql(&schema, locator),
-                    Err(message) => return Ok(fail(applied, &change.id, String::new(), message, pending)),
+                    Err(message) => return Ok(fail(applied, change, String::new(), message, pending)),
                 };
-                if let Err((message, database_error)) = expect_one(session, &schema, &change.locator).await {
-                    return Ok(fail_with(applied, &change.id, sql, message, pending, database_error));
+                if let Err(stage) = expect_one(session, &schema, &change.locator).await {
+                    return Ok(fail_stage(applied, change, sql, stage, pending));
                 }
                 match execute_sql(session, &sql).await {
-                    Ok(1) => applied.push(Applied { id: change.id.clone(), sql }),
+                    Ok(1) => applied.push(Applied { id: change.id.clone(), sql, affected: Some(1) }),
                     Ok(affected) => {
-                        return Ok(fail(applied, &change.id, sql, format!("影响 {affected} 行，已停止。已成功的语句不撤销。"), pending));
+                        let message = format!("影响 {affected} 行，已停止。已成功的语句不撤销。");
+                        let error = crate::grid::unknown_write_failure_info(&sql);
+                        return Ok(fail_with_info(applied, change, sql, message, pending, false, error));
                     }
-                    Err(message) => return Ok(fail_database(applied, &change.id, sql, message, pending)),
+                    Err(message) => return Ok(fail_database(applied, change, sql, message, pending)),
                 }
             }
             MutationKind::Insert => {
                 if let Some(message) = reject_sets(&schema, &change.values, &[], preview_bytes) {
-                    return Ok(fail(applied, &change.id, String::new(), message, pending));
+                    return Ok(fail(applied, change, String::new(), message, pending));
                 }
                 let sql = sql::insert_sql(&schema, &change.values);
                 match execute_sql(session, &sql).await {
-                    Ok(0) => return Ok(fail(applied, &change.id, sql, "新增没有写入行，已停止。已成功的语句不撤销。", pending)),
-                    Ok(_) => applied.push(Applied { id: change.id.clone(), sql }),
-                    Err(message) => return Ok(fail_database(applied, &change.id, sql, message, pending)),
+                    Ok(0) => {
+                        let error = crate::grid::no_effect_failure_info(&sql);
+                        return Ok(fail_with_info(applied, change, sql, "新增没有写入行，已停止。已成功的语句不撤销。", pending, false, error));
+                    }
+                    Ok(affected) => applied.push(Applied { id: change.id.clone(), sql, affected: Some(affected) }),
+                    Err(message) => return Ok(fail_database(applied, change, sql, message, pending)),
                 }
             }
         }
@@ -356,19 +366,37 @@ fn update_affected_ok(engine: Engine, affected: u64) -> bool {
     }
 }
 
-fn fail(applied: Vec<Applied>, id: &str, sql: String, message: impl Into<String>, pending: Vec<String>) -> CommitReport {
-    fail_with(applied, id, sql, message, pending, false)
+fn fail(applied: Vec<Applied>, change: &Mutation, sql: String, message: impl Into<String>, pending: Vec<String>) -> CommitReport {
+    let message = message.into();
+    let error = crate::grid::local_failure_info(&sql);
+    fail_with_info(applied, change, sql, message, pending, false, error)
 }
 
 /// 数据库/驱动拒绝的语句：事务效果要按真实结果登记，不能当成写入前的本地拒绝。
-fn fail_database(applied: Vec<Applied>, id: &str, sql: String, message: impl Into<String>, pending: Vec<String>) -> CommitReport {
-    fail_with(applied, id, sql, message, pending, true)
+fn fail_database(applied: Vec<Applied>, change: &Mutation, sql: String, message: String, pending: Vec<String>) -> CommitReport {
+    let error = crate::grid::database_failure_info(&sql, &message);
+    fail_with_info(applied, change, sql, message, pending, true, error)
 }
 
-fn fail_with(applied: Vec<Applied>, id: &str, sql: String, message: impl Into<String>, pending: Vec<String>, database_error: bool) -> CommitReport {
+fn fail_stage(applied: Vec<Applied>, change: &Mutation, sql: String, stage: StageError, pending: Vec<String>) -> CommitReport {
+    let error = stage.error.map(|error| *error).unwrap_or_else(|| crate::grid::local_failure_info(&sql));
+    // 数据库失败发生在写入前定位计数语句上时，展示并诊断真正失败的那条只读语句。
+    let sql = stage.sql.unwrap_or(sql);
+    fail_with_info(applied, change, sql, stage.message, pending, stage.database_error, error)
+}
+
+fn fail_with_info(
+    applied: Vec<Applied>,
+    change: &Mutation,
+    sql: String,
+    message: impl Into<String>,
+    pending: Vec<String>,
+    database_error: bool,
+    error: ErrorInfo,
+) -> CommitReport {
     CommitReport {
         applied,
-        failed: Some(Failed { id: id.to_owned(), sql, message: message.into(), database_error }),
+        failed: Some(Failed { id: change.id.clone(), sql, message: message.into(), database_error, error }),
         pending_ids: pending,
         rolled_back: false,
         rule: COMMIT_RULE,
@@ -396,9 +424,17 @@ fn located_sql<'a>(schema: &'a TableSchema, locator: &'a [(String, Cell)], updat
     Ok(locator)
 }
 
-/// 写入前确认定位仍只命中一行。返回 `(原因, 是否来自数据库)`：数据库错误要按真实事务结果登记，
+struct StageError {
+    message: String,
+    database_error: bool,
+    /// 数据库错误在计数语句边界生成诊断；本地拒绝由调用方按实际写入语句补。
+    error: Option<Box<ErrorInfo>>,
+    sql: Option<String>,
+}
+
+/// 写入前确认定位仍只命中一行。数据库错误要按真实事务结果登记，
 /// “找不到这一行”“命中多行”只是本地拒绝，不会改变事务状态。
-async fn expect_one(session: &CatalogSession, schema: &TableSchema, locator: &[(String, Cell)]) -> Result<(), (String, bool)> {
+async fn expect_one(session: &CatalogSession, schema: &TableSchema, locator: &[(String, Cell)]) -> Result<(), StageError> {
     let where_sql = locator
         .iter()
         .map(|(name, value)| {
@@ -408,13 +444,24 @@ async fn expect_one(session: &CatalogSession, schema: &TableSchema, locator: &[(
         .collect::<Vec<_>>()
         .join(" AND ");
     let sql = format!("SELECT COUNT(*) FROM {} WHERE {where_sql}", sql::qualified_name(schema));
-    let count = fetch_count(session, &sql).await.map_err(|message| (message, true))?;
+    let count = match fetch_count(session, &sql).await {
+        Ok(count) => count,
+        Err(message) => {
+            let error = crate::grid::database_failure_info(&sql, &message);
+            return Err(StageError { message, database_error: true, error: Some(Box::new(error)), sql: Some(sql) });
+        }
+    };
     if count == 1 {
         Ok(())
     } else if count == 0 {
-        Err(("数据库里已找不到这一行，不能修改或删除".to_owned(), false))
+        Err(StageError { message: "数据库里已找不到这一行，不能修改或删除".to_owned(), database_error: false, error: None, sql: None })
     } else {
-        Err((format!("影响 {count} 行，已停止。已成功的语句不撤销。"), false))
+        Err(StageError {
+            message: format!("影响 {count} 行，已停止。已成功的语句不撤销。"),
+            database_error: false,
+            error: None,
+            sql: None,
+        })
     }
 }
 

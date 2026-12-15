@@ -17,6 +17,7 @@ use crate::query::{RenameRequest, SaveRequest};
 use crate::state::{AppState, Platform, SessionState, ShellSettings};
 use crate::grid::commands::{ChangeArg, CommitRequest, CountRequest, ExportRequest, FilterArg, PageRequest, TableRef, ValueArg};
 use crate::adapters::mongodb::docs;
+use crate::error_info::{ErrorCategory, FailureSource, WriteOutcome};
 use crate::transaction::{ControlOutcome, ControlSql, StatementOutcome, TransactionEffect, TransactionState, UnknownReason};
 use crate::adapters::redis::keys::RedisMutation;
 
@@ -375,6 +376,50 @@ async fn grid_changes_join_the_shared_transaction_until_it_is_rolled_back() {
     let page = crate::application::grid::page(&service, &customers_page()).await.unwrap();
     assert_eq!(name_of(&page, "1"), Some("甲".to_owned()));
     assert_eq!(name_on_disk(&database, 1).await, "甲");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grid_commit_reports_actual_affected_rows_and_structured_database_failure() {
+    let (dir, service, _database) = open_sqlite_notes(
+        "grid-receipt",
+        &[
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE)",
+            "INSERT INTO customers (id, name, email) VALUES (1, '甲', 'a@example.com'), (2, '乙', 'b@example.com')",
+        ],
+    )
+    .await;
+    let mut request = commit_request("notes", "customers");
+    request.changes = vec![
+        ChangeArg {
+            id: "u:1".to_owned(),
+            kind: "update".to_owned(),
+            sets: vec![value("name", "甲改")],
+            locator: vec![value("id", "1")],
+            values: Vec::new(),
+        },
+        ChangeArg {
+            id: "u:2".to_owned(),
+            kind: "update".to_owned(),
+            sets: vec![value("email", "a@example.com")],
+            locator: vec![value("id", "2")],
+            values: Vec::new(),
+        },
+    ];
+    let report = crate::application::grid::commit(&service, &request, true).await.unwrap();
+    assert_eq!(report.applied.len(), 1, "第一条修改成功，第二条因唯一约束失败");
+    assert_eq!(report.applied[0].id, "u:1");
+    assert_eq!(report.applied[0].affected, Some(1), "逐条回执保留驱动影响行数");
+    assert_eq!(report.affected_rows, 1, "合计影响行数来自已应用语句，不冒充变更条数");
+    let failed = report.failed.as_ref().expect("唯一约束失败");
+    assert_eq!(failed.id, "u:2", "失败回执保留 id 供界面关联暂存行/列");
+    assert_eq!(failed.error.source, FailureSource::Server);
+    assert_eq!(failed.error.category, ErrorCategory::Unrecognized, "无法确定类别时不猜测");
+    assert_eq!(failed.error.write_outcome, WriteOutcome::Rejected);
+    assert!(failed.error.raw_message.to_ascii_lowercase().contains("unique"), "原始消息不拼本地说明");
+    let page = crate::application::grid::page(&service, &customers_page()).await.unwrap();
+    assert_eq!(name_of(&page, "1"), Some("甲改".to_owned()));
+    assert_eq!(name_of(&page, "2"), Some("乙".to_owned()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

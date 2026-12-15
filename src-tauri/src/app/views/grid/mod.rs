@@ -7826,8 +7826,9 @@ impl GridPane {
             applied: request
                 .changes
                 .iter()
-                .map(|change| crate::grid::commands::StepDto { id: change.id.clone(), sql: String::new(), label: String::new() })
+                .map(|change| crate::grid::commands::StepDto { id: change.id.clone(), sql: String::new(), label: String::new(), affected: Some(1) })
                 .collect(),
+            affected_rows: request.changes.len() as u64,
             failed: None,
             pending_ids: Vec::new(),
             rolled_back: false,
@@ -10066,8 +10067,15 @@ mod pane_tests {
                 pane.preview(cx).expect("预览");
                 let ids: Vec<String> = pane.session.confirm_request().unwrap().changes.iter().map(|change| change.id.clone()).collect();
                 let report = crate::grid::commands::CommitDto {
-                    applied: vec![crate::grid::commands::StepDto { id: ids[0].clone(), sql: String::new(), label: String::new() }],
-                    failed: Some(crate::grid::commands::FailedDto { id: ids[1].clone(), sql: "UPDATE customers SET name = '乙改' WHERE id = 2".to_owned(), label: String::new(), message: "Lock wait timeout".to_owned() }),
+                    applied: vec![crate::grid::commands::StepDto { id: ids[0].clone(), sql: String::new(), label: String::new(), affected: Some(1) }],
+                    affected_rows: 1,
+                    failed: Some(crate::grid::commands::FailedDto {
+                        id: ids[1].clone(),
+                        sql: "UPDATE customers SET name = '乙改' WHERE id = 2".to_owned(),
+                        label: String::new(),
+                        message: "Lock wait timeout".to_owned(),
+                        error: crate::grid::database_failure_info("UPDATE customers SET name = '乙改' WHERE id = 2", "Lock wait timeout"),
+                    }),
                     pending_ids: Vec::new(),
                     rolled_back: false,
                     rule: String::new(),
@@ -13688,6 +13696,7 @@ mod transaction_receipt_tests {
     fn report(effect: TransactionEffect) -> crate::grid::commands::CommitDto {
         crate::grid::commands::CommitDto {
             applied: Vec::new(),
+            affected_rows: 0,
             failed: None,
             pending_ids: Vec::new(),
             rolled_back: false,
@@ -13732,7 +13741,13 @@ mod transaction_receipt_tests {
         assert!(commit_notice(&aborted, Locale::En).contains("aborted"));
 
         let failed = crate::grid::commands::CommitDto {
-            failed: Some(crate::grid::commands::FailedDto { id: "c1".into(), sql: String::new(), label: String::new(), message: "boom".into() }),
+            failed: Some(crate::grid::commands::FailedDto {
+                id: "c1".into(),
+                sql: String::new(),
+                label: String::new(),
+                message: "boom".into(),
+                error: crate::grid::local_failure_info(""),
+            }),
             ..report(TransactionEffect::StillActive)
         };
         assert_eq!(commit_notice(&failed, Locale::ZhCn), "boom", "失败原因原样显示");

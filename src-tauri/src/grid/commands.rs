@@ -4,6 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::connections::commands::ConnectionsState;
+use crate::error_info::ErrorInfo;
 
 /// 流式导出已写入的行数，按导出任务 id 记。面板渲染时读它显示进度；
 /// 任务结束（完成、失败或取消）后清掉，最终行数以任务结果为准。
@@ -232,6 +233,8 @@ pub struct StepDto {
     pub id: String,
     pub sql: String,
     pub label: String,
+    /// 这一条已应用变更由驱动报告的实际影响行数。
+    pub affected: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -241,12 +244,16 @@ pub struct FailedDto {
     pub sql: String,
     pub label: String,
     pub message: String,
+    /// 结构化失败来源/原始消息/错误码/写入结果，供直接消费者按统一诊断呈现。
+    pub error: ErrorInfo,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitDto {
     pub applied: Vec<StepDto>,
+    /// 本次回执中已应用变更的驱动影响行数合计。
+    pub affected_rows: u64,
     pub failed: Option<FailedDto>,
     pub pending_ids: Vec<String>,
     pub rolled_back: bool,

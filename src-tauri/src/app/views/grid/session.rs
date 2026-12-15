@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::grid::commands::{ChangeArg, ColumnDto, CommitDto, PageDto, PageRequest, SchemaDto, SortArg, TableRef, ValueArg};
 use crate::grid::{delete_sql, insert_sql, locate_sheet, qualified_name, quote_ident, sql_cell, update_sql, value_family, Cell, Column, Engine, TableSchema, ValueFamily};
+use crate::error_info::ErrorInfo;
 use crate::i18n::{self, Locale};
 use crate::query::split_sql;
 use crate::state::ColumnLayout;
@@ -684,6 +685,11 @@ pub struct CommitFailure {
     pub statement: Option<String>,
     pub message: String,
     pub written: WrittenScope,
+    /// 结构化失败诊断；写入前整批被拒绝时没有服务器/驱动原文，为 None。
+    pub error: Option<ErrorInfo>,
+    /// 失败对应的暂存行与列（由本地暂存确定；新增/删除只有行，更新有具体列）。
+    pub row_id: Option<String>,
+    pub column: Option<String>,
 }
 
 impl CommitFailure {
@@ -709,6 +715,13 @@ pub enum WrittenScope {
 impl WrittenScope {
     pub fn of(report: &CommitDto) -> Self {
         let count = report.applied.len();
+        let unknown = report.failed.as_ref().is_some_and(|failed| failed.error.write_outcome == crate::error_info::WriteOutcome::Unknown)
+            || report.transaction.as_ref().is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Unknown)
+            || report.effect == crate::transaction::TransactionEffect::Unknown;
+        if unknown {
+            // 首条失败也要进入未知：不能用 applied 为空推断“未写入”。
+            return Self::Unconfirmed(count);
+        }
         if count == 0 {
             Self::Nothing
         } else if report.applied_not_committed {
@@ -3631,7 +3644,14 @@ impl SharedGrid {
     /// 整批写入在执行任何语句之前就被拒绝（事务已中止、连接断开、结构读取失败……）：
     /// 一条都没写进去，暂存全部保留为可重试；预览保持打开并在顶部说明原因。
     pub fn keep_failure(&mut self, message: &str) {
-        let failure = CommitFailure { statement: None, message: message.to_owned(), written: WrittenScope::Nothing };
+        let failure = CommitFailure {
+            statement: None,
+            message: message.to_owned(),
+            written: WrittenScope::Nothing,
+            error: None,
+            row_id: None,
+            column: None,
+        };
         if self.preview_open {
             let _ = self.open_preview();
         }
@@ -3702,20 +3722,27 @@ impl SharedGrid {
         }
         // 失败的那条标成执行失败（格子红框 + 原因），但仍是待提交的暂存：修正或直接重试都会再次进预览。
         // 没执行到的其余暂存保持原样。
-        let failure = report.failed.as_ref().map(|failed| CommitFailure {
-            statement: Some(failed.sql.clone()).filter(|sql| !sql.trim().is_empty()),
-            message: failed.message.clone(),
-            written: WrittenScope::of(report),
-        });
+        let mut failed_row = None;
+        let mut failed_column = None;
         if let Some(failed) = &report.failed {
             if let Some(overlay) = self.overlays.iter_mut().find(|item| item.change_id.as_deref() == Some(failed.id.as_str())) {
                 overlay.gate = Gate::Execution;
                 overlay.message = failed.message.clone();
+                failed_row = Some(overlay.row_id.clone());
+                failed_column = (!overlay.column_name.is_empty()).then(|| overlay.column_name.clone());
             } else {
                 // 未知 id 没有对应格子，只记录失败本身，不在首格伪造一个值。
                 self.failures.push((failed.id.clone(), failed.message.clone()));
             }
         }
+        let failure = report.failed.as_ref().map(|failed| CommitFailure {
+            statement: Some(failed.sql.clone()).filter(|sql| !sql.trim().is_empty()),
+            message: failed.message.clone(),
+            written: WrittenScope::of(report),
+            error: Some(failed.error.clone()),
+            row_id: failed_row,
+            column: failed_column,
+        });
         self.prune_retained();
         // 提交之后剩下的暂存逐条撤销：批次里已有一部分写库，不能再按整批放回旧值。
         if !report.applied.is_empty() {
@@ -9969,8 +9996,18 @@ mod submit_tests {
 
     fn report(applied: &[&str], failed: Option<(&str, &str)>) -> CommitDto {
         CommitDto {
-            applied: applied.iter().map(|id| StepDto { id: (*id).to_owned(), sql: String::new(), label: String::new() }).collect(),
-            failed: failed.map(|(id, message)| FailedDto { id: id.to_owned(), sql: "INSERT INTO accounts (code) VALUES ('A1')".into(), label: String::new(), message: message.to_owned() }),
+            applied: applied
+                .iter()
+                .map(|id| StepDto { id: (*id).to_owned(), sql: String::new(), label: String::new(), affected: Some(1) })
+                .collect(),
+            affected_rows: applied.len() as u64,
+            failed: failed.map(|(id, message)| FailedDto {
+                id: id.to_owned(),
+                sql: "INSERT INTO accounts (code) VALUES ('A1')".into(),
+                label: String::new(),
+                message: message.to_owned(),
+                error: crate::grid::database_failure_info("", message),
+            }),
             pending_ids: Vec::new(),
             rolled_back: false,
             rule: String::new(),
@@ -10176,6 +10213,32 @@ mod submit_tests {
         for key in ["grid.preview.nothingWritten", "grid.preview.partlyCommitted", "grid.preview.partlyInTransaction", "grid.preview.partlyUnconfirmed"] {
             assert!(keys.contains(&key), "{key}");
         }
+    }
+
+    #[test]
+    fn a_first_write_with_unknown_outcome_is_not_reported_as_nothing_written() {
+        let mut grid = accounts();
+        assert_eq!(grid.stage_text_by_id("1", 2, Some("乙".into())), Gate::Writable);
+        grid.open_preview().unwrap();
+        let id = grid.confirm_request().unwrap().changes[0].id.clone();
+        let mut dto = report(&[], Some((&id, "connection closed")));
+        dto.committed = false;
+        grid.apply_commit(&dto);
+        let failure = grid.commit_error().cloned().expect("失败说明");
+        assert_eq!(
+            failure.written,
+            WrittenScope::Unconfirmed(0),
+            "首条写入在连接中断后结果未知，不能按 applied 为空推断未写入"
+        );
+        assert!(!failure.nothing_written());
+        assert_eq!(failure.row_id.as_deref(), Some("1"), "失败关联到暂存行");
+        assert_eq!(failure.column.as_deref(), Some("name"), "一次列修改失败关联到具体列");
+        assert_eq!(
+            failure.error.as_ref().map(|error| error.write_outcome),
+            Some(crate::error_info::WriteOutcome::Unknown)
+        );
+        assert!(grid.preview_open(), "未知结果保留暂存与预览，等待核对而不是盲目重试");
+        assert_eq!(grid.staged_summary().failed, 1);
     }
 
     #[test]

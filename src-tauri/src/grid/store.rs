@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::sql::{browse_sql, delete_sql, insert_sql, update_sql};
+use crate::error_info::ErrorInfo;
 
 pub use crate::connections::model::Engine;
 
@@ -113,6 +114,8 @@ pub enum Change {
 pub struct Applied {
     pub id: String,
     pub sql: String,
+    /// 驱动实际影响的行数。本地/测试存储的逐条变更各影响一行人，也给出明确计数。
+    pub affected: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +126,8 @@ pub struct Failed {
     /// 失败来自数据库/驱动（语句被拒绝、连接中断），而不是写入前的本地校验。
     /// 只有这种情况才会改变当前事务状态（R4、R8）。
     pub database_error: bool,
+    /// 结构化失败诊断：来源、原始消息、可得错误码、写入结果与保守语句效果。
+    pub error: ErrorInfo,
 }
 
 #[derive(Clone, Debug)]
@@ -155,8 +160,14 @@ pub fn touch_api() -> usize {
         FilterOp::Empty,
     ];
     let page = Page { rows: Vec::new(), matched: 0, truncated: false, sql: String::new() };
-    let applied = Applied { id: String::new(), sql: String::new() };
-    let failed = Failed { id: String::new(), sql: String::new(), message: String::new(), database_error: false };
+    let applied = Applied { id: String::new(), sql: String::new(), affected: Some(1) };
+    let failed = Failed {
+        id: String::new(),
+        sql: String::new(),
+        message: String::new(),
+        database_error: false,
+        error: crate::grid::local_failure_info(""),
+    };
     let report = CommitReport { applied: Vec::new(), failed: None, pending_ids: Vec::new(), rolled_back: false, rule: COMMIT_RULE };
     let _changes = [
         Change::Update { id: String::new(), row_id: String::new(), sets: BTreeMap::new() },
@@ -171,9 +182,11 @@ pub fn touch_api() -> usize {
         + page.sql.len()
         + applied.id.len()
         + applied.sql.len()
+        + usize::from(applied.affected.is_some())
         + failed.id.len()
         + failed.sql.len()
         + failed.message.len()
+        + failed.error.raw_message.len()
         + usize::from(report.rolled_back)
         + report.pending_ids.len()
         + report.applied.len()
@@ -375,8 +388,18 @@ pub fn query_page(store: &TableStore, filters: &[Filter], sort: Option<&Sort>, o
     Ok(Page { rows: slice, matched, truncated, sql })
 }
 
-fn fail(applied: Vec<Applied>, id: String, sql: String, message: String, pending: Vec<String>) -> CommitReport {
-    CommitReport { applied, failed: Some(Failed { id, sql, message, database_error: false }), pending_ids: pending, rolled_back: false, rule: COMMIT_RULE }
+fn fail(applied: Vec<Applied>, change: &Change, sql: String, message: String, pending: Vec<String>) -> CommitReport {
+    let id = match change {
+        Change::Update { id, .. } | Change::Insert { id, .. } | Change::Delete { id, .. } => id.clone(),
+    };
+    let error = crate::grid::local_failure_info(&sql);
+    CommitReport {
+        applied,
+        failed: Some(Failed { id, sql, message, database_error: false, error }),
+        pending_ids: pending,
+        rolled_back: false,
+        rule: COMMIT_RULE,
+    }
 }
 
 fn unique_conflict(schema: &TableSchema, rows: &[Row], cells: &BTreeMap<String, Cell>, ignore: Option<&str>) -> Option<String> {
@@ -404,15 +427,15 @@ pub fn commit_changes(store: &mut TableStore, changes: &[Change]) -> CommitRepor
             Change::Update { id, .. } | Change::Insert { id, .. } | Change::Delete { id, .. } => id.clone(),
         }).collect::<Vec<_>>();
         if store.schema.kind != "table" {
-            return fail(applied, pending[0].clone(), String::new(), "只有数据表可以新增、修改或删除，视图不行".to_owned(), pending);
+            return fail(applied, change, String::new(), "只有数据表可以新增、修改或删除，视图不行".to_owned(), pending);
         }
         match change {
             Change::Update { id, row_id, sets } => {
                 let Some(position) = store.rows.iter().position(|row| row.id == *row_id) else {
-                    return fail(applied, id.clone(), String::new(), "无法唯一确定这一行，不能修改".to_owned(), pending);
+                    return fail(applied, change, String::new(), "无法唯一确定这一行，不能修改".to_owned(), pending);
                 };
                 if !store.rows[position].located || store.rows[position].locator.is_none() {
-                    return fail(applied, id.clone(), String::new(), "无法唯一确定这一行，不能修改".to_owned(), pending);
+                    return fail(applied, change, String::new(), "无法唯一确定这一行，不能修改".to_owned(), pending);
                 }
                 let locator = store.rows[position].locator.clone().unwrap();
                 let hits = store.rows.iter().filter(|row| row.locator.as_ref().is_some_and(|item| item == &locator)).count();
@@ -420,38 +443,38 @@ pub fn commit_changes(store: &mut TableStore, changes: &[Change]) -> CommitRepor
                 let set_pairs = sets.iter().map(|(key, value)| (key.clone(), value.clone())).collect::<Vec<_>>();
                 let sql = update_sql(&store.schema, &set_pairs, &pairs);
                 if hits != 1 {
-                    return fail(applied, id.clone(), sql, format!("影响 {hits} 行，已停止。已成功的语句不撤销。"), pending);
+                    return fail(applied, change, sql, format!("影响 {hits} 行，已停止。已成功的语句不撤销。"), pending);
                 }
                 let mut next = store.rows[position].cells.clone();
                 for (key, value) in sets {
                     next.insert(key.clone(), value.clone());
                 }
                 if let Some(message) = unique_conflict(&store.schema, &store.rows, &next, Some(row_id)) {
-                    return fail(applied, id.clone(), sql, message, pending);
+                    return fail(applied, change, sql, message, pending);
                 }
                 store.rows[position].cells = next;
                 let schema = store.schema.clone();
                 refresh_located(&schema, &mut store.rows);
-                applied.push(Applied { id: id.clone(), sql });
+                applied.push(Applied { id: id.clone(), sql, affected: Some(1) });
             }
             Change::Delete { id, row_id } => {
                 let Some(position) = store.rows.iter().position(|row| row.id == *row_id) else {
-                    return fail(applied, id.clone(), String::new(), "无法唯一确定这一行，不能删除".to_owned(), pending);
+                    return fail(applied, change, String::new(), "无法唯一确定这一行，不能删除".to_owned(), pending);
                 };
                 if !store.rows[position].located || store.rows[position].locator.is_none() {
-                    return fail(applied, id.clone(), String::new(), "无法唯一确定这一行，不能删除".to_owned(), pending);
+                    return fail(applied, change, String::new(), "无法唯一确定这一行，不能删除".to_owned(), pending);
                 }
                 let locator = store.rows[position].locator.clone().unwrap();
                 let hits = store.rows.iter().filter(|row| row.locator.as_ref().is_some_and(|item| item == &locator)).count();
                 let pairs = locator.columns.iter().cloned().zip(locator.values.clone()).collect::<Vec<_>>();
                 let sql = delete_sql(&store.schema, &pairs);
                 if hits != 1 {
-                    return fail(applied, id.clone(), sql, format!("影响 {hits} 行，已停止。已成功的语句不撤销。"), pending);
+                    return fail(applied, change, sql, format!("影响 {hits} 行，已停止。已成功的语句不撤销。"), pending);
                 }
                 store.rows.retain(|row| row.id != *row_id);
                 let schema = store.schema.clone();
                 refresh_located(&schema, &mut store.rows);
-                applied.push(Applied { id: id.clone(), sql });
+                applied.push(Applied { id: id.clone(), sql, affected: Some(1) });
             }
             Change::Insert { id, values } => {
                 let mut draft = values.clone();
@@ -463,7 +486,7 @@ pub fn commit_changes(store: &mut TableStore, changes: &[Change]) -> CommitRepor
                 for column in &store.schema.columns {
                     if !column.nullable && !column.auto && !draft.contains_key(&column.name) {
                         let pairs = draft.iter().filter_map(|(name, value)| value.clone().map(|cell| (name.clone(), cell))).collect::<Vec<_>>();
-                        return fail(applied, id.clone(), insert_sql(&store.schema, &pairs), format!("新增行缺少必填字段 {}", column.name), pending);
+                        return fail(applied, change, insert_sql(&store.schema, &pairs), format!("新增行缺少必填字段 {}", column.name), pending);
                     }
                 }
                 let mut cells = BTreeMap::new();
@@ -472,14 +495,14 @@ pub fn commit_changes(store: &mut TableStore, changes: &[Change]) -> CommitRepor
                 }
                 if let Some(message) = unique_conflict(&store.schema, &store.rows, &cells, None) {
                     let pairs = cells.iter().map(|(name, value)| (name.clone(), value.clone())).collect::<Vec<_>>();
-                    return fail(applied, id.clone(), insert_sql(&store.schema, &pairs), message, pending);
+                    return fail(applied, change, insert_sql(&store.schema, &pairs), message, pending);
                 }
                 let pairs = draft.iter().filter_map(|(name, value)| value.clone().map(|cell| (name.clone(), cell))).collect::<Vec<_>>();
                 let sql = insert_sql(&store.schema, &pairs);
                 store.rows.push(Row { id: id.clone(), cells, locator: None, located: false });
                 let schema = store.schema.clone();
                 refresh_located(&schema, &mut store.rows);
-                applied.push(Applied { id: id.clone(), sql });
+                applied.push(Applied { id: id.clone(), sql, affected: Some(1) });
             }
         }
     }

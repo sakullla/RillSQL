@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::connections::transaction::{ExecutionLease, TransactionCoordinator};
 use crate::connections::{CatalogSession, Service};
+use crate::error_info::{FailureSource, WriteOutcome};
 use crate::grid::commands::{
     ChangeArg, ColumnDto, CommitDto, CommitRequest, CountDto, CountRequest, ExportDto, ExportRequest, FailedDto, FilterArg, ForeignKeyDto, PageDto, PageRequest, RowDto, SchemaDto, SortArg, StepDto,
     TableRef,
@@ -307,11 +308,19 @@ pub async fn commit(service: &Service, request: &CommitRequest, confirmed: bool)
         }
         if let Some(failed) = &report.failed {
             if failed.database_error {
-                let outcome = if coordinator.error_may_have_ended_transaction(None, &failed.message) {
+                let outcome = if failed.error.write_outcome == WriteOutcome::Unknown {
+                    // 连接中断/超时发生在可能写入的语句上：结果无法确认，事务不能再宣称仍可用（R6）。
+                    let reason = if failed.error.source == FailureSource::Transport {
+                        UnknownReason::ConnectionLost
+                    } else {
+                        UnknownReason::UnrecognizedEffect
+                    };
+                    StatementOutcome::Unconfirmed(reason)
+                } else if coordinator.error_may_have_ended_transaction(failed.error.code.as_deref(), &failed.message) {
                     // 数据库可能自行回滚了整个事务（死锁、磁盘错误）：不继续宣称事务活动（R10）。
                     StatementOutcome::Unconfirmed(UnknownReason::UnrecognizedEffect)
                 } else {
-                    StatementOutcome::Failed(coordinator.statement_failure(None, &failed.message))
+                    StatementOutcome::Failed(coordinator.statement_failure(failed.error.code.as_deref(), &failed.message))
                 };
                 effect = coordinator.observe_statement(outcome);
             }
@@ -320,9 +329,21 @@ pub async fn commit(service: &Service, request: &CommitRequest, confirmed: bool)
     let snapshot = business.snapshot();
     let applied = !report.applied.is_empty();
     let state = snapshot.as_ref().map(|snapshot| snapshot.state).unwrap_or(TransactionState::Idle);
+    let affected_rows = report.applied.iter().filter_map(|step| step.affected).sum();
     Ok(CommitDto {
-        applied: report.applied.into_iter().map(|step| StepDto { label: step_label(&step.id), id: step.id, sql: step.sql }).collect(),
-        failed: report.failed.map(|step| FailedDto { label: step_label(&step.id), id: step.id, sql: step.sql, message: step.message }),
+        applied: report
+            .applied
+            .into_iter()
+            .map(|step| StepDto { label: step_label(&step.id), id: step.id, sql: step.sql, affected: step.affected })
+            .collect(),
+        affected_rows,
+        failed: report.failed.map(|step| FailedDto {
+            label: step_label(&step.id),
+            id: step.id,
+            sql: step.sql,
+            message: step.message,
+            error: step.error,
+        }),
         pending_ids: report.pending_ids,
         rolled_back: report.rolled_back,
         rule: commit_rule(state),
