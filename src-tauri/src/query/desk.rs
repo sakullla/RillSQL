@@ -15,7 +15,8 @@ use super::assist::{
     TreeObject, VariableInput,
 };
 use super::complete;
-use super::commands::{self, RunDto, StartRequest};
+use super::cancel::CancelPhase;
+use super::commands::{self, BatchState, RunDto, StartRequest, StatementState};
 use super::exec::{AutoRewrite, ErrorAt, LiveDriver, StatementDriver};
 use super::title;
 
@@ -74,6 +75,14 @@ pub struct StatementView {
     pub result_set: Option<(usize, usize)>,
 }
 
+impl StatementView {
+    /// 结果状态统一在界面/Desk 边界解析成类型化枚举；未知字符串归入 `Unrecognized`，
+    /// 不会被任何 `== Ok` 的成功分支误判。
+    pub fn state(&self) -> StatementState {
+        StatementState::from_wire(&self.status)
+    }
+}
+
 /// 失败语句在草稿里的位置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorMark {
@@ -88,8 +97,13 @@ pub enum ErrorMark {
 /// 消息页里的一条执行记录：按执行顺序，每条语句一条；整次执行失败或被取消时补一条整体记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
-    /// 这条记录对应的结果序号（从 0 开始）；整次执行的失败/取消记录为 None。
+    /// 这条记录对应的稳定语句序号（从 0 开始，按语句而不是物理结果页计数）；
+    /// 整次执行的失败/取消记录为 None。
     pub statement: Option<usize>,
+    /// 这条语句的第几个结果集 / 共几个；单结果集语句为 None。
+    pub result_set: Option<(usize, usize)>,
+    /// 物理结果页索引（与 `StatementView` 页签一一对应）；整次运行记录为 None。
+    pub page: Option<usize>,
     pub sql: String,
     /// 实际执行过的语句（被自动改写时与 sql 不同）；消息页据此展示改写后的语句。
     pub sent_sql: Option<String>,
@@ -106,8 +120,83 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
+    pub fn state(&self) -> StatementState {
+        StatementState::from_wire(&self.status)
+    }
+
     pub fn failed(&self) -> bool {
-        self.status == "error" || self.status == "failed"
+        self.state() == StatementState::Error
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.state().is_unknown()
+    }
+}
+
+/// 一次批次取消请求的持久摘要：批次进入取消请求或终态后保留，供界面显示
+/// 服务器确认、失败原因、当前语句已完成与后续未发送；不提前覆盖批次终态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelSummary {
+    /// 是否由本地发出过取消请求（含尚未拿到运行 id 的早期请求）。
+    pub requested: bool,
+    pub phase: CancelPhase,
+    pub message: String,
+    pub via_ssh: bool,
+    pub fresh_channel: bool,
+    /// 批次终态；仍在执行/取消中时为 None。
+    pub terminal: Option<BatchState>,
+    /// 未发送的后续语句数（按语句计数，不把多结果集页误算成多条）。
+    pub not_sent: usize,
+    /// 取消请求到达时当前语句已经完成（终态保留成功，后续语句未执行）。
+    pub current_completed: bool,
+}
+
+impl CancelSummary {
+    pub fn from_parts(
+        local_requested: bool,
+        phase: CancelPhase,
+        message: String,
+        via_ssh: bool,
+        fresh_channel: bool,
+        batch: BatchState,
+        results: &[StatementView],
+    ) -> Option<Self> {
+        let active = local_requested || phase.is_active() || batch == BatchState::Cancelled;
+        if !active {
+            return None;
+        }
+        let logical: Vec<&StatementView> = results
+            .iter()
+            .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
+            .collect();
+        let not_sent = logical.iter().filter(|view| view.state() == StatementState::Skipped).count();
+        let interrupted = logical.iter().any(|view| {
+            matches!(view.state(), StatementState::Cancelled | StatementState::Error | StatementState::Unknown | StatementState::Unrecognized)
+        });
+        let terminal = batch.is_terminal().then_some(batch);
+        let current_completed = local_requested && batch == BatchState::Done && phase != CancelPhase::Failed && !interrupted;
+        Some(Self {
+            requested: local_requested || phase.is_active(),
+            phase,
+            message,
+            via_ssh,
+            fresh_channel,
+            terminal,
+            not_sent,
+            current_completed,
+        })
+    }
+
+    pub fn confirmed(&self) -> bool {
+        self.phase.is_confirmed()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.phase.is_failed()
+    }
+
+    pub fn pending(&self) -> bool {
+        self.terminal.is_none()
     }
 }
 
@@ -151,14 +240,40 @@ pub enum ResultView {
     Messages,
 }
 
-/// 一批最终结果对应的消息记录。
+/// 一批最终结果对应的消息记录。语句序号按逻辑语句计数；同一语句的后续结果集
+/// 沿用同一条语句序号并带上 `result_set`，同时保留物理结果页索引供 UI 定位。
 pub fn log_entries(results: &[StatementView]) -> Vec<LogEntry> {
-    results.iter().enumerate().map(statement_log).collect()
+    let mut out = Vec::with_capacity(results.len());
+    let mut next_statement = 0usize;
+    let mut current_statement = 0usize;
+    for (page, view) in results.iter().enumerate() {
+        let continuation = view.result_set.is_some_and(|(at, _)| at > 0);
+        let statement = if continuation {
+            current_statement
+        } else {
+            let index = next_statement;
+            next_statement = next_statement.saturating_add(1);
+            current_statement = index;
+            index
+        };
+        out.push(statement_log(statement, page, view));
+    }
+    out
 }
 
-fn statement_log((index, view): (usize, &StatementView)) -> LogEntry {
+/// 只保留已经到达终态的语句/结果页记录，供运行中消息页展示已完成的部分。
+fn finished_log_entries(results: &[StatementView]) -> Vec<LogEntry> {
+    log_entries(results)
+        .into_iter()
+        .filter(|entry| entry.state().is_terminal())
+        .collect()
+}
+
+fn statement_log(statement: usize, page: usize, view: &StatementView) -> LogEntry {
     LogEntry {
-        statement: Some(index),
+        statement: Some(statement),
+        result_set: view.result_set,
+        page: Some(page),
         sql: view.sql.clone(),
         sent_sql: view.sent_sql.clone(),
         rewrite: view.rewrite.clone(),
@@ -240,6 +355,10 @@ struct TabState {
     results_target: Option<Target>,
     /// results 是否来自最近一次发起的执行；发起时置假，收到它的快照后置真。
     results_fresh: bool,
+    /// 已接收过终态快照的票据；同一票据的迟到/重复快照不能覆盖终态，新批次清除。
+    terminal_token: Option<TaskToken>,
+    /// 最近一次取消请求的摘要；新批次清除。
+    cancel_summary: Option<CancelSummary>,
     /// 固定的结果；之后的执行不替换，只能手动关闭。
     pinned: Vec<PinnedResult>,
     /// 最近一次执行的消息记录；每次发起执行时清空，只保留当前这一批。
@@ -384,6 +503,25 @@ impl Desk {
         self.active_tab().map(|tab| tab.status.clone()).unwrap_or_default()
     }
 
+    /// 当前标签的类型化批次状态；没有活动标签或空闲时按未识别处理，
+    /// 不落入成功/完成分支。
+    pub fn batch_state(&self) -> BatchState {
+        self.active_tab().map(|tab| BatchState::from_wire(&tab.status)).unwrap_or(BatchState::Unrecognized)
+    }
+
+    pub fn cancel_summary(&self) -> Option<CancelSummary> {
+        self.active_tab().and_then(|tab| tab.cancel_summary.clone())
+    }
+
+    pub fn cancel_summary_of(&self, id: &str) -> Option<CancelSummary> {
+        self.tabs.iter().find(|tab| tab.id == id).and_then(|tab| tab.cancel_summary.clone())
+    }
+
+    /// 票据是否仍是这个标签当前绑定的运行（token + 标签存在）。
+    pub fn ticket_current(&self, id: &str, token: TaskToken) -> bool {
+        self.tabs.iter().any(|tab| tab.id == id && tab.token == Some(token) && tab.terminal_token != Some(token))
+    }
+
     pub fn objects(&self) -> &[TreeObject] {
         &self.objects
     }
@@ -428,7 +566,7 @@ impl Desk {
     }
 
     pub fn tab_awaits_batch_decision(&self, id: &str) -> bool {
-        self.tabs.iter().any(|tab| tab.id == id && tab.status == commands::AWAITING_DECISION)
+        self.tabs.iter().any(|tab| tab.id == id && BatchState::from_wire(&tab.status) == BatchState::AwaitingDecision)
     }
 
     pub fn has_tab(&self, id: &str) -> bool {
@@ -515,6 +653,8 @@ impl Desk {
             run_target: None,
             results_target: None,
             results_fresh: false,
+            terminal_token: None,
+            cancel_summary: None,
             pinned: Vec::new(),
             log: Vec::new(),
             log_batch: 0,
@@ -553,8 +693,11 @@ impl Desk {
         tab.running = false;
         tab.cancelled = false;
         tab.results.clear();
+        tab.result_column_types.clear();
         tab.results_target = None;
         tab.results_fresh = false;
+        tab.terminal_token = None;
+        tab.cancel_summary = None;
         tab.log.clear();
         if tab.result_view == ResultView::Messages {
             tab.result_view = ResultView::Current;
@@ -564,6 +707,7 @@ impl Desk {
         tab.token = None;
         tab.run_id = None;
         tab.pending = None;
+        tab.pending_risk = None;
         tab.status.clear();
         self.loads += 1;
         self.view_gen = self.view_gen.saturating_add(1);
@@ -585,7 +729,9 @@ impl Desk {
 
     pub fn error_draft_matches(&self, text: &str) -> bool {
         self.active_tab().is_some_and(|tab| {
-            let source = if tab.status == commands::AWAITING_DECISION && !matches!(tab.result_view, ResultView::Pinned(_)) {
+            let source = if BatchState::from_wire(&tab.status) == BatchState::AwaitingDecision
+                && !matches!(tab.result_view, ResultView::Pinned(_))
+            {
                 &tab.running_draft
             } else {
                 &tab.executed_sql
@@ -773,6 +919,7 @@ impl Desk {
             // 外部写入的结果说不清来自哪个库：固定后按未定位只读处理。
             tab.results_target = None;
             tab.results_fresh = false;
+            tab.cancel_summary = None;
             tab.statement = 0;
         });
         if wrote.is_some() {
@@ -796,6 +943,8 @@ impl Desk {
             tab.log_batch = tab.log_batch.saturating_add(1);
             tab.results = results;
             tab.results_target = tab.target.clone();
+            tab.results_fresh = true;
+            tab.cancel_summary = None;
             tab.statement = 0;
             tab.run_seq = tab.run_seq.saturating_add(1);
             tab.result_view = ResultView::Current;
@@ -1019,11 +1168,12 @@ impl Desk {
     /// 只结束仍持有该 token 的那次执行。更新的 begin 不受旧错误影响。
     pub fn stop_run(&mut self, id: &str, token: TaskToken, note: &str) -> bool {
         let applied = self.tab_mut(id).is_some_and(|tab| {
-            if tab.token != Some(token) {
+            if tab.token != Some(token) || tab.terminal_token == Some(token) {
                 return false;
             }
             tab.running = false;
-            tab.status = "error".to_owned();
+            tab.terminal_token = Some(token);
+            tab.status = BatchState::Error.as_str().to_owned();
             tab.note = note.to_owned();
             // 已经流式到达的语句先按顺序记进消息页，再记整次执行的失败。
             fill_partial_log(tab);
@@ -1032,16 +1182,32 @@ impl Desk {
                 tab,
                 LogEntry {
                     statement: None,
+                    result_set: None,
+                    page: None,
                     sql: tab.run_origin.as_ref().map(|origin| origin.sent.clone()).unwrap_or_default(),
                     sent_sql: None,
                     rewrite: None,
-                    status: "error".to_owned(),
+                    status: StatementState::Error.as_str().to_owned(),
                     rows: None,
                     affected: None,
                     elapsed_ms: None,
                     message: note.to_owned(),
                 },
             );
+            if let Some(summary) = tab.cancel_summary.as_mut() {
+                summary.terminal = Some(BatchState::Error);
+                summary.current_completed = false;
+            } else if tab.cancelled {
+                tab.cancel_summary = CancelSummary::from_parts(
+                    true,
+                    CancelPhase::Requested,
+                    String::new(),
+                    false,
+                    false,
+                    BatchState::Error,
+                    &tab.results,
+                );
+            }
             true
         });
         if applied {
@@ -1051,22 +1217,17 @@ impl Desk {
     }
 
     /// 轮询的终态。旧票的成功、取消和错误都不改写更新 token 的运行状态、说明或结果。
-    pub fn finish_polled(&mut self, tasks: &TaskBoard, ticket: &Ticket, result: Result<RunDto, String>, cancel_text: &str) {
+    /// 返回这次快照是否落到了这个标签上（用于避免过期运行的附加状态污染新批次）。
+    pub fn finish_polled(&mut self, tasks: &TaskBoard, ticket: &Ticket, result: Result<RunDto, String>, _cancel_text: &str) -> bool {
         match result {
             Ok(run) => {
                 let accepted = self.accept_run(tasks, ticket, run);
-                if !self.has_token(&ticket.tab_id, ticket.token) {
-                    return;
-                }
                 if accepted {
                     self.set_note(&ticket.tab_id, "");
-                } else if self.note_of(&ticket.tab_id).is_empty() {
-                    self.set_note(&ticket.tab_id, cancel_text);
                 }
+                accepted
             }
-            Err(error) => {
-                let _ = self.stop_run(&ticket.tab_id, ticket.token, &error);
-            }
+            Err(error) => self.stop_run(&ticket.tab_id, ticket.token, &error),
         }
     }
 
@@ -1167,6 +1328,8 @@ impl Desk {
         tab.result_column_types.clear();
         tab.results_target = None;
         tab.results_fresh = false;
+        tab.terminal_token = None;
+        tab.cancel_summary = None;
         tab.log.clear();
         if tab.result_view == ResultView::Messages {
             tab.result_view = ResultView::Current;
@@ -1174,6 +1337,7 @@ impl Desk {
         tab.note.clear();
         tab.statement = 0;
         tab.pending = None;
+        tab.pending_risk = None;
         tab.status = String::new();
         tab.lint.clear();
         tab.completions.clear();
@@ -1294,6 +1458,8 @@ impl Desk {
 
     /// 收到一次执行快照。分批读取时先到的是中间快照，只有终态才算执行结束：
     /// 中间快照更新结果、状态和 run_id，但不写 executed，也不放开第二次执行。
+    /// 取消请求后的终态始终被接收，逐语句状态与取消摘要都保留；旧票据与重复终态按
+    /// token 拒绝，不能覆盖新批次。
     pub fn accept_run(&mut self, tasks: &TaskBoard, ticket: &Ticket, run: RunDto) -> bool {
         if !self.tabs.iter().any(|tab| tab.id == ticket.tab_id) {
             return false;
@@ -1302,58 +1468,80 @@ impl Desk {
         let Some(tab) = self.tab_mut(&ticket.tab_id) else {
             return false;
         };
-        if tab.token != Some(ticket.token) {
+        if tab.token != Some(ticket.token) || tab.terminal_token == Some(ticket.token) {
             return false;
         }
-        let pending = run_pending(&run.status);
-        let accepted = if tab.cancelled {
-            tab.running = false;
-            tab.status = "cancelled".to_owned();
-            false
-        } else {
-            match outcome {
-                TaskOutcome::Current { .. } => {
-                    tab.running = pending;
-                    tab.status = run.status.clone();
-                    let col_types: Vec<Vec<String>> = run.statements.iter().map(|stmt| stmt.column_types.clone()).collect();
-                    let mut results: Vec<StatementView> = run.statements.into_iter().map(statement_view).collect();
-                    if let Some(origin) = tab.run_origin.as_ref() {
-                        place_statements(&tab.draft, origin, &mut results);
-                    }
-                    tab.results = results;
-                    tab.result_column_types = col_types;
-                    tab.results_target = tab.run_target.clone();
-                    tab.results_fresh = true;
-                    tab.run_id = Some(run.id);
-                    if run.status == commands::AWAITING_DECISION {
-                        if let Some(failed) = tab.results.iter().rposition(|view| view.status == "error") {
-                            tab.statement = failed;
-                        }
-                    }
-                    if !pending {
-                        tab.executed = true;
-                        tab.executed_sql = tab.running_draft.take();
-                        tab.statement = tab.results.iter().enumerate()
-                            .filter(|(_, view)| view.result_set.is_none_or(|(at, _)| at == 0))
-                            .nth(tab.statement).map_or(0, |(index, _)| index);
-                        tab.run_seq = tab.run_seq.saturating_add(1);
-                        tab.log = log_entries(&tab.results);
-                    } else if tab.results.len() > 1 {
-                        let next = tab.log.len();
-                        let finished = tab.results.iter().enumerate().skip(next)
-                            .take_while(|(_, view)| !matches!(view.status.as_str(), "pending" | "running"));
-                        tab.log.extend(finished.map(statement_log));
-                    }
-                    true
-                }
-                TaskOutcome::Cancelled { .. } | TaskOutcome::Stale { .. } => {
-                    tab.running = false;
-                    false
-                }
+        let accept_cancelled_task = matches!(outcome, TaskOutcome::Cancelled { .. }) && tab.cancelled;
+        if !matches!(outcome, TaskOutcome::Current { .. }) && !accept_cancelled_task {
+            if matches!(outcome, TaskOutcome::Cancelled { .. }) {
+                tab.running = false;
             }
+            return false;
+        }
+        let batch = run.batch_state();
+        let terminal = batch.is_terminal();
+        let local_cancel = tab.cancelled;
+        let cancel_phase = run.cancel_phase();
+        // 本地已请求取消、服务器快照还没带回取消字段时，保持“已请求”阶段，不退回 None。
+        let effective_phase = if local_cancel && cancel_phase == CancelPhase::None {
+            CancelPhase::Requested
+        } else {
+            cancel_phase
         };
+        let run_status = run.status.clone();
+        let col_types: Vec<Vec<String>> = run.statements.iter().map(|stmt| stmt.column_types.clone()).collect();
+        let mut results: Vec<StatementView> = run.statements.into_iter().map(statement_view).collect();
+        if let Some(origin) = tab.run_origin.as_ref() {
+            place_statements(&tab.draft, origin, &mut results);
+        }
+        let summary = CancelSummary::from_parts(
+            local_cancel,
+            effective_phase,
+            run.cancel_message,
+            run.via_ssh,
+            run.fresh_channel,
+            batch,
+            &results,
+        );
+        tab.results = results;
+        tab.result_column_types = col_types;
+        tab.results_target = tab.run_target.clone();
+        tab.results_fresh = true;
+        tab.run_id = Some(run.id);
+        tab.cancel_summary = summary;
+        if batch == BatchState::AwaitingDecision {
+            if let Some(failed) = tab.results.iter().rposition(|view| view.state() == StatementState::Error) {
+                tab.statement = failed;
+            }
+        }
+        if terminal {
+            tab.running = false;
+            tab.status = run_status;
+            tab.terminal_token = Some(ticket.token);
+            tab.executed = true;
+            tab.executed_sql = tab.running_draft.take();
+            tab.statement = tab.results.iter().enumerate()
+                .filter(|(_, view)| view.result_set.is_none_or(|(at, _)| at == 0))
+                .nth(tab.statement).map_or(0, |(index, _)| index);
+            tab.run_seq = tab.run_seq.saturating_add(1);
+            tab.log = log_entries(&tab.results);
+        } else {
+            tab.running = true;
+            if local_cancel {
+                let phase = tab.cancel_summary.as_ref().map(|summary| summary.phase).unwrap_or(CancelPhase::Requested);
+                // 取消投递失败后查询仍在运行：不把页签停在“取消中”，失败原因留在摘要里。
+                tab.status = if phase == CancelPhase::Failed {
+                    run_status
+                } else {
+                    BatchState::CancelRequested.as_str().to_owned()
+                };
+            } else {
+                tab.status = run_status;
+            }
+            tab.log = finished_log_entries(&tab.results);
+        }
         self.view_gen = self.view_gen.saturating_add(1);
-        accepted
+        true
     }
 
     /// 这次执行是否已经记到标签上；轮询拿到同一批快照时不重复发起取消。
@@ -1361,39 +1549,56 @@ impl Desk {
         self.tabs.iter().any(|tab| tab.id == id && tab.run_id.as_deref() == Some(run_id))
     }
 
-    pub fn cancel(&mut self, tasks: &TaskBoard) -> Option<String> {
-        let tab = self.active_mut()?;
-        if let Some(token) = tab.token {
-            tasks.cancel(&owner(&tab.id), token.id);
+    /// 记录一次取消请求：页签进入取消中，但不把运行提前置为最终完成，也不丢弃
+    /// 最终快照里的逐语句状态。服务器确认/失败与终态随之后的快照进入 `cancel_summary`。
+    pub fn cancel(&mut self, _tasks: &TaskBoard) -> Option<String> {
+        let id = self.active.clone()?;
+        let tab = self.tab_mut(&id)?;
+        if !tab.running {
+            return None;
         }
-        let was_running = tab.running;
         tab.cancelled = true;
-        tab.running = false;
-        tab.status = "cancelled".to_owned();
-        if was_running {
-            // 取消前已经完成的语句先按顺序记进消息页，再记整次执行被取消。
-            fill_partial_log(tab);
-            push_run_log(
-                tab,
-                LogEntry {
-                    statement: None,
-                    sql: tab.run_origin.as_ref().map(|origin| origin.sent.clone()).unwrap_or_default(),
-                    sent_sql: None,
-                    rewrite: None,
-                    status: "cancelled".to_owned(),
-                    rows: None,
-                    affected: None,
-                    elapsed_ms: None,
+        tab.status = BatchState::CancelRequested.as_str().to_owned();
+        match tab.cancel_summary.as_mut() {
+            Some(summary) => {
+                summary.requested = true;
+                summary.phase = CancelPhase::Requested;
+                summary.message.clear();
+                summary.terminal = None;
+                summary.current_completed = false;
+            }
+            None => {
+                tab.cancel_summary = Some(CancelSummary {
+                    requested: true,
+                    phase: CancelPhase::Requested,
                     message: String::new(),
-                },
-            );
+                    via_ssh: false,
+                    fresh_channel: false,
+                    terminal: None,
+                    not_sent: 0,
+                    current_completed: false,
+                });
+            }
         }
-        tab.run_id.clone()
+        let run_id = tab.run_id.clone();
+        self.view_gen = self.view_gen.saturating_add(1);
+        run_id
     }
 
     pub fn begin_run(&mut self, tasks: &TaskBoard, scope: RunScope, override_sql: Option<String>) -> BeginRun {
         let limit = self.page_size.max(1);
         self.begin_run_limited(tasks, scope, override_sql, limit)
+    }
+
+    pub fn begin_run_checked(
+        &mut self,
+        tasks: &TaskBoard,
+        scope: RunScope,
+        override_sql: Option<String>,
+        guard: impl FnOnce(&str, &Target) -> Option<String>,
+    ) -> BeginRun {
+        let limit = self.page_size.max(1);
+        self.begin_run_limited_checked(tasks, scope, override_sql, limit, guard)
     }
 
     /// 与 begin_run 相同，但显式指定本次读取上限；查询结果的“加载更多”用它放大窗口。
@@ -1403,6 +1608,19 @@ impl Desk {
         scope: RunScope,
         override_sql: Option<String>,
         limit: u64,
+    ) -> BeginRun {
+        self.begin_run_limited_checked(tasks, scope, override_sql, limit, |_, _| None)
+    }
+
+    /// 在本地守卫/风险/变量决定之后才真正开始新批次：`guard` 拒绝时保留旧结果与消息，
+    /// 不占用执行次数，也不清空当前批次；通过后才清空未固定结果和消息，固定结果保留。
+    pub fn begin_run_limited_checked(
+        &mut self,
+        tasks: &TaskBoard,
+        scope: RunScope,
+        override_sql: Option<String>,
+        limit: u64,
+        guard: impl FnOnce(&str, &Target) -> Option<String>,
     ) -> BeginRun {
         let Some(tab) = self.active_tab() else {
             return BeginRun::Rejected(assist_text("query.errors.needTarget"));
@@ -1447,6 +1665,13 @@ impl Desk {
                 return BeginRun::Risks(Box::new(prompt));
             }
         }
+        if let Some(reason) = guard(&pick.sql, &target) {
+            if let Some(tab) = self.active_mut() {
+                tab.pending = None;
+                tab.pending_risk = None;
+            }
+            return BeginRun::Rejected(reason);
+        }
         let tab_id = tab.id.clone();
         let version = tab.version;
         let token = tasks.begin(&owner(&tab_id));
@@ -1456,14 +1681,22 @@ impl Desk {
             tab.statement = 0;
             tab.cancelled = false;
             tab.token = Some(token);
-            tab.status = "running".to_owned();
+            tab.terminal_token = None;
+            tab.cancel_summary = None;
+            tab.status = BatchState::Running.as_str().to_owned();
             tab.pending = None;
             tab.pending_risk = None;
             tab.running_draft = Some(original);
             tab.run_origin = Some(origin);
             tab.run_target = Some(target.clone());
+            tab.run_id = None;
+            tab.executed = false;
+            tab.executed_sql = None;
             tab.results_fresh = false;
-            // 消息页只保留当前这一批；清空时记下批次，消息页据此说明这是第几次执行。
+            // 新批次从当前结果和当前消息开始；固定结果保留不动。
+            tab.results.clear();
+            tab.result_column_types.clear();
+            tab.results_target = None;
             tab.log.clear();
             tab.log_batch = tab.log_batch.saturating_add(1);
             // 新结果落在“当前结果”页；固定的结果不动。
@@ -1482,6 +1715,7 @@ impl Desk {
             database: target.database,
             engine: target.engine,
             limit: limit.max(1),
+            guarded: None,
         })
     }
 
@@ -1879,6 +2113,8 @@ impl Desk {
             run_target: None,
             results_target: None,
             results_fresh: false,
+            terminal_token: None,
+            cancel_summary: None,
             pinned: Vec::new(),
             log: Vec::new(),
             log_batch: 0,
@@ -1954,6 +2190,8 @@ pub struct PreparedRun {
     pub database: String,
     pub engine: String,
     pub limit: u64,
+    /// 界面线程已经取到的只读守卫快照；执行任务直接使用，避免再次读取配置库。
+    pub(crate) guarded: Option<crate::application::guard::State>,
 }
 
 #[allow(dead_code)]
@@ -1974,7 +2212,7 @@ pub async fn execute_prepared(service: &Arc<Service>, query: &commands::QuerySta
     .await?;
     for _ in 0..400 {
         let snap = commands::poll_run(query, &started.id, false).await?;
-        if !matches!(snap.status.as_str(), "running" | "cancel-requested") {
+        if !snap.batch_state().is_pending() {
             return Ok(snap);
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -2209,8 +2447,9 @@ fn sqlite_column_meta(columns: &[String], rows: &[Vec<Option<String>>]) -> Vec<C
 
 /// 快照是否还表示执行中。只有 running / cancel-requested 会继续等下一批行，
 /// 其余状态都是终态（完成、失败、取消、结果未知）。
+#[allow(dead_code)] // 兼容旧调用方（导出测试等）的 wire 状态判断；内部使用 BatchState。
 pub fn run_pending(status: &str) -> bool {
-    matches!(status, "running" | "cancel-requested" | commands::AWAITING_DECISION)
+    BatchState::from_wire(status).is_pending()
 }
 
 fn statement_view(statement: commands::StatementDto) -> StatementView {
@@ -2254,9 +2493,7 @@ fn fill_partial_log(tab: &mut TabState) {
     if !tab.results_fresh {
         return;
     }
-    let mut entries = log_entries(&tab.results);
-    entries.retain(|entry| !matches!(entry.status.as_str(), "pending" | "running" | "cancel-requested"));
-    tab.log = entries;
+    tab.log = finished_log_entries(&tab.results);
 }
 
 /// 这次执行对应草稿里的哪段文本。普通执行就是 pick；变量确认后的执行对应替换前的 pick；
@@ -2340,7 +2577,7 @@ fn place_statements(draft: &str, origin: &RunOrigin, results: &mut [StatementVie
         // 自动插入/替换的位置只落到原草稿这一条语句里；越界时停在语句末尾，不外延。
         // 这里只记录"改写发生在哪"给展示与测试用，定位与错误标记始终走下面的 error_mark。
         view.rewrite_anchor = view.rewrite.as_ref().map(|rewrite| start.saturating_add(rewrite.at).min(end));
-        if view.status == "error" {
+        if matches!(view.state(), StatementState::Error | StatementState::Unknown | StatementState::Unrecognized) {
             let at = if exact { view.error_at } else { None };
             view.error_mark = Some(error_mark(draft, (start, end), at));
         }
@@ -2524,7 +2761,22 @@ mod tests {
         };
         assert_eq!(exact.sql, "ELECT 2");
         assert_eq!(desk.draft(), sql);
+        let exact_ticket = Ticket { tab_id: exact.tab_id.clone(), token: exact.token, version: exact.version };
         let _ = desk.cancel(&tasks);
+        assert_eq!(desk.status(), "cancel-requested", "取消请求不提前写成最终已取消");
+        assert!(desk.running_ids().contains(&exact.tab_id), "取消请求期间仍等待终态");
+        // 取消请求不再立即放开第二次执行：必须先收到原运行的终态。
+        assert!(matches!(desk.begin_run(&tasks, RunScope::Current, None), BeginRun::Rejected(_)));
+        let mut terminal = empty_run("cancelled-1");
+        terminal.status = "cancelled".to_owned();
+        terminal.cancel = "confirmed".to_owned();
+        terminal.statements[0].status = "cancelled".to_owned();
+        assert!(desk.accept_run(&tasks, &exact_ticket, terminal), "取消后的终态快照被接收");
+        assert_eq!(desk.status(), "cancelled");
+        assert!(!desk.running_ids().contains(&exact.tab_id));
+        assert!(desk.results()[0].state() == StatementState::Cancelled, "逐语句终态保留");
+        assert!(desk.cancel_summary().is_some_and(|summary| summary.confirmed()));
+
         desk.set_selection(0, 0, 0);
         let prepared = match desk.begin_run(&tasks, RunScope::Current, None) {
             BeginRun::Ready(prepared) => prepared,
@@ -2533,10 +2785,12 @@ mod tests {
         };
         assert_eq!(prepared.sql.trim(), "SELECT 1;");
         let ticket = Ticket { tab_id: prepared.tab_id, token: prepared.token, version: prepared.version };
-        assert!(desk.cancel(&tasks).is_none() || true);
-        assert!(!desk.accept_run(&tasks, &ticket, empty_run("too-late")));
-        assert_eq!(desk.status(), "cancelled");
-        assert!(desk.results().is_empty());
+        // 旧运行迟到快照按 token 拒绝，不污染新批次。
+        assert!(!desk.accept_run(&tasks, &exact_ticket, empty_run("too-late")));
+        assert!(desk.running_ids().contains(&ticket.tab_id));
+        assert!(desk.results().is_empty(), "新批次清空未固定结果，旧结果不能重新出现");
+        assert!(desk.accept_run(&tasks, &ticket, empty_run("accepted")));
+        assert_eq!(desk.status(), "ok");
     }
 
     #[tokio::test]
@@ -2677,11 +2931,14 @@ mod tests {
         desk.note_run(&slow.tab_id, &started.id);
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         let run_id = desk.cancel(&tasks).unwrap();
+        assert_eq!(desk.status(), "cancel-requested");
         let _ = cancel_run(&service, &query, &run_id).await.unwrap();
         let ended = execute_prepared_wait(&query, &started.id).await;
         let slow_ticket = Ticket { tab_id: slow.tab_id, token: slow.token, version: slow.version };
-        assert!(!desk.accept_run(&tasks, &slow_ticket, ended));
+        assert!(desk.accept_run(&tasks, &slow_ticket, ended), "取消请求后的终态仍落到结果与消息");
         assert_eq!(desk.status(), "cancelled");
+        assert!(desk.results().iter().any(|view| view.state() == StatementState::Cancelled || view.state() == StatementState::Skipped));
+        assert!(desk.cancel_summary().is_some(), "取消摘要保留服务器确认与未发送事实");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2893,14 +3150,23 @@ mod tests {
         desk.open_database("notes", "笔记", "sqlite", "main");
         let old = ready_ticket(&mut desk, &tasks, "SELECT 1");
         assert!(desk.cancel(&tasks).is_none());
+        assert_eq!(desk.status(), "cancel-requested", "取消请求保留终态等待");
+        assert!(desk.running_ids().contains(&old.tab_id));
+        let mut cancelled = empty_run("old-cancelled");
+        cancelled.status = "cancelled".to_owned();
+        cancelled.cancel = "confirmed".to_owned();
+        cancelled.statements[0].status = "cancelled".to_owned();
+        desk.finish_polled(&tasks, &old, Ok(cancelled), "已取消");
         assert_eq!(desk.status(), "cancelled");
+        assert!(desk.results().iter().any(|view| view.state() == StatementState::Cancelled));
         assert!(desk.running_ids().is_empty());
+
         let restarted = ready_ticket(&mut desk, &tasks, "SELECT 2");
         assert!(desk.running_ids().contains(&restarted.tab_id));
         desk.finish_polled(&tasks, &old, Ok(empty_run("old-ok")), "已取消");
-        assert!(desk.running_ids().contains(&restarted.tab_id), "旧取消终态清掉了新的 running");
+        assert!(desk.running_ids().contains(&restarted.tab_id), "旧终态不能清掉新的 running");
         assert_eq!(desk.status(), "running");
-        assert!(desk.results().is_empty());
+        assert!(desk.results().is_empty(), "新批次清空旧结果");
         assert!(desk.note_of(&restarted.tab_id).is_empty());
         desk.finish_polled(&tasks, &old, Err("旧错误".to_owned()), "已取消");
         assert!(desk.running_ids().contains(&restarted.tab_id));
@@ -3050,11 +3316,18 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!((log[0].statement, log[0].status.as_str(), log[0].message.as_str()), (None, "error", "连接中断"));
 
-        // 取消运行中的执行也留一条记录。
-        let _ = ready_ticket(&mut desk, &tasks, "SELECT 3");
+        // 取消请求不提前写最终消息；收到终态后逐语句保留状态。
+        let third = ready_ticket(&mut desk, &tasks, "SELECT 3");
         let _ = desk.cancel(&tasks);
+        assert!(desk.log().is_empty(), "取消请求不提前丢弃终态或伪造取消记录");
+        let mut cancelled = empty_run("run-3");
+        cancelled.status = "cancelled".to_owned();
+        cancelled.cancel = "confirmed".to_owned();
+        cancelled.statements[0].status = "cancelled".to_owned();
+        assert!(desk.accept_run(&tasks, &third, cancelled));
         let log = desk.log();
         assert_eq!(log.len(), 1);
+        assert_eq!(log[0].statement, Some(0));
         assert_eq!(log[0].status, "cancelled");
     }
 
@@ -3739,11 +4012,17 @@ mod tests {
         desk.set_draft("SELECT 1;\nDELETE FROM orders");
         // 光标在第 0 条语句上：只评估它。
         desk.set_selection(0, 0, 0);
-        assert!(
-            matches!(desk.begin_run(&tasks, RunScope::Current, None), BeginRun::Ready(_)),
-            "光标在只读语句上时不该被另一条风险语句挡住"
-        );
+        let prepared = match desk.begin_run(&tasks, RunScope::Current, None) {
+            BeginRun::Ready(prepared) => prepared,
+            other => panic!("expected ready: {}", run_label(&other)),
+        };
+        let ticket = Ticket { tab_id: prepared.tab_id, token: prepared.token, version: prepared.version };
         desk.cancel(&tasks);
+        let mut cancelled = empty_run("cancel-1");
+        cancelled.status = "cancelled".to_owned();
+        cancelled.cancel = "confirmed".to_owned();
+        cancelled.statements[0].status = "cancelled".to_owned();
+        assert!(desk.accept_run(&tasks, &ticket, cancelled));
         // 光标移到第 1 条语句上：这条有数据丢失后果。
         let at = desk.draft().find("DELETE").expect("第二条语句") + "DELETE".len();
         desk.set_selection(at, at, at);
@@ -3754,6 +4033,152 @@ mod tests {
     }
 
     /// 测试里把 BeginRun 描述成一句话。
+    #[test]
+    fn cancel_request_keeps_terminal_statement_states_and_cancel_summary() {
+        let tasks = TaskBoard::new();
+        let mut desk = Desk::new();
+        desk.open_database("notes", "notes", "sqlite", "main");
+        let ticket = ready_ticket(&mut desk, &tasks, "SELECT 1; SELECT 2; SELECT 3");
+        assert!(desk.cancel(&tasks).is_none());
+        assert_eq!(desk.batch_state(), BatchState::CancelRequested);
+        assert!(desk.running_ids().contains(&ticket.tab_id), "cancel request waits for terminal");
+
+        let mut run = empty_run("cancel-run");
+        let first = run.statements[0].clone();
+        let mut second = first.clone();
+        second.sql = "SELECT 2".to_owned();
+        second.status = "cancelled".to_owned();
+        second.message = "canceling statement due to user request".to_owned();
+        let mut third = first.clone();
+        third.sql = "SELECT 3".to_owned();
+        third.status = "skipped".to_owned();
+        third.message = "not executed".to_owned();
+        run.status = "cancelled".to_owned();
+        run.cancel = "confirmed".to_owned();
+        run.cancel_message = "server confirmed cancel".to_owned();
+        run.statements = vec![first, second, third];
+        assert!(desk.accept_run(&tasks, &ticket, run));
+        assert_eq!(desk.status(), "cancelled");
+        assert_eq!(
+            desk.results().iter().map(|view| view.state()).collect::<Vec<_>>(),
+            vec![StatementState::Ok, StatementState::Cancelled, StatementState::Skipped]
+        );
+        let log = desk.log();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[1].state(), StatementState::Cancelled);
+        assert_eq!(log[2].state(), StatementState::Skipped);
+        assert_eq!(log[2].statement, Some(2));
+        let summary = desk.cancel_summary().expect("cancel summary retained");
+        assert!(summary.confirmed());
+        assert_eq!(summary.terminal, Some(BatchState::Cancelled));
+        assert_eq!(summary.not_sent, 1);
+        assert_eq!(summary.message, "server confirmed cancel");
+        assert!(!summary.current_completed);
+        // 同一票据的迟到快照被拒绝，终态与消息不会被覆盖。
+        assert!(!desk.accept_run(&tasks, &ticket, empty_run("late")));
+        assert_eq!(desk.status(), "cancelled");
+        assert_eq!(desk.log().len(), 3);
+    }
+
+    #[test]
+    fn cancel_after_current_statement_completed_keeps_success_and_marks_unsent() {
+        let tasks = TaskBoard::new();
+        let mut desk = Desk::new();
+        desk.open_database("notes", "notes", "sqlite", "main");
+        let ticket = ready_ticket(&mut desk, &tasks, "SELECT 1; SELECT 2");
+        assert!(desk.cancel(&tasks).is_none());
+        let mut run = empty_run("completed-run");
+        let first = run.statements[0].clone();
+        let mut second = first.clone();
+        second.sql = "SELECT 2".to_owned();
+        second.status = "skipped".to_owned();
+        run.status = "done".to_owned();
+        run.cancel = "requested".to_owned();
+        run.cancel_message = "current statement already finished before cancel took effect".to_owned();
+        run.statements = vec![first, second];
+        assert!(desk.accept_run(&tasks, &ticket, run));
+        assert_eq!(desk.batch_state(), BatchState::Done, "terminal batch state preserved");
+        assert_eq!(
+            desk.results().iter().map(|view| view.state()).collect::<Vec<_>>(),
+            vec![StatementState::Ok, StatementState::Skipped]
+        );
+        let summary = desk.cancel_summary().expect("cancel summary");
+        assert!(summary.current_completed, "cancel did not stop the completed current statement");
+        assert_eq!(summary.not_sent, 1);
+        assert_eq!(summary.terminal, Some(BatchState::Done));
+        assert_eq!(summary.phase, CancelPhase::Requested);
+    }
+
+    #[test]
+    fn failed_cancel_delivery_returns_to_running_and_keeps_failure_summary() {
+        let tasks = TaskBoard::new();
+        let mut desk = Desk::new();
+        desk.open_database("notes", "notes", "sqlite", "main");
+        let ticket = ready_ticket(&mut desk, &tasks, "SELECT 1");
+        assert!(desk.cancel(&tasks).is_none());
+        let mut pending = streaming_run("run-failed-cancel", "running", &["1"]);
+        pending.cancel = "failed".to_owned();
+        pending.cancel_message = "cancel delivery failed".to_owned();
+        assert!(desk.accept_run(&tasks, &ticket, pending));
+        assert_eq!(desk.batch_state(), BatchState::Running, "failed cancel leaves the query running");
+        assert!(desk.running_ids().contains(&ticket.tab_id));
+        let summary = desk.cancel_summary().expect("failure summary");
+        assert!(summary.failed());
+        assert_eq!(summary.message, "cancel delivery failed");
+        assert!(summary.pending());
+        let mut done = streaming_run("run-failed-cancel", "done", &["1"]);
+        done.cancel = "failed".to_owned();
+        done.cancel_message = "cancel delivery failed".to_owned();
+        assert!(desk.accept_run(&tasks, &ticket, done));
+        assert_eq!(desk.batch_state(), BatchState::Done);
+        let summary = desk.cancel_summary().expect("failure summary kept");
+        assert!(summary.failed());
+        assert_eq!(summary.terminal, Some(BatchState::Done));
+    }
+
+    #[test]
+    fn new_batch_clears_unpinned_results_and_messages_only_after_local_decisions() {
+        let tasks = TaskBoard::new();
+        let mut desk = Desk::new();
+        desk.open_database("notes", "notes", "sqlite", "main");
+        let first = ready_ticket(&mut desk, &tasks, "SELECT 'a'");
+        assert!(desk.accept_run(&tasks, &first, three_statement_run("run-1", "a")));
+        let pin = desk.pin_current().expect("pin");
+        let before_exec = desk.executions();
+        let before_batch = desk.log_batch();
+        let before_results = desk.results().to_vec();
+        let before_log = desk.log().to_vec();
+
+        // Local guard refusal does not start a new batch or clear old results/messages.
+        let refused = desk.begin_run_checked(&tasks, RunScope::Script, None, |_, _| Some("guard refused".to_owned()));
+        assert!(matches!(refused, BeginRun::Rejected(reason) if reason == "guard refused"));
+        assert_eq!(desk.executions(), before_exec);
+        assert_eq!(desk.log_batch(), before_batch);
+        assert_eq!(desk.results(), before_results.as_slice());
+        assert_eq!(desk.log(), before_log.as_slice());
+        assert_eq!(desk.pinned().len(), 1);
+
+        // Risk decision comes before the new batch boundary as well.
+        desk.set_draft("DELETE FROM item");
+        assert!(matches!(desk.begin_run(&tasks, RunScope::Script, None), BeginRun::Risks(_)));
+        assert_eq!(desk.executions(), before_exec);
+        assert_eq!(desk.results(), before_results.as_slice());
+        assert_eq!(desk.log(), before_log.as_slice());
+        let confirmed = desk.confirm_risks().expect("confirmed SQL");
+        let BeginRun::Ready(prepared) = desk.begin_run(&tasks, RunScope::Script, Some(confirmed)) else {
+            panic!("expected ready after risk confirmation");
+        };
+        assert_eq!(prepared.sql, "DELETE FROM item");
+        assert_eq!(desk.executions(), before_exec + 1);
+        assert_eq!(desk.log_batch(), before_batch + 1);
+        assert!(desk.results().is_empty(), "new batch clears unpinned current results");
+        assert!(desk.log().is_empty(), "new batch clears current messages");
+        assert_eq!(desk.result_view(), ResultView::Current);
+        assert_eq!(desk.pinned().len(), 1, "pinned results survive a new batch");
+        assert_eq!(desk.pinned()[0].id, pin);
+        assert_eq!(desk.pinned()[0].view.rows, before_results[0].rows);
+    }
+
     fn run_label(begin: &BeginRun) -> String {
         match begin {
             BeginRun::Ready(_) => "ready".to_owned(),

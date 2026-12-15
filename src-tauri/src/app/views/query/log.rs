@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 
 use crate::i18n::{self, Locale};
+use crate::query::commands::StatementState;
 use crate::query::desk::LogEntry;
 use crate::ui::kit::{self, Metrics, Palette, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
@@ -18,25 +19,37 @@ use super::{elapsed_label, rewrite_note, QueryPane};
 
 /// 一条记录的状态文案。
 pub fn status_text(locale: Locale, entry: &LogEntry) -> String {
-    let key = match entry.status.as_str() {
-        "ok" => "query.log.ok",
-        "error" | "failed" => "query.log.error",
-        "skipped" => "query.log.skipped",
-        "cancelled" => "query.status.cancelled",
-        "running" => "query.status.running",
-        _ => "query.log.unknown",
+    let key = match entry.state() {
+        StatementState::Ok => "query.log.ok",
+        StatementState::Error => "query.log.error",
+        StatementState::Skipped => "query.log.skipped",
+        StatementState::Cancelled => "query.status.cancelled",
+        StatementState::Running => "query.status.running",
+        StatementState::Pending => "query.status.queued",
+        StatementState::Unknown | StatementState::Unrecognized => "query.log.unknown",
     };
     i18n::text(locale, key)
+}
+
+/// 一条记录在消息页里的标题：稳定语句序号 + 多结果集序号（1/2 等）。
+pub fn entry_title(locale: Locale, entry: &LogEntry) -> String {
+    match entry.statement {
+        Some(index) => {
+            let base = format!("{} {}", i18n::text(locale, "query.results.statement"), index + 1);
+            match entry.result_set {
+                Some((at, total)) if total > 1 => format!("{base} {}/{}", at + 1, total),
+                _ => base,
+            }
+        }
+        None => i18n::text(locale, "query.log.run"),
+    }
 }
 
 /// 一条记录在消息页里的完整说明：状态、第几条、行数或影响行数、耗时和错误。
 /// 也用作这一行的可读名称，测试和读屏按它读出整行。
 pub fn entry_text(locale: Locale, entry: &LogEntry) -> String {
     let mut parts = vec![status_text(locale, entry)];
-    parts.push(match entry.statement {
-        Some(index) => format!("{} {}", i18n::text(locale, "query.results.statement"), index + 1),
-        None => i18n::text(locale, "query.log.run"),
-    });
+    parts.push(entry_title(locale, entry));
     if let Some(rows) = entry.rows {
         let count = crate::app::views::grid::group_digits(rows as i64);
         parts.push(i18n::fill(&i18n::text(locale, "query.log.rows"), &[("count", &count)]));
@@ -48,7 +61,7 @@ pub fn entry_text(locale: Locale, entry: &LogEntry) -> String {
         parts.push(elapsed_label(ms));
     }
     // 没执行到的语句只说状态：执行层写的说明与状态词重复，而且不随界面语言变化。
-    if !entry.message.is_empty() && entry.status != "skipped" {
+    if !entry.message.is_empty() && entry.state() != StatementState::Skipped {
         parts.push(crate::query::commands::localize_call_notes(&entry.message, locale));
     }
     // 失败且被自动改写时，读屏也要听到“语句被执行前改过”。
@@ -108,14 +121,15 @@ impl LogPanel<'_> {
         }
         for (index, entry) in self.entries.iter().enumerate() {
             let failed = entry.failed();
-            let color = match entry.status.as_str() {
-                "ok" => p.ok,
-                "error" | "failed" => p.danger,
-                "cancelled" => p.warn,
+            let unknown = entry.is_unknown();
+            let color = match entry.state() {
+                StatementState::Ok => p.ok,
+                StatementState::Error => p.danger,
+                StatementState::Cancelled | StatementState::Unknown | StatementState::Unrecognized => p.warn,
                 _ => p.text_faint,
             };
             let label = entry_text(locale, entry);
-            let clickable = entry.statement.is_some();
+            let clickable = entry.page.is_some();
             let command = format!("log:{index}");
             let open = entity.clone();
             let counts = entry
@@ -131,10 +145,7 @@ impl LogPanel<'_> {
                     })
                 })
                 .unwrap_or_default();
-            let title = match entry.statement {
-                Some(statement) => format!("{} {}", i18n::text(locale, "query.results.statement"), statement + 1),
-                None => i18n::text(locale, "query.log.run"),
-            };
+            let title = entry_title(locale, entry);
             let sql = entry.sql.split_whitespace().collect::<Vec<_>>().join(" ");
             let full_sql = entry.sql.trim().to_owned();
             let copy_sql_text = full_sql.clone();
@@ -155,6 +166,7 @@ impl LogPanel<'_> {
                     .border_b_1()
                     .border_color(p.line_soft)
                     .when(failed, |this| this.bg(p.danger_soft.opacity(0.45)))
+                    .when(unknown, |this| this.bg(p.warn_soft.opacity(0.35)))
                     .text_size(px(TypeScale::SM))
                     .when(clickable, |this| {
                         kit::interactive(this, p, false).on_click(move |_, _, cx| {
@@ -232,7 +244,7 @@ impl LogPanel<'_> {
                                         )
                                     }),
                             )
-                            .when(!entry.message.is_empty() && entry.status != "skipped", |this| {
+                            .when(!entry.message.is_empty() && entry.state() != StatementState::Skipped, |this| {
                                 let text = copy_msg_text.clone();
                                 this.child(
                                     div()

@@ -8,7 +8,7 @@ pub(super) struct BatchControl {
 
 impl QueryPane {
     pub(super) fn batch_summary(&self) -> Option<String> {
-        if self.desk.status() != "error" {
+        if !self.desk.batch_state().is_failed() {
             return None;
         }
         let mut ok = 0;
@@ -20,10 +20,11 @@ impl QueryPane {
             .iter()
             .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
         {
-            match result.status.as_str() {
-                "ok" => ok += 1,
-                "error" => failed += 1,
-                "skipped" => skipped += 1,
+            match result.state() {
+                StatementState::Ok => ok += 1,
+                StatementState::Error => failed += 1,
+                StatementState::Skipped => skipped += 1,
+                // 未知/未识别的状态不按成功统计，也不伪造完整摘要。
                 _ => return None,
             }
         }
@@ -40,12 +41,24 @@ impl QueryPane {
     }
 
     pub(super) fn batch_pause(&self) -> Option<(Ticket, usize)> {
-        if self.desk.status() != AWAITING_DECISION {
+        if self.desk.batch_state() != BatchState::AwaitingDecision {
             return None;
         }
         let control = self.batch_controls.get(self.desk.active_id()?)?;
-        let index = self.desk.results().iter().rposition(statement_failed)?;
-        Some((control.ticket.clone(), index))
+        // 观察者按逻辑语句序号暂停；多结果集的后续页不另算一条语句。
+        let mut index = None;
+        for (logical, view) in self
+            .desk
+            .results()
+            .iter()
+            .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
+            .enumerate()
+        {
+            if view.state() == StatementState::Error {
+                index = Some(logical);
+            }
+        }
+        Some((control.ticket.clone(), index?))
     }
 
     pub(super) fn answer_batch(&mut self, ticket: &Ticket, index: usize, answer: BatchDecision, cx: &mut Context<Self>) {
@@ -62,7 +75,12 @@ impl QueryPane {
 
     pub(super) fn render_batch_banner(&self, p: &Palette, entity: &Entity<Self>) -> Option<AnyElement> {
         let (ticket, index) = self.batch_pause()?;
-        let total = self.desk.results().len();
+        let total = self
+            .desk
+            .results()
+            .iter()
+            .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
+            .count();
         let label = i18n::fill(
             &i18n::text(self.locale, "query.batch.failure"),
             &[

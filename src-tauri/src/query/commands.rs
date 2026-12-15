@@ -13,10 +13,150 @@ use crate::connections::{Service, SessionCondition};
 use crate::transaction::{TransactionEffect, TransactionSnapshot};
 
 use super::cancel::{self, CancelView};
+pub use super::cancel::CancelPhase;
 use super::exec::{self, RowSink, StatementReport, StatementValue};
 use super::history::{HistoryDraft, HistoryEntry, HistoryStore};
 use super::saved::{RenameRequest, SaveRequest, SavedQuery, SavedWrite};
 use super::split::split_sql;
+
+/// 一条语句的类型化结局。wire 字符串只在 DTO 边界转换一次；无法识别的状态
+/// 归入 `Unrecognized`，不落入成功，避免旧/异常状态被当成 `ok` 展示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementState {
+    Pending,
+    Running,
+    Ok,
+    Error,
+    Skipped,
+    Cancelled,
+    Unknown,
+    Unrecognized,
+}
+
+impl StatementState {
+    pub fn from_wire(value: &str) -> Self {
+        match value {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "ok" => Self::Ok,
+            "error" | "failed" => Self::Error,
+            "skipped" => Self::Skipped,
+            "cancelled" => Self::Cancelled,
+            "unknown" => Self::Unknown,
+            _ => Self::Unrecognized,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+            Self::Unrecognized => "unrecognized",
+        }
+    }
+
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub fn is_running(self) -> bool {
+        self == Self::Running
+    }
+
+    pub fn is_success(self) -> bool {
+        self == Self::Ok
+    }
+
+    pub fn is_failed(self) -> bool {
+        self == Self::Error
+    }
+
+    pub fn is_cancelled(self) -> bool {
+        self == Self::Cancelled
+    }
+
+    pub fn is_skipped(self) -> bool {
+        self == Self::Skipped
+    }
+
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::Unrecognized)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+/// 一次批次的类型化状态。`Done` 是唯一成功结局；`Unknown`/`Unrecognized`
+/// 保持未确认语义，不能当作完成或成功。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchState {
+    Starting,
+    Running,
+    CancelRequested,
+    AwaitingDecision,
+    Done,
+    Error,
+    Unknown,
+    Cancelled,
+    Unrecognized,
+}
+
+impl BatchState {
+    pub fn from_wire(value: &str) -> Self {
+        match value {
+            "starting" => Self::Starting,
+            "running" => Self::Running,
+            "cancel-requested" => Self::CancelRequested,
+            "awaiting-decision" => Self::AwaitingDecision,
+            "done" | "ok" => Self::Done,
+            "error" | "failed" => Self::Error,
+            "unknown" => Self::Unknown,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Unrecognized,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::CancelRequested => "cancel-requested",
+            Self::AwaitingDecision => "awaiting-decision",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Unknown => "unknown",
+            Self::Cancelled => "cancelled",
+            Self::Unrecognized => "unknown",
+        }
+    }
+
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::CancelRequested | Self::AwaitingDecision)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !self.is_pending()
+    }
+
+    pub fn is_success(self) -> bool {
+        self == Self::Done
+    }
+
+    pub fn is_failed(self) -> bool {
+        self == Self::Error
+    }
+
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::Unrecognized)
+    }
+}
 
 #[derive(Clone)]
 pub struct QueryState {
@@ -43,7 +183,6 @@ struct RunSlot {
     stop_prompt: tokio::sync::Notify,
 }
 
-pub(crate) const AWAITING_DECISION: &str = "awaiting-decision";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchDecision {
@@ -111,6 +250,22 @@ pub struct StatementDto {
     pub transaction: Option<TransactionEffect>,
     /// 同一条语句的第几个结果集 / 共几个（存储过程返回多个结果集时）；只有一个结果集时为 None。
     pub result_set: Option<(usize, usize)>,
+}
+
+impl RunDto {
+    pub fn batch_state(&self) -> BatchState {
+        BatchState::from_wire(&self.status)
+    }
+
+    pub fn cancel_phase(&self) -> CancelPhase {
+        CancelPhase::from_wire(&self.cancel)
+    }
+}
+
+impl StatementDto {
+    pub fn state(&self) -> StatementState {
+        StatementState::from_wire(&self.status)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,11 +501,16 @@ pub(crate) async fn start_workbench_run(
         let _finish_pace = FinishPace(Arc::clone(&pace));
         let interactive = parts.len() > 1
             && crate::adapters::query::workbench_named(&request.engine) == Some(crate::adapters::Workbench::Relational);
-        let batch = if let Some(answers) = answers.filter(|_| interactive) {
-            let mut observer = InteractiveBatch { slot: &slot, answers, continue_all: false };
-            exec::run_batch_observed(&parts, limit, &cancel_flag, via_ssh, &driver, transaction.as_deref(), Some(&mut observer)).await
-        } else {
-            exec::run_batch(&parts, limit, &cancel_flag, via_ssh, &driver, transaction.as_deref()).await
+        let batch = {
+            // 每条语句实际开始时由驱动包装发布 running 中间快照；后续语句保持 pending。
+            let driver = StatusDriver { inner: &driver, slot: &slot };
+            if let Some(answers) = answers.filter(|_| interactive) {
+                let mut observer = InteractiveBatch { slot: &slot, answers, continue_all: false };
+                exec::run_batch_observed(&parts, limit, &cancel_flag, via_ssh, &driver, transaction.as_deref(), Some(&mut observer)).await
+            } else {
+                let mut observer = ProgressObserver { slot: &slot };
+                exec::run_batch_observed(&parts, limit, &cancel_flag, via_ssh, &driver, transaction.as_deref(), Some(&mut observer)).await
+            }
         };
         // 整批结束后在业务会话上把语句超时设置复位，不泄漏到这一批之外。
         let _ = driver.finish().await;
@@ -432,7 +592,7 @@ pub fn reserve_connection(state: &QueryState, connection_id: &str) -> Result<Con
 
 fn finish_run(slot: &RunSlot, batch: exec::BatchReport, notices: &[String]) {
     let mut snap = slot.snapshot.lock().expect("snapshot");
-    if batch.cancel.phase != "none" {
+    if batch.cancel.phase_state() != CancelPhase::None {
         snap.cancel = batch.cancel.phase.to_owned();
         snap.cancel_message = batch.cancel.message;
         snap.fresh_channel = batch.cancel.fresh_channel;
@@ -448,7 +608,13 @@ fn finish_run(slot: &RunSlot, batch: exec::BatchReport, notices: &[String]) {
     for (report, previous) in batch.statements.into_iter().zip(&mut snap.statements) {
         let mut pages = statement_dtos(report);
         let first = &mut pages[0];
-        if first.rows.is_empty() && !previous.rows.is_empty() && matches!(first.status.as_str(), "cancelled" | "error" | "unknown") {
+        let keep_partial = first.rows.is_empty()
+            && !previous.rows.is_empty()
+            && matches!(
+                first.state(),
+                StatementState::Cancelled | StatementState::Error | StatementState::Unknown | StatementState::Unrecognized
+            );
+        if keep_partial {
             first.columns = std::mem::take(&mut previous.columns);
             first.column_types = std::mem::take(&mut previous.column_types);
             first.rows = std::mem::take(&mut previous.rows);
@@ -579,6 +745,87 @@ fn statement_dto(statement: StatementReport) -> StatementDto {
     }
 }
 
+impl RunSlot {
+    /// 语句实际开始时发布 running：只能从 pending 推进，不覆盖已到终态的语句；
+    /// 后续语句保持 pending。唤醒正在等待快照的轮询。
+    fn mark_running(&self, index: usize) {
+        {
+            let mut snap = self.snapshot.lock().expect("snapshot");
+            if let Some(statement) = snap.statements.get_mut(index) {
+                if statement.state() == StatementState::Pending {
+                    statement.status = StatementState::Running.as_str().to_owned();
+                }
+            }
+            snap.elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        self.pace.bump();
+    }
+
+    fn record_finished(&self, index: usize, report: &StatementReport) {
+        let mut snap = self.snapshot.lock().expect("snapshot");
+        let Some(statement) = snap.statements.get_mut(index) else { return };
+        statement.status = report.status.to_owned();
+        statement.message.clone_from(&report.message);
+        statement.elapsed_ms = report.elapsed_ms;
+        statement.transaction = report.transaction;
+        statement.error_at = report.error_at;
+        statement.error_code.clone_from(&report.error_code);
+        statement.rewrite.clone_from(&report.rewrite);
+        statement.sent_sql = (report.sent_sql != report.sql && !report.sent_sql.is_empty()).then(|| report.sent_sql.clone());
+        statement.affected = report.affected;
+        if !report.columns.is_empty() {
+            statement.columns.clone_from(&report.columns);
+            statement.column_types.clone_from(&report.column_types);
+            if statement.rows.len() < report.rows.len() {
+                statement.rows.extend_from_slice(&report.rows[statement.rows.len()..]);
+            }
+            statement.truncated = report.truncated;
+        }
+        snap.elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    }
+}
+
+/// 驱动包装：每批循环在 `set_statement_index`（真正开始这条语句之前）被调用一次，
+/// 由它在快照里把这条语句标为 running。探针不经过这里，不占语句序号。
+struct StatusDriver<'a> {
+    inner: &'a dyn exec::StatementDriver,
+    slot: &'a RunSlot,
+}
+
+#[async_trait::async_trait]
+impl exec::StatementDriver for StatusDriver<'_> {
+    fn set_statement_index(&self, index: usize) {
+        self.inner.set_statement_index(index);
+        self.slot.mark_running(index);
+    }
+
+    async fn run(&self, sql: &str, limit: usize, cancel: &Arc<AtomicBool>) -> exec::DriverReport {
+        self.inner.run(sql, limit, cancel).await
+    }
+
+    async fn probe(&self, sql: &str) -> Option<StatementValue> {
+        self.inner.probe(sql).await
+    }
+
+    fn paused(&self) -> std::time::Duration {
+        self.inner.paused()
+    }
+}
+
+/// 非交互批次的观察者：每条语句结束后立即发布它的终态，已完成语句不留在 running。
+struct ProgressObserver<'a> {
+    slot: &'a RunSlot,
+}
+
+#[async_trait::async_trait]
+impl exec::BatchObserver for ProgressObserver<'_> {
+    async fn finished(&mut self, index: usize, report: &StatementReport, _recoverable: bool) -> bool {
+        self.slot.record_finished(index, report);
+        self.slot.pace.bump();
+        false
+    }
+}
+
 struct SlotSink {
     slot: Arc<RunSlot>,
 }
@@ -593,28 +840,13 @@ struct InteractiveBatch<'a> {
 impl exec::BatchObserver for InteractiveBatch<'_> {
     async fn finished(&mut self, index: usize, report: &StatementReport, recoverable: bool) -> bool {
         let can_resume = {
+            self.slot.record_finished(index, report);
             let mut snap = self.slot.snapshot.lock().expect("snapshot");
-            let can_resume = recoverable && snap.status == "running" && !self.answers.is_closed();
-            let statement = &mut snap.statements[index];
-            statement.status = report.status.to_owned();
-            statement.message.clone_from(&report.message);
-            statement.elapsed_ms = report.elapsed_ms;
-            statement.transaction = report.transaction;
-            statement.error_at = report.error_at;
-            statement.error_code.clone_from(&report.error_code);
-            statement.rewrite.clone_from(&report.rewrite);
-            statement.sent_sql = (report.sent_sql != report.sql && !report.sent_sql.is_empty()).then(|| report.sent_sql.clone());
-            statement.affected = report.affected;
-            if !report.columns.is_empty() {
-                statement.columns.clone_from(&report.columns);
-                statement.column_types.clone_from(&report.column_types);
-                if statement.rows.len() < report.rows.len() {
-                    statement.rows.extend_from_slice(&report.rows[statement.rows.len()..]);
-                }
-                statement.truncated = report.truncated;
-            }
+            let can_resume = recoverable
+                && snap.batch_state() == BatchState::Running
+                && !self.answers.is_closed();
             if can_resume && !self.continue_all {
-                snap.status = AWAITING_DECISION.to_owned();
+                snap.status = BatchState::AwaitingDecision.as_str().to_owned();
             }
             can_resume
         };
@@ -633,11 +865,11 @@ impl exec::BatchObserver for InteractiveBatch<'_> {
                 continue;
             }
             let mut snap = self.slot.snapshot.lock().expect("snapshot");
-            if decision == BatchDecision::Stop || snap.status != AWAITING_DECISION {
+            if decision == BatchDecision::Stop || snap.batch_state() != BatchState::AwaitingDecision {
                 return false;
             }
             self.continue_all = decision == BatchDecision::ContinueAll;
-            snap.status = "running".to_owned();
+            snap.status = BatchState::Running.as_str().to_owned();
             self.slot.pace.bump();
             return true;
         }
@@ -650,7 +882,10 @@ impl RowSink for SlotSink {
         {
             let mut snap = self.slot.snapshot.lock().expect("snapshot");
             if let Some(statement) = snap.statements.get_mut(index) {
-                statement.status = "running".to_owned();
+                // 只把等待/执行中的语句标为 running，不覆盖已到终态的语句。
+                if matches!(statement.state(), StatementState::Pending | StatementState::Running) {
+                    statement.status = StatementState::Running.as_str().to_owned();
+                }
                 // 同一语句的中间快照是累积行；已经发布的前缀保持原存储。
                 if statement.columns == value.columns && statement.rows.len() <= value.rows.len() {
                     statement.rows.extend(value.rows[statement.rows.len()..].iter().cloned());
@@ -681,27 +916,32 @@ impl Drop for FinishPace {
 }
 
 fn summary_of(batch: &exec::BatchReport) -> String {
-    match batch.status {
-        "done" => format!("{} 条语句完成", batch.statements.iter().filter(|item| item.status == "ok").count()),
-        "error" => batch
+    match BatchState::from_wire(batch.status) {
+        BatchState::Done => format!("{} 条语句完成", batch.statements.iter().filter(|item| StatementState::from_wire(item.status) == StatementState::Ok).count()),
+        BatchState::Error => batch
             .statements
             .iter()
-            .find(|item| item.status == "error")
+            .find(|item| StatementState::from_wire(item.status) == StatementState::Error)
             .map(|item| item.message.clone())
             .unwrap_or_else(|| "执行失败".to_owned()),
-        "unknown" => "连接中断，结果未知".to_owned(),
-        "cancelled" => "数据库已确认取消，查询已停止".to_owned(),
+        BatchState::Unknown | BatchState::Unrecognized => "连接中断，结果未知".to_owned(),
+        BatchState::Cancelled => "数据库已确认取消，查询已停止".to_owned(),
         _ => "执行结束".to_owned(),
     }
 }
 
 fn history_status(status: &str) -> &'static str {
-    match status {
-        "done" => "ok",
-        "error" => "error",
-        "unknown" => "unknown",
-        "cancelled" => "cancelled",
-        _ => "error",
+    let state = BatchState::from_wire(status);
+    if state.is_success() {
+        "ok"
+    } else if state.is_failed() {
+        "error"
+    } else if state.is_unknown() {
+        "unknown"
+    } else if state == BatchState::Cancelled {
+        "cancelled"
+    } else {
+        "error"
     }
 }
 
@@ -810,7 +1050,7 @@ fn connection_busy(state: &QueryState, connection_id: &str) -> bool {
 
 fn slot_busy(slot: &RunSlot, connection_id: &str) -> bool {
     let snap = slot.snapshot.lock().expect("snapshot");
-    snap.connection_id == connection_id && super::desk::run_pending(&snap.status)
+    snap.connection_id == connection_id && snap.batch_state().is_pending()
 }
 
 pub async fn request_cancel(service: &Arc<Service>, state: &QueryState, run_id: &str) -> Result<RunDto, String> {
@@ -826,17 +1066,22 @@ pub async fn request_cancel(service: &Arc<Service>, state: &QueryState, run_id: 
     let via_ssh = transport.via_ssh();
     {
         let mut snap = slot.snapshot.lock().expect("snapshot");
-        if snap.status == AWAITING_DECISION {
-            snap.status = "cancel-requested".to_owned();
+        if snap.batch_state() == BatchState::AwaitingDecision {
+            let requested = cancel::on_request(via_ssh);
+            snap.status = BatchState::CancelRequested.as_str().to_owned();
+            snap.cancel = requested.phase.to_owned();
+            snap.cancel_message = requested.message;
+            snap.via_ssh = via_ssh;
             slot.cancel_flag.store(true, Ordering::SeqCst);
             slot.stop_prompt.notify_one();
+            slot.pace.bump();
             return Ok(snap.clone());
         }
-        if !super::desk::run_pending(&snap.status) {
+        if !snap.batch_state().is_pending() {
             return Ok(snap.clone());
         }
         let requested = cancel::on_request(via_ssh);
-        snap.status = "cancel-requested".to_owned();
+        snap.status = BatchState::CancelRequested.as_str().to_owned();
         snap.cancel = requested.phase.to_owned();
         snap.cancel_message = requested.message;
         snap.via_ssh = via_ssh;
@@ -844,18 +1089,25 @@ pub async fn request_cancel(service: &Arc<Service>, state: &QueryState, run_id: 
     let delivery = cancel::deliver_cancel(&transport).await;
     let mut view: CancelView = cancel::on_request(via_ssh);
     cancel::on_delivery(&mut view, delivery, via_ssh);
-    if view.phase == "requested" {
+    if view.phase_state() == CancelPhase::Requested {
         slot.cancel_flag.store(true, Ordering::SeqCst);
     }
     slot.pace.kick();
     let mut snap = slot.snapshot.lock().expect("snapshot");
-    if matches!(snap.status.as_str(), "running" | "cancel-requested") {
+    // 取消请求期间批次可能已经到达终态：终态不被迟到的取消回执覆盖（R3、R6）。
+    if matches!(snap.batch_state(), BatchState::Running | BatchState::CancelRequested) {
+        let failed = view.phase_state() == CancelPhase::Failed;
         snap.cancel = view.phase.to_owned();
         snap.cancel_message = view.message;
         snap.fresh_channel = view.fresh_channel;
         snap.via_ssh = via_ssh;
-        snap.status = if view.phase == "failed" { "running".to_owned() } else { "cancel-requested".to_owned() };
+        snap.status = if failed {
+            BatchState::Running.as_str().to_owned()
+        } else {
+            BatchState::CancelRequested.as_str().to_owned()
+        };
     }
+    slot.pace.bump();
     Ok(snap.clone())
 }
 
@@ -876,14 +1128,14 @@ pub(crate) async fn poll_snapshot(
         .cloned()
         .ok_or_else(|| "找不到这次执行".to_owned())?;
     let before = seen.unwrap_or_else(|| slot.pace.generation());
-    let pending = super::desk::run_pending(&slot.snapshot.lock().expect("snapshot").status);
+    let pending = slot.snapshot.lock().expect("snapshot").batch_state().is_pending();
     if continue_read && pending {
         slot.pace.request();
         slot.pace.wait_changed(before).await;
     }
     let generation = slot.pace.generation();
     let mut snap = slot.snapshot.lock().expect("snapshot").clone();
-    if matches!(snap.status.as_str(), "running" | "cancel-requested") {
+    if matches!(snap.batch_state(), BatchState::Running | BatchState::CancelRequested) {
         snap.elapsed_ms = u64::try_from(slot.started.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
     Ok((generation, snap))
@@ -893,7 +1145,7 @@ pub(crate) async fn poll_snapshot(
 pub fn release_run(state: &QueryState, run_id: &str) -> bool {
     let mut runs = state.runs.lock().expect("runs");
     let finished = runs.get(run_id).is_some_and(|slot| {
-        !super::desk::run_pending(&slot.snapshot.lock().expect("snapshot").status)
+        slot.snapshot.lock().expect("snapshot").batch_state().is_terminal()
     });
     if finished {
         runs.remove(run_id);
@@ -976,7 +1228,7 @@ mod guard_tests {
 
     async fn settle(state: &QueryState, mut run: RunDto) -> RunDto {
         let id = run.id.clone();
-        while crate::query::desk::run_pending(&run.status) {
+        while run.batch_state().is_pending() {
             run = poll_run(state, &id, true).await.expect("轮询执行");
         }
         let _ = release_run(state, &id);
@@ -1177,5 +1429,78 @@ mod resource_tests {
         let refused = reserve_connection(&state, "db").err().expect("执行中的查询期间不能开始全量导出");
         assert!(refused.contains("正在执行的查询"), "{refused}");
         assert!(!export_holds(&state, "db"));
+    }
+
+    struct GatedDriver {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl exec::StatementDriver for GatedDriver {
+        async fn run(&self, sql: &str, _limit: usize, _cancel: &Arc<AtomicBool>) -> exec::DriverReport {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            let value = StatementValue { columns: vec!["n".into()], column_types: vec!["integer".into()], rows: vec![vec![Some(call.to_string())]], truncated: false, affected: None };
+            exec::DriverReport::unchanged(sql, Ok(value))
+        }
+    }
+
+    /// 每条语句实际开始时发布 running，后续语句保持 pending；已完成语句记录终态。
+    #[tokio::test]
+    async fn statement_start_publishes_running_and_keeps_later_statements_pending() {
+        let state = QueryState::new(PathBuf::new());
+        let mut run = snapshot("progress", "running");
+        let mut second = run.statements[0].clone();
+        run.statements[0].status = StatementState::Pending.as_str().to_owned();
+        run.statements[0].rows.clear();
+        second.sql = "SELECT 2".to_owned();
+        second.status = StatementState::Pending.as_str().to_owned();
+        second.rows.clear();
+        run.statements.push(second);
+        let reservation = reserve_run(&state, run, Arc::new(AtomicBool::new(false))).unwrap();
+        let slot = Arc::clone(&reservation.slot);
+        let driver = GatedDriver { started: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(), calls: std::sync::atomic::AtomicUsize::new(0) };
+        let parts = split_sql("sqlite", "SELECT 1; SELECT 2;").pieces;
+        let flag = Arc::new(AtomicBool::new(false));
+        let status_driver = StatusDriver { inner: &driver, slot: &slot };
+        let mut observer = ProgressObserver { slot: &slot };
+        let batch = exec::run_batch_observed(&parts, 10, &flag, false, &status_driver, None, Some(&mut observer));
+        let inspect = async {
+            driver.started.notified().await;
+            {
+                let snap = slot.snapshot.lock().unwrap();
+                assert_eq!(snap.statements[0].state(), StatementState::Running);
+                assert_eq!(snap.statements[1].state(), StatementState::Pending, "后续语句必须保持 pending 等待");
+            }
+            driver.release.notify_one();
+        };
+        let (report, _) = tokio::join!(batch, inspect);
+        assert_eq!(report.status, "done");
+        let snap = slot.snapshot.lock().unwrap();
+        assert_eq!(snap.statements[0].state(), StatementState::Ok);
+        assert_eq!(snap.statements[1].state(), StatementState::Ok);
+        assert!(snap.statements.iter().all(|statement| statement.state().is_terminal()));
+    }
+
+    #[test]
+    fn unknown_wire_states_never_map_to_success() {
+        for wire in ["", "weird", "unknown"] {
+            let state = StatementState::from_wire(wire);
+            assert!(!state.is_success(), "{wire}");
+            assert!(state.is_unknown() || state == StatementState::Unrecognized, "{wire}");
+        }
+        assert!(!StatementState::from_wire("failed").is_success());
+        for wire in ["", "weird", "unknown"] {
+            let state = BatchState::from_wire(wire);
+            assert!(!state.is_success(), "{wire}");
+        }
+        assert!(BatchState::from_wire("ok").is_success());
+        assert!(BatchState::from_wire("done").is_success());
+        assert!(!BatchState::from_wire("failed").is_success());
     }
 }

@@ -8,11 +8,52 @@ use crate::connections::CancelTransport;
 #[cfg(test)]
 pub use crate::adapters::sqlserver::connect::kill_sql;
 
+/// 取消请求的类型化阶段。wire 仍沿用 `CancelView.phase` 的字符串，界面和 Desk
+/// 在边界处归一化一次；无法识别的阶段不按确认或成功处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelPhase {
+    None,
+    Requested,
+    Confirmed,
+    Failed,
+    Unrecognized,
+}
+
+impl CancelPhase {
+    pub fn from_wire(value: &str) -> Self {
+        match value {
+            "" | "none" => Self::None,
+            "requested" => Self::Requested,
+            "confirmed" => Self::Confirmed,
+            "failed" => Self::Failed,
+            _ => Self::Unrecognized,
+        }
+    }
+
+    pub fn is_confirmed(self) -> bool {
+        self == Self::Confirmed
+    }
+
+    pub fn is_failed(self) -> bool {
+        self == Self::Failed
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Requested | Self::Confirmed | Self::Failed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelView {
     pub phase: &'static str,
     pub message: String,
     pub fresh_channel: bool,
+}
+
+impl CancelView {
+    pub fn phase_state(&self) -> CancelPhase {
+        CancelPhase::from_wire(self.phase)
+    }
 }
 
 pub fn on_request(via_ssh: bool) -> CancelView {

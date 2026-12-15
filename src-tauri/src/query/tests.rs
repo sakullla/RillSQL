@@ -382,22 +382,28 @@ fn database_gate_does_not_open_another_postgres_connection() {
 fn cancel_phases_stay_distinct() {
     let mut view = cancel::on_request(true);
     assert_eq!(view.phase, "requested");
+    assert_eq!(view.phase_state(), cancel::CancelPhase::Requested);
     assert!(!view.fresh_channel);
     cancel::on_delivery(&mut view, Ok(true), true);
     assert_eq!(view.phase, "requested");
+    assert_eq!(view.phase_state(), cancel::CancelPhase::Requested);
     assert!(view.fresh_channel);
     assert!(view.message.contains("另一条"));
     cancel::on_statement_end(&mut view, "cancelled");
     assert_eq!(view.phase, "confirmed");
+    assert_eq!(view.phase_state(), cancel::CancelPhase::Confirmed);
 
     let mut failed = cancel::on_request(false);
     cancel::on_delivery(&mut failed, Err("取消失败：权限不足。查询仍在执行。".to_owned()), false);
     assert_eq!(failed.phase, "failed");
+    assert_eq!(failed.phase_state(), cancel::CancelPhase::Failed);
     assert!(!failed.fresh_channel);
 
     let mut reused = cancel::on_request(true);
     cancel::on_delivery(&mut reused, Ok(false), true);
     assert_eq!(reused.phase, "failed");
+    assert_eq!(reused.phase_state(), cancel::CancelPhase::Failed);
+    assert_eq!(cancel::CancelPhase::from_wire("weird"), cancel::CancelPhase::Unrecognized);
     assert!(reused.message.contains("没能另开连接"));
 }
 
@@ -3535,6 +3541,10 @@ fn extra_result_sets_share_their_statement_range() {
     assert_eq!(results[1].rows[0][0].as_deref(), Some("b"));
     let log = desk.log();
     assert!(log.iter().any(|entry| entry.message.contains("警告")), "消息页带警告：{log:?}");
+    assert_eq!(log.len(), 3);
+    assert_eq!((log[0].statement, log[0].result_set, log[0].page), (Some(0), Some((0, 2)), Some(0)));
+    assert_eq!((log[1].statement, log[1].result_set, log[1].page), (Some(0), Some((1, 2)), Some(1)));
+    assert_eq!((log[2].statement, log[2].result_set, log[2].page), (Some(1), None, Some(2)), "second statement keeps logical index 1");
 }
 
 /// 存储过程中途失败（SELECT 之后 SIGNAL）：驱动带回已经读到的结果集。

@@ -34,7 +34,7 @@ use crate::app::Density;
 use crate::application::AppServices;
 use crate::i18n::{self, Locale};
 use crate::query::assist::{self, ExplainMode, LintFinding, RunScope, TreeObject};
-use crate::query::commands::{AWAITING_DECISION, BatchAnswer, BatchDecision, RunDto};
+use crate::query::commands::{BatchAnswer, BatchDecision, BatchState, RunDto, StatementState};
 use crate::query::desk::{self, BeginRun, Desk, DraftLink, DraftSync, ErrorMark, PreparedRun, ResultView, Target, Ticket};
 use crate::query::exec::AutoRewrite;
 
@@ -405,7 +405,15 @@ pub fn error_marks(draft: &str, results: &[desk::StatementView]) -> Vec<(Range<u
             }
         };
         if let Some(range) = range.filter(|range| range.end <= draft.len() && range.start < range.end) {
-            let message = if view.message.trim().is_empty() { view.status.clone() } else { view.message.clone() };
+            let message = if view.message.trim().is_empty() {
+                if view.state().is_unknown() {
+                    crate::i18n::text(crate::i18n::interface_locale(), "query.log.unknown")
+                } else {
+                    view.status.clone()
+                }
+            } else {
+                view.message.clone()
+            };
             marks.push((range, message));
         }
     }
@@ -439,6 +447,7 @@ fn line_at(draft: &str, offset: usize) -> Range<usize> {
 pub enum ResultTiming {
     None,
     Running,
+    Cancelling,
     Cancelled,
     Elapsed(u64),
 }
@@ -446,11 +455,14 @@ pub enum ResultTiming {
 /// 结果标题里的耗时：一秒以内按毫秒，再长按秒。
 /// 语句的说明文字。执行层给“没执行到”的语句写的是固定的中文说明，界面按当前语言换成同一个状态词。
 pub fn statement_message(locale: Locale, status: &str, message: &str) -> String {
-    if status == "skipped" {
-        i18n::text(locale, "query.log.skipped")
-    } else {
-        // 修订 6：CALL 的额外说明按界面语言显示。
-        crate::query::commands::localize_call_notes(message, locale)
+    match StatementState::from_wire(status) {
+        StatementState::Skipped => i18n::text(locale, "query.log.skipped"),
+        // 未知/未识别状态没有原文时显示未知，不落入成功文案。
+        StatementState::Unknown | StatementState::Unrecognized if message.trim().is_empty() => i18n::text(locale, "query.log.unknown"),
+        _ => {
+            // 修订 6：CALL 的额外说明按界面语言显示。
+            crate::query::commands::localize_call_notes(message, locale)
+        }
     }
 }
 
@@ -551,7 +563,7 @@ pub fn elapsed_label(ms: u64) -> String {
 /// 只有一条成功、只读且被读取上限截断的语句才允许“加载更多”。
 /// 重新执行会再跑一次语句，写语句不能因为翻页被偷偷重放。
 fn is_pageable(sheet: &desk::StatementView) -> bool {
-    sheet.status == "ok"
+    sheet.state() == StatementState::Ok
         && !sheet.columns.is_empty()
         && matches!(
             crate::query::first_keyword(&sheet.sql).as_str(),
@@ -579,7 +591,7 @@ async fn forward_run_snapshots(
     polls: &AtomicU32,
 ) {
     let run_id = started.id.clone();
-    let mut pending = desk::run_pending(&started.status);
+    let mut pending = started.batch_state().is_pending();
     let mut generation = 0;
     let _ = snapshots.send(Ok(started)).await;
     while pending {
@@ -587,7 +599,7 @@ async fn forward_run_snapshots(
             Ok((next, snap)) => {
                 generation = next;
                 polls.fetch_add(1, Ordering::Relaxed);
-                pending = desk::run_pending(&snap.status);
+                pending = snap.batch_state().is_pending();
                 let _ = snapshots.send(Ok(snap)).await;
             }
             Err(error) => {
@@ -1148,7 +1160,7 @@ impl QueryPane {
         let view = self.desk.shown_result()?;
         // 一次执行里多于一条语句、或这条语句返回多个结果集时，不重新执行导出。
         let single = self.desk.results().len() == 1 && view.result_set.is_none();
-        if !single || view.status != "ok" || view.columns.is_empty() {
+        if !single || view.state() != StatementState::Ok || view.columns.is_empty() {
             return None;
         }
         let target = self.desk.results_target()?;
@@ -1945,13 +1957,17 @@ impl QueryPane {
         }
     }
 
-    /// 结果标题的耗时状态：执行中、已取消，或当前语句自己的耗时。
+    /// 结果标题的耗时状态：执行中、取消请求中、已取消，或当前语句自己的耗时。
     pub fn result_timing(&self) -> ResultTiming {
         let Some(id) = self.desk.active_id() else {
             return ResultTiming::None;
         };
         if self.desk.running_ids().iter().any(|running| running == id) {
-            return ResultTiming::Running;
+            return if self.desk.batch_state() == BatchState::CancelRequested {
+                ResultTiming::Cancelling
+            } else {
+                ResultTiming::Running
+            };
         }
         if let ResultView::Pinned(_) = self.desk.result_view() {
             // 固定结果显示它自己那次的耗时，不跟当前执行的状态。
@@ -1959,7 +1975,7 @@ impl QueryPane {
         }
         let results = self.desk.results();
         let active = results.get(self.desk.statement()).or_else(|| results.first());
-        if self.desk.cancelled(id) || active.is_some_and(|result| result.status == "cancelled") {
+        if self.desk.batch_state() == BatchState::Cancelled || active.is_some_and(|result| result.state() == StatementState::Cancelled) {
             return ResultTiming::Cancelled;
         }
         active.and_then(|result| result.elapsed_ms).map_or(ResultTiming::None, ResultTiming::Elapsed)
@@ -2062,7 +2078,7 @@ impl QueryPane {
         let Some(entry) = self.desk.log().get(index).cloned() else {
             return;
         };
-        let Some(statement) = entry.statement else {
+        let Some(statement) = entry.page else {
             return;
         };
         if statement >= self.desk.results().len() {
@@ -2166,7 +2182,7 @@ impl QueryPane {
         let Some(id) = self.desk.active_id().map(str::to_owned) else {
             return;
         };
-        if self.running() && self.desk.status() != AWAITING_DECISION {
+        if self.running() && self.desk.batch_state() != BatchState::AwaitingDecision {
             return;
         }
         let generation = self.desk.view_gen();
@@ -2222,12 +2238,23 @@ impl QueryPane {
             return;
         }
         self.format_failure = None;
-        // 重新执行：上一次的错误标记不再成立。
-        if let Some(editor) = self.desk.active_id().and_then(|id| self.editors.get(id)).cloned() {
-            editor.update(cx, |editor, cx| editor.clear_errors(cx));
-        }
-        match self.desk.begin_run(&self.services.tasks, scope, override_sql) {
-            BeginRun::Ready(prepared) => self.spawn_run(prepared, cx),
+        // 本地守卫在界面线程上同步取好状态（只读/无法判定时拒绝），并在新批次清空结果前判定：
+        // 被本地拒绝的派发不开始新批次，也不清掉上一批结果与消息。
+        let guard_state = self.desk.target().map(|target| crate::application::guard::state_sync(&self.services.connections, &target.connection_id));
+        let guarded = guard_state;
+        let guard = move |sql: &str, target: &Target| {
+            let state = guarded.unwrap_or(crate::application::guard::State::Undetermined);
+            crate::application::guard::run_refusal(state, &target.engine, sql).map(|refusal| refusal.message())
+        };
+        match self.desk.begin_run_checked(&self.services.tasks, scope, override_sql, guard) {
+            BeginRun::Ready(mut prepared) => {
+                prepared.guarded = guard_state;
+                // 只有真正开始新批次后才清掉上一批的编辑器错误标记；本地拒绝保留旧结果与标记。
+                if let Some(editor) = self.editors.get(&prepared.tab_id).cloned() {
+                    editor.update(cx, |editor, cx| editor.clear_errors(cx));
+                }
+                self.spawn_run(prepared, cx);
+            }
             // 面板内容由 Desk 持有；这里只提示为什么还没执行。
             BeginRun::Risks(prompt) => {
                 // 确认之后沿原路径重新发起：这次执行仍然是（或不是）实际执行分析。
@@ -2296,7 +2323,9 @@ impl QueryPane {
         // 执行链路里不再等数据库）；配置库打不开、连接 id 不存在或读取超时都按无法判定处理，
         // 含写入的整批不会发出去。拒绝原因经既有的运行结果/错误通道回到界面。
         // 判定刻意留在界面线程：把它挪进执行任务会让查询视图这批用例偶发崩溃（Owner 的定位）。
-        let guarded = crate::query::commands::Guarded::State(crate::application::guard::state_sync(&services.connections, &request.connection_id));
+        let guarded = crate::query::commands::Guarded::State(
+            prepared.guarded.unwrap_or_else(|| crate::application::guard::state_sync(&services.connections, &request.connection_id)),
+        );
         runtime().spawn(async move {
             let started = match crate::query::commands::start_workbench_run(
                 &services.connections,
@@ -2357,7 +2386,7 @@ impl QueryPane {
                 let keep = view
                     .update(cx, |pane, cx| {
                         let running = !pane.desk.running_ids().is_empty();
-                        if running && pane.running() && pane.desk.status() != AWAITING_DECISION {
+                        if running && pane.running() && pane.desk.batch_state() != BatchState::AwaitingDecision {
                             cx.notify();
                         }
                         running
@@ -2381,14 +2410,22 @@ impl QueryPane {
 
     /// “正在执行 3.4 s”；还没有开始时刻（测试直接种入的运行态）时只写“正在执行”。
     fn running_text(&self) -> String {
-        if self.desk.status() == AWAITING_DECISION {
-            return i18n::text(self.locale, "query.batch.paused");
+        match self.desk.batch_state() {
+            BatchState::AwaitingDecision => return i18n::text(self.locale, "query.batch.paused"),
+            BatchState::CancelRequested => {
+                return format!("{}…", i18n::text(self.locale, "query.run.cancel"));
+            }
+            _ => {}
         }
         let results = self.desk.results();
-        if results.len() > 1 {
-            if let Some(index) = in_flight(results) {
+        let logical: Vec<&desk::StatementView> = results
+            .iter()
+            .filter(|view| view.result_set.is_none_or(|(at, _)| at == 0))
+            .collect();
+        if logical.len() > 1 {
+            if let Some(index) = logical.iter().position(|view| view.state() == StatementState::Running) {
                 return i18n::fill(&i18n::text(self.locale, "query.batch.running"), &[
-                    ("index", &(index + 1).to_string()), ("total", &results.len().to_string()),
+                    ("index", &(index + 1).to_string()), ("total", &logical.len().to_string()),
                     ("elapsed", &self.running_for().map(running_label).unwrap_or_default()),
                 ]);
             }
@@ -2419,41 +2456,45 @@ impl QueryPane {
         };
         let pending = match &result {
             Ok(run) => {
-                if !self.desk.run_noted(&ticket.tab_id, &run.id) {
+                // 过期运行的快照不能给新批次记运行 id 或触发取消。
+                if self.desk.ticket_current(&ticket.tab_id, ticket.token) && !self.desk.run_noted(&ticket.tab_id, &run.id) {
                     // 运行 id 第一次出现：取消要能定位到它，之后才算“已记录”。
                     self.note_started(&ticket.tab_id, &run.id, cx);
                 }
-                desk::run_pending(&run.status)
+                run.batch_state().is_pending()
             }
             Err(_) => false,
         };
         let cancel_text = i18n::text(self.locale, "query.run.cancel");
-        self.desk.finish_polled(&self.services.tasks, ticket, result, &cancel_text);
-        if !pending && self.batch_controls.get(&ticket.tab_id).is_some_and(|control| control.ticket == *ticket) {
+        let accepted = self.desk.finish_polled(&self.services.tasks, ticket, result, &cancel_text);
+        if accepted && !pending && self.batch_controls.get(&ticket.tab_id).is_some_and(|control| control.ticket == *ticket) {
             self.batch_controls.remove(&ticket.tab_id);
         }
-        match transaction {
-            Some(report) => {
-                self.run_transactions.insert(ticket.tab_id.clone(), report);
+        // 过期/重复快照不得改写新批次的事务效果缓存。
+        if accepted {
+            match transaction {
+                Some(report) => {
+                    self.run_transactions.insert(ticket.tab_id.clone(), report);
+                }
+                None => {
+                    self.run_transactions.remove(&ticket.tab_id);
+                }
             }
-            None => {
-                self.run_transactions.remove(&ticket.tab_id);
-            }
-        }
-        // 每条语句自己的效果与结果一起落地：中间快照只覆盖已经返回的那几条。
-        match effects {
-            Some(effects) => {
-                self.run_effects.insert(ticket.tab_id.clone(), effects);
-                // 这个标签刚重新执行过：旧事务留下的“可能过期”不再成立。
-                self.stale_results.remove(&ticket.tab_id);
-            }
-            None => {
-                self.run_effects.remove(&ticket.tab_id);
+            // 每条语句自己的效果与结果一起落地：中间快照只覆盖已经返回的那几条。
+            match effects {
+                Some(effects) => {
+                    self.run_effects.insert(ticket.tab_id.clone(), effects);
+                    // 这个标签刚重新执行过：旧事务留下的“可能过期”不再成立。
+                    self.stale_results.remove(&ticket.tab_id);
+                }
+                None => {
+                    self.run_effects.remove(&ticket.tab_id);
+                }
             }
         }
         self.rebind_grid(cx);
         cx.notify();
-        pending
+        accepted && pending
     }
 
     /// 事务提交/回滚之后：这条连接上的查询结果可能已过期。只做标记，不自动重放用户 SQL；
@@ -2518,12 +2559,12 @@ impl QueryPane {
             let outcome = async {
                 let mut snap = crate::query::commands::start_run(&services.connections, &services.query, request).await?;
                 let run_id = snap.id.clone();
-                while desk::run_pending(&snap.status) {
+                while snap.batch_state().is_pending() {
                     snap = crate::query::commands::poll_run(&services.query, &run_id, true).await?;
                 }
                 let _ = crate::query::commands::release_run(&services.query, &run_id);
                 let statement = snap.statements.into_iter().next().ok_or_else(|| "no result".to_owned())?;
-                if statement.status != "ok" {
+                if statement.state() != StatementState::Ok {
                     return Err(if statement.message.is_empty() { statement.status } else { statement.message });
                 }
                 statement
@@ -2569,8 +2610,17 @@ impl QueryPane {
         let Some((sql, limit)) = load_more_plan(self.desk.results(), self.page_size) else {
             return;
         };
-        match self.desk.begin_run_limited(&self.services.tasks, RunScope::Current, Some(sql), limit) {
-            BeginRun::Ready(prepared) => self.spawn_run(prepared, cx),
+        let guard_state = self.desk.target().map(|target| crate::application::guard::state_sync(&self.services.connections, &target.connection_id));
+        let guarded = guard_state;
+        let guard = move |sql: &str, target: &Target| {
+            let state = guarded.unwrap_or(crate::application::guard::State::Undetermined);
+            crate::application::guard::run_refusal(state, &target.engine, sql).map(|refusal| refusal.message())
+        };
+        match self.desk.begin_run_limited_checked(&self.services.tasks, RunScope::Current, Some(sql), limit, guard) {
+            BeginRun::Ready(mut prepared) => {
+                prepared.guarded = guard_state;
+                self.spawn_run(prepared, cx);
+            }
             BeginRun::Variables(_) | BeginRun::Risks(_) => {}
             BeginRun::Rejected(reason) => {
                 self.desk.set_active_note(&reason);
@@ -2595,7 +2645,6 @@ impl QueryPane {
         if let Some(run_id) = run_id {
             self.spawn_cancel(run_id, cx);
         }
-        self.desk.set_active_note(&i18n::text(self.locale, "query.run.cancel"));
         cx.notify();
     }
 
@@ -4429,8 +4478,6 @@ impl QueryPane {
         let locale = self.locale;
         let running = self.running();
         let result_view = self.desk.result_view();
-        let current_statement = (running && self.desk.status() != AWAITING_DECISION)
-            .then(|| in_flight(self.desk.results())).flatten();
         let titles = self.desk.result_titles();
         let single = self.desk.results().len() <= 1;
         let mut items: Vec<AnyElement> = Vec::new();
@@ -4463,19 +4510,21 @@ impl QueryPane {
                 if selected {
                     active = Some(items.len());
                 }
-                let skipped = result.status == "skipped";
+                let state = result.state();
+                let skipped = state == StatementState::Skipped;
                 let semantic = titles
                     .get(index)
                     .and_then(|title| title.clone())
                     .unwrap_or_else(|| format!("{} {}", i18n::text(locale, "query.results.statement"), index + 1));
                 // 跳过的语句没有结果可看：状态写进标题，不只靠颜色表达。
                 let label = if skipped { format!("{semantic} {}", i18n::text(locale, "query.log.skipped")) } else { semantic };
-                let dot = match statement_progress(result, index, running, current_statement) {
+                let dot = match statement_progress(result, running) {
                     Progress::Running => Some(p.accent),
                     Progress::Queued => Some(p.text_faint),
                     Progress::Done if statement_failed(result) => Some(p.danger),
                     Progress::Done if skipped => Some(p.text_faint),
-                    Progress::Done if result.status == "cancelled" => Some(p.warn),
+                    Progress::Done if state == StatementState::Cancelled => Some(p.warn),
+                    Progress::Done if state.is_unknown() => Some(p.warn),
                     Progress::Done => None,
                 };
                 let entity = entity.clone();
@@ -4518,7 +4567,7 @@ impl QueryPane {
     #[inline(never)]
     fn render_collapsed_bar(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
-        let label = if self.desk.status() == AWAITING_DECISION {
+        let label = if self.desk.batch_state() == BatchState::AwaitingDecision {
             i18n::text(locale, "query.batch.paused")
         } else if let Some(result) = self.desk.shown_result().filter(|result| !result.columns.is_empty()) {
             i18n::fill(
@@ -4629,7 +4678,9 @@ impl QueryPane {
         let mut items: Vec<AnyElement> = vec![div().flex_1().into_any_element()];
         let active_result = self.desk.shown_result();
         // 还没执行完的语句没有行数可报：“0 行”会被读成“查询结果为空”。
-        let summary = active_result.filter(|result| !(statement_failed(result) && result.columns.is_empty()) && !statement_pending(result)).map(|result| {
+        let summary = active_result
+            .filter(|result| !((statement_failed(result) || result.state().is_unknown()) && result.columns.is_empty()) && !statement_pending(result))
+            .map(|result| {
             if let Some(affected) = result.affected.filter(|_| result.columns.is_empty()) {
                 i18n::fill(&i18n::text(locale, "query.log.affected"), &[("count", &crate::app::views::grid::group_digits(affected as i64))])
             } else {
@@ -4639,7 +4690,7 @@ impl QueryPane {
         let failed_note = self.failure_view().is_some();
         // 耗时：执行中显示运行态，取消后显示已取消，完成后显示当前语句自己的耗时。
         let timing = self.result_timing();
-        if running && self.desk.status() != AWAITING_DECISION {
+        if running && self.desk.batch_state() != BatchState::AwaitingDecision {
             items.push(
                 div()
                     .id("query-elapsed-running")
@@ -4655,6 +4706,41 @@ impl QueryPane {
         }
         if timing == ResultTiming::Cancelled {
             items.push(div().id("query-elapsed-cancelled").px(px(6.)).text_size(px(TypeScale::SM)).text_color(p.warn).child(t("query.status.cancelled")).into_any_element());
+        }
+        if let Some(summary) = self.desk.cancel_summary() {
+            let label = if summary.current_completed {
+                if summary.not_sent > 0 {
+                    format!(
+                        "{} · {} {}",
+                        i18n::text(locale, "query.log.ok"),
+                        summary.not_sent,
+                        i18n::text(locale, "query.log.skipped")
+                    )
+                } else {
+                    i18n::text(locale, "query.log.ok")
+                }
+            } else if summary.failed() || summary.terminal == Some(BatchState::Error) {
+                i18n::text(locale, "query.log.error")
+            } else if summary.pending() {
+                format!("{}…", i18n::text(locale, "query.run.cancel"))
+            } else if summary.confirmed() || summary.terminal == Some(BatchState::Cancelled) {
+                i18n::text(locale, "query.status.cancelled")
+            } else {
+                i18n::text(locale, "query.log.unknown")
+            };
+            let tooltip = if summary.message.trim().is_empty() { label.clone() } else { summary.message.clone() };
+            items.push(
+                div()
+                    .id("query-cancel-summary")
+                    .test_support()
+                    .debug_selector(|| "query-cancel-summary".to_owned())
+                    .px(px(6.))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(if summary.failed() { p.danger } else { p.warn })
+                    .tooltip_text(SharedString::from(tooltip))
+                    .child(SharedString::from(label))
+                    .into_any_element(),
+            );
         }
         if let ResultTiming::Elapsed(ms) = timing {
             items.push(
@@ -4720,6 +4806,23 @@ impl QueryPane {
             let panel_has_jump = self.desk.result_view() != ResultView::Messages
                 && self.desk.shown_result().is_some_and(|shown| statement_failed(shown) && shown.columns.is_empty());
             items.extend(failure_status(failure, !panel_has_jump, locale, p, metrics, entity));
+        } else if let Some(unknown) = self.desk.shown_result().filter(|result| result.state().is_unknown()) {
+            let label = i18n::text(locale, "query.log.unknown");
+            let detail = unknown.message.trim();
+            let detail = if detail.is_empty() { label.clone() } else { detail.to_owned() };
+            items.push(
+                div()
+                    .id("query-unknown-status")
+                    .test_support()
+                    .debug_selector(|| "query-unknown-status".to_owned())
+                    .aria_label(SharedString::from(label.clone()))
+                    .px(px(6.))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.warn)
+                    .tooltip_text(SharedString::from(detail))
+                    .child(SharedString::from(label))
+                    .into_any_element(),
+            );
         }
         // 当前语句自己的事务效果（手写 COMMIT/ROLLBACK/SAVEPOINT、隐式提交、中止与未知）：
         // 它和整批效果分开显示，避免把一条语句的结局说成整批的结局。
@@ -5036,9 +5139,7 @@ impl QueryPane {
         };
         if result.columns.is_empty() {
             let progress = if self.desk.result_view() == ResultView::Current {
-                let current = (running && self.desk.status() != AWAITING_DECISION)
-                    .then(|| in_flight(self.desk.results())).flatten();
-                statement_progress(result, self.desk.statement(), running, current)
+                statement_progress(result, running)
             } else {
                 Progress::Done
             };
@@ -5151,8 +5252,9 @@ fn pinned_tab(
     entity: &Entity<QueryPane>,
 ) -> AnyElement {
     let failed = statement_failed(&pin.view);
-    let skipped = pin.view.status == "skipped";
-    let cancelled = pin.view.status == "cancelled";
+    let state = pin.view.state();
+    let skipped = state == StatementState::Skipped;
+    let cancelled = state == StatementState::Cancelled || state.is_unknown();
     let open = entity.clone();
     let close = entity.clone();
     let rename = entity.clone();
@@ -5273,12 +5375,12 @@ fn failure_status(result: &desk::StatementView, with_jump: bool, locale: Locale,
     items
 }
 
-/// 执行层还没给出任何结果的语句。已经发布过行的语句是 "running"：它有结果可看，不算在这里。
+/// 执行层还没给出任何结果的语句。
 fn statement_pending(view: &desk::StatementView) -> bool {
-    view.status == "pending"
+    view.state() == StatementState::Pending
 }
 
-/// 一条语句在本次执行里的进度：语句按顺序执行，执行中第一条还没有结果的语句正在跑，后面的在排队。
+/// 一条语句在本次执行里的进度：只看该语句自己的类型化状态，不再用“第一条未完成”推断。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
     Done,
@@ -5286,12 +5388,8 @@ enum Progress {
     Queued,
 }
 
-fn in_flight(results: &[desk::StatementView]) -> Option<usize> {
-    results.iter().position(|view| matches!(view.status.as_str(), "pending" | "running"))
-}
-
-fn statement_progress(view: &desk::StatementView, index: usize, running: bool, current: Option<usize>) -> Progress {
-    if running && current == Some(index) {
+fn statement_progress(view: &desk::StatementView, running: bool) -> Progress {
+    if running && view.state() == StatementState::Running {
         Progress::Running
     } else if running && statement_pending(view) {
         Progress::Queued
@@ -5301,7 +5399,7 @@ fn statement_progress(view: &desk::StatementView, index: usize, running: bool, c
 }
 
 fn statement_failed(view: &desk::StatementView) -> bool {
-    view.status == "error" || view.status == "failed"
+    view.state() == StatementState::Error
 }
 
 fn failure_summary(locale: Locale, result: &desk::StatementView) -> String {
@@ -5489,15 +5587,22 @@ fn statement_outcome(
             .child(statement_sql_block(result, false, locale, mono, p))
             .into_any_element();
     }
-    let failed = result.status == "error" || result.status == "failed";
-    let skipped = result.status == "skipped";
-    let cancelled = result.status == "cancelled";
-    let color = if failed { p.danger } else if skipped || cancelled { p.warn } else { p.ok };
+    let state = result.state();
+    let failed = state == StatementState::Error;
+    let skipped = state == StatementState::Skipped;
+    let cancelled = state == StatementState::Cancelled;
+    let unknown = state.is_unknown();
+    let succeeded = state == StatementState::Ok;
+    let color = if failed { p.danger } else if skipped || cancelled || unknown || !succeeded { p.warn } else { p.ok };
     // 面板说明只在失败、取消的语句没有原文时补位；成功卡片只写驱动回的原文，不拼接面板上的临时说明。
     let message = if result.message.is_empty() && (failed || cancelled) { note.to_owned() } else { statement_message(locale, &result.status, &result.message) };
-    let message = if message.is_empty() { result.status.clone() } else { message };
+    let message = if message.is_empty() {
+        if unknown { i18n::text(locale, "query.log.unknown") } else { result.status.clone() }
+    } else {
+        message
+    };
     // 成功语句的标题统一为“执行成功”，影响行数跟在后面；驱动只回了 ok 之类的原文时不再照搬。
-    let message = if failed || skipped || cancelled {
+    let message = if !succeeded {
         message
     } else {
         let mut parts = vec![i18n::text(locale, "query.log.ok")];
@@ -5511,7 +5616,7 @@ fn statement_outcome(
         }
         parts.join(" · ")
     };
-    if !failed && !skipped && !cancelled {
+    if succeeded {
         // 成功：摘要卡片（语句类型 · 对象 · 影响行数 · 耗时），完整 SQL 默认折叠。
         let summary = outcome_summary_line(locale, result);
         return div()
@@ -5571,7 +5676,7 @@ fn statement_outcome(
     } else if skipped || cancelled {
         kit::icon(IconName::Ban, 16., p.warn).into_any_element()
     } else {
-        kit::icon(IconName::CircleCheck, 16., p.ok).into_any_element()
+        kit::icon(IconName::CircleAlert, 16., p.warn).into_any_element()
     };
     div()
         .id("query-statement-outcome")
@@ -5860,8 +5965,12 @@ mod tests {
         assert_eq!(statement_message(Locale::En, "skipped", "未执行"), "Skipped");
         assert_eq!(statement_message(Locale::ZhCn, "skipped", "未执行"), "未执行");
         assert_eq!(statement_message(Locale::En, "error", "no such table: x"), "no such table: x");
+        assert_eq!(statement_message(Locale::En, "unknown", ""), "Unknown");
+        assert_eq!(statement_message(Locale::En, "weird-status", ""), "Unknown", "unrecognized status never renders as success");
         let entry = crate::query::desk::LogEntry {
             statement: Some(2),
+            result_set: None,
+            page: Some(2),
             sql: "select 3".to_owned(),
             sent_sql: None,
             rewrite: None,
@@ -5918,12 +6027,22 @@ mod tests {
 
     /// 执行中：已经发布过行的语句有结果可看；第一条还没结果的语句在跑，后面的排队；执行结束后都不算进行中。
     #[test]
-    fn statement_progress_marks_only_the_first_unfinished_statement_as_running() {
-        let results = vec![sheet("select 1", false, "running"), sheet("select pg_sleep(4)", false, "pending"), sheet("select 3", false, "pending")];
-        let progress = results.iter().enumerate().map(|(index, view)| statement_progress(view, index, true, in_flight(&results))).collect::<Vec<_>>();
-        assert_eq!(progress, vec![Progress::Running, Progress::Queued, Progress::Queued]);
-        assert_eq!(statement_progress(&results[1], 1, true, None), Progress::Queued);
-        assert_eq!(statement_progress(&results[1], 1, false, None), Progress::Done);
+    fn statement_progress_uses_explicit_statement_state() {
+        let results = [
+            sheet("select 1", false, "ok"),
+            sheet("select pg_sleep(4)", false, "running"),
+            sheet("select 3", false, "pending"),
+        ];
+        let progress = results.iter().map(|view| statement_progress(view, true)).collect::<Vec<_>>();
+        assert_eq!(progress, vec![Progress::Done, Progress::Running, Progress::Queued]);
+        assert_eq!(statement_progress(&results[2], true), Progress::Queued);
+        assert_eq!(statement_progress(&results[2], false), Progress::Done);
+        // 第一条仍标记为 pending 时也不能被推断成正在执行。
+        let queued_only = [sheet("select pg_sleep(4)", false, "pending"), sheet("select 3", false, "pending")];
+        assert_eq!(
+            queued_only.iter().map(|view| statement_progress(view, true)).collect::<Vec<_>>(),
+            vec![Progress::Queued, Progress::Queued]
+        );
     }
 
     #[test]
@@ -7413,7 +7532,7 @@ mod tests {
             pane.update(cx, |pane, cx| {
                 pane.command("execute-query", cx);
                 pane.command("request-cancel", cx);
-                assert_eq!(pane.result_timing(), ResultTiming::Cancelled);
+                assert_eq!(pane.result_timing(), ResultTiming::Cancelling);
             });
             window.render_frame(cx);
         })
@@ -7768,17 +7887,26 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(std::slice::from_ref(&bound("q", "SELECT * FROM thread_items; SELECT 2")), Some("q"), Locale::ZhCn, window, cx);
-                // 取消：第一条已完成，第二条还在执行。
+                // 取消：第一条已完成，第二条还在执行。请求阶段不提前写最终取消记录。
                 let ticket = run_in(pane);
                 assert!(pane.apply_run_snapshot(&ticket, Ok(two_statement_run("running", "running")), cx));
                 pane.command("request-cancel", cx);
+                assert_eq!(pane.desk.batch_state(), BatchState::CancelRequested);
+                assert!(pane.running(), "取消请求期间仍在等待终态");
                 let log = pane.desk.log();
-                assert_eq!(log.len(), 2, "{log:?}");
+                assert_eq!(log.len(), 1, "{log:?}");
                 assert_eq!(log[0].statement, Some(0));
                 assert_eq!(log[0].status, "ok");
                 assert_eq!(log[0].elapsed_ms, Some(3));
-                assert_eq!(log[1].statement, None);
-                assert_eq!(log[1].status, "cancelled");
+                // 服务器终态到达：逐语句终态保留，第二条为已取消，第一条仍成功。
+                assert!(!pane.apply_run_snapshot(&ticket, Ok(two_statement_run("cancelled", "cancelled")), cx));
+                let results = pane.desk.results();
+                assert_eq!(results[0].state(), StatementState::Ok);
+                assert_eq!(results[1].state(), StatementState::Cancelled);
+                let log = pane.desk.log();
+                assert_eq!(log.len(), 2, "{log:?}");
+                assert_eq!((log[1].statement, log[1].status.as_str()), (Some(1), "cancelled"));
+                assert!(pane.desk.cancel_summary().is_some());
 
                 // 整次失败（连接中断）：同样先记已完成的语句。
                 let ticket = run_in(pane);
@@ -9728,6 +9856,8 @@ mod tests {
         // 不可点击日志条目（statement == None）不应标 Role::Button，且千分位对 rows 生效。
         let whole_run = desk::LogEntry {
             statement: None,
+            result_set: None,
+            page: None,
             sql: String::new(),
             sent_sql: None,
             rewrite: None,
