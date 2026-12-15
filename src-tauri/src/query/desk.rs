@@ -226,6 +226,9 @@ pub struct PinnedResult {
     /// 固定时它在物理结果页里的下标（用于同批去重与上下文，不当作语句号展示）。
     pub page: usize,
     pub view: StatementView,
+    /// 固定时草稿里这条语句的原文。变量替换对齐时 `view.sql` 是替换后的发送文本，
+    /// 而 `view.range` 指向草稿原位；固定结果动作据此确认范围仍对应同一条草稿语句。
+    pub draft_sql: Option<String>,
     pub column_types: Vec<String>,
     /// 产生这份结果的那次执行用的目标（连接/库/模式）。显示固定结果时按它绑定表格，
     /// 不跟着标签之后切换的库走；来源无法证明（外部写入的结果）时为 None，表格按未定位只读处理。
@@ -235,6 +238,19 @@ pub struct PinnedResult {
     pub auto_title: Option<String>,
     /// 用户给这个固定页签起的名字；没有时用上面那份自动标题，识别不出操作时才是“固定 n · 结果 m”。
     pub custom_title: Option<String>,
+}
+
+impl PinnedResult {
+    /// 当前草稿在固定快照的语句范围上仍是固定时那条原文（含变量占位符的草稿侧原文）。
+    pub fn range_matches_draft(&self, text: &str) -> bool {
+        let Some((start, end)) = self.view.range else {
+            return false;
+        };
+        let Some(expected) = self.draft_sql.as_deref() else {
+            return false;
+        };
+        start < end && end <= text.len() && text.get(start..end) == Some(expected)
+    }
 }
 
 /// 结果区当前显示的是哪一页：当前结果、某个固定结果，或消息页。
@@ -1087,7 +1103,9 @@ impl Desk {
         // 固定后必须逐字保持一致，不能拿单条语句重算。
         let auto_title = Self::batch_titles(tab).into_iter().nth(page).flatten();
         let column_types = tab.result_column_types.get(page).cloned().unwrap_or_default();
-        tab.pinned.push(PinnedResult { id, run: tab.run_seq, statement, page, view: tab.results[page].clone(), column_types, target, auto_title, custom_title: None });
+        let view = tab.results[page].clone();
+        let draft_sql = view.range.and_then(|(start, end)| tab.draft.get(start..end).map(str::to_owned));
+        tab.pinned.push(PinnedResult { id, run: tab.run_seq, statement, page, view, draft_sql, column_types, target, auto_title, custom_title: None });
         tab.result_view = ResultView::Pinned(id);
         self.view_gen = self.view_gen.saturating_add(1);
         Some(id)

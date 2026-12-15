@@ -2257,9 +2257,15 @@ impl QueryPane {
         self.rebind_grid(cx);
     }
 
-    /// 当前草稿里这条结果语句的完整范围仍与执行时一致时，返回编辑器和文本。
-    /// 固定结果也用它校验：range 偏移必须仍落在同一条语句文本上，不能跨批复用页下标。
-    fn validated_statement_text(&self, view: &desk::StatementView, cx: &App) -> Option<(Entity<SqlEditor>, String)> {
+    /// 当前草稿里这条结果语句的完整范围仍对应草稿侧语句时，返回编辑器和文本。
+    /// 当前批只要求草稿未变且 range 有效（变量替换后 view.sql 是发送文本，与草稿占位符原文不同）；
+    /// 固定结果额外由 `pinned_draft` 校验 range 上仍是固定时那条草稿原文，不能跨批复用页下标。
+    fn validated_statement_text(
+        &self,
+        view: &desk::StatementView,
+        pinned_draft: Option<&str>,
+        cx: &App,
+    ) -> Option<(Entity<SqlEditor>, String)> {
         let id = self.desk.active_id()?;
         let editor = self.editors.get(id)?.clone();
         let text = editor.read(cx).value(cx);
@@ -2270,16 +2276,23 @@ impl QueryPane {
         if start >= end || end > text.len() {
             return None;
         }
-        if text.get(start..end)? != view.sql.as_str() {
-            return None;
+        if let Some(expected) = pinned_draft {
+            if text.get(start..end)? != expected {
+                return None;
+            }
         }
         Some((editor, text))
     }
 
     /// 失败语句在编辑器里的完整范围与文本：重试只执行这一条已失败语句，
     /// 不使用可能过期的标签选区，也不把错误词范围当成执行目标。草稿改过时不返回。
-    fn retry_target_for_view(&self, view: &desk::StatementView, cx: &App) -> Option<(Entity<SqlEditor>, Range<usize>, String)> {
-        let (editor, text) = self.validated_statement_text(view, cx)?;
+    fn retry_target_for_view(
+        &self,
+        view: &desk::StatementView,
+        pinned_draft: Option<&str>,
+        cx: &App,
+    ) -> Option<(Entity<SqlEditor>, Range<usize>, String)> {
+        let (editor, text) = self.validated_statement_text(view, pinned_draft, cx)?;
         let (start, end) = view.range?;
         let sql = text.get(start..end)?.to_owned();
         (!sql.trim().is_empty()).then_some((editor, start..end, sql))
@@ -2287,8 +2300,8 @@ impl QueryPane {
 
     /// 在编辑器里选中这条结果的错误位置（与错误标记同一份范围）。
     /// 草稿在执行后改过时位置不再可信，不跳。
-    fn jump_to_error_view(&mut self, view: &desk::StatementView, cx: &mut Context<Self>) -> bool {
-        let Some((editor, text)) = self.validated_statement_text(view, cx) else {
+    fn jump_to_error_view(&mut self, view: &desk::StatementView, pinned_draft: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let Some((editor, text)) = self.validated_statement_text(view, pinned_draft, cx) else {
             return false;
         };
         let Some(range) = error_ranges(&text, std::slice::from_ref(view)).into_iter().next() else {
@@ -2310,7 +2323,7 @@ impl QueryPane {
         let Some(view) = self.desk.results().get(statement).cloned() else {
             return false;
         };
-        self.jump_to_error_view(&view, cx)
+        self.jump_to_error_view(&view, None, cx)
     }
 
     /// 结果头和错误面板的定位：优先当前正在看的失败语句，否则这批里第一条失败。
@@ -2394,11 +2407,7 @@ impl QueryPane {
         let Some(id) = self.shown_pinned_id() else {
             return true;
         };
-        self.desk.pinned().iter().find(|pin| pin.id == id).is_some_and(|pin| {
-            pin.view
-                .range
-                .is_some_and(|(start, end)| start < end && end <= text.len() && text.get(start..end) == Some(pin.view.sql.as_str()))
-        })
+        self.desk.pinned().iter().find(|pin| pin.id == id).is_some_and(|pin| pin.range_matches_draft(&text))
     }
 
     /// 结果来自执行快照，但当前草稿已经与执行时不同：明确提示，不把旧结果当新草稿的结果。
@@ -2481,12 +2490,10 @@ impl QueryPane {
         if !self.desk.error_draft_matches(text.as_str()) {
             return Some(ActionBlocked::DraftChanged);
         }
-        if matches!(self.desk.result_view(), ResultView::Pinned(_))
-            && !view
-                .range
-                .is_some_and(|(start, end)| start < end && end <= text.len() && text.get(start..end) == Some(view.sql.as_str()))
-        {
-            return Some(ActionBlocked::DraftChanged);
+        if let ResultView::Pinned(id) = self.desk.result_view() {
+            if !self.desk.pinned().iter().find(|pin| pin.id == id).is_some_and(|pin| pin.range_matches_draft(&text)) {
+                return Some(ActionBlocked::DraftChanged);
+            }
         }
         if error_marks(&text, std::slice::from_ref(view)).is_empty() {
             return Some(ActionBlocked::NoPosition);
@@ -2586,10 +2593,16 @@ impl QueryPane {
         self.perform_diagnostic_action_on(action, Some(DiagnosticActionTarget::Pinned(pin_id)), copy, cx);
     }
 
-    fn diagnostic_action_view(&self, target: DiagnosticActionTarget) -> Option<desk::StatementView> {
+    /// 解析动作目标；固定结果额外带回固定时草稿侧原文作为范围校验依据。
+    fn diagnostic_action_view(&self, target: DiagnosticActionTarget) -> Option<(desk::StatementView, Option<String>)> {
         match target {
-            DiagnosticActionTarget::Page(page) => self.desk.results().get(page).cloned(),
-            DiagnosticActionTarget::Pinned(id) => self.desk.pinned().iter().find(|pin| pin.id == id).map(|pin| pin.view.clone()),
+            DiagnosticActionTarget::Page(page) => self.desk.results().get(page).cloned().map(|view| (view, None)),
+            DiagnosticActionTarget::Pinned(id) => self
+                .desk
+                .pinned()
+                .iter()
+                .find(|pin| pin.id == id)
+                .map(|pin| (pin.view.clone(), Some(pin.draft_sql.clone().unwrap_or_default()))),
         }
     }
 
@@ -2603,12 +2616,12 @@ impl QueryPane {
         use crate::error_info::RecoveryAction;
         match action {
             RecoveryAction::Locate => {
-                let Some(view) = target.and_then(|target| self.diagnostic_action_view(target)) else {
+                let Some((view, pinned_draft)) = target.and_then(|target| self.diagnostic_action_view(target)) else {
                     self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
                     cx.notify();
                     return;
                 };
-                if !self.jump_to_error_view(&view, cx) {
+                if !self.jump_to_error_view(&view, pinned_draft.as_deref(), cx) {
                     self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
                 }
             }
@@ -2629,10 +2642,10 @@ impl QueryPane {
             }
             RecoveryAction::Retry => {
                 // 仅当 ErrorInfo 证明无副作用或明确未发送时才会出现；这里仍要求草稿匹配。
-                let Some(view) = target.and_then(|target| self.diagnostic_action_view(target)) else {
+                let Some((view, pinned_draft)) = target.and_then(|target| self.diagnostic_action_view(target)) else {
                     return;
                 };
-                let Some((editor, range, _sql)) = self.retry_target_for_view(&view, cx) else {
+                let Some((editor, range, _sql)) = self.retry_target_for_view(&view, pinned_draft.as_deref(), cx) else {
                     self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
                     cx.notify();
                     return;
@@ -2679,12 +2692,11 @@ impl QueryPane {
             if !self.desk.error_draft_matches(text.as_str()) {
                 return None;
             }
-            if pinned
-                && !view
-                    .range
-                    .is_some_and(|(start, end)| start < end && end <= text.len() && text.get(start..end) == Some(view.sql.as_str()))
-            {
-                return None;
+            if pinned {
+                let pin = self.shown_pinned_id().and_then(|id| self.desk.pinned().iter().find(|pin| pin.id == id))?;
+                if !pin.range_matches_draft(&text) {
+                    return None;
+                }
             }
             let range = error_ranges(&text, std::slice::from_ref(view)).into_iter().next()?;
             Some((editor, range))
@@ -12125,6 +12137,299 @@ mod tests {
             assert!(results[0].sql.contains("SELECT 42"), "重试固定快照的失败语句：{}", results[0].sql);
             assert!(!results[0].sql.contains("SELECT 999"), "不能重试新批同页下标里的另一条语句：{}", results[0].sql);
             assert_eq!(results[0].rows[0][0].as_deref(), Some("42"));
+        });
+        runtime().block_on(fixture.close());
+        services.connections.disconnect("notes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R5：真实变量替换执行失败（place_statements aligned 分支让 view.sql 为替换后文本、
+    /// range 指向草稿占位符原文）时，Locate 选中草稿原文范围，Retry 重新进入变量确认且只发送替换后 SQL。
+    #[gpui_kit::test]
+    fn real_aligned_variable_failure_locate_and_retry_use_draft_range_and_variable_confirmation(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("rillsql-aligned-var-{}", uuid::Uuid::new_v4()));
+        let (window, pane) = open_in(cx, &dir, 1100., 720.);
+        let database = dir.join("aligned-vars.sqlite");
+        let fixture = runtime().block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(true))
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE visits (n INTEGER)").execute(&pool).await.unwrap();
+            pool
+        });
+        let services = cx.update(|cx| Arc::clone(&pane.read(cx).services));
+        runtime().block_on(services.connections.open_sqlite_for_test("notes", "Notes", &database)).unwrap();
+        let draft = "SELECT :answer AS answer FROM missing_table;";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                pane.command("execute-query", cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(pane.read(cx).desk.variables().iter().any(|field| field.key == "answer"), "首次执行先询问变量");
+            pane.update(cx, |pane, _| {
+                pane.variable_values.insert("answer".to_owned(), "42".to_owned());
+            });
+            window.render_frame(cx);
+            window.click("query-act-confirm-variables", cx);
+        })
+        .unwrap();
+        assert!(
+            wait_for_tokio(cx, window, Duration::from_secs(15), |cx| cx.update(|cx| {
+                let pane = pane.read(cx);
+                !pane.running()
+                    && pane.desk.results().first().is_some_and(|view| view.status == "error" && view.sql.contains("'42'"))
+            })),
+            "变量替换后的失败执行没有在时限内完成"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            let (view, range) = {
+                let pane = pane.read(cx);
+                let view = pane.desk.results()[0].clone();
+                let range = view.range.expect("对齐后的失败语句有草稿范围");
+                assert!(view.sql.contains("'42'") && !view.sql.contains(":answer"), "视图保存替换后的发送 SQL：{}", view.sql);
+                let draft_slice = draft.get(range.0..range.1).expect("draft range");
+                assert!(draft_slice.contains(":answer") && draft_slice != view.sql, "范围仍指向草稿占位符原文：{draft_slice}");
+                (view, range)
+            };
+            let _ = view;
+            assert!(window.find("query-diagnostic-card").visible());
+            assert!(window.find("query-error-jump-panel").disabled() != Some(true), "对齐变量失败的 Locate 可用");
+            assert!(window.find("query-error-retry").disabled() != Some(true), "对齐变量失败的 Retry 可用");
+            window.click("query-error-jump-panel", cx);
+            window.render_frame(cx);
+            let selected = editor.read(cx).selected_range(cx);
+            assert_eq!((selected.start, selected.end), range, "Locate 选中草稿原文范围");
+            let selected_text = editor.read(cx).value(cx)[selected].to_owned();
+            assert!(selected_text.contains(":answer"), "定位到草稿占位符语句：{selected_text}");
+            let before_retry = pane.read(cx).desk.executions();
+            window.click("query-error-retry", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            {
+                let pane = pane.read(cx);
+                let fields = pane.desk.variables();
+                assert!(fields.iter().any(|field| field.key == "answer"), "Retry 重新进入变量确认：{fields:?}");
+                assert!(!pane.running(), "变量确认前不发起第二次执行");
+                assert_eq!(pane.desk.executions(), before_retry, "未确认变量前不占执行次数");
+            }
+            pane.update(cx, |pane, _| {
+                pane.variable_values.insert("answer".to_owned(), "7".to_owned());
+            });
+            window.render_frame(cx);
+            window.click("query-act-confirm-variables", cx);
+        })
+        .unwrap();
+        assert!(
+            wait_for_tokio(cx, window, Duration::from_secs(15), |cx| cx.update(|cx| {
+                let pane = pane.read(cx);
+                !pane.running()
+                    && pane.desk.results().first().is_some_and(|view| view.status == "error" && view.sql.contains("'7'"))
+            })),
+            "重试变量确认后的执行没有在时限内完成"
+        );
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            let results = pane.desk.results();
+            assert_eq!(results[0].sql, "SELECT '7' AS answer FROM missing_table;", "只发送变量替换后的 SQL");
+            assert!(!results[0].sql.contains(":answer"));
+            let range = results[0].range.expect("第二次 aligned 失败仍有草稿范围");
+            assert!(draft.get(range.0..range.1).is_some_and(|text| text.contains(":answer")));
+        });
+        runtime().block_on(fixture.close());
+        services.connections.disconnect("notes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R5：固定结果来自变量替换对齐的真实接受路径时，旧批页数变化后 Locate/Retry 仍按固定快照
+    /// 的草稿原文范围工作，Retry 进入变量确认而不是执行当前批同页的另一条语句。
+    #[gpui_kit::test]
+    fn pinned_aligned_variable_failure_uses_draft_identity_and_blocks_page_shift(cx: &mut TestAppContext) {
+        use std::collections::HashMap;
+        use std::time::Duration;
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("rillsql-pinned-aligned-{}", uuid::Uuid::new_v4()));
+        let (window, pane) = open_in(cx, &dir, 1100., 720.);
+        let database = dir.join("pinned-aligned.sqlite");
+        let fixture = runtime().block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(true))
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE visits (n INTEGER)").execute(&pool).await.unwrap();
+            pool
+        });
+        let services = cx.update(|cx| Arc::clone(&pane.read(cx).services));
+        runtime().block_on(services.connections.open_sqlite_for_test("notes", "Notes", &database)).unwrap();
+        let draft = "CALL proc_orders();\nSELECT :answer AS answer FROM missing_table;\nSELECT 999 AS wrong;";
+        let first = "CALL proc_orders();";
+        let second = "SELECT :answer AS answer FROM missing_table;";
+        let third = "SELECT 999 AS wrong;";
+        let first_range = (0, first.len());
+        let second_start = draft.find(second).unwrap();
+        let second_range = (second_start, second_start + second.len());
+        let third_start = draft.find(third).unwrap();
+        let third_range = (third_start, third_start + third.len());
+        let mut before_retry = 0u32;
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let fields = match pane.desk.begin_run(&pane.services.tasks, RunScope::Script, None) {
+                    BeginRun::Variables(fields) => fields,
+                    _ => panic!("expected variable confirmation"),
+                };
+                assert!(fields.iter().any(|field| field.key == "answer"));
+                let mut values = HashMap::new();
+                values.insert("answer".to_owned(), "42".to_owned());
+                let substituted = pane.desk.confirm_variables(&values).expect("substituted script");
+                let begin = match pane.desk.begin_run(&pane.services.tasks, RunScope::Script, Some(substituted.clone())) {
+                    BeginRun::Risks(_) => {
+                        let confirmed = pane.desk.confirm_risks().expect("confirm risk");
+                        pane.desk.begin_run(&pane.services.tasks, RunScope::Script, Some(confirmed))
+                    }
+                    other => other,
+                };
+                let prepared = match begin {
+                    BeginRun::Ready(prepared) => prepared,
+                    _ => panic!("expected ready after variable and risk confirmation"),
+                };
+                let ticket = Ticket { tab_id: prepared.tab_id.clone(), token: prepared.token, version: prepared.version };
+                let sent_second = crate::query::split::split_sql("sqlite", &substituted)
+                    .pieces
+                    .get(1)
+                    .map(|piece| piece.text.clone())
+                    .expect("substituted second statement");
+                let raw = "no such table: missing_table";
+                let error = ErrorInfo {
+                    source: FailureSource::Server,
+                    category: ErrorCategory::MissingObject,
+                    raw_message: raw.to_owned(),
+                    code: Some("42P01".to_owned()),
+                    detail: None,
+                    hint: None,
+                    position: None,
+                    write_outcome: WriteOutcome::Rejected,
+                    effect: StatementEffect::ProvenReadOnly,
+                    statement: Some(1),
+                    result_set: None,
+                    sent_sql: None,
+                    inferred: false,
+                };
+                let dto = |sql: &str, status: &str, columns: &[&str], rows: &[&str], result_set: Option<(usize, usize)>, error: Option<ErrorInfo>| {
+                    crate::query::commands::StatementDto {
+                        sql: sql.to_owned(),
+                        sent_sql: None,
+                        rewrite: None,
+                        status: status.to_owned(),
+                        message: if status == "error" { raw.to_owned() } else { String::new() },
+                        columns: columns.iter().map(|name| (*name).to_owned()).collect(),
+                        column_types: Vec::new(),
+                        rows: rows.iter().map(|value| vec![Some((*value).to_owned())]).collect(),
+                        truncated: false,
+                        affected: None,
+                        elapsed_ms: Some(1),
+                        error_at: None,
+                        error_code: error.as_ref().and_then(|info| info.code.clone()),
+                        error,
+                        transaction: None,
+                        result_set,
+                    }
+                };
+                let run = RunDto {
+                    id: "run-pinned-aligned".to_owned(),
+                    connection_id: "notes".to_owned(),
+                    connection_name: "笔记".to_owned(),
+                    database: "main".to_owned(),
+                    engine: "sqlite".to_owned(),
+                    status: "error".to_owned(),
+                    cancel: "none".to_owned(),
+                    cancel_message: String::new(),
+                    via_ssh: false,
+                    fresh_channel: false,
+                    statements: vec![
+                        dto(first, "ok", &["a"], &["1"], Some((0, 2)), None),
+                        dto(first, "ok", &["b"], &["2"], Some((1, 2)), None),
+                        dto(&sent_second, "error", &[], &[], None, Some(error)),
+                    ],
+                    transaction: None,
+                    started_at: String::new(),
+                    elapsed_ms: 1,
+                };
+                assert!(pane.desk.accept_run(&pane.services.tasks, &ticket, run));
+                assert_eq!(pane.desk.results().len(), 3);
+                pane.desk.set_statement(2);
+                let aligned = pane.desk.results()[2].clone();
+                let range = aligned.range.expect("aligned failure range mapped to draft");
+                assert_eq!(range, (second_range.0, second_range.1));
+                assert_ne!(aligned.sql, draft.get(range.0..range.1).unwrap(), "真实 aligned：发送 SQL 与草稿占位符原文不同");
+                let pin = pane.desk.pin_current().expect("pin old aligned failure");
+                let pin_row = pane.desk.pinned().iter().find(|item| item.id == pin).cloned().expect("pinned row");
+                assert_eq!(pin_row.page, 2);
+                assert_eq!(pin_row.draft_sql.as_deref(), Some(second), "固定快照保存草稿侧原文");
+                // 新批页数变化：第 3 页变成另一条成功语句，固定卡仍必须只认自己的第二条语句。
+                let mut new_first = result(first, "ok", &["a"], &["1"], None, "");
+                new_first.range = Some(first_range);
+                let mut new_second = result("SELECT '42' AS answer FROM missing_table;", "ok", &["answer"], &["42"], None, "");
+                new_second.range = Some(second_range);
+                let mut wrong = result(third, "ok", &["wrong"], &["999"], None, "");
+                wrong.range = Some(third_range);
+                pane.desk.set_result_view(ResultView::Current);
+                pane.desk.plant_run(vec![new_first, new_second, wrong]);
+                pane.desk.remember_executed_draft();
+                pane.desk.set_result_view(ResultView::Pinned(pin));
+            });
+            window.render_frame(cx);
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            assert!(window.find("query-error-jump-panel").disabled() != Some(true), "固定 aligned 失败 Locate 可用");
+            assert!(window.find("query-error-retry").disabled() != Some(true), "固定 aligned 失败 Retry 可用");
+            window.click("query-error-jump-panel", cx);
+            window.render_frame(cx);
+            let selected = editor.read(cx).selected_range(cx);
+            assert_eq!((selected.start, selected.end), second_range, "固定失败卡定位固定快照自己的草稿语句，不落到新批第 3 页");
+            before_retry = pane.read(cx).desk.executions();
+            window.click("query-error-retry", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            {
+                let pane = pane.read(cx);
+                let fields = pane.desk.variables();
+                assert!(fields.iter().any(|field| field.key == "answer"), "固定失败卡 Retry 进入变量确认：{fields:?}");
+                assert!(!pane.running(), "变量确认前不发起执行");
+                assert_eq!(pane.desk.executions(), before_retry, "未确认变量前不占执行次数");
+            }
+            assert!(window.try_find("query-act-confirm-variables").is_some());
+            pane.update(cx, |pane, _| {
+                pane.variable_values.insert("answer".to_owned(), "7".to_owned());
+            });
+            window.render_frame(cx);
+            window.click("query-act-confirm-variables", cx);
+        })
+        .unwrap();
+        assert!(
+            wait_for_tokio(cx, window, Duration::from_secs(15), |cx| cx.update(|cx| {
+                let pane = pane.read(cx);
+                !pane.running()
+                    && pane.desk.results().first().is_some_and(|view| view.status == "error" && view.sql.contains("'7'"))
+            })),
+            "固定 aligned 失败卡 Retry 没有在时限内完成"
+        );
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            let results = pane.desk.results();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].sql, "SELECT '7' AS answer FROM missing_table;");
+            assert!(!results[0].sql.contains("SELECT 999"), "不能执行新批同页的另一条语句");
+            let range = results[0].range.expect("第二次 aligned 失败仍有草稿范围");
+            assert!(draft.get(range.0..range.1).is_some_and(|text| text.contains(":answer")));
+            assert_eq!(pane.desk.executions(), before_retry + 1);
         });
         runtime().block_on(fixture.close());
         services.connections.disconnect("notes");
