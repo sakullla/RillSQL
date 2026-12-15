@@ -679,6 +679,22 @@ impl RedisPane {
         self.prod_target
     }
 
+    /// 连接改名：只更新生产确认期望的连接名与页内展示，不重开面板、不丢已读键与选择。
+    /// 返回是否真的变了（调用方据此重绘）。
+    pub fn set_connection_name(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if self.connection_name.trim() == name {
+            return false;
+        }
+        self.connection_name = name.to_owned();
+        true
+    }
+
+    /// 面板当前绑定的连接 id（外壳据此把改名后的展示名对齐到当前连接清单）。
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+
     pub fn page(&self) -> Page {
         self.page
     }
@@ -3323,6 +3339,38 @@ mod tests {
             assert!(pane.rename_to().is_empty());
             assert!(pane.reply().is_empty());
             assert!(!pane.status_line().contains("old-key"), "{}", pane.status_line());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 连接改名只换生产确认期望的连接名与页内显示，不重开面板、不清已读键与选择。
+    #[gpui_kit::test]
+    fn renaming_the_connection_updates_confirm_expectation_without_reopening(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let dir = std::env::temp_dir().join(format!("rillsql-redis-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(
+            crate::connections::Service::new_for_test(dir.join("connections.sqlite")),
+        )));
+        let pane = cx.update(|cx| cx.new(|_| RedisPane::new(services)));
+        cx.update(|cx| {
+            pane.update(cx, |pane, _| {
+                pane.plant_key("kept-key");
+                pane.connection_id = "cache".into();
+                pane.connection_name = "缓存".into();
+                pane.database = "0".into();
+                pane.set_prod_target(true);
+                assert!(pane.set_connection_name("Cache"), "改名返回有变化");
+                assert!(!pane.set_connection_name("Cache"), "名字没变不重复刷新");
+                assert_eq!(pane.connection_id(), "cache", "改名不改连接身份");
+                assert_eq!(pane.confirm_expected(), "Cache");
+                pane.confirm_typed = "Cache".into();
+                assert!(pane.confirm_ready(), "改名后输入新连接名可通过生产确认");
+                pane.confirm_typed = "缓存".into();
+                assert!(!pane.confirm_ready(), "旧连接名不再能通过生产确认");
+                assert!(pane.status_line().starts_with("Cache "), "{}", pane.status_line());
+                assert!(pane.status_line().contains("kept-key"), "已读键保留：{}", pane.status_line());
+            });
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

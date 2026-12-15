@@ -18,7 +18,7 @@ use crate::ui::kit::{self, Palette, Space, TypeScale};
 use crate::ui::read_table::RowPick;
 
 use super::conn_modal::{ConnectAction, ConnectIntent};
-use super::model::{next_epoch, DraftField, WorkItemKind, WorkbenchModel};
+use super::model::{next_epoch, same_item_identity, DraftField, WorkItemKind, WorkbenchModel};
 use super::chrome::act;
 use super::view::Workbench;
 
@@ -48,17 +48,39 @@ impl WorkbenchModel {
             NavKind::Schema => (node.database.clone(), node.name.clone()),
             _ => return None,
         };
-        Some(OverviewTarget::new(node.connection_id.clone(), node.connection_name.clone(), database, schema, node.engine, environment))
+        // 连接名以当前连接清单为准：树节点快照里的展示名可能是改名前的旧值，不能写回页签。
+        let connection_name = self
+            .connections
+            .rows
+            .iter()
+            .find(|row| row.saved.id == node.connection_id)
+            .map(|row| row.saved.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| node.connection_name.clone());
+        Some(OverviewTarget::new(node.connection_id.clone(), connection_name, database, schema, node.engine, environment))
     }
 
     /// 单击打开概览预览：同一范围已有标签就切过去；否则复用（就地替换）当前预览标签，没有才新开一个。
     pub fn open_overview_preview(&mut self, target: OverviewTarget) {
+        // 展示段以当前连接清单为准：连接改名/换环境后，任何入口带来的旧名都不能写回页签。
+        let target = self.normalized_overview_target(target);
         let spec = target.spec();
-        self.overviews.entry(spec.clone()).or_insert_with(|| OverviewState::new(target.clone()));
-        if let Some(id) = self.tabs.iter().find(|tab| tab.kind == WorkItemKind::Overview && tab.spec.as_deref() == Some(spec.as_str())).map(|tab| tab.id.clone()) {
+        // 同一范围按身份匹配（不按整串规格）：改名/换环境后既有标签与读取状态仍认得出，不重置。
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.kind == WorkItemKind::Overview && same_item_identity(WorkItemKind::Overview, tab.spec.as_deref(), &spec))
+        {
+            let id = self.tabs[index].id.clone();
+            if self.tabs[index].spec.as_deref() != Some(spec.as_str()) {
+                let (name, environment) = (target.connection_name.clone(), target.environment.clone());
+                self.refresh_tab_display(index, &name, &environment);
+            }
+            self.overviews.entry(spec).or_insert_with(|| OverviewState::new(target));
             let _ = self.activate_item(&id);
             return;
         }
+        self.overviews.entry(spec.clone()).or_insert_with(|| OverviewState::new(target.clone()));
         let preview = self
             .preview_tab
             .clone()
@@ -86,6 +108,15 @@ impl WorkbenchModel {
                 self.preview_tab = self.active_tab.clone().filter(|id| self.tabs.iter().any(|tab| &tab.id == id && tab.kind == WorkItemKind::Overview));
             }
         }
+    }
+
+    /// 概览目标的展示段（连接名、环境）对齐到当前连接清单；清单里没有这条连接时原样保留。
+    fn normalized_overview_target(&self, mut target: OverviewTarget) -> OverviewTarget {
+        if let Some(row) = self.connections.rows.iter().find(|row| row.saved.id == target.connection_id) {
+            target.connection_name = row.saved.name.clone();
+            target.environment = row.saved.env.clone();
+        }
+        target
     }
 
     /// 把预览标签转为固定标签（双击、排序、过滤、打开对象等操作之后）。

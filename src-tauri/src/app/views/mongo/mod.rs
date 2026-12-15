@@ -183,6 +183,22 @@ impl MongoPane {
         self.locale = locale;
     }
 
+    /// 连接改名：只更新页头/状态行展示用的连接名，不重开面板、不丢已读文档与未保存编辑。
+    /// 返回是否真的变了（调用方据此重绘）。
+    pub fn set_connection_display(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if self.connection_name.trim() == name {
+            return false;
+        }
+        self.connection_name = name.to_owned();
+        true
+    }
+
+    /// 面板当前绑定的连接 id（外壳据此把改名后的展示名对齐到当前连接清单）。
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+
     pub fn running(&self) -> bool {
         self.busy
     }
@@ -2064,6 +2080,34 @@ mod tests {
         assert!(area <= 640.5, "文档数据区按窗口宽裁切：{area}");
         assert!(nav_hidden, "窄窗口默认收起左栏");
         let _ = pane;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 连接改名只更新页头/状态行展示的连接名，不重开面板、不清已读文档与未保存编辑。
+    #[gpui_kit::test]
+    fn renaming_the_connection_updates_mongo_header_without_reopening(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let dir = std::env::temp_dir().join(format!("rillsql-mongo-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(
+            crate::connections::Service::new_for_test(dir.join("connections.sqlite")),
+        )));
+        let pane = cx.update(|cx| cx.new(|_| MongoPane::new(services)));
+        cx.update(|cx| {
+            pane.update(cx, |pane, _| {
+                pane.connection_id = "docs".into();
+                pane.connection_name = "文档".into();
+                pane.database = "app".into();
+                pane.collection = "orders".into();
+                pane.set_editor(r#"{"name":"草稿"}"#);
+                assert!(pane.set_connection_display("Docs"), "改名返回有变化");
+                assert!(!pane.set_connection_display("Docs"), "名字没变不重复刷新");
+                assert_eq!(pane.connection_id(), "docs", "改名不改连接身份");
+                assert!(pane.status_line().starts_with("Docs "), "{}", pane.status_line());
+                assert!(pane.editor_open(), "未保存编辑的文档面板保持打开");
+                assert_eq!(pane.editor_text(), r#"{"name":"草稿"}"#, "未保存编辑保留");
+            });
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

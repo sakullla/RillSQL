@@ -2671,13 +2671,26 @@ impl WorkbenchModel {
     /// 丢掉某个工作项名下仍挂着的待连接/待执行/待重试动作（按 id+epoch 认领来源）。
     /// 用户改选了目标或把页签换成别的目标后，旧动作不再回写目标，也不再按旧意图重放。
     pub fn drop_pending_intents_for(&mut self, work_item: &str) {
+        self.retain_pending_intents(work_item, |_| false);
+    }
+
+    /// 同一工作项再次请求连接某条连接：作废它名下与本次请求不同连接的旧动作；
+    /// 同一连接上已排队的执行意图保留（重复点“连接”不能把等待中的执行请求一起丢掉）。
+    pub fn drop_pending_intents_for_connect(&mut self, work_item: &str, connection_id: &str) {
+        self.retain_pending_intents(work_item, |intent| {
+            intent.connection_id == connection_id && intent.action == ConnectAction::Run
+        });
+    }
+
+    /// 按工作项 id+epoch 认领来源并作废其名下动作；`keep` 为真的要留下的那些。
+    fn retain_pending_intents(&mut self, work_item: &str, keep: impl Fn(&ConnectIntent) -> bool) {
         let Some(epoch) = self.tabs.iter().find(|tab| tab.id == work_item).map(|tab| tab.epoch) else { return };
         let owns = |intent: &ConnectIntent| {
             intent.origin.as_ref().is_some_and(|origin| origin.work_item == work_item && origin.epoch == epoch)
         };
-        self.connect_intents.retain(|intent| !owns(intent));
-        self.connect_retry_extra.retain(|intent| !owns(intent));
-        if self.connect_retry.as_ref().is_some_and(owns) {
+        self.connect_intents.retain(|intent| !owns(intent) || keep(intent));
+        self.connect_retry_extra.retain(|intent| !owns(intent) || keep(intent));
+        if self.connect_retry.as_ref().is_some_and(|intent| owns(intent) && !keep(intent)) {
             self.connect_retry = None;
         }
     }
@@ -2816,6 +2829,14 @@ impl WorkbenchModel {
             .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
             .collect();
         let lookup = |connection_id: &str| rows.iter().find(|(id, _, _)| id == connection_id).cloned();
+        // 目录快照与对象树里的连接名同步刷新：树节点原地改名（只换展示名与路径），
+        // 保留展开状态与按需读到的子节点，不让树快照里的旧名再被写回页签、概览或新查询。
+        for (id, name, _env) in &rows {
+            if let Some(source) = self.nav_source.iter_mut().find(|item| &item.id == id) {
+                source.name = name.clone();
+            }
+            self.nav.rename_connection(id, name);
+        }
         let updates: Vec<(usize, String, String)> = self
             .tabs
             .iter()
@@ -2826,8 +2847,26 @@ impl WorkbenchModel {
                 Some((index, name, env))
             })
             .collect();
+        let mut env_changed = false;
         for (index, name, env) in updates {
+            let Some(kind) = self.tabs.get(index).map(|tab| tab.kind) else { continue };
+            if matches!(kind, WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin | WorkItemKind::Overview) {
+                let old = self
+                    .tabs
+                    .get(index)
+                    .and_then(|tab| tab.spec.as_deref())
+                    .and_then(|spec| item_display(kind, spec))
+                    .map(|(_, old)| old);
+                if old.is_some_and(|old| old != env) {
+                    env_changed = true;
+                }
+            }
             self.refresh_tab_display(index, &name, &env);
+        }
+        if env_changed {
+            // 连接的环境标签本身变了（不是标签表变了）：视图据这个版本号重算已打开表数据页、
+            // 结构页与 Redis 页的生产提示与输入确认，不等到下一次标签表变化。
+            self.env_tags_revision = self.env_tags_revision.wrapping_add(1);
         }
         if let Some((_, name, env)) = self
             .object_spec
@@ -2853,7 +2892,7 @@ impl WorkbenchModel {
 
     /// 用最新连接名与环境刷新一个既有页签的展示段：只改规格里的展示字段、标题与页签的连接名，
     /// 不动身份段、草稿、结果与暂存。概览的读取状态按规格串做键，跟着改挂到新规格上。
-    fn refresh_tab_display(&mut self, index: usize, connection_name: &str, environment: &str) -> bool {
+    pub(super) fn refresh_tab_display(&mut self, index: usize, connection_name: &str, environment: &str) -> bool {
         let Some(tab) = self.tabs.get(index) else { return false };
         let (kind, old_spec) = (tab.kind, tab.spec.clone());
         let new_spec = old_spec
@@ -5795,8 +5834,9 @@ impl WorkbenchModel {
         }
         if let Some(rest) = id.strip_prefix("nav-new-query:") {
             // 空白查询绑定这一行的连接/库；库、模式、分组行也能用，不写 SQL、不执行。
+            // 连接名按当前连接清单取：树节点快照里的展示名可能是改名前的旧值。
             let node = self.nav.node(rest).filter(|node| !node.stale).map(|node| {
-                (node.connection_id.clone(), node.connection_name.clone(), node.database.clone(), node.engine)
+                (node.connection_id.clone(), self.nav_connection_name(&node.connection_id), node.database.clone(), node.engine)
             });
             match node.filter(|(connection_id, ..)| !connection_id.is_empty()) {
                 Some((connection_id, connection_name, database, engine)) => {
@@ -7337,7 +7377,8 @@ impl WorkbenchModel {
                 .and_then(|row| row.saved.database.clone())
                 .unwrap_or_default()
         };
-        let name = if database.is_empty() { node.connection_name.clone() } else { database.clone() };
+        let connection_name = self.nav_connection_name(&node.connection_id);
+        let name = if database.is_empty() { connection_name.clone() } else { database.clone() };
         if name.is_empty() {
             return None;
         }
@@ -7345,7 +7386,7 @@ impl WorkbenchModel {
         Some(format!(
             "{}|{}|{}|{}|{}|{}|{}",
             node.connection_id,
-            node.connection_name,
+            connection_name,
             database,
             node.schema,
             name,
@@ -8291,7 +8332,7 @@ fn item_connection_id(kind: WorkItemKind, spec: &str) -> Option<String> {
 }
 
 /// 规格里的展示字段（连接名、环境）；专属页签按自己的规格形状解析，不套用对象字段。
-fn item_display(kind: WorkItemKind, spec: &str) -> Option<(String, String)> {
+pub(super) fn item_display(kind: WorkItemKind, spec: &str) -> Option<(String, String)> {
     match kind {
         WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => {
             ObjectTarget::parse(spec).map(|target| (target.connection_name, target.environment))
@@ -8350,7 +8391,7 @@ fn refresh_item_display(kind: WorkItemKind, spec: &str, connection_name: &str, e
 
 /// 两个规格是否指向同一工作项对象：按工作项类型取身份段比较，
 /// 识别不了规格时按原字符串比较。
-fn same_item_identity(kind: WorkItemKind, a: Option<&str>, b: &str) -> bool {
+pub(super) fn same_item_identity(kind: WorkItemKind, a: Option<&str>, b: &str) -> bool {
     let Some(a) = a else { return false };
     match (item_identity(kind, a), item_identity(kind, b)) {
         (Some(left), Some(right)) => left == right,

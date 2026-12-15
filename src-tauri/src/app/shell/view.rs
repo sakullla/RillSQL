@@ -29,7 +29,7 @@ use crate::application::AppServices;
 
 use super::jobs::{self, apply_done, job_request};
 use super::menus::NavKey;
-use super::model::{DraftField, PendingJob, WorkItemKind, WorkTool, WorkbenchModel};
+use super::model::{item_display, DraftField, PendingJob, WorkItemKind, WorkTool, WorkbenchModel};
 use super::transaction::{GuardCause, GuardFact, GuardFollowup, GuardOutcome, TransactionRequest};
 use crate::app::Shell;
 use crate::transaction::{TransactionEffect, TransactionState};
@@ -1426,7 +1426,7 @@ impl Workbench {
             // 展示段跟着最新规格走（改名/换环境后对比入口等仍读到当前连接名），不重绑、不重读、不丢暂存。
             if let Some(seen) = self.table_view_spec.as_deref() {
                 if same_object_spec(seen, &spec) {
-                    self.table_view_spec = Some(spec);
+                    self.table_view_spec = Some(spec.clone());
                 }
             }
             return;
@@ -1470,6 +1470,44 @@ impl Workbench {
         }
     }
 
+    /// 连接改名/环境标签变化后，把各面板里已绑定的目标显示（连接名、环境）对齐到当前连接清单。
+    /// 只换展示字段：不重绑、不重读，不丢会话草稿、结果、暂存或未保存编辑；面板属于别的连接时不变。
+    fn sync_pane_display(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<(String, String, String)> = self
+            .model
+            .connections
+            .rows
+            .iter()
+            .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
+            .collect();
+        // 表数据 / 结构 / 管理页：各自绑定的目标显示。
+        self.table.update(cx, |pane, cx| {
+            let changed = pane.with_session(|session| refresh_grid_target_display(&mut session.target, &rows));
+            if changed { cx.notify(); }
+        });
+        self.structure.update(cx, |pane, cx| {
+            if refresh_grid_target_display(&mut pane.session.target, &rows) { cx.notify(); }
+        });
+        self.admin.update(cx, |pane, cx| {
+            if refresh_grid_target_display(&mut pane.session.target, &rows) { cx.notify(); }
+        });
+        // Redis / Mongo：页内缓存的连接名（生产确认期望名、页头与状态行）。
+        let redis_id = self.redis.read(cx).connection_id().to_owned();
+        if let Some((_, name, _)) = rows.iter().find(|(id, _, _)| id == &redis_id) {
+            let name = name.clone();
+            self.redis.update(cx, |pane, cx| {
+                if pane.set_connection_name(&name) { cx.notify(); }
+            });
+        }
+        let mongo_id = self.mongo.read(cx).connection_id().to_owned();
+        if let Some((_, name, _)) = rows.iter().find(|(id, _, _)| id == &mongo_id) {
+            let name = name.clone();
+            self.mongo.update(cx, |pane, cx| {
+                if pane.set_connection_display(&name) { cx.notify(); }
+            });
+        }
+    }
+
     fn ensure_redis(&mut self, cx: &mut Context<Self>) {
         if self.model.tool != WorkTool::Redis {
             return;
@@ -1478,9 +1516,14 @@ impl Workbench {
         let spec = self.model.redis_spec.clone().unwrap_or_default();
         // 生产标签按连接当前的标签现算：写入确认要输入连接名。
         let prod = self.redis_prod(&spec);
-        self.redis.update(cx, |pane, _| {
+        // 连接改名后页内确认要输入的连接名跟着最新规格走；不重开面板，不丢已读键与选择。
+        let connection_name = item_display(WorkItemKind::Redis, &spec).map(|(name, _)| name);
+        self.redis.update(cx, |pane, cx| {
             pane.set_locale(locale);
             pane.set_prod_target(prod);
+            if connection_name.as_deref().is_some_and(|name| pane.set_connection_name(name)) {
+                cx.notify();
+            }
         });
         // 连接改名/环境变化只换规格的展示段：同一连接/库/键不重新打开面板，不丢已读键与选择。
         let key = super::model::item_identity(WorkItemKind::Redis, &spec).unwrap_or_else(|| spec.clone());
@@ -1568,6 +1611,13 @@ impl Workbench {
         let locale = self.model.locale();
         self.mongo.update(cx, |pane, _| pane.set_locale(locale));
         let spec = self.model.mongo_spec.clone().unwrap_or_default();
+        // 连接改名后页头的连接名跟着最新规格走；不重开面板，不丢已读文档与未保存编辑。
+        let connection_name = item_display(WorkItemKind::Mongo, &spec).map(|(name, _)| name);
+        self.mongo.update(cx, |pane, cx| {
+            if connection_name.as_deref().is_some_and(|name| pane.set_connection_display(name)) {
+                cx.notify();
+            }
+        });
         // 连接改名/环境变化只换规格的展示段：同一连接/库/集合不重新打开面板，不丢未保存的文档编辑。
         let key = super::model::item_identity(WorkItemKind::Mongo, &spec).unwrap_or_else(|| spec.clone());
         if self.applied_mongo.as_deref() == Some(key.as_str()) {
@@ -3952,8 +4002,9 @@ impl Workbench {
         // 查询页目标选择器里点了“连接”：同一条按需连接入口，但记下发起它的查询工作项，
         // 连接完成/失败/重试只回送这一项，不绑到当时活动的其他页签。
         if let Some(request) = self.query.update(cx, |pane, _| pane.take_connect_request()) {
-            // 同一工作项改点了另一条要连接的连接：旧的待连接/待重试/待执行动作以新选择为准，先作废。
-            self.model.drop_pending_intents_for(&request.tab_id);
+            // 同一工作项改点了另一条要连接的连接：旧连接的待连接/待重试/待执行动作以新选择为准，先作废。
+            // 同一连接上已排队的执行意图保留：重复点“连接”不能把等待中的执行请求一起丢掉。
+            self.model.drop_pending_intents_for_connect(&request.tab_id, &request.connection_id);
             let mut intent = super::conn_modal::ConnectIntent::new(
                 request.connection_id,
                 super::conn_modal::ConnectAction::ConnectOnly,
@@ -4092,6 +4143,7 @@ impl Workbench {
         self.pump_update(cx);
         self.pump_tag_job(cx);
         self.sync_prod_targets(cx);
+        self.sync_pane_display(cx);
         self.flush_clipboard(cx);
         // 结构页删除、改名或修改结构成功后，对象树、工作项与网格列结构缓存同步更新。
         if let Some((target, is_view)) = self.structure.update(cx, |pane, _| pane.take_dropped_object()) {
@@ -4256,6 +4308,24 @@ fn parse_target(spec: &str) -> Option<GridTarget> {
         engine: target.engine,
         environment: target.environment,
     })
+}
+
+/// 用当前连接清单里的名称与环境刷新面板里已绑定的目标显示；只动展示字段，身份段不变。
+fn refresh_grid_target_display(target: &mut GridTarget, rows: &[(String, String, String)]) -> bool {
+    if target.connection_id.is_empty() {
+        return false;
+    }
+    let Some((_, name, env)) = rows.iter().find(|(id, _, _)| id == &target.connection_id) else { return false };
+    let mut changed = false;
+    if !name.is_empty() && target.connection_name != *name {
+        target.connection_name = name.clone();
+        changed = true;
+    }
+    if target.environment != *env {
+        target.environment = env.clone();
+        changed = true;
+    }
+    changed
 }
 
 fn grid_surface_command(id: &str) -> bool {

@@ -2105,13 +2105,139 @@ fn renaming_a_connection_keeps_staged_table_protection(cx: &mut gpui_kit::TestAp
             let other = "notes|Renamed|main||orders|sqlite|prod";
             view.model.open_item(WorkItemKind::Table, other.to_owned());
             assert!(view.model.tabs.iter().all(|tab| tab.spec.as_deref() != Some(other)), "切到另一张表要先确认");
-            assert_eq!(view.model.notice_key.as_deref(), Some("shell.tabs.pendingCells"));
+            assert_eq!(view.model.notice_key, Some("shell.tabs.pendingCells"));
             // 用改名后的规格重新打开同一张表：按身份复用，不新开、不清暂存。
-            view.model.open_item(WorkItemKind::Table, format!("notes|Renamed|main||customers|sqlite|prod"));
+            view.model.open_item(WorkItemKind::Table, "notes|Renamed|main||customers|sqlite|prod".to_owned());
             assert_eq!(view.model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table).count(), 1);
             view.settle(cx);
             assert!(view.model.tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| tab.uncommitted_cells), "复用后未提交标记仍在");
         });
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 连接改名/环境变化后，已打开的结构、表数据、管理页页内目标显示（横幅里的连接名与环境）同步刷新，
+/// 生产判断跟着新标签重算；只换展示字段，不清结构页会话草稿。
+#[gpui_kit::test]
+fn renaming_a_connection_refreshes_open_pane_banners_and_prod_flags(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-rename-pane-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let spec = "notes|笔记|main||customers|sqlite|dev";
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform(&format!("open-structure-for:{spec}"), cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update_window(window, |_, window, cx| {
+        let structure = view.read(cx).structure.clone();
+        structure.update(cx, |pane, _| pane.type_into("column_name", "draft_col"));
+        view.update(cx, |view, cx| view.perform(&format!("open-table:{spec}"), cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-admin", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let structure = view.structure_banner(cx);
+        assert!(structure.contains("笔记") && structure.contains("dev"), "{structure}");
+        assert_eq!(view.structure.read(cx).session.column_name, "draft_col");
+        let table = view.table_banner(cx);
+        assert!(table.contains("笔记") && table.contains("dev"), "{table}");
+        let admin = view.admin_banner(cx);
+        assert!(admin.contains("笔记") && admin.contains("dev"), "{admin}");
+    });
+
+    // 连接改名 + 环境标签改生产（与保存/连接清单刷新走同一个入口）并整理一帧。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, _| {
+            let mut row = record_for("notes", "Renamed", Engine::Sqlite);
+            row.saved.env = "prod".into();
+            view.model.connections.rows.push(row);
+            view.model.env_tags = vec![crate::connections::model::EnvTag {
+                id: "prod".into(),
+                label: "生产".into(),
+                tone: "prod".into(),
+                position: 3,
+            }];
+            view.model.refresh_connection_display();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let structure = view.structure_banner(cx);
+        assert!(structure.contains("Renamed") && structure.contains("prod"), "{structure}");
+        assert!(!structure.contains("笔记"), "旧连接名不能留在结构页横幅：{structure}");
+        assert_eq!(view.structure.read(cx).session.column_name, "draft_col", "只刷展示名，不清结构页会话草稿");
+        assert!(view.structure.read(cx).session.production(), "环境标签改成生产后结构页确认按新标签处理");
+        let table = view.table_banner(cx);
+        assert!(table.contains("Renamed") && table.contains("prod"), "{table}");
+        assert!(!table.contains("笔记"), "旧连接名不能留在表数据页横幅：{table}");
+        let admin = view.admin_banner(cx);
+        assert!(admin.contains("Renamed") && admin.contains("prod"), "{admin}");
+        assert!(!admin.contains("笔记"), "旧连接名不能留在管理页横幅：{admin}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 连接改名后 Redis 与 Mongo 面板页内显示的连接名跟着连接清单刷新；不重开面板、不改连接身份。
+#[gpui_kit::test]
+fn renaming_a_connection_refreshes_redis_and_mongo_pane_names(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-rename-special-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.rows.push(record_for("cache", "缓存", Engine::Redis));
+            view.model.connections.rows.push(record_for("docs", "文档", Engine::Mongodb));
+            view.perform("open-redis:cache|缓存|0", cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-mongo:docs|文档|app|orders", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.redis.read(cx).status_line().starts_with("缓存 "), "{}", view.redis.read(cx).status_line());
+        assert!(view.mongo.read(cx).status_line().starts_with("文档 "), "{}", view.mongo.read(cx).status_line());
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, _| {
+            for (id, name) in [("cache", "Cache"), ("docs", "Docs")] {
+                if let Some(row) = view.model.connections.rows.iter_mut().find(|row| row.saved.id == id) {
+                    row.saved.name = name.to_owned();
+                }
+            }
+            view.model.refresh_connection_display();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.redis.read(cx).status_line().starts_with("Cache "), "{}", view.redis.read(cx).status_line());
+        assert!(view.mongo.read(cx).status_line().starts_with("Docs "), "{}", view.mongo.read(cx).status_line());
+        assert_eq!(view.redis.read(cx).connection_id(), "cache", "改名不重开面板、不改连接身份");
+        assert_eq!(view.mongo.read(cx).connection_id(), "docs");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5341,6 +5467,161 @@ fn renaming_a_connection_refreshes_special_tabs_and_their_identity_reuse() {
     assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Mongo).count(), 1, "Mongo 页签没有重复打开");
     assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Overview).count(), 1, "概览页签没有重复打开");
     assert_eq!(model.overviews.len(), 1, "概览状态不残留旧规格键");
+}
+
+/// 连接改名/环境变化：对象树节点原地换展示名与路径，展开状态、按需读到的分页对象与列详情都保留；
+/// 改名后单击树上的库节点复用已有概览页签与读取状态，不把旧连接名写回、不重置概览；
+/// 从改名后的库节点新建查询带的是新连接名。
+#[test]
+fn renaming_a_connection_refreshes_the_tree_in_place_and_keeps_overview_state() {
+    use crate::app::views::overview::OverviewTarget;
+    use crate::catalog::hierarchy::{column_node_id, connection_node_id, database_node_id, group_node_id, schema_node_id};
+    use crate::catalog::model::{ObjectKind, ObjectRow};
+    let orders = ObjectRow::table("orders", Some(2));
+    let extra = ObjectRow::table("extra", Some(1));
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    let pg = nav_connection(Engine::Postgres, "pg", "Atlas", vec![nav_database("shop", vec![orders.clone()])]);
+    assert!(model.apply_navigation(&[pg], false));
+
+    let conn = connection_node_id("pg");
+    let db = database_node_id("pg", "shop");
+    let schema = schema_node_id("pg", "shop", "public");
+    let group = group_node_id("pg", "shop", "public", ObjectKind::Table);
+    let orders_id = nav_id("pg", "shop", "public", &orders);
+    let extra_id = nav_id("pg", "shop", "public", &extra);
+    expand_all(&mut model, &[conn.clone(), db.clone(), schema.clone(), group.clone()]);
+    // 按需读到的分页对象与列详情只存在于树里（不在目录快照里）：改名不能把它们弄丢。
+    assert!(model.nav.set_kind_page(&group, &[orders.clone(), extra.clone()], 2, None));
+    assert!(model.nav.set_details(&orders_id, Ok(order_columns()), Ok(Vec::new())));
+    let column_id = column_node_id(&orders_id, "id");
+    assert!(model.nav.node(&column_id).is_some(), "列节点先按需读进树");
+
+    // 打开这个库的概览并留下筛选状态。
+    assert!(model.overview_click_node(&db, false));
+    let overview_id = model.active_tab().cloned().expect("概览页签").id;
+    model.active_overview_mut().expect("概览状态").filter = "orders".into();
+    let rows_before = model.nav_rows().len();
+
+    // 连接改名 + 环境变化：只刷展示段。
+    model.connections.rows[0].saved.name = "Renamed".into();
+    model.connections.rows[0].saved.env = "prod".into();
+    model.refresh_connection_display();
+
+    // 树节点原地换名：根/库/模式/对象/列的名字与路径都是新连接名，路径其余部分不变。
+    let root = model.nav.node(&conn).expect("连接节点");
+    assert_eq!(root.label, "Renamed");
+    assert_eq!(root.connection_name, "Renamed");
+    assert_eq!(root.path, "Renamed");
+    assert_eq!(model.nav.node(&db).expect("库节点").path, "Renamed / shop");
+    assert_eq!(model.nav.node(&schema).expect("模式节点").path, "Renamed / shop / public");
+    let object = model.nav.node(&orders_id).expect("对象节点");
+    assert_eq!(object.path, "Renamed / shop / public / orders");
+    assert_eq!(object.connection_name, "Renamed");
+    let column = model.nav.node(&column_id).expect("列节点仍在");
+    assert_eq!(column.path, "Renamed / shop / public / orders.id");
+    assert_eq!(column.connection_name, "Renamed");
+    // 展开状态、按需读到的分页对象与列详情都保留，树不重建。
+    assert!(model.nav.is_expanded(&conn) && model.nav.is_expanded(&db) && model.nav.is_expanded(&schema));
+    assert!(model.nav.node(&extra_id).is_some(), "按需读到的对象不因改名丢失");
+    assert!(model.nav.object_columns(&orders_id).is_some_and(|columns| columns.len() == 2), "列详情保留");
+    assert_eq!(model.nav_rows().len(), rows_before);
+    assert_eq!(
+        model.nav_source.iter().find(|source| source.id == "pg").map(|source| source.name.as_str()),
+        Some("Renamed"),
+        "目录快照里的连接名同步刷新"
+    );
+
+    // 页签里的概览规格和读取状态改挂到新名。
+    let overview = model.tabs.iter().find(|tab| tab.id == overview_id).cloned().expect("概览页签");
+    assert_eq!(overview.connection_name.as_deref(), Some("Renamed"));
+    let spec = overview.spec.clone().expect("概览规格");
+    assert!(OverviewTarget::parse(&spec).is_some_and(|target| target.connection_name == "Renamed" && target.environment == "prod"));
+    assert_eq!(model.overviews.get(&spec).map(|state| state.filter.as_str()), Some("orders"));
+
+    // 再单击一次树上的库节点：复用原概览页签与读取状态，不重建、不写回旧名。
+    assert!(model.overview_click_node(&db, false));
+    assert_eq!(model.active_tab.as_deref(), Some(overview_id.as_str()));
+    let active = model.active_tab().cloned().expect("概览页签");
+    assert_eq!(active.spec.as_deref(), Some(spec.as_str()), "旧展示名不能把规格改回去");
+    assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Overview).count(), 1);
+    assert_eq!(model.overviews.len(), 1, "旧规格键不残留");
+    assert_eq!(model.active_overview().map(|state| state.filter.as_str()), Some("orders"), "概览筛选状态保留");
+
+    // 从改名后的库节点新建查询：查询目标带新连接名。
+    let _ = model.dispatch(&format!("nav-new-query:{db}"));
+    let query = model.active_tab().cloned().expect("新查询页签");
+    assert_eq!(query.kind, WorkItemKind::Query);
+    assert_eq!(query.connection_id.as_deref(), Some("pg"));
+    assert_eq!(query.connection_name.as_deref(), Some("Renamed"));
+    assert_eq!(query.database.as_deref(), Some("shop"));
+}
+
+/// 连接清单已改名而树节点/页签规格还是旧名时（还没触发整体展示刷新），概览入口自己归一化：
+/// 单击树上的库仍复用已有概览页签，把展示段更新到新名，读取状态不丢、页签不重复。
+#[test]
+fn overview_click_after_rename_normalizes_display_without_resetting_state() {
+    use crate::app::views::overview::OverviewTarget;
+    use crate::catalog::hierarchy::database_node_id;
+    use crate::catalog::model::ObjectRow;
+    let orders = ObjectRow::table("orders", Some(2));
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    let pg = nav_connection(Engine::Postgres, "pg", "Atlas", vec![nav_database("shop", vec![orders])]);
+    assert!(model.apply_navigation(&[pg], false));
+    let db = database_node_id("pg", "shop");
+    assert!(model.overview_click_node(&db, false));
+    let overview_id = model.active_tab().cloned().expect("概览页签").id;
+    model.active_overview_mut().expect("概览状态").filter = "orders".into();
+
+    // 连接清单改名，但还没触发 refresh_connection_display（树节点与页签规格还是旧名）。
+    model.connections.rows[0].saved.name = "Renamed".into();
+    model.connections.rows[0].saved.env = "prod".into();
+    assert!(model.overview_click_node(&db, false));
+    assert_eq!(model.active_tab.as_deref(), Some(overview_id.as_str()), "复用原概览页签");
+    let active = model.active_tab().cloned().expect("概览页签");
+    let target = OverviewTarget::parse(active.spec.as_deref().expect("概览规格")).expect("概览规格仍可解析");
+    assert_eq!((target.connection_name.as_str(), target.environment.as_str()), ("Renamed", "prod"), "旧名不写回页签");
+    assert_eq!(model.active_overview().map(|state| state.filter.as_str()), Some("orders"), "读取状态保留");
+    assert_eq!(model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Overview).count(), 1);
+    assert_eq!(model.overviews.len(), 1, "旧规格键不残留");
+}
+
+/// 同一查询工作项重复对同一连接触发“连接”：这条连接上已排队的执行意图保留，连接完成后照常回送；
+/// 改点另一条连接时旧执行意图才作废。
+#[test]
+fn connecting_the_same_connection_again_keeps_the_queued_run_intent() {
+    use crate::app::shell::conn_modal::{ConnectAction, ConnectIntent};
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres), record_for("my", "Hermes", Engine::Mysql)]);
+    model.open_bound_query("select 1".into(), Some("pg".into()), Some("Atlas".into()), Some("app".into()), Some("postgres".into()));
+    let tab = model.active_tab().cloned().expect("查询项");
+    assert!(model.gate_on_demand("execute-query"), "未连接时先排队执行意图");
+    assert!(model.connect_intents.iter().any(|intent| intent.action == ConnectAction::Run && intent.replay.as_deref() == Some("execute-query")));
+
+    // 目标选择器对同一未连接连接再点一次“连接”：只替换这条连接上的 ConnectOnly，Run 意图保留。
+    model.drop_pending_intents_for_connect(&tab.id, "pg");
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::ConnectOnly, None).with_origin(tab.id.clone(), tab.epoch));
+    assert_eq!(model.connect_intents.iter().filter(|intent| intent.action == ConnectAction::Run).count(), 1, "重复连接不丢掉已排队的执行意图");
+    assert_eq!(model.connect_intents.iter().filter(|intent| intent.action == ConnectAction::ConnectOnly).count(), 1);
+    assert!(model.connect_intents.iter().any(|intent| intent.action == ConnectAction::Run && intent.replay.as_deref() == Some("execute-query")));
+
+    // 连接完成：执行意图和绑定动作各自回送，执行不静默丢失。
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    let ready = model.take_ready_intents();
+    assert!(ready.iter().any(|intent| intent.action == ConnectAction::Run && intent.replay.as_deref() == Some("execute-query")));
+    assert!(ready.iter().any(|intent| intent.action == ConnectAction::ConnectOnly));
+
+    // 同一工作项改点另一条未连接连接：旧连接上的执行意图作废，新连接照常只排 ConnectOnly。
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres), record_for("my", "Hermes", Engine::Mysql)]);
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    model.open_bound_query("select 1".into(), Some("pg".into()), Some("Atlas".into()), Some("app".into()), Some("postgres".into()));
+    let tab = model.active_tab().cloned().expect("查询项");
+    assert!(!model.gate_on_demand("execute-query"), "已连接直接执行，不排队");
+    model.set_query_target(&tab.id, Some("my".into()), Some("Hermes".into()), Some("crm".into()), Some("mysql".into()));
+    model.connections.status.insert("pg".into(), LinkStatus::Disconnected);
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::Run, None).with_origin(tab.id.clone(), tab.epoch).with_replay("execute-query"));
+    model.drop_pending_intents_for_connect(&tab.id, "my");
+    assert!(model.connect_intents.is_empty(), "改点另一条连接后旧连接上的执行意图作废");
 }
 
 /// 结构命令在 Redis/概览等没有对象目标的页签上：说明缺对象原因，不新建没有目标的结构工作项；
