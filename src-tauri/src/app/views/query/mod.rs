@@ -1250,6 +1250,53 @@ impl QueryPane {
         self.grid.read(cx).uncommitted()
     }
 
+    /// 当前活动查询结果（若有结果键）下的实时暂存也先记入对应上下文快照，
+    /// 这样按页签汇总未提交时不会漏掉尚未切换过的实时编辑。
+    fn capture_live_result_context(&mut self, cx: &mut impl gpui_kit::AppContext) {
+        let key = self.grid.update(cx, |grid, _| grid.current_context_key().map(str::to_owned));
+        if let Some(key) = key {
+            self.grid.update(cx, |grid, _| {
+                grid.store_context(&key);
+            });
+        }
+    }
+
+    /// 哪些查询页签名下（含非活动页签的结果上下文快照）仍有未提交的网格暂存。
+    pub fn grid_uncommitted_tabs(&mut self, cx: &mut Context<Self>) -> HashSet<String> {
+        self.capture_live_result_context(cx);
+        let keys = self.grid.update(cx, |grid, _| grid.uncommitted_context_keys());
+        let mut tabs = HashSet::new();
+        for tab_id in self.desk.tab_ids() {
+            let prefix = Desk::tab_context_prefix(&tab_id);
+            if keys.iter().any(|key| key.starts_with(&prefix)) {
+                tabs.insert(tab_id);
+            }
+        }
+        // 没有结果键的手工/测试网格：把实时暂存记到活动查询页签。
+        if self.grid.read(cx).uncommitted() {
+            if let Some(active) = self.desk.active_id() {
+                tabs.insert(active.to_owned());
+            }
+        }
+        tabs
+    }
+
+    /// 一个查询页签当前批次的结果上下文前缀（新批次/草稿替换时清理旧当前快照）。
+    fn forget_current_context(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let prefix = Desk::current_context_prefix(tab_id);
+        self.grid.update(cx, |grid, _| {
+            grid.forget_contexts_with_prefix(&prefix);
+        });
+    }
+
+    /// 关闭页签时清掉该页签名下全部当前批次与固定结果上下文。
+    fn forget_tab_context(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let prefix = Desk::tab_context_prefix(tab_id);
+        self.grid.update(cx, |grid, _| {
+            grid.forget_contexts_with_prefix(&prefix);
+        });
+    }
+
     pub fn grid_writable(&self, cx: &App) -> bool {
         self.grid.read(cx).writable()
     }
@@ -1260,6 +1307,21 @@ impl QueryPane {
 
     pub fn grid_banner(&self, cx: &App) -> String {
         self.grid.read(cx).banner()
+    }
+
+    #[cfg(test)]
+    pub fn make_active_result_writable_for_test(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| grid.make_query_result_writable_for_test(key, cx));
+        self.capture_live_result_context(cx);
+    }
+
+    #[cfg(test)]
+    pub fn stage_active_result_cell_for_test(&mut self, row: usize, column: usize, value: &str, cx: &mut Context<Self>) -> bool {
+        let staged = self.grid.update(cx, |grid, _| grid.stage_cell(row, column, value));
+        if staged {
+            self.capture_live_result_context(cx);
+        }
+        staged
     }
 
     #[cfg(test)]
@@ -1561,7 +1623,14 @@ impl QueryPane {
         }
         if let Some(pin) = id.strip_prefix("unpin:") {
             if let Ok(pin) = pin.parse::<u64>() {
+                let tab_id = self.desk.active_id().map(str::to_owned);
                 if self.desk.unpin(pin) {
+                    if let Some(tab_id) = tab_id.as_deref() {
+                        let key = Desk::pinned_context_key(tab_id, pin);
+                        self.grid.update(cx, |grid, _| {
+                            grid.forget_context(&key);
+                        });
+                    }
                     if self.pin_rename.as_ref().is_some_and(|item| item.id == pin) {
                         self.pin_rename = None;
                     }
@@ -1728,8 +1797,9 @@ impl QueryPane {
 
     /// 把外壳标签和编辑器草稿对齐。不创建编辑器，所以命令层没有 Window 也能调用。
     /// context 由外壳给出：只有查询工作项处于活动状态且在工作区时才是 true。
-    pub fn prepare(&mut self, tabs: &[TabSnap], active: Option<&str>, locale: Locale, context: bool, cx: &App) -> SyncEffect {
+    pub fn prepare(&mut self, tabs: &[TabSnap], active: Option<&str>, locale: Locale, context: bool, cx: &mut Context<Self>) -> SyncEffect {
         self.locale = locale;
+        let previous_tab_ids = self.desk.tab_ids();
         let next = active.map(str::to_owned);
         // 只有正在编辑的标签（以及刚离开的那个）可能有还没收回的输入；其余标签的编辑器文本
         // 在离开时已经收回，不再逐个读全文。
@@ -1780,6 +1850,7 @@ impl QueryPane {
             match action {
                 Some(DraftSync::Pull) => {
                     self.desk.replace_draft(&tab.id, &tab.draft, &self.services.tasks);
+                    self.forget_current_context(&tab.id, cx);
                     if active == Some(tab.id.as_str()) {
                         self.pending_text = Some(tab.draft.clone());
                     } else {
@@ -1795,6 +1866,9 @@ impl QueryPane {
         self.desk.focus_tab(active);
         self.context_active = context && active.is_some_and(|id| self.desk.has_tab(id));
         self.desk.retain_tabs(&ids, &self.services.tasks);
+        for removed in previous_tab_ids.iter().filter(|id| !ids.iter().any(|keep| keep == *id)) {
+            self.forget_tab_context(removed, cx);
+        }
         self.editors.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.editor_watch.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.run_clock.retain(|id, _| ids.iter().any(|keep| keep == id));
@@ -1812,6 +1886,10 @@ impl QueryPane {
         self.split_ratios.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.desk.refresh_outline();
         self.note_lint();
+        // 结果切换统一入口：页签、语句、固定结果与目标变化都在这里对齐网格上下文；
+        // 并把当前活动结果的实时上下文存入结果键，供按页签汇总未提交。
+        self.sync_grid(cx);
+        self.capture_live_result_context(cx);
         let mut drafts = Vec::new();
         for tab in tabs {
             let Some(text) = self.desk.tab_draft(&tab.id) else { continue };
@@ -1895,9 +1973,14 @@ impl QueryPane {
 
     /// 测试用：把一批结果当作一次完成的执行写到活动标签（含消息记录）。
     #[cfg(test)]
-    pub fn plant_run(&mut self, results: Vec<desk::StatementView>, cx: &mut App) {
+    pub fn plant_run(&mut self, results: Vec<desk::StatementView>, cx: &mut Context<Self>) {
+        let tab = self.desk.active_id().map(str::to_owned);
         self.desk.plant_run(results);
+        if let Some(tab) = tab {
+            self.forget_current_context(&tab, cx);
+        }
         self.rebind_grid(cx);
+        self.capture_live_result_context(cx);
     }
 
     /// 测试用：消息页/右侧面板最近一次绘制时用的底色 (surface, chrome)。
@@ -1906,9 +1989,13 @@ impl QueryPane {
         self.drawn_colors
     }
 
-    pub fn show_sheet(&mut self, columns: Vec<String>, rows: Vec<Vec<String>>, cx: &mut App) {
+    pub fn show_sheet(&mut self, columns: Vec<String>, rows: Vec<Vec<String>>, cx: &mut Context<Self>) {
         let rows = rows.into_iter().map(|row| row.into_iter().map(Some).collect()).collect();
+        let tab = self.desk.active_id().map(str::to_owned);
         self.desk.set_active_sheet(columns, rows);
+        if let Some(tab) = tab {
+            self.forget_current_context(&tab, cx);
+        }
         self.rebind_grid(cx);
     }
 
@@ -2249,6 +2336,8 @@ impl QueryPane {
         match self.desk.begin_run_checked(&self.services.tasks, scope, override_sql, guard) {
             BeginRun::Ready(mut prepared) => {
                 prepared.guarded = guard_state;
+                // 新批次开始：旧“当前批次”结果上下文作废，固定结果快照保留。
+                self.forget_current_context(&prepared.tab_id, cx);
                 // 只有真正开始新批次后才清掉上一批的编辑器错误标记；本地拒绝保留旧结果与标记。
                 if let Some(editor) = self.editors.get(&prepared.tab_id).cloned() {
                     editor.update(cx, |editor, cx| editor.clear_errors(cx));
@@ -2619,6 +2708,7 @@ impl QueryPane {
         match self.desk.begin_run_limited_checked(&self.services.tasks, RunScope::Current, Some(sql), limit, guard) {
             BeginRun::Ready(mut prepared) => {
                 prepared.guarded = guard_state;
+                self.forget_current_context(&prepared.tab_id, cx);
                 self.spawn_run(prepared, cx);
             }
             BeginRun::Variables(_) | BeginRun::Risks(_) => {}
@@ -3322,6 +3412,8 @@ impl QueryPane {
                     self.set_tab_file_path(&id, path);
                 }
                 self.desk.replace_draft(&id, &file.sql, &self.services.tasks);
+                self.forget_current_context(&id, cx);
+                self.rebind_grid(cx);
                 self.pending_text = Some(file.sql.clone());
                 if let Some(link) = self.links.get_mut(&id) {
                     link.editor = file.sql;
@@ -3427,6 +3519,7 @@ impl QueryPane {
 
     fn rebind_grid(&mut self, cx: &mut App) {
         self.refresh_grid(cx);
+        self.capture_live_result_context(cx);
         self.painted = Some((self.desk.active_id().map(str::to_owned), self.desk.view_gen(), self.desk.statement()));
     }
 
@@ -3466,10 +3559,15 @@ impl QueryPane {
         let truncated = sheet.truncated;
         let full_count = if truncated { None } else { Some(rows.len() as i64) };
         let sheet = QuerySheet { sql, columns, rows, truncated, full_count };
+        let result_key = self.desk.active_result_key();
         self.grid.update(cx, |grid, cx| {
             let mut target = target;
             target.engine = engine;
-            grid.show_query_typed(target, sheet, column_types, cx);
+            if let Some(key) = result_key {
+                grid.activate_result_context(&key, target, sheet, column_types, cx);
+            } else {
+                grid.show_query_typed(target, sheet, column_types, cx);
+            }
         });
     }
 
@@ -10211,6 +10309,202 @@ mod tests {
             assert!((stats.avg - 20.0).abs() < 1e-6);
             assert_eq!(stats.min, Some(10.0));
             assert_eq!(stats.max, Some(30.0));
+        })
+        .unwrap();
+    }
+
+    fn named_result(sql: &str, columns: &[&str], rows: Vec<Vec<&str>>) -> desk::StatementView {
+        let mut view = result(sql, "ok", &[], &[], None, "");
+        view.columns = columns.iter().map(|name| (*name).to_owned()).collect();
+        view.rows = rows
+            .into_iter()
+            .map(|row| row.into_iter().map(|value| Some(value.to_owned())).collect())
+            .collect();
+        view
+    }
+
+    /// ADR-3：查询结果上下文按结果键保存/恢复选择、筛选、排序、列状态与暂存；
+    /// 语句切换、固定/取消固定、切换查询页签都走统一入口；新批次、取消固定、关闭页签清理对应快照；
+    /// 非活动查询页签的暂存会进入关闭守卫汇总。
+    #[gpui_kit::test]
+    fn query_result_contexts_restore_per_result_and_cleanup(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let first = named_result(
+            "select id, name from item",
+            &["id", "name"],
+            vec![vec!["1", "a"], vec!["2", "b"], vec!["3", "c"]],
+        );
+        let second = named_result("select id, name from other", &["id", "name"], vec![vec!["9", "z"], vec!["8", "y"]]);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let q = bound("q", "select id, name from item");
+                let _ = pane.sync(std::slice::from_ref(&q), Some("q"), Locale::ZhCn, window, cx);
+                pane.desk.plant_run(vec![first, second]);
+                pane.forget_current_context("q", cx);
+                pane.rebind_grid(cx);
+                let key_a = pane.desk.active_result_key().expect("current key");
+                assert!(key_a.starts_with("q:q:current:"), "{key_a}");
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+
+                // 结果 A：选择、筛选、排序、列显隐/宽度、滚动与暂存。
+                pane.make_active_result_writable_for_test("id", cx);
+                assert!(pane.stage_active_result_cell_for_test(0, 1, "A改", cx));
+                pane.grid.update(cx, |grid, cx| {
+                    grid.select_cell(1, 0, false);
+                    grid.with_session(|session| {
+                        session.set_filter("name", "ne", "c");
+                        session.set_sort("name", false);
+                        session.hide_column(1);
+                        session.set_column_width(0, 210.0);
+                        session.scroll_to(1);
+                    });
+                    cx.notify();
+                });
+                let state_a = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| {
+                        (
+                            session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                            session.sort_text(),
+                            session.hidden_columns(),
+                            session.column_width(0),
+                            session.visible_bounds(),
+                            session.uncommitted(),
+                            session.cell_label(0, 1),
+                            session.loaded_len(),
+                        )
+                    })
+                });
+                assert_eq!(state_a.6, "A改");
+                assert!(state_a.5);
+
+                // 切换语句到结果 B：首次进入保持默认状态；B 自己的状态独立保存。
+                pane.command("statement:1", cx);
+                let key_b = pane.desk.active_result_key().expect("result B key");
+                assert!(key_b.ends_with(":1:0"), "{key_b}");
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_b.as_str()));
+                let fresh_b = pane.grid.update(cx, |grid, _| grid.with_session(|session| (session.uncommitted(), session.hidden_columns())));
+                assert_eq!(fresh_b, (false, Vec::new()), "结果 B 不继承 A 的暂存/列隐藏");
+                pane.grid.update(cx, |grid, cx| {
+                    grid.select_cell(0, 0, false);
+                    grid.with_session(|session| {
+                        session.set_sort("name", false);
+                    });
+                    cx.notify();
+                });
+                let state_b = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| {
+                        (
+                            session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                            session.sort_text(),
+                        )
+                    })
+                });
+
+                // 切回结果 A：选择/筛选/排序/列状态/滚动/暂存全部恢复。
+                pane.command("statement:0", cx);
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+                let restored_a = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| {
+                        (
+                            session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                            session.sort_text(),
+                            session.hidden_columns(),
+                            session.column_width(0),
+                            session.visible_bounds(),
+                            session.uncommitted(),
+                            session.cell_label(0, 1),
+                            session.loaded_len(),
+                        )
+                    })
+                });
+                assert_eq!(restored_a, state_a, "结果 A 的完整编辑上下文按结果键恢复");
+                pane.command("statement:1", cx);
+                let restored_b = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| {
+                        (
+                            session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                            session.sort_text(),
+                        )
+                    })
+                });
+                assert_eq!(restored_b, state_b, "结果 B 自己的选择/排序也按结果键恢复");
+                pane.command("statement:0", cx);
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+
+                // 切到另一个查询页签再切回：A 的上下文保留，且非活动页签的暂存被汇总。
+                let q2 = bound("q2", "select 1");
+                let tabs = vec![q.clone(), q2.clone()];
+                let _ = pane.sync(&tabs, Some("q2"), Locale::ZhCn, window, cx);
+                assert!(pane.grid_uncommitted_tabs(cx).contains("q"), "非活动查询页签的暂存要汇总");
+                assert!(!pane.grid_uncommitted_tabs(cx).contains("q2"));
+                let _ = pane.sync(&tabs, Some("q"), Locale::ZhCn, window, cx);
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+                let after_tab_switch = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| (session.uncommitted(), session.cell_label(0, 1), session.hidden_columns().len()))
+                });
+                assert_eq!(after_tab_switch, (true, "A改".to_owned(), 1), "切换查询页签后 A 的暂存/列状态保留");
+
+                // 固定结果：独立键保存自己的上下文，切回当前结果再切回固定结果可恢复。
+                pane.command("pin-result", cx);
+                let pin_key = Desk::pinned_context_key("q", 1);
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(pin_key.as_str()));
+                let fresh_pin = pane.grid.update(cx, |grid, _| grid.with_session(|session| (session.uncommitted(), session.hidden_columns())));
+                assert_eq!(fresh_pin, (false, Vec::new()), "固定结果首次显示从自己的默认上下文开始");
+                pane.grid.update(cx, |grid, cx| {
+                    grid.select_cell(1, 0, false);
+                    grid.with_session(|session| {
+                        session.set_sort("name", false);
+                    });
+                    cx.notify();
+                });
+                let state_pin = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| (session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())), session.sort_text()))
+                });
+                pane.command("query-view:current", cx);
+                pane.sync_grid(cx);
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+                let current_again = pane.grid.update(cx, |grid, _| grid.with_session(|session| (session.uncommitted(), session.cell_label(0, 1))));
+                assert_eq!(current_again, (true, "A改".to_owned()), "当前结果上下文保留");
+                pane.command("query-view:pinned:1", cx);
+                pane.sync_grid(cx);
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(pin_key.as_str()));
+                let pin_again = pane.grid.update(cx, |grid, _| {
+                    grid.with_session(|session| (session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())), session.sort_text()))
+                });
+                assert_eq!(pin_again, state_pin, "固定结果上下文按固定键恢复");
+
+                // 取消固定：删掉固定结果快照并回到当前结果（当前结果快照仍恢复）。
+                pane.command("unpin:1", cx);
+                assert!(!pane.grid.read(cx).context_keys().iter().any(|key| key == &pin_key), "取消固定要清理对应快照");
+                assert_eq!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+                let after_unpin = pane.grid.update(cx, |grid, _| grid.with_session(|session| (session.uncommitted(), session.cell_label(0, 1))));
+                assert_eq!(after_unpin, (true, "A改".to_owned()));
+
+                // 新批次：清理该页签旧“当前批次”快照；固定结果快照保留。
+                pane.command("pin-result", cx);
+                let pin_key2 = Desk::pinned_context_key("q", 2);
+                assert!(pane.grid.read(cx).context_keys().iter().any(|key| key == &pin_key2));
+                pane.command("query-view:current", cx);
+                pane.sync_grid(cx);
+                let fresh_batch = named_result("select id, name from item", &["id", "name"], vec![vec!["7", "n"]]);
+                pane.plant_run(vec![fresh_batch], cx);
+                let keys_after_batch = pane.grid.read(cx).context_keys();
+                assert!(!keys_after_batch.iter().any(|key| key.starts_with("q:q:current:1:")), "新批次清除旧当前快照：{keys_after_batch:?}");
+                assert!(keys_after_batch.iter().any(|key| key == &pin_key2), "固定结果快照跨新批次保留：{keys_after_batch:?}");
+                assert_ne!(pane.grid.read(cx).current_context_key(), Some(key_a.as_str()));
+                pane.command("unpin:2", cx);
+                assert!(!pane.grid.read(cx).context_keys().iter().any(|key| key == &pin_key2), "取消固定清理固定快照");
+
+                // 关闭查询页签：清理该页签全部当前/固定上下文快照。
+                let after_unpin_key2 = pane.grid.read(cx).current_context_key().map(str::to_owned);
+                assert!(after_unpin_key2.is_some());
+                let _ = pane.sync(&tabs, Some("q2"), Locale::ZhCn, window, cx);
+                let _ = pane.sync(std::slice::from_ref(&q2), Some("q2"), Locale::ZhCn, window, cx);
+                let keys_after_close = pane.grid.read(cx).context_keys();
+                assert!(keys_after_close.iter().all(|key| !key.starts_with("q:q:")), "关闭页签清理该页签全部快照：{keys_after_close:?}");
+                assert!(keys_after_close.iter().all(|key| key.starts_with("q:q2:")));
+            });
+            window.render_frame(cx);
         })
         .unwrap();
     }

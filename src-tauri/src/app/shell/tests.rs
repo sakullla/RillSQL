@@ -2341,6 +2341,96 @@ fn table_tabs_keep_independent_grid_context_and_release_on_close(cx: &mut gpui_k
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// ADR-3：查询结果上下文的暂存按页签汇总到关闭守卫；非活动查询页签有未提交也会触发关闭确认，
+/// 取消后页签与结果上下文保留，确认后清理该页签快照。
+#[gpui_kit::test]
+fn inactive_query_tab_uncommitted_triggers_close_confirmation(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-query-uncommitted-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let statement = || crate::query::desk::StatementView {
+        sql: "SELECT id, name FROM item".to_owned(),
+        sent_sql: Some("SELECT id, name FROM item".to_owned()),
+        rewrite: None,
+        rewrite_anchor: None,
+        status: "ok".to_owned(),
+        message: String::new(),
+        columns: vec!["id".to_owned(), "name".to_owned()],
+        rows: vec![
+            vec![Some("1".to_owned()), Some("a".to_owned())],
+            vec![Some("2".to_owned()), Some("b".to_owned())],
+        ],
+        truncated: false,
+        affected: None,
+        elapsed_ms: Some(1),
+        error_at: None,
+        error_code: None,
+        range: None,
+        error_mark: None,
+        result_set: None,
+    };
+    let (first, second) = cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("new-query", cx));
+        window.render_frame(cx);
+        let first = view.read(cx).model.active_tab.clone().expect("第一个查询页签");
+        let query = view.read(cx).query.clone();
+        query.update(cx, |pane, cx| {
+            pane.plant_run(vec![statement()], cx);
+            pane.make_active_result_writable_for_test("id", cx);
+            assert!(pane.stage_active_result_cell_for_test(0, 1, "暂存值", cx), "查询结果暂存成功");
+        });
+        view.update(cx, |view, cx| view.perform("new-query", cx));
+        window.render_frame(cx);
+        let second = view.read(cx).model.active_tab.clone().expect("第二个查询页签");
+        (first, second)
+    })
+    .unwrap();
+    assert_ne!(first, second);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let first_tab = view.model.tabs.iter().find(|tab| tab.id == first).expect("第一个页签");
+            assert!(first_tab.uncommitted_cells, "非活动查询页签的暂存要记到该页签");
+            let second_tab = view.model.tabs.iter().find(|tab| tab.id == second).expect("第二个页签");
+            assert!(!second_tab.uncommitted_cells, "没有暂存的页签不得误报");
+            view.model.request_close_tab(&second);
+            assert!(view.model.tabs.iter().all(|tab| tab.id != second), "无未提交的查询页签可直接关闭");
+            // 关闭第一个（含非活动暂存）：必须确认；取消后页签与暂存保留。
+            view.model.request_close_tab(&first);
+            assert!(view.model.tabs.iter().any(|tab| tab.id == first), "含暂存的查询页签关闭前要确认");
+            let prompt = view.model.close_prompt.as_ref().expect("关闭确认");
+            assert!(matches!(prompt.kind, crate::app::shell::close::CloseKind::Confirm { uncommitted: true, .. }), "{prompt:?}");
+            assert_eq!(prompt.tab_id.as_deref(), Some(first.as_str()));
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("close-stay", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            assert!(view.model.tabs.iter().any(|tab| tab.id == first), "取消后页签保留");
+            assert!(view.model.close_prompt.is_none());
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.request_close_tab(&first);
+            view.perform("close-leave", cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            assert!(view.model.tabs.iter().all(|tab| tab.id != first), "确认后关闭页签");
+            assert!(view.model.tabs.iter().all(|tab| !tab.uncommitted_cells));
+        });
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 连接改名/环境变化后，已打开的结构、表数据、管理页页内目标显示（横幅里的连接名与环境）同步刷新，
 /// 生产判断跟着新标签重算；只换展示字段，不清结构页会话草稿。
 #[gpui_kit::test]

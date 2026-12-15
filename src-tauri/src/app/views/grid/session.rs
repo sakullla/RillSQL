@@ -809,6 +809,22 @@ impl WrittenScope {
     }
 }
 
+/// 暂存/原位编辑校验用的程序文案按当前界面语言呈现；grid 领域层只返回稳定中文原文，
+/// 这里映射到 i18n 键，非已知原文保持原样（服务器/驱动原文不翻译）。
+pub(crate) fn localize_validation_message(message: &str, locale: Locale) -> String {
+    let key = match message {
+        "类型未知，不能编辑" => "grid.failure.local.unknownType",
+        "几何类型不能从格子保存" => "grid.failure.local.geometry",
+        "不能判断写回方式，不能编辑" => "grid.failure.local.unmappedWrite",
+        "预览内容不能写回" => "grid.failure.local.previewContent",
+        "这不是十六进制" => "grid.failure.local.notHex",
+        "不能写成布尔字面量" => "grid.failure.local.notBool",
+        "JSON 不合法，不能写回" => "grid.failure.local.invalidJson",
+        _ => return message.to_owned(),
+    };
+    i18n::text(locale, key)
+}
+
 impl Default for SharedGrid {
     fn default() -> Self {
         Self::new()
@@ -1057,6 +1073,23 @@ impl SharedGrid {
         self.retained.clear();
         self.failures.clear();
         self.selected = false;
+        self.anchor = (0, 0);
+        self.focus = (0, 0);
+        self.anchor_id.clear();
+        self.focus_id.clear();
+        self.regions.clear();
+        self.minus.clear();
+        self.region_drag = None;
+        self.scroll = 0;
+        self.search.clear();
+        self.find_hits.clear();
+        self.find_current = None;
+        self.find_key = 0;
+        self.sort = None;
+        self.hidden.clear();
+        self.column_order.clear();
+        self.frozen = None;
+        self.user_widths.clear();
         self.record_sheet_limit();
         self.viewer = None;
         self.full.clear();
@@ -3709,11 +3742,20 @@ impl SharedGrid {
     /// 整批写入在执行任何语句之前就被拒绝（事务已中止、连接断开、结构读取失败……）：
     /// 一条都没写进去，暂存全部保留为可重试；预览保持打开并在顶部说明原因。
     pub fn keep_failure(&mut self, message: &str) {
+        let mut error = crate::grid::local_failure_info("");
+        if message.starts_with("当前事务已中止") {
+            error.category = crate::error_info::ErrorCategory::TransactionAborted;
+        } else if message.starts_with("事务结果未知") {
+            error.source = crate::error_info::FailureSource::Unknown;
+        } else if message.contains("只读") || message.to_ascii_lowercase().contains("read-only") || message.to_ascii_lowercase().contains("read only") {
+            error.source = crate::error_info::FailureSource::ReadOnly;
+            error.category = crate::error_info::ErrorCategory::ReadOnly;
+        }
         let failure = CommitFailure {
             statement: None,
             message: message.to_owned(),
             written: WrittenScope::Nothing,
-            error: Some(crate::grid::local_failure_info("")),
+            error: Some(error),
             row_id: None,
             column: None,
         };
@@ -4700,7 +4742,43 @@ impl SharedGrid {
                 ));
             }
         }
-        crate::grid::reject_literal_with(origin, &cell_of(value.map(str::to_owned)), false, self.sheet_preview_bytes)
+        let message = crate::grid::reject_literal_with(origin, &cell_of(value.map(str::to_owned)), false, self.sheet_preview_bytes)?;
+        Some(localize_validation_message(&message, self.locale))
+    }
+
+    /// 测试用：把当前查询结果结果集直接变成可写（带主键定位），用于验证结果上下文快照
+    /// 对暂存/预览状态的保存与恢复，不依赖真实数据库会话。
+    #[cfg(test)]
+    pub(crate) fn unlock_query_for_test(&mut self, key: &str) {
+        let columns: Vec<Column> = self
+            .columns
+            .iter()
+            .map(|column| column_of(&column.name, if column.type_name.is_empty() { "text" } else { &column.type_name }, column.name == key))
+            .collect();
+        let table = if self.target.table.is_empty() { "query_result" } else { self.target.table.as_str() };
+        let Some(schema) = schema_from_parts("sqlite", &self.target.schema, table, "table", columns, vec![key.to_owned()]).ok() else {
+            return;
+        };
+        for column in &mut self.columns {
+            column.editable = true;
+            if column.name == key {
+                column.primary = true;
+                column.unique = true;
+                column.nullable = false;
+            }
+        }
+        self.schema = Some(schema);
+        self.readonly_reason.clear();
+        self.query_located = true;
+        let key_index = self.columns.iter().position(|column| column.name == key).unwrap_or(0);
+        for row in self.source.iter_mut().chain(self.rows.iter_mut()).chain(self.retained.iter_mut()) {
+            let row = Arc::make_mut(row);
+            if let Some(value) = row.values.get(key_index) {
+                row.locator = vec![(key.to_owned(), value.clone())];
+                row.located = value.is_some();
+            }
+        }
+        self.recompute();
     }
 
     fn committable(&self) -> Vec<ChangeArg> {

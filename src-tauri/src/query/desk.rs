@@ -964,6 +964,39 @@ impl Desk {
         self.active_tab().map(|tab| tab.log_batch).unwrap_or(0)
     }
 
+    /// 一个查询页签的全部结果上下文键前缀（当前批次与固定结果都在其下）。
+    pub fn tab_context_prefix(tab_id: &str) -> String {
+        format!("q:{tab_id}:")
+    }
+
+    /// 一个查询页签“当前批次”结果上下文键前缀（新批次开始时按它清理旧当前快照，固定结果保留）。
+    pub fn current_context_prefix(tab_id: &str) -> String {
+        format!("q:{tab_id}:current:")
+    }
+
+    /// 一个固定结果的上下文键：按固定结果 id 独立索引。
+    pub fn pinned_context_key(tab_id: &str, pin_id: u64) -> String {
+        format!("q:{tab_id}:pin:{pin_id}")
+    }
+
+    /// 活动页签此刻显示结果对应的上下文键：固定结果用固定 id；当前结果按
+    /// “页签 + 当前批次 + 结果页 + 结果集序号”索引；没有结果时为 None。
+    pub fn active_result_key(&self) -> Option<String> {
+        let tab = self.active_tab()?;
+        if let ResultView::Pinned(id) = tab.result_view {
+            if tab.pinned.iter().any(|pinned| pinned.id == id) {
+                return Some(Self::pinned_context_key(&tab.id, id));
+            }
+        }
+        if tab.results.is_empty() {
+            return None;
+        }
+        let page = tab.statement.min(tab.results.len() - 1);
+        let view = tab.results.get(page)?;
+        let result_set = view.result_set.map(|(at, _)| at).unwrap_or(0);
+        Some(format!("q:{}:current:{}:{}:{}", tab.id, tab.log_batch, page, result_set))
+    }
+
     pub fn pinned(&self) -> &[PinnedResult] {
         self.active_tab().map(|tab| tab.pinned.as_slice()).unwrap_or_default()
     }

@@ -1383,11 +1383,11 @@ impl Workbench {
             .collect();
         self.table_panes.retain(|id, _| table_ids.contains(id));
         let table_dirty = self.table_panes.values().any(|pane| pane.read(cx).uncommitted());
-        let query_dirty = self.query.read(cx).grid_uncommitted(cx);
+        let query_dirty_tabs = self.query.update(cx, |pane, cx| pane.grid_uncommitted_tabs(cx));
         let structure_dirty = self.structure.read(cx).pending_changes() > 0;
         let structure_target = self.structure.read(cx).session.target.clone();
         let active_table_writable = self.active_table_pane(cx).is_some_and(|pane| pane.read(cx).writable());
-        self.model.grid_dirty = table_dirty || query_dirty;
+        self.model.grid_dirty = table_dirty || !query_dirty_tabs.is_empty();
         self.model.grid_writable = active_table_writable || self.query.read(cx).grid_writable(cx);
         let active = self.model.active_tab.clone();
         for tab in &mut self.model.tabs {
@@ -1404,13 +1404,8 @@ impl Workbench {
                 }
                 WorkItemKind::Query => {
                     tab.submitting_cells = false;
-                    if query_dirty {
-                        if active.as_deref() == Some(tab.id.as_str()) {
-                            tab.uncommitted_cells = true;
-                        }
-                    } else {
-                        tab.uncommitted_cells = false;
-                    }
+                    // 按查询页签汇总结果上下文未提交：非活动页签的暂存也会触发关闭确认。
+                    tab.uncommitted_cells = query_dirty_tabs.contains(&tab.id);
                 }
                 WorkItemKind::Structure => {
                     let matches_active = active.as_deref() == Some(tab.id.as_str()) && self.model.tool == WorkTool::Structure;

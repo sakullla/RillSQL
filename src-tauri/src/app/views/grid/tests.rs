@@ -1248,3 +1248,93 @@ fn grid_pane_result_contexts_switch_restore_and_cleanup(cx: &mut TestAppContext)
     let _ = window;
     settle(cx);
 }
+
+// ---------------------------------------------------------------- 暂存校验英文文案（A2）
+
+#[gpui_kit::test]
+fn validation_messages_and_edit_panel_render_english_without_program_chinese(cx: &mut TestAppContext) {
+    let (window, pane) = open(cx, 1100., 720.);
+    cx.update_window(window, |_, _window, cx| {
+        pane.update(cx, |pane, cx| {
+            pane.set_locale(Locale::En);
+            pane.plant_writable(
+                target("people"),
+                vec![
+                    ("id", "integer"),
+                    ("payload", "jsonb"),
+                    ("flag", "boolean"),
+                    ("shape", "geometry"),
+                    ("blob", "blob"),
+                    ("note", "text"),
+                    ("mystery", ""),
+                    ("raw_value", "interval"),
+                ],
+                vec![vec![Some("1"), None, None, None, None, None, None, None]],
+                "id",
+                cx,
+            );
+        });
+    }).unwrap();
+    let cases: Vec<(usize, Option<&str>, &str)> = vec![
+        (1, Some("{"), "grid.failure.local.invalidJson"),
+        (2, Some("not-bool"), "grid.failure.local.notBool"),
+        (3, None, "grid.failure.local.geometry"),
+        (4, Some("zz"), "grid.failure.local.notHex"),
+        (5, Some("\u{1}b:12"), "grid.failure.local.previewContent"),
+        (6, Some("a"), "grid.failure.local.unknownType"),
+        (7, None, "grid.failure.local.unmappedWrite"),
+    ];
+    cx.update(|cx| {
+        pane.update(cx, |pane, _| {
+            for (column, value, key) in &cases {
+                let localized = pane.session.edit_problem(*column, *value);
+                let expected = i18n::text(Locale::En, key);
+                assert_eq!(localized.as_deref(), Some(expected.as_str()), "column {column} {key}");
+                let text = localized.unwrap();
+                assert!(!text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)), "英文界面出现程序中文：{text}");
+            }
+            // 中文界面保持原有程序文案逐字不变。
+            pane.set_locale(Locale::ZhCn);
+            assert_eq!(pane.session.edit_problem(1, Some("{")).as_deref(), Some("JSON 不合法，不能写回"));
+            assert_eq!(pane.session.edit_problem(3, None).as_deref(), Some("几何类型不能从格子保存"));
+            pane.set_locale(Locale::En);
+        });
+    });
+
+    // 原位编辑渲染路径：非法 JSON 留在编辑框并就地显示英文错误。
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |pane, cx| {
+            pane.session.select(0, 1, false);
+            let _ = pane.command("edit-cell", cx);
+        });
+        window.render_frame(cx);
+        let input = pane.read(cx).edit_input.clone();
+        input.update(cx, |state, cx| state.set_value("{".to_owned(), window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let error = pane.read(cx).edit_error.clone().expect("edit error");
+        assert_eq!(error, i18n::text(Locale::En, "grid.failure.local.invalidJson"));
+        assert!(!error.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)));
+        assert!(window.find("grid-edit-error").visible(), "英文错误就地渲染");
+        pane.update(cx, |pane, cx| {
+            pane.cancel_edit();
+            let _ = pane.command("grid-record-toggle", cx);
+        });
+        window.render_frame(cx);
+        pane.update(cx, |pane, cx| pane.record_field_press(1, cx));
+        window.render_frame(cx);
+        pane.update(cx, |pane, cx| {
+            pane.record_input.update(cx, |input, cx| input.set_value("{".to_owned(), window, cx));
+            pane.finish_record_edit(cx);
+        });
+        window.render_frame(cx);
+        let record_error = pane.read(cx).record_error.clone().expect("record error");
+        assert_eq!(record_error, i18n::text(Locale::En, "grid.failure.local.invalidJson"));
+        assert!(!record_error.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)), "记录面板英文错误无程序中文：{record_error}");
+        assert!(window.try_find("grid-record-error").is_some(), "记录面板英文错误渲染");
+    }).unwrap();
+}

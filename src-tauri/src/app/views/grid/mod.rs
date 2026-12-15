@@ -1235,7 +1235,13 @@ impl GridPane {
         let locale = self.locale;
         let preview_bytes = self.session.preview_bytes();
         let null_copy = self.session.null_copy().to_owned();
+        // 切到尚无结果的结果上下文前，先保存当前网格上下文，回到旧结果时仍能恢复。
+        if let Some(key) = self.current_context_key.clone() {
+            let snapshot = self.session.snapshot_context();
+            self.grid_contexts.insert(key, snapshot);
+        }
         self.fetching = false;
+        self.current_context_key = None;
         self.schema_cache = None;
         self.next_offset = 0;
         self.counting = None;
@@ -1424,6 +1430,7 @@ impl GridPane {
     /// 查询结果进网格。截断与完整行数由查询页给出：网格据此区分"已到末尾"与
     /// "这个结果不能由网格继续"，不会把被截断的结果说成已读完。
     pub fn show_query_typed(&mut self, target: GridTarget, sheet: QuerySheet, column_types: Vec<String>, cx: &mut Context<Self>) {
+        self.current_context_key = None;
         self.counting = None;
         self.count_scope = None;
         self.session.target = target;
@@ -1477,6 +1484,28 @@ impl GridPane {
         self.grid_contexts.insert(key.to_owned(), snapshot);
         self.current_context_key = Some(key.to_owned());
         true
+    }
+
+    /// 当前装载结果对应的上下文键（未通过结果上下文装载时为 None）。
+    pub fn current_context_key(&self) -> Option<&str> {
+        self.current_context_key.as_deref()
+    }
+
+    /// 当前保存的快照中包含未提交暂存的上下文键。
+    pub fn uncommitted_context_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .grid_contexts
+            .iter()
+            .filter(|(_, snapshot)| snapshot.has_uncommitted())
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// 指定前缀下的上下文里是否有未提交暂存。
+    pub fn context_uncommitted_with_prefix(&self, prefix: &str) -> bool {
+        self.grid_contexts.iter().any(|(key, snapshot)| key.starts_with(prefix) && snapshot.has_uncommitted())
     }
 
     /// 切到一个查询结果上下文：先保存当前上下文，再装载目标结果，最后恢复目标快照。
@@ -4023,6 +4052,12 @@ impl GridPane {
     #[cfg(test)]
     pub fn set_committing_for_test(&mut self, committing: bool) {
         self.committing = committing;
+    }
+
+    #[cfg(test)]
+    pub fn make_query_result_writable_for_test(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.session.unlock_query_for_test(key);
+        self.sync_table(cx);
     }
 
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
