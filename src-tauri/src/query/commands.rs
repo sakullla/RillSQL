@@ -246,6 +246,9 @@ pub struct StatementDto {
     pub error_at: Option<exec::ErrorAt>,
     /// 失败语句的驱动错误码（如 PostgreSQL 的 SQLSTATE）；驱动没给时为 None。
     pub error_code: Option<String>,
+    /// 失败语句的共享诊断材料（来源/类别/原始消息/码/位置/detail/hint/写入结果）；
+    /// 成功、等待或纯本地原因时为 None。界面按它原样呈现，不再从消息猜测分类。
+    pub error: Option<crate::error_info::ErrorInfo>,
     /// 这一条语句对连接级事务的效果；没有事务面或没有影响时为 None。
     pub transaction: Option<TransactionEffect>,
     /// 同一条语句的第几个结果集 / 共几个（存储过程返回多个结果集时）；只有一个结果集时为 None。
@@ -417,6 +420,7 @@ pub(crate) async fn start_workbench_run(
             elapsed_ms: None,
             error_at: None,
             error_code: None,
+            error: None,
             transaction: None,
             result_set: None,
         })
@@ -605,7 +609,7 @@ fn finish_run(slot: &RunSlot, batch: exec::BatchReport, notices: &[String]) {
         effect: batch.transaction_effect,
     });
     let mut statements = Vec::new();
-    for (report, previous) in batch.statements.into_iter().zip(&mut snap.statements) {
+    for (logical, (report, previous)) in batch.statements.into_iter().zip(&mut snap.statements).enumerate() {
         let mut pages = statement_dtos(report);
         let first = &mut pages[0];
         let keep_partial = first.rows.is_empty()
@@ -619,6 +623,12 @@ fn finish_run(slot: &RunSlot, batch: exec::BatchReport, notices: &[String]) {
             first.column_types = std::mem::take(&mut previous.column_types);
             first.rows = std::mem::take(&mut previous.rows);
             first.truncated = previous.truncated;
+        }
+        for page in &mut pages {
+            if let Some(info) = page.error.as_mut() {
+                info.statement = Some(logical);
+                info.result_set = page.result_set;
+            }
         }
         statements.extend(pages);
     }
@@ -642,6 +652,9 @@ fn statement_dtos(mut statement: StatementReport) -> Vec<StatementDto> {
     let total = 1 + extras.more.len();
     if total > 1 {
         first.result_set = Some((0, total));
+        if let Some(info) = first.error.as_mut() {
+            info.result_set = first.result_set;
+        }
     }
     let mut out = vec![first.clone()];
     for (at, set) in extras.more.into_iter().enumerate() {
@@ -652,6 +665,10 @@ fn statement_dtos(mut statement: StatementReport) -> Vec<StatementDto> {
         next.truncated = set.truncated;
         next.affected = None;
         next.message = String::new();
+        // 失败诊断只挂在第一页：后续页是同一语句的额外结果集，不重复堆同一段错误。
+        next.error_at = None;
+        next.error_code = None;
+        next.error = None;
         next.result_set = Some((at + 1, total));
         out.push(next);
     }
@@ -740,6 +757,7 @@ fn statement_dto(statement: StatementReport) -> StatementDto {
         elapsed_ms: statement.elapsed_ms,
         error_at: statement.error_at,
         error_code: statement.error_code,
+        error: statement.error,
         transaction: statement.transaction,
         result_set: None,
     }
@@ -770,6 +788,10 @@ impl RunSlot {
         statement.transaction = report.transaction;
         statement.error_at = report.error_at;
         statement.error_code.clone_from(&report.error_code);
+        statement.error = report.error.clone();
+        if let Some(info) = statement.error.as_mut() {
+            info.statement = Some(index);
+        }
         statement.rewrite.clone_from(&report.rewrite);
         statement.sent_sql = (report.sent_sql != report.sql && !report.sent_sql.is_empty()).then(|| report.sent_sql.clone());
         statement.affected = report.affected;
@@ -1021,6 +1043,42 @@ mod result_set_tests {
         }
         // 不是模板的文字原样保留。
         assert_eq!(localize_call_notes("影响 x 行。", Locale::En), "影响 x 行。");
+    }
+
+    /// 失败语句的结构化诊断透传到 DTO：第一页带完整 ErrorInfo（含 detail/hint），
+    /// 同一语句的后续结果集页不重复堆同一段错误。
+    #[test]
+    fn failed_statement_error_info_reaches_the_first_page_only() {
+        use crate::error_info::{ErrorAt, ErrorCategory, ErrorInfo, FailureSource, StatementEffect, WriteOutcome};
+        let set = StatementValue { columns: vec!["id".to_owned()], column_types: Vec::new(), rows: vec![vec![Some("2".to_owned())]], truncated: false, affected: None };
+        let mut failed = report(&["order_id"], None, ResultExtras { more: vec![set], ..Default::default() });
+        failed.status = "error";
+        failed.message = "relation \"missing\" does not exist".to_owned();
+        failed.error_code = Some("42P01".to_owned());
+        failed.error_at = Some(ErrorAt::Char(9));
+        failed.error = Some(ErrorInfo {
+            source: FailureSource::Server,
+            category: ErrorCategory::MissingObject,
+            raw_message: "relation \"missing\" does not exist".to_owned(),
+            code: Some("42P01".to_owned()),
+            detail: Some("missing is not in schema public".to_owned()),
+            hint: Some("verify the relation".to_owned()),
+            position: Some(ErrorAt::Char(9)),
+            write_outcome: WriteOutcome::Rejected,
+            effect: StatementEffect::ProvenReadOnly,
+            statement: None,
+            result_set: None,
+            sent_sql: None,
+            inferred: false,
+        });
+        let pages = statement_dtos(failed);
+        assert_eq!(pages.len(), 2);
+        let first = pages[0].error.as_ref().expect("第一页保留结构化诊断");
+        assert_eq!(first.category, ErrorCategory::MissingObject);
+        assert_eq!(first.detail.as_deref(), Some("missing is not in schema public"));
+        assert_eq!(first.hint.as_deref(), Some("verify the relation"));
+        assert_eq!(first.result_set, Some((0, 2)), "诊断里的结果集序号随页填写");
+        assert!(pages[1].error.is_none(), "后续结果集页不重复错误诊断");
     }
 
     /// R14：过程中途失败时，已经读到的结果集仍是一页一个，但每页都按失败显示；
@@ -1344,7 +1402,7 @@ mod resource_tests {
                 rewrite: None,
                 columns: vec!["value".to_owned()], column_types: vec!["text".to_owned()],
                 rows: vec![vec![Some("x".repeat(1024))]; 1000], truncated: false, affected: None,
-                elapsed_ms: Some(1), error_at: None, error_code: None,
+                elapsed_ms: Some(1), error_at: None, error_code: None, error: None,
                 transaction: None,
                 result_set: None,
             }],

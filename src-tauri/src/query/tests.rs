@@ -1475,6 +1475,7 @@ fn a_late_result_stays_on_its_own_tab_instead_of_the_active_one() {
             elapsed_ms: None,
             error_at: None,
             error_code: None,
+            error: None,
             transaction: None,
             result_set: None,
         }],
@@ -2726,6 +2727,7 @@ fn desk_maps_statement_errors_to_document_offsets_and_lines() {
         elapsed_ms: Some(3),
         error_at: at,
         error_code: None,
+        error: None,
         transaction: None,
         result_set: None,
     };
@@ -2779,6 +2781,7 @@ fn desk_marks_whole_statement_when_sent_sql_differs_from_draft() {
         elapsed_ms: Some(2),
         error_at: at,
         error_code: None,
+        error: None,
         transaction: None,
         result_set: None,
     };
@@ -3032,6 +3035,7 @@ fn rewritten_error_maps_back_to_the_draft_statement_boundary() {
         elapsed_ms: Some(2),
         error_at: at,
         error_code: None,
+        error: None,
         transaction: None,
         result_set: None,
     };
@@ -3130,6 +3134,7 @@ fn a_stale_run_cannot_write_rewrite_metadata_onto_newer_results() {
         elapsed_ms: Some(1),
         error_at: None,
         error_code: None,
+        error: None,
         transaction: None,
         result_set: None,
     };
@@ -3215,6 +3220,7 @@ fn the_same_long_error_is_logged_once_in_messages() {
         elapsed_ms: Some(1),
         error_at: None,
         error_code: None,
+        error: None,
         range: None,
         error_mark: None,
         result_set: None,
@@ -3250,6 +3256,7 @@ fn the_same_long_error_is_logged_once_in_messages() {
         elapsed_ms: Some(1),
         error_at: None,
         error_code: None,
+        error: None,
         range: None,
         error_mark: None,
         result_set: None,
@@ -3507,6 +3514,7 @@ fn extra_result_sets_share_their_statement_range() {
         elapsed_ms: Some(1),
         error_at: None,
         error_code: None,
+        error: None,
         transaction: None,
         result_set: set,
     };

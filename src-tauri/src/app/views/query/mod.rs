@@ -31,6 +31,7 @@ use crate::ui::tabs::{self, Reveal, TabSpec};
 
 use crate::app::views::grid::{GridPane, GridTarget, QuerySheet, SelectionStats};
 use crate::app::model::ObjectTarget;
+use crate::error_info::{ErrorCategory, ErrorInfo, FailureSource, StatementEffect, WriteOutcome};
 use crate::app::Density;
 use crate::application::AppServices;
 use crate::i18n::{self, Locale};
@@ -278,6 +279,8 @@ pub struct QueryPane {
     /// Esc 关闭详情并把焦点还给编辑器。
     diagnostic_focus: gpui_kit::FocusHandle,
     focus_diagnostic: bool,
+    /// 每个查询页签最近一次本地拦截/风险取消的结构化诊断（只读守卫、本地校验、风险取消）。
+    local_diagnostics: HashMap<String, diagnostic::LocalDiagnostic>,
     /// 风险确认模态框的焦点；打开时聚焦一次（risk_focused），关闭后焦点回到编辑器。
     /// 切换活动标签时重置 risk_focused：回到仍在等待确认的标签，焦点重新落在模态框而不是被盖住的编辑器。
     risk_focus: gpui_kit::FocusHandle,
@@ -732,7 +735,7 @@ impl QueryPane {
                     pane.update(cx, |pane, cx| pane.cancel_pin_rename(cx));
                     return;
                 }
-                if pane.read(cx).diagnostic_focus.is_focused(window) {
+                if pane.read(cx).diagnostic_focus.contains_focused(window, cx) {
                     cx.stop_propagation();
                     pane.update(cx, |pane, cx| {
                         pane.focus_diagnostic = false;
@@ -839,6 +842,7 @@ impl QueryPane {
             plan_focus: cx.focus_handle().tab_stop(true),
             diagnostic_focus: cx.focus_handle(),
             focus_diagnostic: false,
+            local_diagnostics: HashMap::new(),
             risk_focus: cx.focus_handle(),
             risk_focused: false,
             risk_flash: false,
@@ -1779,10 +1783,36 @@ impl QueryPane {
                 cx.notify();
             }
             "cancel-risks" => {
-                let had = self.desk.pending_risks().is_some();
+                let prompt = self.desk.pending_risks();
+                let had = prompt.is_some();
+                let first = prompt.as_ref().and_then(|prompt| prompt.statements.first().map(|statement| (statement.index, statement.sql.clone())));
+                let target = self.desk.target();
                 self.desk.cancel_risks();
                 self.risk_flash = false;
                 let note = if had { risk_panel::cancelled_note(self.locale) } else { String::new() };
+                if had {
+                    let (index, sql) = first.map(|(index, sql)| (Some(index), sql)).unwrap_or((None, String::new()));
+                    let effect = target
+                        .as_ref()
+                        .map(|target| diagnostic::statement_effect(&target.engine, &sql))
+                        .unwrap_or(StatementEffect::MayWrite);
+                    let info = ErrorInfo {
+                        source: FailureSource::Risk,
+                        category: ErrorCategory::RiskBlocked,
+                        raw_message: String::new(),
+                        code: None,
+                        detail: None,
+                        hint: None,
+                        position: None,
+                        write_outcome: WriteOutcome::NotSent,
+                        effect,
+                        statement: index,
+                        result_set: None,
+                        sent_sql: None,
+                        inferred: false,
+                    };
+                    self.set_local_diagnostic(info, note.clone(), (!sql.trim().is_empty()).then_some(sql), index, target);
+                }
                 self.desk.set_active_note(&note);
                 // 取消后焦点回到编辑器，可以直接继续编辑或执行。
                 self.risk_focused = false;
@@ -1914,6 +1944,7 @@ impl QueryPane {
         self.tab_connection_names.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.stale_results.retain(|id| ids.iter().any(|keep| keep == id));
         self.links.retain(|id, _| ids.iter().any(|keep| keep == id));
+        self.local_diagnostics.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.side.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.file_paths.retain(|id, _| ids.iter().any(|keep| keep == id));
         self.result_layout.retain(|id, _| ids.iter().any(|keep| keep == id));
@@ -2219,6 +2250,24 @@ impl QueryPane {
         self.rebind_grid(cx);
     }
 
+    /// 失败语句在编辑器里的完整范围与文本：重试只执行这一条已失败语句，
+    /// 不使用可能过期的标签选区，也不把错误词范围当成执行目标。草稿改过时不返回。
+    fn statement_retry_target(&self, page: usize, cx: &App) -> Option<(Entity<SqlEditor>, Range<usize>, String)> {
+        let id = self.desk.active_id()?;
+        let editor = self.editors.get(id)?.clone();
+        let text = editor.read(cx).value(cx);
+        if !self.desk.error_draft_matches(text.as_str()) {
+            return None;
+        }
+        let view = self.desk.results().get(page)?;
+        let (start, end) = view.range?;
+        if start >= end || end > text.len() {
+            return None;
+        }
+        let sql = text.get(start..end)?.to_owned();
+        (!sql.trim().is_empty()).then_some((editor, start..end, sql))
+    }
+
     /// 在编辑器里选中第 statement 条结果的错误位置（与错误标记同一份范围）。
     /// 草稿在执行后改过时位置不再可信，不跳。
     fn jump_to_error(&mut self, statement: usize, cx: &mut Context<Self>) -> bool {
@@ -2264,12 +2313,24 @@ impl QueryPane {
         }
     }
 
-    /// 当前显示的结果在 results 里的页下标；消息页或来源不明时为 None。
-    fn shown_statement_index(&self) -> Option<usize> {
+    /// 当前显示结果的物理页下标（用于定位/重试等按 results 取值的动作）；固定结果/消息页为 None。
+    fn shown_page_index(&self) -> Option<usize> {
         match self.desk.result_view() {
             ResultView::Current => {
                 let shown = self.desk.shown_result()?;
                 self.desk.results().iter().position(|view| std::ptr::eq(view, shown))
+            }
+            ResultView::Pinned(id) => self.desk.pinned().iter().find(|pin| pin.id == id).map(|pin| pin.page),
+            ResultView::Messages => None,
+        }
+    }
+
+    /// 当前显示结果所属的逻辑语句序号（多结果集页共享同一逻辑语句号，用于身份展示）。
+    fn shown_statement_index(&self) -> Option<usize> {
+        match self.desk.result_view() {
+            ResultView::Current => {
+                let page = self.shown_page_index()?;
+                crate::query::desk::logical_statement_index(self.desk.results(), page)
             }
             ResultView::Pinned(id) => self.desk.pinned().iter().find(|pin| pin.id == id).map(|pin| pin.statement),
             ResultView::Messages => None,
@@ -2327,7 +2388,7 @@ impl QueryPane {
         use diagnostic::ActionBlocked;
         let has_results = !self.desk.results().is_empty();
         if !has_results {
-            return None;
+            return Some(if self.running() { ActionBlocked::Running } else { ActionBlocked::NoResult });
         }
         if self.running() {
             return Some(ActionBlocked::Running);
@@ -2392,6 +2453,51 @@ impl QueryPane {
         None
     }
 
+    fn set_local_diagnostic(&mut self, info: ErrorInfo, reason: String, sql: Option<String>, statement: Option<usize>, target: Option<Target>) {
+        let Some(id) = self.desk.active_id().map(str::to_owned) else {
+            return;
+        };
+        self.local_diagnostics.insert(
+            id,
+            diagnostic::LocalDiagnostic { info, reason, sql, statement, target },
+        );
+    }
+
+    fn clear_local_diagnostic(&mut self) {
+        if let Some(id) = self.desk.active_id() {
+            self.local_diagnostics.remove(id);
+        }
+    }
+
+    fn analyze_refusal_diagnostic(&mut self, state: crate::application::guard::State, reason: &str) {
+        let target = self.desk.target();
+        let sql = self.desk.draft();
+        let effect = target
+            .as_ref()
+            .map(|target| diagnostic::statement_effect(&target.engine, &sql))
+            .unwrap_or(StatementEffect::MayWrite);
+        let category = match state {
+            crate::application::guard::State::ReadOnly | crate::application::guard::State::Undetermined => ErrorCategory::ReadOnly,
+            crate::application::guard::State::Writable => ErrorCategory::Unrecognized,
+        };
+        let info = ErrorInfo {
+            source: FailureSource::ReadOnly,
+            category,
+            raw_message: String::new(),
+            code: None,
+            detail: None,
+            hint: None,
+            position: None,
+            write_outcome: WriteOutcome::NotSent,
+            effect,
+            statement: None,
+            result_set: None,
+            sent_sql: None,
+            inferred: false,
+        };
+        self.set_local_diagnostic(info, reason.to_owned(), (!sql.trim().is_empty()).then_some(sql), None, target);
+    }
+
     /// 错误详情命令/动作：把输出区切到失败语句（或消息页）并把焦点送进诊断。
     pub(crate) fn show_error_details(&mut self, cx: &mut Context<Self>) {
         let failure = self.desk.results().iter().position(|view| diagnostic::derive_info(view, None, &self.diagnostic_engine()).is_some());
@@ -2453,15 +2559,20 @@ impl QueryPane {
             }
             RecoveryAction::Retry => {
                 // 仅当 ErrorInfo 证明无副作用或明确未发送时才会出现；这里仍要求草稿匹配。
-                let Some(index) = statement else {
+                let Some(page) = statement else {
                     return;
                 };
-                if !self.jump_to_error(index, cx) {
+                let Some((editor, range, sql)) = self.statement_retry_target(page, cx) else {
                     self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
                     cx.notify();
                     return;
-                }
-                self.start(RunScope::Auto, None, cx);
+                };
+                // 先把选区落到这条失败语句的完整范围并同步草稿，再按精确 SQL 发起当前语句执行：
+                // 旧选区或上一次风险确认都不能把重试变成别的语句。
+                editor.update(cx, |editor, cx| editor.select_range(range, cx));
+                self.capture(cx);
+                self.focus_editor = true;
+                self.start(RunScope::Current, Some(sql), cx);
             }
             RecoveryAction::Reconnect => {
                 if let Some(target) = self.shown_result_target().or_else(|| self.desk.target()) {
@@ -2553,10 +2664,12 @@ impl QueryPane {
     /// 发起一次执行。`analyze` 表示这次是「实际执行分析」（R6）：只读或无法判定的连接上在视图里本地拒绝，
     /// 不弹风险确认、不发起执行，一条语句都不发。
     fn begin(&mut self, scope: RunScope, override_sql: Option<String>, analyze: bool, cx: &mut Context<Self>) {
+        self.clear_local_diagnostic();
         if analyze {
             // 预判一（非阻塞，不读配置库）：连接只读快照显示只读时直接在这里拒绝，不弹风险确认——
             // 那会让用户确认一个根本不会执行的操作。
             if let Some(reason) = self.analyze_snapshot_refusal() {
+                self.analyze_refusal_diagnostic(crate::application::guard::State::ReadOnly, &reason);
                 self.desk.set_active_note(&reason);
                 cx.notify();
                 return;
@@ -2567,6 +2680,7 @@ impl QueryPane {
             if let Some(connection_id) = self.desk.target().map(|target| target.connection_id) {
                 let state = crate::application::guard::state_sync(&self.services.connections, &connection_id);
                 if let Some(reason) = crate::application::guard::analyze_refusal(state, self.locale) {
+                    self.analyze_refusal_diagnostic(state, &reason);
                     self.desk.set_active_note(&reason);
                     cx.notify();
                     return;
@@ -2585,12 +2699,23 @@ impl QueryPane {
         // 被本地拒绝的派发不开始新批次，也不清掉上一批结果与消息。
         let guard_state = self.desk.target().map(|target| crate::application::guard::state_sync(&self.services.connections, &target.connection_id));
         let guarded = guard_state;
+        let refusal_slot: Rc<std::cell::RefCell<Option<(crate::application::guard::ReadOnly, String, Target)>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let refusal_capture = Rc::clone(&refusal_slot);
+        let locale = self.locale;
         let guard = move |sql: &str, target: &Target| {
             let state = guarded.unwrap_or(crate::application::guard::State::Undetermined);
-            crate::application::guard::run_refusal(state, &target.engine, sql).map(|refusal| refusal.message())
+            match crate::application::guard::run_refusal(state, &target.engine, sql) {
+                Some(refusal) => {
+                    *refusal_capture.borrow_mut() = Some((refusal.clone(), sql.to_owned(), target.clone()));
+                    Some(refusal.message_in(locale))
+                }
+                None => None,
+            }
         };
         match self.desk.begin_run_checked(&self.services.tasks, scope, override_sql, guard) {
             BeginRun::Ready(mut prepared) => {
+                self.clear_local_diagnostic();
                 prepared.guarded = guard_state;
                 // 新批次开始：旧“当前批次”结果上下文作废，固定结果快照保留。
                 self.forget_current_context(&prepared.tab_id, cx);
@@ -2618,6 +2743,60 @@ impl QueryPane {
             }
             BeginRun::Rejected(reason) => {
                 // 没有产生新的确认面板：pending_analyze 仍与面板上等着确认的那一批对应，不动它。
+                if let Some((refusal, sql, target)) = refusal_slot.borrow_mut().take() {
+                    let (statement, blocked_sql) = match &refusal.reason {
+                        crate::application::guard::Reason::Statement(index) => {
+                            let blocked = crate::query::split::split_sql(&target.engine, &sql)
+                                .pieces
+                                .get(index.saturating_sub(1))
+                                .map(|piece| piece.text.clone())
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or_else(|| sql.clone());
+                            (Some(index.saturating_sub(1)), blocked)
+                        }
+                        _ => (None, sql),
+                    };
+                    let effect = diagnostic::statement_effect(&target.engine, &blocked_sql);
+                    let info = ErrorInfo {
+                        source: FailureSource::ReadOnly,
+                        category: ErrorCategory::ReadOnly,
+                        raw_message: String::new(),
+                        code: None,
+                        detail: None,
+                        hint: None,
+                        position: None,
+                        write_outcome: WriteOutcome::NotSent,
+                        effect,
+                        statement,
+                        result_set: None,
+                        sent_sql: None,
+                        inferred: false,
+                    };
+                    self.set_local_diagnostic(info, reason.clone(), (!blocked_sql.trim().is_empty()).then_some(blocked_sql), statement, Some(target));
+                } else {
+                    let target = self.desk.target();
+                    let sql = self.desk.draft();
+                    let effect = target
+                        .as_ref()
+                        .map(|target| diagnostic::statement_effect(&target.engine, &sql))
+                        .unwrap_or(StatementEffect::MayWrite);
+                    let info = ErrorInfo {
+                        source: FailureSource::LocalValidation,
+                        category: ErrorCategory::Unrecognized,
+                        raw_message: String::new(),
+                        code: None,
+                        detail: None,
+                        hint: None,
+                        position: None,
+                        write_outcome: WriteOutcome::NotSent,
+                        effect,
+                        statement: None,
+                        result_set: None,
+                        sent_sql: None,
+                        inferred: false,
+                    };
+                    self.set_local_diagnostic(info, reason.clone(), (!sql.trim().is_empty()).then_some(sql), None, target);
+                }
                 self.desk.set_active_note(&reason);
                 cx.notify();
             }
@@ -3231,7 +3410,30 @@ impl QueryPane {
         if !target::target_missing(self.targets_known, &self.target_choices, &connection) {
             return false;
         }
-        self.desk.set_active_note(&i18n::text(self.locale, "ui.query.targetMissing"));
+        let reason = i18n::text(self.locale, "ui.query.targetMissing");
+        let target = self.desk.target();
+        let sql = self.desk.draft();
+        let effect = target
+            .as_ref()
+            .map(|target| diagnostic::statement_effect(&target.engine, &sql))
+            .unwrap_or(StatementEffect::MayWrite);
+        let info = ErrorInfo {
+            source: FailureSource::LocalValidation,
+            category: ErrorCategory::Unrecognized,
+            raw_message: String::new(),
+            code: None,
+            detail: None,
+            hint: None,
+            position: None,
+            write_outcome: WriteOutcome::NotSent,
+            effect,
+            statement: None,
+            result_set: None,
+            sent_sql: None,
+            inferred: false,
+        };
+        self.set_local_diagnostic(info, reason.clone(), (!sql.trim().is_empty()).then_some(sql), None, target);
+        self.desk.set_active_note(&reason);
         self.open_target_picker(cx);
         cx.notify();
         true
@@ -4191,6 +4393,21 @@ impl Render for QueryPane {
             }
         };
 
+        let local_card = self
+            .desk
+            .active_id()
+            .and_then(|id| self.local_diagnostics.get(id))
+            .map(|local| diagnostic::render_local_card(local, self.locale, &p, metrics, &entity));
+        let body = match local_card {
+            Some(card) if layout != ResultLayout::Collapsed => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().id("query-local-diagnostic-wrap").test_support().flex_none().px(px(Space::LG)).py(px(Space::SM)).child(card))
+                .child(div().flex_1().min_h_0().child(body))
+                .into_any_element(),
+            _ => body,
+        };
         let risks = self.render_risks(&p, metrics, &mono, &entity, window, cx);
         div()
             .id("query-pane")
@@ -5682,6 +5899,7 @@ impl QueryPane {
                 .into_any_element();
         };
         let statement = self.shown_statement_index();
+        let page_index = self.shown_page_index();
         let logical_total = self
             .desk
             .results()
@@ -5712,6 +5930,7 @@ impl QueryPane {
                 sql_expanded,
                 info.as_ref(),
                 statement,
+                page_index,
                 logical_total,
                 draft_matches,
                 &focus,
@@ -5719,7 +5938,7 @@ impl QueryPane {
         }
         let info = diagnostic::derive_info(result, statement, &engine);
         let diagnostic_card = info.as_ref().map(|info| {
-            statement_diagnostic_card(info, result, statement, logical_total, draft_matches, locale, mono, p, metrics, entity, &focus)
+            statement_diagnostic_card(info, result, statement, page_index, logical_total, draft_matches, locale, mono, p, metrics, entity, &focus)
         });
         // 结果是执行计划：画成计划视图（摘要、问题与建议、计划树、节点详情）；“原始结果”仍是网格。
         let sent = result.sent_sql.clone().unwrap_or_else(|| result.sql.clone());
@@ -6109,6 +6328,7 @@ fn statement_diagnostic_card(
     info: &crate::error_info::ErrorInfo,
     result: &desk::StatementView,
     statement: Option<usize>,
+    page: Option<usize>,
     logical_total: usize,
     draft_matches: bool,
     locale: Locale,
@@ -6143,7 +6363,7 @@ fn statement_diagnostic_card(
     card.when_some(identity, |this, identity| this.child(kit::eyebrow(SharedString::from(identity), p)))
         .child(diagnostic::render_body(
             info,
-            statement,
+            page,
             locatable,
             draft_matches,
             "query-error-message",
@@ -6185,6 +6405,7 @@ fn statement_outcome(
     sql_expanded: bool,
     diagnostic: Option<&crate::error_info::ErrorInfo>,
     statement: Option<usize>,
+    page: Option<usize>,
     logical_total: usize,
     draft_matches: bool,
     focus: &gpui_kit::FocusHandle,
@@ -6331,6 +6552,7 @@ fn statement_outcome(
                     info,
                     result,
                     statement,
+                    page,
                     logical_total,
                     draft_matches,
                     locale,
@@ -6680,6 +6902,7 @@ mod tests {
             elapsed_ms: None,
             error_at: None,
             error_code: None,
+            error: None,
             range: None,
             error_mark: None,
             result_set: None,
@@ -7765,6 +7988,7 @@ mod tests {
                 elapsed_ms: None,
                 error_at: None,
                 error_code: None,
+                error: None,
                 transaction: None,
                 result_set: None,
             }],
@@ -8256,6 +8480,7 @@ mod tests {
             elapsed_ms: Some(5),
             error_at: None,
             error_code: None,
+            error: None,
             range: None,
             error_mark: None,
             result_set: None,
@@ -11192,6 +11417,21 @@ mod tests {
                 failed.error_mark = Some(ErrorMark::Offset(start + at));
                 failed.error_at = Some(crate::query::exec::ErrorAt::Char(at));
                 failed.error_code = Some("42P01".to_owned());
+                failed.error = Some(ErrorInfo {
+                    source: FailureSource::Server,
+                    category: ErrorCategory::MissingObject,
+                    raw_message: raw.to_owned(),
+                    code: Some("42P01".to_owned()),
+                    detail: Some("relation missing detail".to_owned()),
+                    hint: Some("verify the table name".to_owned()),
+                    position: Some(crate::query::exec::ErrorAt::Char(at)),
+                    write_outcome: WriteOutcome::Rejected,
+                    effect: StatementEffect::ProvenReadOnly,
+                    statement: Some(1),
+                    result_set: None,
+                    sent_sql: None,
+                    inferred: false,
+                });
                 pane.desk.plant_run(vec![result("SELECT 1;", "ok", &["n"], &["1"], None, ""), failed]);
                 pane.desk.set_statement(1);
                 pane.desk.remember_executed_draft();
@@ -11203,7 +11443,15 @@ mod tests {
             assert!(meta.contains("42P01") && meta.contains("来源：") && meta.contains("写入结果："), "{meta}");
             let pos = diagnostic::position_text(Locale::ZhCn, Some(crate::query::exec::ErrorAt::Char(at)));
             assert!(meta.contains(&pos), "只显示引擎给出的位置：{meta} / {pos}");
-            assert!(meta.contains("未识别错误"), "无法确定类别时不猜测：{meta}");
+            assert!(
+                meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.category.missingObject")),
+                "执行层的结构化分类直接呈现，不再退回未识别：{meta}"
+            );
+            assert!(!meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.category.unrecognized")), "{meta}");
+            let detail = window.find("query-error-detail").label().unwrap_or_default().to_owned();
+            assert!(detail.contains("relation missing detail"), "服务器 DETAIL 单独呈现：{detail}");
+            let hint = window.find("query-error-hint").label().unwrap_or_default().to_owned();
+            assert!(hint.contains("verify the table name"), "服务器 HINT 单独呈现：{hint}");
             assert!(window.try_find("query-error-jump-panel").is_some(), "定位动作可达");
             assert!(window.try_find("query-error-copy").is_some(), "复制动作可达");
             assert!(window.try_find("query-error-retry").is_some(), "只读语句在安全时可重试");
@@ -11232,9 +11480,14 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
             assert!(pane.read(cx).diagnostic_focus.is_focused(window), "查看详情后焦点进入结果区诊断");
+            // Tab 到诊断卡内的动作按钮后，焦点仍在诊断子树里；Esc 一样关闭详情并还回编辑器。
+            window.focus_next(cx);
+            window.render_frame(cx);
+            assert!(!pane.read(cx).diagnostic_focus.is_focused(window), "Tab 离开诊断卡容器到动作按钮");
+            assert!(pane.read(cx).diagnostic_focus.contains_focused(window, cx), "动作按钮属于诊断子树");
             window.press("escape", cx);
             window.render_frame(cx);
-            assert!(editor.read(cx).is_focused(window, cx), "Esc 关闭详情后焦点回到编辑器");
+            assert!(editor.read(cx).is_focused(window, cx), "动作按钮上按 Esc 也关闭详情并回到编辑器");
         })
         .unwrap();
     }
@@ -11279,9 +11532,9 @@ mod tests {
         .unwrap();
     }
 
-    /// R4/R5：草稿变化后不伪造定位，定位动作给出原因；本地拦截/风险取消不发送 SQL。
+    /// R4/R5：草稿变化后不伪造定位，定位动作给出原因。
     #[gpui_kit::test]
-    fn changed_draft_disables_locate_with_reason_and_local_gate_or_risk_cancel_never_sends(cx: &mut TestAppContext) {
+    fn changed_draft_disables_locate_with_reason(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
         let draft = "SELECT * FROM missing;";
         cx.update_window(window, |_, window, cx| {
@@ -11309,10 +11562,297 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(editor.read(cx).selected_range(cx), before_range, "不改动新草稿的选区");
             assert!(!pane.read(cx).executed(), "没有真正执行");
-            // 本地守卫拒绝不发送 SQL、不清掉草稿；仍不增加执行次数。
-            assert_eq!(pane.read(cx).desk.executions(), before);
+            assert_eq!(pane.read(cx).desk.executions(), before, "定位命令不发起执行");
         })
         .unwrap();
+    }
+
+    /// R3/R4：多结果集页共享逻辑语句号；结果卡/上下文栏/消息页按逻辑语句标识，
+    /// 定位与固定等动作使用物理页下标，不把第 2 条结果页当成第 1 条语句。
+    #[gpui_kit::test]
+    fn multi_result_sets_keep_logical_statement_identity_and_physical_action_target(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "CALL proc_orders();\nSELECT * FROM missing;";
+        let second = "SELECT * FROM missing;";
+        let second_start = draft.find(second).unwrap();
+        let second_end = second_start + second.len();
+        let at = second.find("missing").unwrap();
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let mut first = result("CALL proc_orders();", "ok", &["a"], &["1"], None, "");
+                first.result_set = Some((0, 2));
+                let mut second_set = result("CALL proc_orders();", "ok", &["b"], &["2"], None, "");
+                second_set.result_set = Some((1, 2));
+                let raw = "relation \"missing\" does not exist";
+                let mut failed = result(second, "error", &[], &[], None, raw);
+                failed.range = Some((second_start, second_end));
+                failed.error_mark = Some(ErrorMark::Statement);
+                failed.error_at = Some(crate::query::exec::ErrorAt::Char(at));
+                failed.error_code = Some("42P01".to_owned());
+                failed.error = Some(ErrorInfo {
+                    source: FailureSource::Server,
+                    category: ErrorCategory::MissingObject,
+                    raw_message: raw.to_owned(),
+                    code: Some("42P01".to_owned()),
+                    detail: None,
+                    hint: None,
+                    position: Some(crate::query::exec::ErrorAt::Char(at)),
+                    write_outcome: WriteOutcome::Rejected,
+                    effect: StatementEffect::ProvenReadOnly,
+                    statement: Some(1),
+                    result_set: None,
+                    sent_sql: None,
+                    inferred: false,
+                });
+                pane.desk.plant_run(vec![first, second_set, failed]);
+                pane.desk.set_statement(2);
+                pane.desk.remember_executed_draft();
+            });
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let second_identity = diagnostic::statement_identity(Locale::ZhCn, Some(1), None);
+            let third_identity = diagnostic::statement_identity(Locale::ZhCn, Some(2), None);
+            let identity = window.find("query-context-identity").label().unwrap_or_default().to_owned();
+            assert!(identity.contains(&second_identity), "上下文栏应显示逻辑第 2 条语句：{identity}");
+            assert!(!identity.contains(&third_identity), "不能把物理第 3 页显示成第 3 条语句：{identity}");
+            let pin = pane.update(cx, |pane, _| pane.desk.pin_current().expect("固定失败页"));
+            let stored = pane.read(cx).desk.pinned().iter().find(|pin_result| pin_result.id == pin).cloned().expect("固定结果");
+            assert_eq!(stored.statement, 1, "固定结果保留逻辑语句号");
+            assert_eq!(stored.page, 2, "固定结果记录物理页下标");
+            pane.update(cx, |pane, cx| pane.command("query-view:current", cx));
+            let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+            window.render_frame(cx);
+            window.click("query-error-jump-panel", cx);
+            window.render_frame(cx);
+            let selected = editor.read(cx).selected_range(cx);
+            assert_eq!((selected.start, selected.end), (second_start, second_end), "结果卡定位使用物理页 2，选中失败语句");
+            // 消息页里的同一失败记录也按物理页定位。
+            editor.update(cx, |editor, cx| editor.select_range(0..0, cx));
+            pane.update(cx, |pane, cx| {
+                pane.capture(cx);
+                pane.command("query-view:messages", cx);
+            });
+            window.render_frame(cx);
+            window.click("query-log-locate-2", cx);
+            window.render_frame(cx);
+            let selected = editor.read(cx).selected_range(cx);
+            assert_eq!((selected.start, selected.end), (second_start, second_end), "消息页定位使用物理页 2，不落到第 1 条结果集");
+        })
+        .unwrap();
+    }
+
+    /// R5：只读连接上的写语句在本地守卫拒绝，不发送 SQL；界面显示结构化本地诊断卡。
+    #[gpui_kit::test]
+    fn read_only_connection_write_refusal_renders_structured_local_diagnostic_without_sending(cx: &mut TestAppContext) {
+        use crate::connections::model::{ConnectionDraft, SecretInput};
+        let dir = std::env::temp_dir().join(format!("rillsql-local-ro-{}", uuid::Uuid::new_v4()));
+        let (window, pane) = open_in(cx, &dir, 1100., 720.);
+        let services = cx.update(|cx| Arc::clone(&pane.read(cx).services));
+        runtime().block_on(async {
+            let mut draft = ConnectionDraft::blank(crate::connections::model::Engine::Sqlite);
+            draft.id = Some("ro".to_owned());
+            draft.name = "只读库".to_owned();
+            draft.file_path = dir.join("ro.sqlite").to_string_lossy().into_owned();
+            draft.read_only = true;
+            services.connections.save(draft, SecretInput::default()).await.expect("保存只读连接");
+        });
+        services.query.note_read_only("ro", true);
+        let update = "UPDATE orders SET total = 0 WHERE id = 1";
+        let tab = TabSnap {
+            id: "q".into(),
+            draft: update.into(),
+            connection_id: Some("ro".into()),
+            connection_name: Some("只读库".into()),
+            database: Some("shop".into()),
+            engine: Some("postgres".into()),
+        };
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, window, cx);
+                pane.command("execute-query", cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(services.query.retained_run_count(), 0, "被拒绝的写语句没有运行记录");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            {
+                let pane = pane.read(cx);
+                assert!(!pane.running(), "本地拒绝不发起执行");
+                assert!(pane.desk.results().is_empty(), "本地拒绝不产生新结果");
+                assert!(pane.desk.pending_risks().is_none(), "只读拒绝不弹风险确认");
+                assert_eq!(pane.desk.executions(), 0, "被拒绝的派发不占执行次数");
+            }
+            assert!(window.find("query-local-diagnostic").visible(), "本地拦截有结构化诊断卡");
+            let meta = window.find("query-local-meta").label().unwrap_or_default().to_owned();
+            assert!(meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.source.readOnly")), "来源为只读连接：{meta}");
+            assert!(meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.write.notSent")), "写入结果为未发送：{meta}");
+            let reason = window.find("query-local-reason").label().unwrap_or_default().to_owned();
+            assert!(reason.contains("只读"), "本地化拒绝原因：{reason}");
+            let sql = window.find("query-local-sql").label().unwrap_or_default().to_owned();
+            assert!(sql.contains("UPDATE orders"), "展示被拦 SQL：{sql}");
+            assert!(window.try_find("query-local-copy").is_some(), "可复制本地原因");
+            assert!(window.try_find("query-local-connection").is_some(), "提供连接编辑动作");
+            assert!(window.try_find("query-local-retry").is_none(), "被拦写入不提供重试");
+            assert!(window.try_find("query-local-locate").is_none(), "本地拦截没有可定位的结果");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4/R5：风险确认里取消后不发送 SQL；界面显示来源/类别/写入结果的本地诊断卡。
+    #[gpui_kit::test]
+    fn risk_cancel_renders_structured_local_diagnostic_without_sending(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let draft = "DELETE FROM orders;";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                pane.command("run-script", cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(pane.read(cx).awaiting_risk_confirmation(), "{}", pane.read(cx).note());
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| Arc::clone(&pane.read(cx).services)).query.retained_run_count(), 0, "取消确认不保留运行记录");
+        cx.update_window(window, |_, window, cx| {
+            window.click("query-act-cancel-risks", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            {
+                let pane = pane.read(cx);
+                assert!(!pane.awaiting_risk_confirmation());
+                assert!(!pane.running(), "取消确认不发起执行");
+                assert!(pane.desk.results().is_empty(), "取消确认不产生结果");
+                assert_eq!(pane.desk.executions(), 0, "取消确认不占执行次数");
+            }
+            assert!(window.find("query-local-diagnostic").visible(), "风险取消有结构化诊断卡");
+            let meta = window.find("query-local-meta").label().unwrap_or_default().to_owned();
+            assert!(meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.source.risk")), "来源为风险确认取消：{meta}");
+            assert!(meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.category.riskBlocked")), "类别为风险拦截：{meta}");
+            assert!(meta.contains(&i18n::text(Locale::ZhCn, "query.diagnostic.write.notSent")), "写入结果为未发送：{meta}");
+            let statement = window.find("query-local-statement").label().unwrap_or_default().to_owned();
+            assert!(statement.contains(&i18n::fill(&i18n::text(Locale::ZhCn, "query.local.statement"), &[("index", "1")])), "{statement}");
+            let target = window.find("query-local-target-info").label().unwrap_or_default().to_owned();
+            assert!(target.contains("笔记") && target.contains("main"), "显示目标：{target}");
+            let sql = window.find("query-local-sql").label().unwrap_or_default().to_owned();
+            assert!(sql.contains("DELETE FROM orders"), "展示被拦语句：{sql}");
+            let reason = window.find("query-local-reason").label().unwrap_or_default().to_owned();
+            assert!(reason.contains("已取消"), "本地化取消原因：{reason}");
+            assert!(window.try_find("query-local-copy").is_some());
+            assert!(window.try_find("query-local-retry").is_none(), "风险取消不提供重试");
+            assert!(window.try_find("query-local-locate").is_none());
+        })
+        .unwrap();
+    }
+
+    /// R3/R5：没有结果时固定动作给出明确的“没有结果”原因，而不是静默隐藏为无原因。
+    #[gpui_kit::test]
+    fn pin_is_blocked_with_explicit_reason_when_no_results_exist(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", "SELECT 1")), Some("q"), Locale::ZhCn, window, cx);
+            });
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).pin_blocked(), Some(diagnostic::ActionBlocked::NoResult));
+            let reasons = window.find("query-action-reasons").label().unwrap_or_default().to_owned();
+            assert!(
+                reasons.contains(&diagnostic::reason_text(Locale::ZhCn, diagnostic::ActionBlocked::NoResult)),
+                "上下文栏显示固定不可用原因：{reasons}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// R5：重试只重放失败的完整语句，不跟随可能过期的标签/编辑器选区。
+    #[gpui_kit::test]
+    fn retry_runs_only_the_failed_statement_even_with_stale_selection(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("rillsql-retry-{}", uuid::Uuid::new_v4()));
+        let (window, pane) = open_in(cx, &dir, 1100., 720.);
+        let database = dir.join("retry.sqlite");
+        let fixture = runtime().block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(true))
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE visits (n INTEGER)").execute(&pool).await.unwrap();
+            pool
+        });
+        let services = cx.update(|cx| Arc::clone(&pane.read(cx).services));
+        runtime().block_on(services.connections.open_sqlite_for_test("notes", "Notes", &database)).unwrap();
+        let draft = "SELECT 1 AS wrong;\nSELECT 42 AS answer;\nSELECT 3 AS tail;";
+        let first = "SELECT 1 AS wrong;";
+        let second = "SELECT 42 AS answer;";
+        let second_start = draft.find(second).unwrap();
+        let second_end = second_start + second.len();
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                let editor = pane.editors.get("q").cloned().expect("editor");
+                let mut ok = result(first, "ok", &["wrong"], &["1"], None, "");
+                ok.range = Some((0, first.len()));
+                let mut failed = result(second, "error", &[], &[], None, "no such table: demo");
+                failed.range = Some((second_start, second_end));
+                failed.error_mark = Some(ErrorMark::Statement);
+                failed.error_code = Some("42P01".to_owned());
+                failed.error = Some(ErrorInfo {
+                    source: FailureSource::Server,
+                    category: ErrorCategory::MissingObject,
+                    raw_message: "no such table: demo".to_owned(),
+                    code: Some("42P01".to_owned()),
+                    detail: None,
+                    hint: None,
+                    position: None,
+                    write_outcome: WriteOutcome::Rejected,
+                    effect: StatementEffect::ProvenReadOnly,
+                    statement: Some(1),
+                    result_set: None,
+                    sent_sql: None,
+                    inferred: false,
+                });
+                pane.desk.plant_run(vec![ok, failed]);
+                pane.desk.set_statement(1);
+                pane.desk.remember_executed_draft();
+                // 模拟过期选区停留在第一条语句：重试不得按它执行。
+                editor.update(cx, |editor, cx| editor.select_range(0..first.len(), cx));
+                pane.capture(cx);
+                assert_eq!(editor.read(cx).selected_range(cx), 0..first.len(), "前提：旧选区指向另一条语句");
+                pane.perform_diagnostic_action(crate::error_info::RecoveryAction::Retry, Some(1), None, cx);
+            });
+        })
+        .unwrap();
+        assert!(
+            wait_for_tokio(cx, window, Duration::from_secs(15), |cx| cx.update(|cx| {
+                let pane = pane.read(cx);
+                !pane.running() && !pane.desk.results().is_empty()
+            })),
+            "重试没有在时限内完成"
+        );
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            let results = pane.desk.results();
+            assert_eq!(results.len(), 1, "只重试失败的那一条语句");
+            assert!(results[0].sql.contains("SELECT 42"), "实际发送失败语句：{}", results[0].sql);
+            assert!(!results[0].sql.contains("SELECT 1"), "不能重放旧选区语句：{}", results[0].sql);
+            assert_eq!(results[0].rows[0][0].as_deref(), Some("42"));
+            let editor = pane.editors.get("q").cloned().expect("editor");
+            let selection = editor.read(cx).selected_range(cx);
+            assert_eq!((selection.start, selection.end), (second_start, second_end), "重试前选中失败语句完整范围");
+        });
+        runtime().block_on(fixture.close());
+        services.connections.disconnect("notes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R4/R5：结果区、上下文栏与计划视图在 640/760/900/1360 和窄侧栏覆盖下不重叠；

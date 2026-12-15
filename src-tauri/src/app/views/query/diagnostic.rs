@@ -24,18 +24,41 @@ pub fn statement_effect(engine: &str, sql: &str) -> StatementEffect {
     crate::adapters::query::command_engine_effect(engine, sql).unwrap_or_else(|| crate::query::split::statement_effect(engine, sql))
 }
 
-/// 从一条语句结果派生共享的 [`ErrorInfo`]；成功、等待与跳过语句没有诊断。
+/// 从一条语句结果取共享的 [`ErrorInfo`]；优先使用执行层透传的结构化诊断，
+/// 只有旧路径（测试替身或早期结果）没有这份材料时才保守派生。
 pub fn derive_info(view: &StatementView, statement: Option<usize>, engine: &str) -> Option<ErrorInfo> {
+    if let Some(stored) = view.error.clone() {
+        let mut info = stored;
+        info.statement = statement;
+        if info.result_set.is_none() {
+            info.result_set = view.result_set;
+        }
+        if info.sent_sql.is_none() {
+            info.sent_sql = view.sent_sql.clone();
+        }
+        if info.code.is_none() {
+            info.code = view.error_code.clone().filter(|code| !code.trim().is_empty());
+        }
+        if info.position.is_none() {
+            info.position = view.error_at;
+        }
+        return Some(info);
+    }
+    let state = view.state();
+    if matches!(state, StatementState::Pending | StatementState::Running | StatementState::Ok | StatementState::Skipped) {
+        return None;
+    }
     let position = view.error_at;
     let code = view.error_code.clone().filter(|code| !code.trim().is_empty());
     let partial = view.result_set.is_some() || !view.rows.is_empty();
     derive_parts(view.status.as_str(), &view.message, &view.sql, code, position, statement, view.result_set, view.sent_sql.clone(), engine, partial)
 }
 
-/// 消息页的一条失败记录：有对应语句结果时复用它的结构化码与位置，否则按记录自身派生。
+/// 消息页的一条失败记录：有对应语句结果时复用它的结构化诊断与语句号，否则按记录自身派生。
 pub fn derive_entry_info(entry: &LogEntry, view: Option<&StatementView>, engine: &str) -> Option<ErrorInfo> {
     if let Some(view) = view {
         let mut info = derive_info(view, entry.statement, engine)?;
+        info.statement = entry.statement;
         if info.result_set.is_none() {
             info.result_set = entry.result_set;
         }
@@ -64,6 +87,9 @@ fn derive_parts(
 ) -> Option<ErrorInfo> {
     let state = StatementState::from_wire(status);
     if matches!(state, StatementState::Pending | StatementState::Running | StatementState::Ok | StatementState::Skipped) {
+        return None;
+    }
+    if state == StatementState::Error && result_set.is_some_and(|(at, _)| at > 0) && message.trim().is_empty() && code.is_none() && position.is_none() {
         return None;
     }
     let effect = statement_effect(engine, sql);
@@ -274,8 +300,23 @@ pub fn render_actions(
     locale: Locale,
     entity: &Entity<QueryPane>,
 ) -> AnyElement {
+    render_action_list(info.recovery_actions(), statement, copy, locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_action_list(
+    actions: Vec<RecoveryAction>,
+    statement: Option<usize>,
+    copy: String,
+    locatable: bool,
+    draft_matches: bool,
+    locate_id: &str,
+    copy_id: &str,
+    id_prefix: &str,
+    locale: Locale,
+    entity: &Entity<QueryPane>,
+) -> AnyElement {
     let mut row = div().id(SharedString::from(format!("{id_prefix}-actions"))).test_support().flex().flex_wrap().items_center().gap(px(Space::MD));
-    let actions = info.recovery_actions();
     let no_position = i18n::text(locale, "query.diagnostic.reason.noPosition");
     let draft_changed = i18n::text(locale, "query.diagnostic.reason.draftChanged");
     for action in actions {
@@ -442,6 +483,46 @@ pub fn render_body(
                         }),
                 ),
         )
+        .when_some(info.detail.clone().filter(|detail| !detail.trim().is_empty()), |this, detail| {
+            let label = i18n::fill(&i18n::text(locale, "query.diagnostic.detail"), &[("detail", &detail)]);
+            this.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-detail")))
+                    .test_support()
+                    .aria_label(SharedString::from(label.clone()))
+                    .flex()
+                    .items_start()
+                    .gap(px(Space::SM))
+                    .rounded(px(Radius::CONTROL))
+                    .bg(p.sunken)
+                    .px(px(Space::MD))
+                    .py(px(Space::SM))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(p.text_faint).child(SharedString::from(i18n::text(locale, "query.diagnostic.detailLabel"))))
+                    .child(kit::selectable_text(SharedString::from(format!("{id_prefix}-detail-text")), SharedString::from(detail))),
+            )
+        })
+        .when_some(info.hint.clone().filter(|hint| !hint.trim().is_empty()), |this, hint| {
+            let label = i18n::fill(&i18n::text(locale, "query.diagnostic.hint"), &[("hint", &hint)]);
+            this.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-hint")))
+                    .test_support()
+                    .aria_label(SharedString::from(label.clone()))
+                    .flex()
+                    .items_start()
+                    .gap(px(Space::SM))
+                    .rounded(px(Radius::CONTROL))
+                    .bg(p.sunken)
+                    .px(px(Space::MD))
+                    .py(px(Space::SM))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(p.text_faint).child(SharedString::from(i18n::text(locale, "query.diagnostic.hintLabel"))))
+                    .child(kit::selectable_text(SharedString::from(format!("{id_prefix}-hint-text")), SharedString::from(hint))),
+            )
+        })
         .child(actions)
         .when(info.inferred, |this| {
             this.child(
@@ -454,6 +535,127 @@ pub fn render_body(
             )
         })
         .into_any_element()
+}
+
+/// 本地拦截/风险取消的共享诊断材料：来源/类别/写入结果是结构化事实，原因是本地化文案。
+#[derive(Clone, Debug)]
+pub struct LocalDiagnostic {
+    pub info: ErrorInfo,
+    pub reason: String,
+    pub sql: Option<String>,
+    pub statement: Option<usize>,
+    pub target: Option<Target>,
+}
+
+/// 本地拦截的统一诊断卡：类别摘要、来源/写入结果、失败语句/目标/文本、原因与下一步动作。
+pub fn render_local_card(
+    local: &LocalDiagnostic,
+    locale: Locale,
+    p: &Palette,
+    metrics: Metrics,
+    entity: &Entity<QueryPane>,
+) -> AnyElement {
+    let _ = metrics;
+    let risk = matches!(local.info.source, FailureSource::Risk);
+    let tone = if risk { p.warn } else { p.danger };
+    let bg = if risk { p.warn_soft } else { p.danger_soft };
+    let header = i18n::fill(&i18n::text(locale, "query.diagnostic.summary"), &[("summary", &summary(locale, &local.info))]);
+    let meta = meta_text(locale, &local.info);
+    let mut actions = local.info.recovery_actions();
+    actions.retain(|action| !matches!(action, RecoveryAction::Retry | RecoveryAction::Locate));
+    if local.info.source == FailureSource::LocalValidation && !actions.contains(&RecoveryAction::EditTarget) {
+        actions.push(RecoveryAction::EditTarget);
+    }
+    let action_row = render_action_list(actions, None, local.reason.clone(), false, true, "query-local-locate", "query-local-copy", "query-local", locale, entity);
+    let mut card = div()
+        .id("query-local-diagnostic")
+        .test_support()
+        .role(gpui_kit::Role::Group)
+        .aria_label(SharedString::from(header.clone()))
+        .flex()
+        .flex_col()
+        .gap(px(Space::SM))
+        .p(px(Space::LG))
+        .rounded(px(Radius::PANEL))
+        .border_1()
+        .border_color(tone)
+        .bg(bg)
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(Space::SM))
+                .text_size(px(TypeScale::SM))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tone)
+                .child(kit::icon(IconName::TriangleAlert, 14., tone))
+                .child(SharedString::from(header)),
+        )
+        .child(
+            div()
+                .id("query-local-meta")
+                .test_support()
+                .aria_label(SharedString::from(meta.clone()))
+                .text_size(px(TypeScale::XS))
+                .text_color(p.text_muted)
+                .min_w_0()
+                .child(SharedString::from(meta)),
+        );
+    if let Some(index) = local.statement {
+        card = card.child(
+            div()
+                .id("query-local-statement")
+                .test_support()
+                .aria_label(SharedString::from(i18n::fill(&i18n::text(locale, "query.local.statement"), &[("index", &(index + 1).to_string())])))
+                .text_size(px(TypeScale::XS))
+                .text_color(p.text_muted)
+                .child(SharedString::from(i18n::fill(&i18n::text(locale, "query.local.statement"), &[("index", &(index + 1).to_string())]))),
+        );
+    }
+    if let Some(target) = local.target.as_ref().filter(|target| !target.connection_id.is_empty()) {
+        let text = diagnostic_target_text(locale, target);
+        card = card.child(
+            div()
+                .id("query-local-target-info")
+                .test_support()
+                .aria_label(SharedString::from(text.clone()))
+                .text_size(px(TypeScale::XS))
+                .text_color(p.text_muted)
+                .child(SharedString::from(text)),
+        );
+    }
+    if let Some(sql) = local.sql.as_deref().filter(|sql| !sql.trim().is_empty()) {
+        card = card.child(
+            div()
+                .id("query-local-sql")
+                .test_support()
+                .aria_label(SharedString::from(sql.to_owned()))
+                .rounded(px(Radius::CONTROL))
+                .bg(p.sunken)
+                .px(px(Space::MD))
+                .py(px(Space::SM))
+                .text_size(px(TypeScale::XS))
+                .text_color(p.text)
+                .child(kit::selectable_text("query-local-sql-text", SharedString::from(sql.to_owned()))),
+        );
+    }
+    card.child(
+        div()
+            .id("query-local-reason")
+            .test_support()
+            .aria_label(SharedString::from(local.reason.clone()))
+            .text_size(px(TypeScale::SM))
+            .text_color(tone)
+            .child(kit::selectable_text("query-local-reason-text", SharedString::from(local.reason.clone()))),
+    )
+    .child(action_row)
+    .into_any_element()
+}
+
+fn diagnostic_target_text(locale: Locale, target: &Target) -> String {
+    i18n::fill(&i18n::text(locale, "query.local.target"), &[("target", &target_text(Some(target)))])
 }
 
 /// 当前结果视图在结果头里的短状态（和上下文栏共用同一批枚举）。
@@ -522,6 +724,7 @@ mod tests {
             elapsed_ms: Some(1),
             error_at: at,
             error_code: code.map(str::to_owned),
+            error: None,
             range: None,
             error_mark: None,
             result_set: None,
@@ -542,6 +745,35 @@ mod tests {
         assert_eq!(copy_text(Locale::En, &info), info.raw_message);
         let meta = meta_text(Locale::En, &info);
         assert!(meta.contains("42601") && meta.contains("Char") && meta.contains("12"), "{meta}");
+    }
+
+    #[test]
+    fn stored_error_info_wins_over_text_fallback_and_keeps_detail_hint_and_result_set() {
+        let mut failed = view("error", "relation \"missing\" does not exist", Some("42P01"), Some(ErrorAt::Char(9)), "select * from missing");
+        failed.result_set = Some((1, 2));
+        failed.error = Some(ErrorInfo {
+            source: FailureSource::Server,
+            category: ErrorCategory::MissingObject,
+            raw_message: "relation \"missing\" does not exist".to_owned(),
+            code: Some("42P01".to_owned()),
+            detail: Some("missing is not in schema public".to_owned()),
+            hint: Some("check the relation name".to_owned()),
+            position: Some(ErrorAt::Char(9)),
+            write_outcome: WriteOutcome::Rejected,
+            effect: StatementEffect::ProvenReadOnly,
+            statement: Some(0),
+            result_set: None,
+            sent_sql: Some("select * from missing limit 100".to_owned()),
+            inferred: false,
+        });
+        let info = derive_info(&failed, Some(4), "postgres").expect("failure");
+        assert_eq!(info.category, ErrorCategory::MissingObject, "结构化类别优先于文本回退");
+        assert_eq!(info.detail.as_deref(), Some("missing is not in schema public"));
+        assert_eq!(info.hint.as_deref(), Some("check the relation name"));
+        assert_eq!(info.statement, Some(4), "调用方给逻辑语句号");
+        assert_eq!(info.result_set, Some((1, 2)));
+        assert_eq!(info.sent_sql.as_deref(), Some("select * from missing limit 100"));
+        assert!(!info.inferred);
     }
 
     #[test]
@@ -577,6 +809,12 @@ mod tests {
             "query.diagnostic.category",
             "query.diagnostic.code",
             "query.diagnostic.codeInferred",
+            "query.diagnostic.detail",
+            "query.diagnostic.detailLabel",
+            "query.diagnostic.hint",
+            "query.diagnostic.hintLabel",
+            "query.local.statement",
+            "query.local.target",
             "query.diagnostic.write",
             "query.diagnostic.position",
             "query.diagnostic.position.none",

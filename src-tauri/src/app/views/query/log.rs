@@ -253,7 +253,7 @@ impl LogPanel<'_> {
                                 let prefix = format!("query-log-action-{index}");
                                 let body = diagnostic::render_body(
                                     info,
-                                    entry.statement,
+                                    entry.page,
                                     locatable,
                                     self.draft_matches,
                                     &raw_id,

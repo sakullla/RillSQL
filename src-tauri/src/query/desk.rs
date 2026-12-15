@@ -64,8 +64,11 @@ pub struct StatementView {
     pub elapsed_ms: Option<u64>,
     /// 驱动报出的错误位置，相对这一条语句。
     pub error_at: Option<ErrorAt>,
-    /// 驱动给出的结构化错误码（如 PostgreSQL 的 SQLSTATE）；没有时为 None，界面再从错误文本里识别。
+    /// 驱动给出的结构化错误码（如 PostgreSQL 的 SQLSTATE）；没有时为 None。
     pub error_code: Option<String>,
+    /// 失败语句的共享诊断材料（来源/类别/原始消息/码/位置/detail/hint/写入结果）；
+    /// 成功、等待或纯本地原因时为 None。界面优先使用这一份结构化诊断。
+    pub error: Option<crate::error_info::ErrorInfo>,
     /// 这条语句在发起执行时草稿里的字节范围；对不上草稿时为 None，不猜位置。
     pub range: Option<(usize, usize)>,
     /// 失败语句在草稿里的错误标记：有驱动位置时给偏移或行，没有时整条语句标错。
@@ -218,7 +221,10 @@ pub struct PinnedResult {
     pub id: u64,
     /// 固定时它是第几次执行（标签内从 1 开始）的第几条结果（从 0 开始）。
     pub run: u64,
+    /// 这条固定结果所属的逻辑语句序号（多结果集页共享同一个语句号）。
     pub statement: usize,
+    /// 固定时它在物理结果页里的下标（用于同批去重与上下文，不当作语句号展示）。
+    pub page: usize,
     pub view: StatementView,
     pub column_types: Vec<String>,
     /// 产生这份结果的那次执行用的目标（连接/库/模式）。显示固定结果时按它绑定表格，
@@ -238,6 +244,30 @@ pub enum ResultView {
     Current,
     Pinned(u64),
     Messages,
+}
+
+/// 物理结果页下标对应的逻辑语句序号（多结果集页沿用同一逻辑语句号）。
+pub fn logical_statement_index(results: &[StatementView], page: usize) -> Option<usize> {
+    if page >= results.len() {
+        return None;
+    }
+    let mut next_statement = 0usize;
+    let mut current_statement = 0usize;
+    for (index, view) in results.iter().enumerate() {
+        let continuation = view.result_set.is_some_and(|(at, _)| at > 0);
+        let statement = if continuation {
+            current_statement
+        } else {
+            let logical = next_statement;
+            next_statement = next_statement.saturating_add(1);
+            current_statement = logical;
+            logical
+        };
+        if index == page {
+            return Some(statement);
+        }
+    }
+    None
 }
 
 /// 一批最终结果对应的消息记录。语句序号按逻辑语句计数；同一语句的后续结果集
@@ -912,6 +942,7 @@ impl Desk {
                 elapsed_ms: None,
                 error_at: None,
                 error_code: None,
+                error: None,
                 range: None,
                 error_mark: None,
                 result_set: None,
@@ -1037,8 +1068,8 @@ impl Desk {
         if tab.running || tab.result_view != ResultView::Current || tab.results.is_empty() {
             return false;
         }
-        let statement = tab.statement.min(tab.results.len() - 1);
-        !tab.pinned.iter().any(|pinned| pinned.run == tab.run_seq && pinned.statement == statement)
+        let page = tab.statement.min(tab.results.len() - 1);
+        !tab.pinned.iter().any(|pinned| pinned.run == tab.run_seq && pinned.page == page)
     }
 
     /// 把当前正在看的结果固定成自己的页签（保留一份快照），并切到它。
@@ -1047,15 +1078,16 @@ impl Desk {
             return None;
         }
         let tab = self.active_mut()?;
-        let statement = tab.statement.min(tab.results.len() - 1);
+        let page = tab.statement.min(tab.results.len() - 1);
+        let statement = logical_statement_index(&tab.results, page).unwrap_or(page);
         tab.pin_seq = tab.pin_seq.saturating_add(1);
         let id = tab.pin_seq;
         let target = tab.results_target.clone();
         // 固定前页签上显示的就是这条语句在本批结果里的自动标题（同批重名带序号），
         // 固定后必须逐字保持一致，不能拿单条语句重算。
-        let auto_title = Self::batch_titles(tab).into_iter().nth(statement).flatten();
-        let column_types = tab.result_column_types.get(statement).cloned().unwrap_or_default();
-        tab.pinned.push(PinnedResult { id, run: tab.run_seq, statement, view: tab.results[statement].clone(), column_types, target, auto_title, custom_title: None });
+        let auto_title = Self::batch_titles(tab).into_iter().nth(page).flatten();
+        let column_types = tab.result_column_types.get(page).cloned().unwrap_or_default();
+        tab.pinned.push(PinnedResult { id, run: tab.run_seq, statement, page, view: tab.results[page].clone(), column_types, target, auto_title, custom_title: None });
         tab.result_view = ResultView::Pinned(id);
         self.view_gen = self.view_gen.saturating_add(1);
         Some(id)
@@ -2500,6 +2532,7 @@ fn statement_view(statement: commands::StatementDto) -> StatementView {
         elapsed_ms: statement.elapsed_ms,
         error_at: statement.error_at,
         error_code: statement.error_code,
+        error: statement.error,
         range: None,
         error_mark: None,
         result_set: statement.result_set,
@@ -3012,6 +3045,7 @@ mod tests {
                 elapsed_ms: None,
                 error_at: None,
                 error_code: None,
+                error: None,
                 transaction: None,
                 result_set: None,
             }],
@@ -3133,6 +3167,7 @@ mod tests {
             elapsed_ms: None,
             error_at: None,
             error_code: None,
+            error: None,
             transaction: None,
             result_set: None,
         });
@@ -3531,6 +3566,7 @@ mod tests {
             elapsed_ms: Some(1),
             error_at: None,
             error_code: None,
+            error: None,
             range: None,
             error_mark: None,
             result_set: None,

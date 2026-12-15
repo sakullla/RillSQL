@@ -2943,6 +2943,12 @@ dict! {
     "query.diagnostic.code" => "错误码：{code}", "Error code: {code}";
     "query.diagnostic.codeInferred" => "推断错误码：{code}（由原始消息文本识别）", "Inferred error code: {code} (read from the raw message text)";
     "query.diagnostic.codeLabel" => "错误码", "Code";
+    "query.diagnostic.detail" => "服务器详情：{detail}", "Server detail: {detail}";
+    "query.diagnostic.detailLabel" => "服务器详情", "Server detail";
+    "query.diagnostic.hint" => "服务器提示：{hint}", "Server hint: {hint}";
+    "query.diagnostic.hintLabel" => "服务器提示", "Server hint";
+    "query.local.statement" => "语句 {index}", "Statement {index}";
+    "query.local.target" => "目标：{target}", "Target: {target}";
     "query.diagnostic.write" => "写入结果：{outcome}", "Write outcome: {outcome}";
     "query.diagnostic.position" => "位置：{position}", "Position: {position}";
     "query.diagnostic.position.none" => "引擎未提供位置", "No position provided by the engine";
