@@ -4248,6 +4248,49 @@ mod tests {
         assert_eq!(desk.pinned()[0].view.rows, before_results[0].rows);
     }
 
+    #[test]
+    fn accepted_run_carries_structured_error_info_from_statement_dto_to_statement_view() {
+        use crate::error_info::{ErrorAt, ErrorCategory, ErrorInfo, FailureSource, StatementEffect, WriteOutcome};
+        let tasks = TaskBoard::new();
+        let mut desk = Desk::new();
+        desk.open_database("notes", "Notes", "sqlite", "main");
+        let ticket = ready_ticket(&mut desk, &tasks, "SELECT * FROM missing");
+        let mut run = empty_run("run-structured-error");
+        run.status = "error".to_owned();
+        let statement = &mut run.statements[0];
+        statement.sql = "SELECT * FROM missing".to_owned();
+        statement.status = "error".to_owned();
+        statement.message = "no such table: missing".to_owned();
+        statement.error_code = Some("42P01".to_owned());
+        statement.error_at = Some(ErrorAt::Char(14));
+        let raw = "no such table: missing";
+        statement.error = Some(ErrorInfo {
+            source: FailureSource::Server,
+            category: ErrorCategory::MissingObject,
+            raw_message: raw.to_owned(),
+            code: Some("42P01".to_owned()),
+            detail: Some("missing is not in schema main".to_owned()),
+            hint: Some("verify the table name".to_owned()),
+            position: Some(ErrorAt::Char(14)),
+            write_outcome: WriteOutcome::Rejected,
+            effect: StatementEffect::ProvenReadOnly,
+            statement: Some(0),
+            result_set: None,
+            sent_sql: None,
+            inferred: false,
+        });
+        assert!(desk.accept_run(&tasks, &ticket, run));
+        let view = &desk.results()[0];
+        let stored = view.error.as_ref().expect("StatementView 保留结构化 ErrorInfo");
+        assert_eq!(stored.category, ErrorCategory::MissingObject);
+        assert_eq!(stored.raw_message, raw);
+        assert_eq!(stored.code.as_deref(), Some("42P01"));
+        assert_eq!(stored.detail.as_deref(), Some("missing is not in schema main"));
+        assert_eq!(stored.hint.as_deref(), Some("verify the table name"));
+        assert_eq!(stored.write_outcome, WriteOutcome::Rejected);
+        assert_eq!(view.error_code.as_deref(), Some("42P01"));
+    }
+
     fn run_label(begin: &BeginRun) -> String {
         match begin {
             BeginRun::Ready(_) => "ready".to_owned(),

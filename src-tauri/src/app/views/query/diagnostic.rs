@@ -291,6 +291,7 @@ pub fn statement_identity(locale: Locale, statement: Option<usize>, result_set: 
 pub fn render_actions(
     info: &ErrorInfo,
     statement: Option<usize>,
+    pinned: Option<u64>,
     copy: String,
     locatable: bool,
     draft_matches: bool,
@@ -300,13 +301,14 @@ pub fn render_actions(
     locale: Locale,
     entity: &Entity<QueryPane>,
 ) -> AnyElement {
-    render_action_list(info.recovery_actions(), statement, copy, locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity)
+    render_action_list(info.recovery_actions(), statement, pinned, copy, locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_action_list(
     actions: Vec<RecoveryAction>,
     statement: Option<usize>,
+    pinned: Option<u64>,
     copy: String,
     locatable: bool,
     draft_matches: bool,
@@ -319,6 +321,7 @@ fn render_action_list(
     let mut row = div().id(SharedString::from(format!("{id_prefix}-actions"))).test_support().flex().flex_wrap().items_center().gap(px(Space::MD));
     let no_position = i18n::text(locale, "query.diagnostic.reason.noPosition");
     let draft_changed = i18n::text(locale, "query.diagnostic.reason.draftChanged");
+    let has_target = statement.is_some() || pinned.is_some();
     for action in actions {
         let label = i18n::text(locale, action_key(action));
         match action {
@@ -326,14 +329,15 @@ fn render_action_list(
                 let locate = entity.clone();
                 let reason = if !draft_matches {
                     Some(draft_changed.clone())
-                } else if !locatable || statement.is_none() {
+                } else if !locatable || !has_target {
                     Some(no_position.clone())
                 } else {
                     None
                 };
                 let button = kit::danger_soft_button(SharedString::from(locate_id.to_owned()), Some(IconName::Crosshair), label, move |_, _, cx| {
-                    locate.update(cx, |pane, cx| {
-                        pane.perform_diagnostic_action(RecoveryAction::Locate, statement, None, cx);
+                    locate.update(cx, |pane, cx| match pinned {
+                        Some(pin) => pane.perform_pinned_diagnostic_action(pin, RecoveryAction::Locate, None, cx),
+                        None => pane.perform_diagnostic_action(RecoveryAction::Locate, statement, None, cx),
                     });
                 })
                 .xsmall();
@@ -377,11 +381,14 @@ fn render_action_list(
                     _ => format!("{id_prefix}-action"),
                 };
                 let target = entity.clone();
-                let disabled = action == RecoveryAction::Retry && (!draft_matches || statement.is_none());
+                let disabled = action == RecoveryAction::Retry && (!draft_matches || !has_target);
                 let tooltip = if disabled { SharedString::from(draft_changed.clone()) } else { SharedString::from(label.clone()) };
                 row = row.child(
                     kit::tool_button(SharedString::from(id), None, label, move |_, _, cx| {
-                        target.update(cx, |pane, cx| pane.perform_diagnostic_action(action, statement, None, cx));
+                        target.update(cx, |pane, cx| match pinned {
+                            Some(pin) => pane.perform_pinned_diagnostic_action(pin, action, None, cx),
+                            None => pane.perform_diagnostic_action(action, statement, None, cx),
+                        });
                     })
                     .xsmall()
                     .disabled(disabled)
@@ -399,6 +406,7 @@ fn render_action_list(
 pub fn render_body(
     info: &ErrorInfo,
     statement: Option<usize>,
+    pinned: Option<u64>,
     locatable: bool,
     draft_matches: bool,
     raw_id: &str,
@@ -420,7 +428,7 @@ pub fn render_body(
         info.raw_message.clone()
     };
     let copy = copy_text(locale, info);
-    let actions = render_actions(info, statement, copy, locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity);
+    let actions = render_actions(info, statement, pinned, copy, locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity);
     div()
         .flex()
         .flex_col()
@@ -566,7 +574,7 @@ pub fn render_local_card(
     if local.info.source == FailureSource::LocalValidation && !actions.contains(&RecoveryAction::EditTarget) {
         actions.push(RecoveryAction::EditTarget);
     }
-    let action_row = render_action_list(actions, None, local.reason.clone(), false, true, "query-local-locate", "query-local-copy", "query-local", locale, entity);
+    let action_row = render_action_list(actions, None, None, local.reason.clone(), false, true, "query-local-locate", "query-local-copy", "query-local", locale, entity);
     let mut card = div()
         .id("query-local-diagnostic")
         .test_support()

@@ -254,6 +254,7 @@ impl LogPanel<'_> {
                                 let body = diagnostic::render_body(
                                     info,
                                     entry.page,
+                                    None,
                                     locatable,
                                     self.draft_matches,
                                     &raw_id,
