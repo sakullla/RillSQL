@@ -3,6 +3,7 @@
 mod chrome;
 mod close;
 mod conn_import;
+mod context_bar;
 mod conn_import_view;
 mod conn_modal;
 mod conn_page;

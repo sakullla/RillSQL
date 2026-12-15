@@ -1330,15 +1330,18 @@ fn long_copy_is_truncated_but_fully_available_and_never_holds_neighbours(cx: &mu
         assert!(tab.visible());
         assert!(f32::from(tab.bounds().size.width) <= 220.5, "标签宽度 {}", f32::from(tab.bounds().size.width));
         eprintln!(
-            "long copy at 640: tab width={}, status target width={}, strip={}",
+            "long copy at 640: tab width={}, context target width={}, strip={}",
             f32::from(tab.bounds().size.width),
-            f32::from(window.find("status-target").bounds().size.width),
+            f32::from(window.find("context-bar-target").bounds().size.width),
             f32::from(window.find("tabs").bounds().size.width)
         );
         assert_eq!(tab.label(), Some(long_title.as_str()), "截断后仍要能读完整标题");
-        let target = window.find("status-target").bounds();
+        let target = window.find("context-bar-target");
+        let target_label = target.label().unwrap_or_default().to_owned();
+        assert!(target_label.contains(&long_name), "上下文栏目标不能被截断：{target_label}");
+        assert!(target_label.contains("archive_and_settlement_reporting"), "上下文栏应保留完整库名：{target_label}");
+        let target = target.bounds();
         assert!(f32::from(target.origin.x + target.size.width) <= width + 0.5);
-        assert!(f32::from(target.size.width) <= width * 0.45 + 1.);
         let sidebar = window.find("sidebar").bounds();
         assert!(f32::from(sidebar.origin.x + sidebar.size.width) <= width + 0.5);
         assert!(f32::from(sidebar.size.width) <= 234.);
@@ -2614,12 +2617,12 @@ fn renaming_a_connection_updates_focus_fallback_summary_and_short_copy(cx: &mut 
         .update_window(window, |_, window, cx| {
             view.update(cx, |view, cx| view.settle(cx));
             window.render_frame(cx);
-            window.find("status-target").label().map(str::to_owned)
+            window.find("context-bar-target").label().map(str::to_owned)
         })
         .unwrap()
-        .expect("状态栏目标有可读标签");
-    assert!(label.contains("Renamed"), "状态栏焦点回落显示新名：{label}");
-    assert!(!label.contains("笔记"), "状态栏不能残留旧连接名：{label}");
+        .expect("上下文栏目标有可读标签");
+    assert!(label.contains("Renamed"), "上下文栏焦点回落显示新名：{label}");
+    assert!(!label.contains("笔记"), "上下文栏不能残留旧连接名：{label}");
 
     cx.update(|cx| {
         view.update(cx, |view, cx| view.perform(&format!("nav-copy-short:{conn}"), cx));
@@ -7572,17 +7575,19 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
 
             assert!(window.try_find("activity").is_none(), "{width}: 常驻活动栏已移除");
             let nav_id = if view.read(cx).model.shell.sidebar_open { "sidebar-footer-nav" } else { "topbar-nav-compact" };
-            for id in ["toolbar", nav_id, "tabs", "tab-new", "workbench-content", "status"] {
+            for id in ["toolbar", nav_id, "tabs", "tab-new", "context-bar", "workbench-content", "status"] {
                 inside(id, rect(id));
             }
             let toolbar = rect("toolbar");
             let tabs = rect("tabs");
+            let context = rect("context-bar");
             let content = rect("workbench-content");
             let status = rect("status");
-            // 融合顶栏包含工作区页签条，内容区直接紧接顶栏下方且左缘不受活动栏挤压。
-            assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y) - 0.5, "{width}: 页签条落在融合顶栏内");
-            assert!(f32::from(tabs.origin.y + tabs.size.height) <= f32::from(toolbar.origin.y + toolbar.size.height) + 0.5, "{width}: 页签条未超出顶栏");
+            // 应用栏 → 独立页签栏 → 工作项上下文栏 → 正文 → 状态栏，各层按顺序不重叠。
+            assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "{width}: 页签栏位于应用栏下方");
+            assert!(f32::from(context.origin.y) >= f32::from(tabs.origin.y + tabs.size.height) - 0.5, "{width}: 上下文栏位于页签栏下方");
             assert!(f32::from(toolbar.origin.y + toolbar.size.height) <= f32::from(content.origin.y) + 0.5, "{width}");
+            assert!(f32::from(context.origin.y + context.size.height) <= f32::from(status.origin.y) + 0.5, "{width}");
             assert!(f32::from(content.origin.x + content.size.width) <= width + 0.5, "{width}");
             assert!(f32::from(content.origin.y + content.size.height) <= f32::from(status.origin.y) + 0.5, "{width}");
             assert!(f32::from(content.size.width) >= 160., "{width}: 工作区被侧栏挤到 {}", f32::from(content.size.width));
@@ -9428,17 +9433,17 @@ fn narrow_overlay_sidebar_keeps_tree_clicks_off_the_editor_beneath(cx: &mut gpui
         })
         .unwrap();
     assert!(shown, "item 行没有画出来");
-    let (overlay, over_editor) = cx
+    let (overlay, over_workspace) = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let row = window.find(row.clone()).bounds();
-            let editor = window.find("query-editor").bounds();
+            let workspace = window.find("workbench-content").bounds();
             let centre = row.center();
-            (view.read(cx).model.painted().sidebar_overlay, editor.contains(&centre))
+            (view.read(cx).model.painted().sidebar_overlay, workspace.contains(&centre))
         })
         .unwrap();
     assert!(overlay, "640 宽侧栏应是覆盖层");
-    assert!(over_editor, "测试前提：树行正好盖在编辑器上方");
+    assert!(over_workspace, "测试前提：树行盖在工作区上方");
 
     cx.update_window(window, |_, window, cx| window.right_click(row.clone(), cx)).unwrap();
     let place = cx.update(|cx| view.read(cx).model.menu.as_ref().map(|menu| menu.place));
@@ -12503,11 +12508,11 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
             )
         });
         assert_eq!(ids.len(), 3, "{note}: 三个工作项");
-        let topbar_h = cx.update(|cx| view.read(cx).model.shell.density.metrics().topbar_h);
-        let (toolbar, strip, chips, news) = cx
+        let (toolbar, content, strip, chips, news) = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 let toolbar = window.find("toolbar").bounds();
+                let content = window.find("workbench-content").bounds();
                 let strip = window.find("tabs").bounds();
                 let chips = ids
                     .iter()
@@ -12520,22 +12525,22 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
                         )
                     })
                     .collect::<Vec<_>>();
-                (toolbar, strip, chips, window.find("tab-new").bounds())
+                (toolbar, content, strip, chips, window.find("tab-new").bounds())
             })
             .unwrap();
-        let _ = tabs_h;
-        assert!((f32::from(strip.size.height) - topbar_h).abs() < 1.5, "{note}: 融合页签条高度跟随顶栏密度");
+        assert!((f32::from(strip.size.height) - tabs_h).abs() < 1.5, "{note}: 独立页签栏高度跟随密度");
+        assert!(f32::from(strip.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "{note}: 页签栏位于应用栏下方");
         assert!(
-            f32::from(strip.origin.x) >= f32::from(toolbar.origin.x) - 0.5
-                && f32::from(strip.origin.x + strip.size.width) <= f32::from(toolbar.origin.x + toolbar.size.width) + 0.5,
-            "{note}: 融合页签条落在顶栏内部（strip {}..{} toolbar {}..{}）",
+            f32::from(strip.origin.x) >= f32::from(content.origin.x) - 0.5
+                && f32::from(strip.origin.x + strip.size.width) <= f32::from(content.origin.x + content.size.width) + 0.5,
+            "{note}: 页签栏落在工作区内容列内（strip {}..{} content {}..{}）",
             f32::from(strip.origin.x),
             f32::from(strip.origin.x + strip.size.width),
-            f32::from(toolbar.origin.x),
-            f32::from(toolbar.origin.x + toolbar.size.width)
+            f32::from(content.origin.x),
+            f32::from(content.origin.x + content.size.width)
         );
-        assert!(f32::from(strip.origin.x + strip.size.width) <= width + 0.5, "{note}: 页签条不越出视口");
-        let expected_chip_h = f32::from(strip.size.height) - 2. * crate::ui::kit::Space::XS;
+        assert!(f32::from(strip.origin.x + strip.size.width) <= width + 0.5, "{note}: 页签栏不越出视口");
+        let expected_chip_h = f32::from(strip.size.height);
         for (index, (chip, icon, title, close)) in chips.iter().enumerate() {
             let chip_bounds = chip.bounds();
             assert!((f32::from(chip_bounds.size.height) - expected_chip_h).abs() < 1.5, "{note}: 融合页签高度贴合顶栏内边距");
@@ -16206,28 +16211,33 @@ fn topbar_context_status_no_target_picker_and_unified_tab_dirty_dots(cx: &mut gp
     })
     .unwrap();
 
-    // 顶栏 aria_label 修正且标签计数可见。
-    let (toolbar_label, picker_count) = cx
+    // 应用栏 aria_label 修正且标签计数在独立页签栏可见。
+    let (toolbar_label, picker_count, tabs_outside_bar) = cx
         .update_window(window, |_, window, _| {
+            let toolbar = window.find("toolbar").bounds();
+            let tabs = window.find("tabs").bounds();
             (
                 window.find("toolbar").label().map(str::to_owned),
                 window.try_find("tab-picker-count").is_some(),
+                f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5,
             )
         })
         .unwrap();
-    assert_ne!(toolbar_label.as_deref(), Some("新建查询"), "顶栏 aria_label 不再误写为新建查询");
+    assert_ne!(toolbar_label.as_deref(), Some("新建查询"), "应用栏 aria_label 不再误写为新建查询");
     assert!(picker_count, "多标签时标签列表按钮显示计数");
+    assert!(tabs_outside_bar, "工作区页签已移入应用栏下方的独立页签栏");
+    assert!(cx.update_window(window, |_, window, _| window.try_find("status-target").is_none()).unwrap(), "状态栏不再重复目标或目标选择动作");
 
-    // 点击“无目标”状态栏按钮应打开查询目标选择器。
+    // 点击“无目标”上下文栏目标应打开查询目标选择器。
     cx.update_window(window, |_, window, cx| {
-        window.click("status-target", cx);
+        window.click("context-bar-target", cx);
         window.render_frame(cx);
     })
     .unwrap();
     let popover_open = cx.update_window(window, |_, window, _| window.try_find("query-target-popover").is_some()).unwrap();
-    assert!(popover_open, "状态栏无目标分支点击应打开目标选择器");
+    assert!(popover_open, "上下文栏无目标分支点击应打开目标选择器");
 
-    // 绑定生产连接后顶栏呈现活动目标 pill。
+    // 绑定生产连接后上下文栏呈现活动目标，应用栏不再重复目标文本。
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             let mut rec = record_for("prod-1", "ProdDB", Engine::Postgres);
@@ -16243,13 +16253,17 @@ fn topbar_context_status_no_target_picker_and_unified_tab_dirty_dots(cx: &mut gp
             cx.notify();
         });
     });
-    let top_target = cx
+    let (context_target, top_target) = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.try_find("top-target").and_then(|el| el.label().map(str::to_owned))
+            (
+                window.try_find("context-bar-target").and_then(|el| el.label().map(str::to_owned)),
+                window.try_find("top-target").is_some(),
+            )
         })
         .unwrap();
-    assert_eq!(top_target.as_deref(), Some("ProdDB / app"), "顶栏应呈现当前活动目标");
+    assert_eq!(context_target.as_deref(), Some("ProdDB / app"), "上下文栏应呈现当前活动目标");
+    assert!(!top_target, "应用栏不再重复活动目标");
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -16672,10 +16686,11 @@ fn zero_rail_overlay_sidebar_and_integrated_topbar_tabs(cx: &mut gpui_kit::TestA
         assert!(f32::from(overlay.origin.x).abs() <= 0.5, "窄窗覆盖侧栏左缘应从 0px 起算，实际 {}", f32::from(overlay.origin.x));
         let toolbar = window.find("toolbar").bounds();
         let tabs = window.find("tabs").bounds();
+        let context = window.find("context-bar").bounds();
         let tabs_empty = window.find("tabs-empty").bounds();
-        assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y) - 0.5);
-        assert!(f32::from(tabs.origin.y + tabs.size.height) <= f32::from(toolbar.origin.y + toolbar.size.height) + 0.5);
-        assert!(f32::from(tabs_empty.size.width) >= 24., "融合顶栏右侧留白（tabs-empty）保持可拖拽宽度，实际 {}", f32::from(tabs_empty.size.width));
+        assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "页签栏在应用栏下方独立成层");
+        assert!(f32::from(context.origin.y) >= f32::from(tabs.origin.y + tabs.size.height) - 0.5, "上下文栏位于页签栏下方");
+        assert!(f32::from(tabs_empty.size.width) >= 24., "独立页签栏右侧留白（tabs-empty）保持可拖拽宽度，实际 {}", f32::from(tabs_empty.size.width));
         assert!(window.try_find("top-open-file").is_none(), "减负顶栏不再重复放置打开文件按钮");
         assert!(window.find("sidebar-footer-nav").visible(), "展开的覆盖式侧栏底部提供固定全局导航");
         for id in ["top-sidebar", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings", "top-search", "top-theme"] {
@@ -19331,6 +19346,443 @@ fn snippet_delete_layer_traps_tab_inside_while_it_is_open(cx: &mut gpui_kit::Tes
     })
     .unwrap();
     assert!(snippet.listed(), "取消确认不写盘");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ workspace-chrome 分层与焦点
+
+fn bounds_overlap(a: gpui_kit::Bounds<gpui_kit::Pixels>, b: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+    let overlap_x = f32::from(a.origin.x) + 0.5 < f32::from(b.origin.x + b.size.width)
+        && f32::from(b.origin.x) + 0.5 < f32::from(a.origin.x + a.size.width);
+    let overlap_y = f32::from(a.origin.y) + 0.5 < f32::from(b.origin.y + b.size.height)
+        && f32::from(b.origin.y) + 0.5 < f32::from(a.origin.y + a.size.height);
+    overlap_x && overlap_y
+}
+
+fn inside_bounds(inner: gpui_kit::Bounds<gpui_kit::Pixels>, outer: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+    let eps = 1.0;
+    f32::from(inner.origin.x) + eps >= f32::from(outer.origin.x)
+        && f32::from(inner.origin.y) + eps >= f32::from(outer.origin.y)
+        && f32::from(inner.origin.x + inner.size.width) <= f32::from(outer.origin.x + outer.size.width) + eps
+        && f32::from(inner.origin.y + inner.size.height) <= f32::from(outer.origin.y + outer.size.height) + eps
+}
+
+#[gpui_kit::test]
+fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = sqlite_notes_workbench(cx, false);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.open_bound_query(
+                "SELECT 1".into(),
+                Some("notes".into()),
+                Some("笔记".into()),
+                Some("main".into()),
+                Some("sqlite".into()),
+            );
+            view.settle(cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let toolbar = window.find("toolbar").bounds();
+        let tabs = window.find("tabs").bounds();
+        let context = window.find("context-bar").bounds();
+        let status = window.find("status").bounds();
+        assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "页签栏独立位于应用栏下方");
+        assert!(f32::from(context.origin.y) >= f32::from(tabs.origin.y + tabs.size.height) - 0.5, "上下文栏位于页签栏下方");
+        assert!(f32::from(context.origin.y + context.size.height) <= f32::from(status.origin.y) + 0.5, "上下文栏在正文上方，不压状态栏");
+        assert!(window.try_find("top-target").is_none(), "应用栏不再重复目标文本");
+        assert!(window.try_find("status-target").is_none(), "状态栏不再重复目标或目标选择动作");
+        assert!(window.try_find("status-jobs").is_none(), "状态栏不再显示无归属运行指示");
+        assert!(window.try_find("status-tab-count").is_none(), "页签列表入口只归独立页签栏");
+
+        let target = window.find("context-bar-target");
+        assert!(target.visible(), "上下文栏显示当前工作项目标");
+        let label = target.label().unwrap_or_default().to_owned();
+        assert!(label.contains("笔记") && label.contains("main"), "上下文栏目标完整：{label}");
+        assert!(inside_bounds(target.bounds(), context), "目标在上下文栏内");
+
+        let run = window.find("context-act-run");
+        assert!(run.visible(), "上下文栏提供唯一主运行操作");
+        assert_eq!(run.label(), Some("运行"), "主运行操作有文字标签");
+        assert!(inside_bounds(run.bounds(), context), "主操作在上下文栏内");
+
+        let begin = window.find("tx-begin");
+        assert!(begin.visible(), "自动提交下的手动事务入口在上下文栏");
+        assert!(inside_bounds(begin.bounds(), context), "事务动作归上下文栏");
+        let status_tx = window.find("status-transaction");
+        assert!(status_tx.visible(), "状态栏仅显示事务状态文字");
+        assert!(inside_bounds(status_tx.bounds(), status), "事务状态文字在状态栏内");
+        assert!(!inside_bounds(begin.bounds(), status), "状态栏不承载事务动作");
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |view, cx| view.perform("tx-begin", cx));
+    })
+    .unwrap();
+    assert!(
+        pump_until(cx, window, &view, |view, _| {
+            view.services
+                .connections
+                .transaction_snapshot("notes")
+                .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Active)
+        }),
+        "开始事务落到共享快照"
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let context = window.find("context-bar").bounds();
+        let status = window.find("status").bounds();
+        for id in ["tx-commit", "tx-rollback"] {
+            let el = window.find(id);
+            assert!(el.visible(), "活动事务提供 {id}");
+            assert!(inside_bounds(el.bounds(), context), "{id} 归上下文栏");
+            assert!(!inside_bounds(el.bounds(), status), "{id} 不在状态栏重复");
+        }
+        if window.try_find("transaction-bar").is_some() {
+            assert!(inside_bounds(window.find("transaction-bar").bounds(), context), "事务条位于上下文栏内");
+        }
+    })
+    .unwrap();
+
+    // 当前工作项运行时：上下文栏显示带归属的停止/运行状态，状态栏不再出现全局无归属运行指示。
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            if let Some(tab) = view.model.active_mut() {
+                tab.running = true;
+            }
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let stop = window.find("context-act-stop");
+        assert!(stop.visible(), "运行态上下文栏显示停止操作");
+        assert_eq!(stop.label(), Some("停止"));
+        assert!(window.find("context-run-state").visible(), "运行态在上下文栏内标注");
+        assert!(window.try_find("status-jobs").is_none(), "状态栏不重复无归属运行指示");
+    })
+    .unwrap();
+
+    // 收尾：回滚，避免把活动事务留给同一服务；临时目录可清理。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            if let Some(tab) = view.model.active_mut() {
+                tab.running = false;
+            }
+            view.perform("tx-rollback", cx);
+        });
+    });
+    let _ = pump_until(cx, window, &view, |view, _| {
+        view.services
+            .connections
+            .transaction_snapshot("notes")
+            .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Idle)
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn context_bar_fits_two_lines_across_widths_locales_and_safety_markers(cx: &mut gpui_kit::TestAppContext) {
+    let _interface_locale = InterfaceLocaleGuard::new();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-context-widths-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    for width in [640., 760., 900., 1360.] {
+        for (locale_cmd, run_label, stop_label) in [("locale-zh", "运行", "停止"), ("locale-en", "Run", "Stop")] {
+            let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, width, 900.);
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let mut row = record_for("shop-main", "shop-main", Engine::Postgres);
+                    row.saved.env = "prod".into();
+                    row.saved.read_only = true;
+                    view.model.connections.rows.push(row);
+                    view.model.env_tags.push(crate::connections::model::EnvTag {
+                        id: "prod".into(),
+                        label: "Prod".into(),
+                        tone: "prod".into(),
+                        position: 9,
+                    });
+                    view.perform(locale_cmd, cx);
+                    view.perform("new-query", cx);
+                    let tab = view.model.active_tab.clone().expect("query item");
+                    view.model.set_query_target(
+                        &tab,
+                        Some("shop-main".into()),
+                        Some("shop-main".into()),
+                        Some("analytics_archive".into()),
+                        Some("postgres".into()),
+                    );
+                    cx.notify();
+                });
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let note = format!("{width} {locale_cmd}");
+                let bar = window.find("context-bar");
+                assert!(bar.visible(), "{note}: 上下文栏可见");
+                let bar_bounds = bar.bounds();
+                let viewport = window.viewport_size();
+                assert!(f32::from(bar_bounds.origin.x) >= -0.5 && f32::from(bar_bounds.origin.x + bar_bounds.size.width) <= f32::from(viewport.width) + 0.5, "{note}: 上下文栏不越出视口");
+
+                let target_text = window.find("context-bar-target-text");
+                let target_label = target_text.label().unwrap_or_default().to_owned();
+                assert_eq!(target_label, "shop-main / analytics_archive", "{note}: 关键目标完整不截断");
+                let target_bounds = window.find("context-bar-target").bounds();
+                let actions_bounds = window.find("context-bar-actions").bounds();
+                assert!(inside_bounds(target_bounds, bar_bounds), "{note}: 目标在上下文栏内");
+                assert!(inside_bounds(actions_bounds, bar_bounds), "{note}: 操作在上下文栏内");
+                assert!(!bounds_overlap(target_bounds, actions_bounds), "{note}: 目标与操作不重叠");
+                if super::layout::context_two_line(width as i32) {
+                    assert!(
+                        f32::from(target_bounds.origin.y + target_bounds.size.height) <= f32::from(actions_bounds.origin.y) + 0.5,
+                        "{note}: 窄宽上下文栏自动双行（目标行在上、操作行在下）"
+                    );
+                } else {
+                    let target_center = f32::from(target_bounds.origin.y) + f32::from(target_bounds.size.height) / 2.;
+                    let action_center = f32::from(actions_bounds.origin.y) + f32::from(actions_bounds.size.height) / 2.;
+                    assert!((target_center - action_center).abs() < 2., "{note}: 宽屏目标与操作同处一行");
+                }
+
+                let run = window.find("context-act-run");
+                assert!(run.visible(), "{note}: 主操作可见");
+                assert!(run.label().is_some_and(|label| !label.is_empty()), "{note}: 主操作有文字或可访问名称");
+                assert!(run.label().is_some_and(|label| label.contains(run_label) || label.contains(stop_label)), "{note}: 主操作文案随语言与状态");
+                for id in ["context-act-run-script", "context-act-format", "context-act-explain"] {
+                    let el = window.find(id);
+                    assert!(el.visible(), "{note}: {id} 可见");
+                    assert!(el.label().is_some_and(|label| !label.is_empty()), "{note}: {id} 有可访问名称");
+                    assert!(inside_bounds(el.bounds(), bar_bounds), "{note}: {id} 留在上下文栏内");
+                }
+
+                for id in ["context-env", "context-readonly", "status-readonly", "status-prod"] {
+                    assert!(window.find(id).visible(), "{note}: 安全状态 {id} 与操作区一致");
+                }
+            })
+            .unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn table_context_bar_keeps_schema_target_at_narrow_width(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-table-context-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let mut row = record_for("shop-main", "shop-main", Engine::Postgres);
+            row.saved.env = "prod".into();
+            view.model.connections.rows.push(row);
+            view.model.open_item(
+                WorkItemKind::Table,
+                "shop-main|shop-main|analytics|public|orders|postgres|prod".into(),
+            );
+            view.settle(cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let target = window.find("context-bar-target");
+        let label = target.label().unwrap_or_default().to_owned();
+        assert_eq!(label, "shop-main / analytics / public / orders", "表数据上下文栏保留连接/库/模式/对象完整目标");
+        let bar = window.find("context-bar").bounds();
+        let actions = window.find("context-bar-actions").bounds();
+        assert!(inside_bounds(target.bounds(), bar));
+        assert!(inside_bounds(actions, bar));
+        assert!(!bounds_overlap(target.bounds(), actions), "窄宽目标与操作不重叠");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn focus_returns_after_closing_overlay_sidebar_query_side_overlays_and_secondary_pages(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-focus-return-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.rows.push(record_for("notes", "Notes", Engine::Sqlite));
+            view.perform("new-query", cx);
+            view.settle(cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let editor_focused = |cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle| {
+        cx.update_window(window, |_, window, cx| view.read(cx).query_editor_focused(window, cx)).unwrap()
+    };
+    assert!(editor_focused(cx, window), "起始焦点在查询编辑器");
+
+    // 1) 覆盖式侧栏：点遮罩关闭后焦点回到可见的查询编辑器。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("sidebar", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-overlay").is_some(), "640 窄窗侧栏是覆盖层");
+        let nav = view.read(cx).nav_focus.clone();
+        window.focus(&nav, cx);
+        window.render_frame(cx);
+        window.click("sidebar-scrim", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(!cx.update(|cx| view.read(cx).model.shell.sidebar_open), "点遮罩收起侧栏");
+    cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    assert!(editor_focused(cx, window), "关闭覆盖式侧栏后焦点回到可见的查询编辑器");
+
+    // 2) 查询窄侧栏：外部遮罩关闭后焦点回到查询编辑器。
+    cx.update_window(window, |_, window, cx| {
+        window.click("query-side-toggle", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("query-side-overlay").is_some(), "窄宽查询侧栏以覆盖层打开");
+        let other = view.read(cx).overview_focus.clone();
+        window.focus(&other, cx);
+        window.click("query-side-backdrop", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    assert!(cx.update_window(window, |_, window, _| window.try_find("query-side-overlay").is_none()).unwrap(), "查询窄侧栏已关闭");
+    assert!(editor_focused(cx, window), "关闭查询窄侧栏后焦点回到可见控件");
+
+    // 3) 覆盖层（命令面板）：Esc 关闭后焦点回到原可见控件。
+    cx.update_window(window, |_, window, cx| {
+        window.click("top-search", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(!cx.update(|cx| view.read(cx).model.shell.palette_open), "Esc 关闭命令面板");
+    assert!(editor_focused(cx, window), "关闭覆盖层后焦点回到可见的查询编辑器");
+
+    // 4) 模态焦点陷阱接口：密码框的 Tab 只在对话框内循环，取消后焦点回到可见控件。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.open_password_prompt("notes", false);
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("password-prompt").is_some(), "密码模态打开");
+        let trap = view.read(cx).dialog_focus.clone();
+        assert!(trap.contains_focused(window, cx), "密码模态初始焦点在陷阱容器内");
+        for round in 0..10 {
+            window.press("tab", cx);
+            assert!(trap.contains_focused(window, cx), "第 {round} 次 Tab 逃出密码模态");
+        }
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(cx.update(|cx| view.read(cx).model.password_prompt.is_none()), "Esc 取消密码模态");
+    assert!(editor_focused(cx, window), "关闭密码模态后焦点回到可见的查询编辑器");
+
+    // 5) 从二级页返回工作区后焦点回到可见控件。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("settings", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-page").visible());
+        window.click("settings-back", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.shell.page), AppPage::Workspace, "返回工作区");
+    assert!(editor_focused(cx, window), "从二级页返回后焦点回到可见的查询编辑器");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn special_work_items_and_global_pages_keep_their_entries_under_new_chrome(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-special-tabs-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1200., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("new-query", cx);
+            view.model.open_item(WorkItemKind::Redis, "cache|Cache|db0".into());
+            view.model.open_item(WorkItemKind::Mongo, "docs|Docs|shop".into());
+            view.model.open_item(WorkItemKind::Overview, "pg|Shop|shop|public||postgres|prod".into());
+            view.settle(cx);
+        });
+    });
+    let (ids, active) = cx.update(|cx| {
+        let model = &view.read(cx).model;
+        (
+            model.tabs.iter().map(|tab| (tab.id.clone(), tab.kind)).collect::<Vec<_>>(),
+            model.active_tab.clone(),
+        )
+    });
+    let overview_id = ids
+        .iter()
+        .find_map(|(id, kind)| (*kind == WorkItemKind::Overview).then(|| id.clone()))
+        .expect("overview tab");
+    assert!(ids.iter().any(|(_, kind)| *kind == WorkItemKind::Redis));
+    assert!(ids.iter().any(|(_, kind)| *kind == WorkItemKind::Mongo));
+    assert_eq!(active.as_deref(), Some(overview_id.as_str()), "概览页签为活动项");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("tabs").visible(), "专属工作项仍在统一页签栏");
+        for (id, kind) in &ids {
+            let tab = window.find(gpui_kit::SharedString::from(format!("tab-{id}")));
+            assert!(tab.visible(), "页签 {id} ({kind:?}) 应可见");
+        }
+        assert!(window.find("context-bar").visible(), "概览页仍显示工作项上下文栏");
+        let target = window.find("context-bar-target").label().unwrap_or_default().to_owned();
+        assert_eq!(target, "Shop / shop / public", "概览目标显示连接/库/模式");
+    })
+    .unwrap();
+
+    // 全局页面不显示工作区页签栏/上下文栏，但保留各自专属入口与返回工作台入口。
+    for (command, page, entry) in [
+        ("connections", AppPage::Connections, "conn-new"),
+        ("history", AppPage::History, "history-empty-query"),
+        ("settings", AppPage::Settings, "settings-page"),
+    ] {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.perform(command, cx);
+                if page == AppPage::History {
+                    view.model.history.apply_list(Vec::new(), Vec::new());
+                }
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("tabs").is_none(), "{command} 全局页不显示工作区页签栏");
+            assert!(window.try_find("context-bar").is_none(), "{command} 全局页不显示工作项上下文栏");
+            assert!(window.find(entry).visible(), "{command} 保留专属入口 {entry}");
+            assert!(window.find("topbar-back-workspace").visible(), "{command} 保留返回工作台入口");
+        })
+        .unwrap();
+    }
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("activity-workspace", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tabs").is_some(), "返回工作区后统一页签栏恢复");
+    })
+    .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

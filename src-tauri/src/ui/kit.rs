@@ -859,6 +859,8 @@ pub const FOCUS_RING_W: f32 = 2.;
 pub struct Space;
 
 impl Space {
+    /// 零宽：弹性盒里允许收缩到零（`min_w(px(Space::ZERO))`），不计入间距刻度。
+    pub const ZERO: f32 = 0.;
     /// 图标与文字之间、紧贴的徽标内边距。
     pub const XXS: f32 = 2.;
     /// 行内元素间距、chip 内边距。
@@ -2388,6 +2390,16 @@ pub fn modal_card(id: impl Into<ElementId>, icon_name: IconName, tone: Hsla, tit
 /// 模态底部的按钮行：右对齐，按钮间距统一。
 pub fn modal_actions() -> gpui_kit::Div {
     div().flex().flex_wrap().items_center().justify_end().gap(px(Space::MD))
+}
+
+/// 模态焦点陷阱的标准接口：把对话框注册到 GPUI 的 focus trap，Tab/Shift+Tab 只在容器内循环。
+/// 连接表单与确认/密码层都走这一处，避免每个模态各拼一套焦点容器注册。
+pub fn modal_focus_trap<E>(element: E, id: impl Into<ElementId>, container: &FocusHandle) -> AnyElement
+where
+    E: gpui_kit::InteractiveElement + gpui_kit::ParentElement + gpui_kit::Styled + gpui_kit::Element + 'static,
+{
+    use gpui_kit::base::FocusTrapElement as _;
+    element.focus_trap(id, container).into_any_element()
 }
 
 // ---------------------------------------------------------------- 下拉触发按钮

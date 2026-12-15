@@ -1,10 +1,27 @@
 //! 1360 / 900 / 640 的外壳几何。侧栏在窄窗口改为覆盖，避免把内容挤出视口。
 //! 高度取自共享密度指标，不再和绘制各留一套常量。
 
-use crate::ui::kit::Metrics;
+use crate::ui::kit::{Metrics, Space};
 
-/// 零活动栏极简外壳：常驻左侧活动栏已移除，全局导航轻入口并入统一顶栏。
+/// 零活动栏极简外壳：常驻左侧活动栏已移除，全局导航轻入口并入应用栏。
 pub const RAIL_WIDTH: i32 = 0;
+
+/// 工作项上下文栏在视口窄于该宽度时自动换成两行（目标行 + 操作行）。
+pub const CONTEXT_TWO_LINE_BELOW: i32 = 761;
+
+pub fn context_two_line(width: i32) -> bool {
+    width < CONTEXT_TWO_LINE_BELOW
+}
+
+/// 上下文栏高度：单行取控件高加内边距；窄宽两行（目标行 + 操作行）再加行距。
+pub fn context_bar_height(metrics: Metrics, two_line: bool) -> i32 {
+    let base = metrics.control_h + Space::XS * 2.;
+    if two_line {
+        (metrics.control_h * 2. + Space::SM + Space::XS * 2.).round() as i32
+    } else {
+        base.round() as i32
+    }
+}
 
 /// 对象树侧栏宽度。双击拖拽条回到默认值。
 pub const SIDEBAR_DEFAULT: f32 = 234.;
@@ -47,10 +64,21 @@ pub struct ChromeLayout {
     pub sidebar_mode: SidebarMode,
     pub content_width: i32,
     pub menu_height: i32,
+    /// 应用栏高度（全局导航/命令，不再内嵌工作区页签）。
     pub toolbar_height: i32,
+    /// 独立页签栏高度。
     pub tab_height: i32,
+    /// 工作项上下文栏单行高度；窄宽自动换成两行，实际绘制由弹性换行撑开。
+    pub context_height: i32,
     pub status_height: i32,
     pub overflow: i32,
+}
+
+impl ChromeLayout {
+    /// 工作区纵向分层高度合计（应用栏 + 页签栏 + 上下文栏 + 状态栏）。
+    pub fn workspace_layers_height(&self) -> i32 {
+        self.toolbar_height + self.tab_height + self.context_height + self.status_height
+    }
 }
 
 pub fn layout_with_sidebar(width: i32, sidebar_open: bool, sidebar_width: i32) -> ChromeLayout {
@@ -91,6 +119,7 @@ pub fn layout_with_sidebar(width: i32, sidebar_open: bool, sidebar_width: i32) -
         menu_height: 26,
         toolbar_height: metrics.topbar_h as i32,
         tab_height: metrics.tabs_h as i32,
+        context_height: context_bar_height(metrics, context_two_line(width)),
         status_height: metrics.status_h as i32,
         overflow,
     }
@@ -201,6 +230,32 @@ mod tests {
         assert_eq!(side.sidebar_width, 480);
         assert!(side.content_width >= 160, "{}", side.content_width);
         assert_eq!(side.overflow, 0);
+    }
+
+    #[test]
+    fn workspace_chrome_layers_keep_header_heights_and_two_line_breakpoint() {
+        let metrics = Metrics::standard();
+        for width in [640, 760, 900, 1360] {
+            let layout = layout_with_sidebar(width, false, SIDEBAR_DEFAULT as i32);
+            assert_eq!(layout.toolbar_height, metrics.topbar_h as i32);
+            assert_eq!(layout.tab_height, metrics.tabs_h as i32);
+            assert_eq!(layout.context_height, context_bar_height(metrics, context_two_line(width)));
+            assert_eq!(layout.status_height, metrics.status_h as i32);
+            if context_two_line(width) {
+                assert!(layout.context_height > context_bar_height(metrics, false), "{width}: 窄宽上下文栏换成两行");
+            } else {
+                assert_eq!(layout.context_height, context_bar_height(metrics, false), "{width}: 宽屏单行");
+            }
+            assert_eq!(
+                layout.workspace_layers_height(),
+                layout.toolbar_height + layout.tab_height + layout.context_height + layout.status_height
+            );
+            assert!(layout.workspace_layers_height() <= 190, "{width}: 分层不应把正文压到不可用");
+        }
+        assert!(context_two_line(640));
+        assert!(context_two_line(760));
+        assert!(!context_two_line(900));
+        assert!(!context_two_line(1360));
     }
 
     #[test]

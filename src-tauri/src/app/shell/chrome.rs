@@ -88,9 +88,15 @@ pub(super) fn import_report_notice(title: &str, detail: &str, notes_title: &str,
 pub(super) fn act<S: Into<String>>(id: S, cx: &mut Context<Workbench>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<S> {
     let id: String = id.into();
     let entity = cx.entity().downgrade();
-    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
         if let Some(entity) = entity.upgrade() {
-            entity.update(cx, |this, cx| this.perform(&id, cx));
+            let had_overlay = entity.read_with(cx, |this, cx| this.has_transient_overlay(cx));
+            entity.update(cx, |this, cx| {
+                this.perform(&id, cx);
+                if had_overlay && !this.has_transient_overlay(cx) {
+                    this.restore_focus(window, cx);
+                }
+            });
         }
     }
 }
@@ -282,13 +288,45 @@ impl Workbench {
         }
         if self.seen_page != self.model.shell.page {
             let page = self.model.shell.page;
+            let previous = self.seen_page;
             self.seen_page = page;
-            if matches!(
-                page,
-                AppPage::Settings | AppPage::Connections | AppPage::History | AppPage::Compare | AppPage::Diagram | AppPage::Structure
-            ) {
+            let secondary = |page: AppPage| {
+                matches!(
+                    page,
+                    AppPage::Settings | AppPage::Connections | AppPage::History | AppPage::Compare | AppPage::Diagram | AppPage::Structure
+                )
+            };
+            // 进入二级页与从二级页返回工作区都要把焦点交回可见控件；不能只是单向。
+            if secondary(page) || secondary(previous) {
                 self.restore_pending = true;
             }
+        }
+        // 窄宽查询侧栏从打开变回关闭（Esc、遮罩、关闭按钮）时把焦点还给查询编辑器。
+        {
+            let active_query = self
+                .model
+                .active_tab()
+                .filter(|tab| tab.kind == WorkItemKind::Query)
+                .map(|tab| tab.id.clone());
+            let side_open = active_query.is_some() && self.query.read(cx).side_open();
+            if let Some((previous_tab, was_open)) = self.query_side_seen.take() {
+                if previous_tab.is_some()
+                    && previous_tab == active_query
+                    && was_open
+                    && !side_open
+                    && self.model.shell.page == AppPage::Workspace
+                    && !self.model.has_blocking_dialog()
+                    && self.model.menu.is_none()
+                    && !self.model.shell.palette_open
+                    && !self.model.shell.help_open
+                    && !self.model.exchange_open
+                {
+                    self.model.shell.focus = FocusTarget::Editor;
+                    self.query.update(cx, |pane, _| pane.request_focus());
+                    self.restore_pending = true;
+                }
+            }
+            self.query_side_seen = Some((active_query, side_open));
         }
         if std::mem::take(&mut self.restore_pending) {
             self.restore_focus(window, cx);
@@ -384,22 +422,33 @@ impl Workbench {
                         let sidebar = self.explorer(window, cx);
                         let entity = cx.entity();
                         // 覆盖式侧栏下面压一层轻遮罩：零活动栏下从左缘 0px 起铺满，点遮罩收起侧栏。
-                        // 遮罩从内容区工具栏那一行下面开始铺：工具栏（含计划入口的菜单）必须仍然可点，
-                        // 否则覆盖式侧栏打开时工具栏上的点击会被遮罩吞掉（真实渲染器里 occlude 会挡住下层元素），
-                        // 「实际执行分析」在 640 宽度下就打不开。工具栏高度与查询面板的工具栏同源（tabs_h）。
+                        // 遮罩从内容区页签/上下文/查询工具条下方开始铺，保证工具栏动作（含计划入口）仍可点，
+                        // 否则真实渲染器里 occlude 会把下层点击吞掉。高度先按当前页面的头部层计算。
+                        let m = self.metrics();
+                        let header_top = m.tabs_h
+                            + self.model.layout().context_height as f32
+                            + if self.model.shell.page == AppPage::Workspace
+                                && self.model.tool == WorkTool::Query
+                                && !self.model.show_welcome()
+                            {
+                                m.tabs_h
+                            } else {
+                                0.
+                            };
                         let scrim = div()
                             .id("sidebar-scrim")
                             .test_support()
                             .absolute()
-                            .top(px(self.metrics().tabs_h))
+                            .top(px(header_top))
                             .bottom_0()
                             .left_0()
                             .right_0()
                             .bg(p.scrim_soft)
                             .occlude()
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 entity.update(cx, |this, cx| {
                                     this.model.shell.sidebar_open = false;
+                                    this.restore_visible_focus(window, cx);
                                     this.persist_if_needed(cx);
                                     cx.notify();
                                 });
@@ -891,7 +940,7 @@ impl Workbench {
         }
     }
 
-    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.model.shell.focus {
             FocusTarget::Sidebar if self.model.shell.sidebar_open => window.focus(&self.nav_focus, cx),
             // 查询页的结果网格属于 QueryPane。公开焦点入口是编辑器；表格页才回到活动表页签自己的网格。
@@ -899,6 +948,8 @@ impl Workbench {
             FocusTarget::Grid => {
                 if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
                     pane.update(cx, |pane, _| pane.request_focus());
+                } else {
+                    window.focus(&self.focus, cx);
                 }
             }
             // 结构页将焦点还原给 StructurePane，确保关闭浮层后结构页内快捷键立即恢复。
@@ -912,14 +963,48 @@ impl Workbench {
             FocusTarget::Editor if self.model.tool == super::model::WorkTool::Table => {
                 if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
                     pane.update(cx, |pane, _| pane.request_focus());
+                } else {
+                    window.focus(&self.focus, cx);
                 }
             }
-            FocusTarget::Editor => self.query.update(cx, |pane, _| pane.request_focus()),
+            FocusTarget::Editor if self.model.active_tab().is_some_and(|tab| tab.kind == WorkItemKind::Query) => {
+                self.query.update(cx, |pane, _| pane.request_focus())
+            }
+            FocusTarget::Editor if self.model.shell.page == AppPage::Workspace && self.model.active_tab().is_none() => {
+                window.focus(&self.focus, cx)
+            }
+            FocusTarget::Editor if self.model.shell.page == AppPage::Workspace => {
+                // 其他工作项（Redis/Mongo/概览等）没有查询编辑器：焦点落到工作区根，键盘仍可继续操作。
+                window.focus(&self.focus, cx)
+            }
+            // 覆盖式侧栏关闭后原来记录的 Sidebar 焦点已不可见：回到当前工作项的可见控件。
+            FocusTarget::Sidebar => {
+                if self.model.shell.page == AppPage::Workspace {
+                    match self.model.active_tab().map(|tab| tab.kind) {
+                        Some(WorkItemKind::Query) => {
+                            self.model.shell.focus = FocusTarget::Editor;
+                            self.query.update(cx, |pane, _| pane.request_focus());
+                        }
+                        Some(WorkItemKind::Table) => {
+                            self.model.shell.focus = FocusTarget::Grid;
+                            if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                                pane.update(cx, |pane, _| pane.request_focus());
+                            } else {
+                                window.focus(&self.focus, cx);
+                            }
+                        }
+                        _ => window.focus(&self.focus, cx),
+                    }
+                } else {
+                    window.focus(&self.focus, cx);
+                }
+            }
             _ => window.focus(&self.focus, cx),
         }
     }
 
-    /// 活动连接/数据库目标摘要（顶栏与状态栏共用同一份事实源）。
+    /// 活动连接/数据库目标摘要（兼容旧测试与回退摘要；上下文栏使用 `WorkspaceContext`）。
+    #[allow(dead_code)]
     pub(super) fn active_target_summary(&self) -> Option<(String, String, String, String, String, bool, bool)> {
         let tab_target = self.model.active_tab().filter(|tab| tab.connection_id.is_some()).map(|tab| {
             (
@@ -950,16 +1035,12 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let page = self.model.shell.page;
-        let tool = self.model.tool;
         let dark = matches!(self.model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark);
         let theme_next = if dark { "theme-light" } else { "theme-dark" };
         let narrow = self.model.viewport_width <= 760;
         let compact_search = self.model.viewport_width < 960;
         let entity = cx.entity();
-        let tool_view = (page == AppPage::Workspace && matches!(tool, WorkTool::Table | WorkTool::Redis | WorkTool::Mongo | WorkTool::Overview))
-            || matches!(page, AppPage::Structure | AppPage::Compare | AppPage::Diagram);
         let in_workspace = !matches!(page, AppPage::Connections | AppPage::History | AppPage::Settings);
-        let show_tabs = in_workspace && (!self.model.show_welcome() || tool_view || !self.model.tabs.is_empty());
         let sidebar_visible = self.model.shell.sidebar_open && matches!(page, AppPage::Workspace | AppPage::Structure | AppPage::Compare | AppPage::Diagram);
         let show_compact_nav = !sidebar_visible;
 
@@ -997,109 +1078,62 @@ impl Workbench {
             .items_center()
             .gap(px(Space::SM))
             .child(controls(
-                kit::icon_button("top-sidebar", IconName::PanelLeft, self.t("shell.command.toggleSidebar"), act("sidebar", cx))
-                    .selected(self.model.shell.sidebar_open)
-                    .into_any_element(),
+                kit::icon_button("top-sidebar", IconName::PanelLeft, self.t("shell.command.toggleSidebar"), cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.perform("sidebar", cx);
+                    if this.model.shell.sidebar_open {
+                        this.restore_focus(window, cx);
+                    } else {
+                        this.restore_visible_focus(window, cx);
+                    }
+                }))
+                .selected(self.model.shell.sidebar_open)
+                .into_any_element(),
             ))
             .children(compact_nav);
 
-        // 中央区：工作区态整块让给融合工作区页签条；非工作区页展示极简面包屑标题与“返回工作台”轻按钮。
-        let center: AnyElement = if show_tabs {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .child(
-                    gpui_kit::AnyView::from(self.tab_strip_host.clone())
-                        .cached(gpui_kit::StyleRefinement::default().flex_1().min_w_0().w_full().h_full()),
-                )
-                .into_any_element()
-        } else {
-            let page_label: Option<SharedString> = match page {
-                AppPage::Connections => Some(self.t("connections.page.title")),
-                AppPage::History => Some(self.t("history.page.titleRuns")),
-                AppPage::Settings => Some(self.t("shell.settings.title")),
-                _ => None,
-            };
-            let show_back = !in_workspace && !narrow;
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(Space::SM))
-                .child(brand_mark(TypeScale::XL, &p))
-                .when(!narrow, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(TypeScale::SM))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child("RillSQL"),
-                    )
-                })
-                .when_some(page_label.filter(|_| !narrow), |this, label| {
-                    this.child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child("/"))
-                        .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(label))
-                })
-                .when(show_back, |this| {
-                    this.child(controls(
-                        kit::tool_button(
-                            "topbar-back-workspace",
-                            Some(IconName::ArrowLeft),
-                            self.t("shell.nav.backToWorkspace"),
-                            act("back-workspace", cx),
-                        )
-                        .xsmall()
-                        .into_any_element(),
-                    ))
-                })
-                .into_any_element()
+        // 中央区：应用栏只承载全局导航/命令；工作区页签已移到独立页签栏，不再挤占这里。
+        let page_label: Option<SharedString> = match page {
+            AppPage::Connections => Some(self.t("connections.page.title")),
+            AppPage::History => Some(self.t("history.page.titleRuns")),
+            AppPage::Settings => Some(self.t("shell.settings.title")),
+            _ => None,
         };
-
-        // 生产环境目标醒目紧凑提醒（普通环境的目标已在查询条与状态栏里，不重复占据顶栏）。
-        let top_target = self.active_target_summary().and_then(|(_, engine, name, database, env, missing, _)| {
-            let is_prod = super::danger::env_is_prod(&env, Some(&self.model.env_tags));
-            if !is_prod {
-                return None;
-            }
-            let label = SharedString::from(if database.is_empty() { name } else { format!("{name} / {database}") });
-            let max_w = if narrow { 116. } else { 196. };
-            Some(controls(
-                kit::interactive_states(div().id("top-target"), &p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(if missing { SharedString::from(format!("{label} · {}", self.t("ui.query.targetMissing"))) } else { label.clone() })
-                    .tooltip_text(if missing { self.t("ui.query.targetMissing") } else { self.t("ui.status.switchTargetHint") })
-                    .h(px(m.control_h - 2.))
-                    .max_w(px(max_w))
-                    .px(px(Space::SM))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .rounded(px(Radius::CONTROL))
-                    .border_1()
-                    .border_color(p.danger.opacity(0.45))
-                    .bg(p.danger_soft)
-                    .text_size(px(TypeScale::XS))
-                    .text_color(if missing { p.warn } else { p.danger })
-                    .hover(|style| style.bg(p.danger_soft))
-                    .child(kit::engine_badge(&engine, 14.))
-                    .child(div().min_w_0().truncate().child(label))
-                    .when(missing, |this| this.child(kit::icon(IconName::TriangleAlert, 12., p.warn)))
-                    .children(self.env_pill(&env, &p))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.perform("status-target", cx);
-                        this.restore_focus(window, cx);
-                        this.open_query_target_picker(cx);
-                    }))
+        let show_back = !in_workspace && !narrow;
+        let center: AnyElement = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(Space::SM))
+            .child(brand_mark(TypeScale::XL, &p))
+            .when(!narrow, |this| {
+                this.child(
+                    div()
+                        .text_size(px(TypeScale::SM))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child("RillSQL"),
+                )
+            })
+            .when_some(page_label.filter(|_| !narrow), |this, label| {
+                this.child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child("/"))
+                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(label))
+            })
+            .when(show_back, |this| {
+                this.child(controls(
+                    kit::tool_button(
+                        "topbar-back-workspace",
+                        Some(IconName::ArrowLeft),
+                        self.t("shell.nav.backToWorkspace"),
+                        act("back-workspace", cx),
+                    )
+                    .xsmall()
                     .into_any_element(),
-            ))
-        });
+                ))
+            })
+            .into_any_element();
 
         // 命令面板触发器：宽屏紧凑胶囊（带标题与快捷键），窄屏退化为搜索图标按钮，给页签条留出空间。
         // 组合键读注册表（R5）：改绑后这里显示新组合键。
@@ -1140,7 +1174,6 @@ impl Workbench {
             .flex()
             .items_center()
             .gap(px(Space::XS))
-            .children(top_target)
             .child(
                 div()
                     .flex_none()
@@ -1163,7 +1196,7 @@ impl Workbench {
             .id("toolbar")
             .test_support()
             .role(gpui_kit::Role::Toolbar)
-            .aria_label(self.t("ui.topbar.label"))
+            .aria_label(self.t("shell.appbar.label"))
             .h_full()
             .flex_1()
             .min_w_0()
@@ -2588,7 +2621,7 @@ impl Workbench {
     /// 任一入口（开始、提交、回滚、保存点、隔离/模式）都作用于 R2 的同一个用户事务；命令结果由
     /// 视图执行并推进快照，其他标签在下一帧或轮询兜底时看到同一状态。
     #[inline(never)]
-    fn transaction_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn transaction_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure) {
             return None;
         }
@@ -2620,10 +2653,26 @@ impl Workbench {
         };
         let advanced = self.model.settings.transaction_advanced;
         let idle = state == crate::transaction::TransactionState::Idle;
-        // 自动提交且没有待核对的旧事务时不占一整行：入口在状态栏（见 `status_transaction`）。
-        // 只有打开“高级事务选项”才在空闲时保留这一行，用来改隔离级别与事务模式。
+        // 自动提交且没有待核对的旧事务时，上下文栏只放一个手动提交入口；完整事务条只在
+        // 事务活动或打开“高级事务选项”时展开。状态栏仅显示状态文字，不重复动作。
         if idle && snapshot.unresolved.is_none() && !advanced {
-            return None;
+            if !actions.begin || busy {
+                return None;
+            }
+            let button = kit::secondary_button(transaction::BEGIN, Some(IconName::CircleDot), t("transaction.action.begin"), act(transaction::BEGIN, cx))
+                .small()
+                .tooltip(t("transaction.status.autoTip"));
+            return Some(
+                div()
+                    .id("transaction-quick")
+                    .test_support()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(metrics.control_h))
+                    .child(button)
+                    .into_any_element(),
+            );
         }
         let banner_bg = if idle { p.raised } else { state_bg };
         let mut row = div()
@@ -2631,16 +2680,18 @@ impl Workbench {
             .test_support()
             .debug_selector(|| "transaction-bar".to_owned())
             .flex_none()
+            .w_full()
             .min_h(px(metrics.strip_h()))
-            .px(px(Space::LG))
+            .px(px(Space::SM))
             .py(px(Space::XXS))
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(Space::SM))
+            .rounded(px(Radius::CONTROL))
+            .border_1()
+            .border_color(p.line_soft)
             .bg(banner_bg)
-            .border_b_1()
-            .border_color(p.line)
             .text_size(px(TypeScale::SM))
             .child(kit::status_dot(if idle { p.line_strong } else { state_fg }))
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if idle { p.text_muted } else { state_fg }).child(t(transaction::state_key(state))));
@@ -2743,7 +2794,15 @@ impl Workbench {
                         .disabled(busy),
                 );
         }
-        // 开始事务的入口在状态栏（status_transaction），这里不重复。
+        // 自动提交 + 高级事务选项空闲时仍在这里保留开始入口；状态栏只显示状态文字，不重复动作。
+        if idle && actions.begin {
+            row = row.child(
+                kit::secondary_button(transaction::BEGIN, Some(IconName::CircleDot), t("transaction.action.begin"), act(transaction::BEGIN, cx))
+                    .small()
+                    .tooltip(t("transaction.status.autoTip"))
+                    .disabled(busy),
+            );
+        }
         // 回滚在左、提交在右：提交是这一行唯一的主操作。
         if actions.rollback {
             row = row.child(
@@ -2759,7 +2818,7 @@ impl Workbench {
                     .disabled(busy),
             );
         }
-        let mut column = div().id("transaction-frame").flex().flex_col().child(row);
+        let mut column = div().id("transaction-frame").w_full().flex_none().flex().flex_col().gap(px(Space::XXS)).child(row);
         if let Some(menu) = ui.menu.filter(|_| advanced) {
             let options = match menu {
                 TransactionMenu::Savepoints => self.transaction_savepoint_menu(&snapshot, actions, busy, &p, cx),
@@ -2771,8 +2830,8 @@ impl Workbench {
         Some(column.into_any_element())
     }
 
-    /// 状态栏里的事务入口：自动提交时点一下开启手动事务；事务中只显示状态，提交与回滚在横幅上。
-    fn status_transaction(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 状态栏里的事务状态：只显示文字和状态点，提交/回滚/手动提交动作唯一归上下文栏。
+    fn status_transaction(&self, p: &Palette) -> Option<AnyElement> {
         if !matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure) {
             return None;
         }
@@ -2787,38 +2846,35 @@ impl Workbench {
         if !capabilities.explicit_control {
             return None;
         }
-        let actions = TransactionActions::of(&snapshot, capabilities);
         let busy = self.model.transactions.busy || self.transaction_busy();
         let idle = snapshot.state == crate::transaction::TransactionState::Idle;
-        let (dot, key) = if busy {
-            (p.accent, "transaction.status.busy")
-        } else if idle {
-            (p.line_strong, "transaction.status.auto")
+        let (dot, key, hint) = if busy {
+            (p.accent, "transaction.status.busy", "transaction.state.activeHint")
         } else {
-            (p.accent, "transaction.status.active")
+            match snapshot.state {
+                crate::transaction::TransactionState::Idle => (p.line_strong, "transaction.status.auto", "transaction.state.activeHint"),
+                crate::transaction::TransactionState::Active => (p.accent, "transaction.status.active", "transaction.state.activeHint"),
+                crate::transaction::TransactionState::Aborted => (p.warn, "transaction.state.aborted", "transaction.state.abortedHint"),
+                crate::transaction::TransactionState::Unknown => (p.danger, "transaction.state.unknown", "transaction.state.unknownHint"),
+            }
         };
         let label = self.t(key);
-        let chip = div()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(px(Radius::CONTROL))
-            .px(px(4.))
-            .child(kit::status_dot(dot))
-            .child(label.clone());
-        if idle && actions.begin && !busy {
-            return Some(
-                kit::interactive_states(chip.id(transaction::BEGIN), p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(label)
-                    .tooltip_text(self.t("transaction.status.autoTip"))
-                    .hover(|style| style.bg(p.hover).text_color(p.text))
-                    .on_click(act(transaction::BEGIN, cx))
-                    .into_any_element(),
-            );
-        }
-        Some(chip.id("status-transaction").test_support().when(!idle && !busy, |this| this.text_color(p.accent_text)).into_any_element())
+        Some(
+            div()
+                .id("status-transaction")
+                .test_support()
+                .aria_label(label.clone())
+                .tooltip_text(self.t(hint))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(Radius::CONTROL))
+                .px(px(4.))
+                .when(!idle && !busy, |this| this.text_color(dot))
+                .child(kit::status_dot(dot))
+                .child(label)
+                .into_any_element(),
+        )
     }
     fn transaction_savepoint_menu(
         &self,
@@ -2961,6 +3017,7 @@ impl Workbench {
         if guard.busy {
             dialog = dialog.child(self.t("transaction.busy"));
         }
+        let dialog = kit::modal_focus_trap(dialog, "transaction-guard", &self.dialog_focus);
         backdrop("transaction-guard-backdrop", p.scrim, cx)
             .flex()
             .items_center()
@@ -3056,15 +3113,41 @@ impl Workbench {
                 .child(self.query.clone())
                 .into_any_element()
         };
-        // 工作区页签条已融合进顶栏（`topbar` 中的 `TabStripHost`），这里不再渲染第二层标签栏。
+        // 工作区分层：应用栏（root）→ 独立页签栏 → 工作项上下文栏 → 正文 → 状态栏（root）。
         let _ = window;
-        let transaction = self.transaction_bar(cx);
-        div()
+        let m = self.metrics();
+        let show_tabs = !self.model.show_welcome() || tool_view || !self.model.tabs.is_empty();
+        let mut workspace = div()
+            .id("workspace-shell")
+            .test_support()
             .flex()
             .flex_col()
             .size_full()
-            .children(transaction)
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .min_w(px(Space::ZERO))
+            .min_h(px(Space::ZERO));
+        if show_tabs {
+            workspace = workspace.child(
+                div()
+                    .id("tab-bar")
+                    .test_support()
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(self.t("shell.tabs.tablist"))
+                    .flex_none()
+                    .w_full()
+                    .h(px(m.tabs_h))
+                    .flex()
+                    .items_center()
+                    .child(
+                        gpui_kit::AnyView::from(self.tab_strip_host.clone())
+                            .cached(gpui_kit::StyleRefinement::default().w_full().h_full()),
+                    ),
+            );
+        }
+        if let Some(context) = self.context_bar(cx) {
+            workspace = workspace.child(context);
+        }
+        workspace
+            .child(div().id("workspace-body").flex_1().min_h_0().flex().flex_col().child(body))
             .into_any_element()
     }
 
@@ -3307,6 +3390,9 @@ impl Workbench {
         // 新建入口与页签同一垂直中心、命中范围不小于控件档，单独 occlude 以保留标题栏其余留白可拖拽。
         let new_action = div()
             .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
             .occlude()
             .child(kit::icon_action(
                 "tab-new",
@@ -3326,6 +3412,9 @@ impl Workbench {
         let list_action = div()
             .relative()
             .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
             .occlude()
             .child(
                 kit::interactive_states(div().id("tab-picker"), &p, self.model.tabs.is_empty())
@@ -3375,7 +3464,8 @@ impl Workbench {
                     .size_full(),
             )
             .into_any_element();
-        let strip = tabs::tab_strip_integrated(
+        let metrics = self.metrics();
+        let strip = tabs::tab_strip_with_double_click(
             "tabs",
             self.t("shell.tabs.tablist"),
             "tab-list",
@@ -3383,12 +3473,13 @@ impl Workbench {
             vec![list_action, new_action],
             &self.tab_scroll,
             reveal,
+            &metrics,
             &p,
             Some(kit::click({
                 let entity = cx.entity().downgrade();
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    // 双击页签条右侧空白新建查询时阻止继续冒泡到标题栏双击缩放，
-                    // 同时保持单次按住拖动可拖拽原生窗口。
+                    // 双击页签栏右侧空白新建查询时阻止继续冒泡到应用栏双击缩放，
+                    // 同时保持单次按住可拖动原生窗口。
                     cx.stop_propagation();
                     if let Some(entity) = entity.upgrade() {
                         entity.update(cx, |this, cx| this.perform("new-query", cx));
@@ -3559,66 +3650,27 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let narrow = self.model.viewport_width < 760;
-        // 目标名可能很长；只压缩这一段，状态提示与右侧光标/选区统计保持在位。
-        let target_max = (self.model.viewport_width as f32 * 0.38).max(120.);
-        // 目标：活动工作项自己的连接；没有工作项时（欢迎页、历史、设置）落到对象树里选中的连接，
-        // 免得树上明明选着一条已连接的库，状态栏却说“未选择连接”。
-        let target: AnyElement = match self.active_target_summary() {
-            Some((_, engine, name, database, env, missing, read_only)) => {
-                let label = SharedString::from(if database.is_empty() { name } else { format!("{name} / {database}") });
-                let tone = env_tone(&env, &self.model.env_tags);
-                let env_bar_color = env_shown(&env).then(|| kit::env_tint(tone, &p)).flatten().map(|(fg, _)| fg);
-                let is_prod = super::danger::env_is_prod(&env, Some(&self.model.env_tags));
-                kit::interactive_states(div().id("status-target"), &p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(if missing { SharedString::from(format!("{label} · {}", self.t("ui.query.targetMissing"))) } else { label.clone() })
-                    .tooltip_text(if missing { self.t("ui.query.targetMissing") } else { self.t("ui.status.switchTargetHint") })
-                    .when(missing, |this| this.text_color(p.warn))
-                    .when(!missing && is_prod, |this| this.bg(p.danger_soft.opacity(0.65)).text_color(p.danger))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::SM))
-                    .min_w_0()
-                    .max_w(px(target_max))
-                    .rounded(px(Radius::CONTROL))
-                    .px(px(Space::XS))
-                    .hover(|style| style.bg(if is_prod { p.danger_soft } else { p.hover }).text_color(if is_prod { p.danger } else { p.text }))
-                    .when_some(env_bar_color, |this, color| {
-                        this.child(div().flex_none().w(px(Space::XXS)).h(px(kit::IconSize::INLINE)).rounded(px(Radius::TAG)).bg(color))
-                    })
-                    .child(kit::engine_badge(&engine, kit::IconSize::CONTROL))
-                    .child(div().min_w_0().truncate().child(label))
-                    .when(missing, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.warn)))
-                    .children(self.env_pill(&env, &p))
-                    .children(self.read_only_pill("status-readonly", read_only, &p))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.perform("status-target", cx);
-                        this.restore_focus(window, cx);
-                        this.open_query_target_picker(cx);
-                    }))
-                    .into_any_element()
-            }
-            _ => kit::interactive_states(div().id("status-target"), &p, false)
+        // 状态栏不再重复目标文本或目标选择动作：只保留只读/环境等紧凑安全标记。
+        let safety = self.model.visible_workspace_context();
+        let safety_read_only = safety
+            .as_ref()
+            .and_then(|context| self.read_only_pill("status-readonly", context.read_only, &p));
+        let has_read_only = safety_read_only.is_some();
+        let safety_prod = safety.as_ref().filter(|context| context.prod).map(|context| {
+            let label = self.env_text(&context.env);
+            div()
+                .id("status-prod")
                 .test_support()
-                .role(gpui_kit::Role::Button)
-                .aria_label(self.t("ui.status.noTarget"))
-                .tooltip_text(self.t("ui.status.switchTargetHint"))
-                .flex()
-                .items_center()
-                .gap(px(Space::SM))
-                .rounded(px(Radius::CONTROL))
-                .px(px(Space::XS))
-                .hover(|style| style.bg(p.hover).text_color(p.text))
-                .child(kit::status_dot(p.line_strong))
-                .child(self.t("ui.status.noTarget"))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.perform("status-target", cx);
-                    this.restore_focus(window, cx);
-                    this.open_query_target_picker(cx);
-                }))
-                .into_any_element(),
-        };
+                .role(gpui_kit::Role::Status)
+                .aria_label(label.clone())
+                .tooltip_text(label.clone())
+                .flex_none()
+                .child(kit::pill(label, p.danger, p.danger_soft))
+                .into_any_element()
+        });
+        let has_prod = safety_prod.is_some();
+        let transaction_status = self.status_transaction(&p);
+        let has_transaction = transaction_status.is_some();
         // 提示有时效：换了一句就重新计时；超过 NOTICE_TTL 不再显示，状态栏回到“就绪”。
         let seen = (self.model.notice_key, self.model.notice_detail.clone());
         if seen != self.notice_seen {
@@ -3750,7 +3802,6 @@ impl Workbench {
                     .into_any_element()
             });
 
-        let running = self.model.running_jobs > 0 || self.model.exchange_running || self.model.compare_running || self.model.tabs.iter().any(|tab| tab.running);
         div()
             .id("status")
             .test_support()
@@ -3767,9 +3818,10 @@ impl Workbench {
             .border_color(p.line_soft)
             .text_size(px(TypeScale::XS))
             .text_color(p.text_muted)
-            .child(target)
-            .children(self.status_transaction(&p, cx))
-            .child(kit::vline(&p))
+            .children(safety_prod)
+            .children(safety_read_only)
+            .children(transaction_status)
+            .when(has_read_only || has_prod || has_transaction, |this| this.child(kit::vline(&p)))
             .child(
                 div()
                     .id("status-notice")
@@ -3782,25 +3834,6 @@ impl Workbench {
             )
             .children(selection_chip)
             .children(caret_chip)
-            .when(running, |this| {
-                this.child(
-                    kit::interactive_states(div().id("status-jobs"), &p, false)
-                        .test_support()
-                        .role(gpui_kit::Role::Button)
-                        .aria_label(self.t("query.status.running"))
-                        .tooltip_text(self.t("ui.status.jobsHint"))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::SM))
-                        .rounded(px(Radius::CONTROL))
-                        .px(px(Space::XS))
-                        .hover(|style| style.bg(p.hover).text_color(p.text))
-                        .child(self.spinners.element("status-running", Size::XSmall, Some(p.accent), cx))
-                        .child(self.t("query.status.running"))
-                        .on_click(act("status-jobs", cx)),
-                )
-            })
             // 有新版本、正在下载或待重启：状态栏给一个常驻入口，点开设置里的更新卡片。
             .when(self.model.update.announces(), |this| {
                 use super::update::UpdateStage;
@@ -3852,32 +3885,6 @@ impl Workbench {
                         .child(kit::icon(IconName::CircleAlert, kit::IconSize::INLINE, p.danger))
                         .child(self.t("ui.settings.saveFailed"))
                         .on_click(act("settings", cx)),
-                )
-            })
-            .when(self.model.tabs.len() > 1, |this| {
-                let total = self.model.tabs.len();
-                let current = self
-                    .model
-                    .active_tab
-                    .as_deref()
-                    .and_then(|id| self.model.tabs.iter().position(|tab| tab.id == id))
-                    .map(|idx| idx + 1)
-                    .unwrap_or(1);
-                this.child(
-                    kit::interactive_states(div().id("status-tab-count"), &p, false)
-                        .test_support()
-                        .role(gpui_kit::Role::Button)
-                        .aria_label(self.t("shell.tabs.list"))
-                        .tooltip_text(self.t("shell.tabs.list"))
-                        .flex_none()
-                        .px(px(Space::XS))
-                        .rounded(px(Radius::CONTROL))
-                        .font_features(kit::tabular_figures())
-                        .text_size(px(TypeScale::XS))
-                        .text_color(p.text_faint)
-                        .hover(|style| style.bg(p.hover).text_color(p.text))
-                        .child(SharedString::from(format!("{current} / {total}")))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_tab_picker(window, cx))),
                 )
             })
             .child(
@@ -9425,6 +9432,7 @@ impl Workbench {
                     .child(kit::danger_button("cmd-close-leave", None, self.t("shell.closeGuard.leave"), leave))
                     .child(kit::primary_button("cmd-close-stay", None, self.t("shell.closeGuard.stay"), act("close-stay", cx))),
             );
+        let dialog = kit::modal_focus_trap(dialog, "close-guard", &self.dialog_focus);
         backdrop("close-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9453,6 +9461,7 @@ impl Workbench {
                 .child(kit::secondary_button("cmd-conn-delete-cancel", None, self.t("common.cancel"), act("conn-delete-cancel", cx)))
                 .child(kit::danger_button("cmd-conn-delete-confirm", Some(IconName::Trash), self.t("connections.deleteDialog.confirm"), act("conn-delete-confirm", cx))),
         );
+        let dialog = kit::modal_focus_trap(dialog, "delete-connection", &self.dialog_focus);
         backdrop("delete-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9472,6 +9481,7 @@ impl Workbench {
                 .child(kit::secondary_button("cmd-group-delete-cancel", None, self.t("common.cancel"), act("group-delete-cancel", cx)))
                 .child(kit::danger_button("cmd-group-delete-confirm", Some(IconName::Trash), self.t("ui.group.delete"), act("group-delete-confirm", cx))),
         );
+        let dialog = kit::modal_focus_trap(dialog, "delete-group", &self.dialog_focus);
         backdrop("group-delete-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9492,6 +9502,7 @@ impl Workbench {
                 .child(kit::secondary_button("cmd-open-as-database", Some(IconName::Database), self.t("ui.openFile.asDatabase"), act("open-as-database", cx)))
                 .child(kit::primary_button("cmd-open-as-sql", Some(IconName::FileText), self.t("ui.openFile.asSql"), act("open-as-sql", cx))),
         );
+        let dialog = kit::modal_focus_trap(dialog, "open-choice", &self.dialog_focus);
         backdrop("open-choice-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9506,6 +9517,7 @@ impl Workbench {
                 })))
                 .child(kit::danger_button("cmd-history-clear-confirm", Some(IconName::Trash), self.t("ui.history.clear"), act("history-clear", cx))),
         );
+        let dialog = kit::modal_focus_trap(dialog, "clear-history", &self.dialog_focus);
         backdrop("clear-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9565,6 +9577,7 @@ impl Workbench {
                 .child(kit::secondary_button("cmd-saved-delete-cancel", None, self.t("common.cancel"), act("saved-delete-cancel", cx)))
                 .child(kit::danger_button("cmd-saved-delete-confirm", Some(IconName::Trash), self.t("ui.history.delete"), act("saved-delete", cx))),
         );
+        let dialog = kit::modal_focus_trap(dialog, "delete-saved", &self.dialog_focus);
         backdrop("delete-saved-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9669,6 +9682,7 @@ impl Workbench {
                 kit::modal_actions()
                     .child(kit::secondary_button("cmd-ddl-close", None, self.t("common.close"), act("ddl-close", cx))),
             );
+        let dialog = kit::modal_focus_trap(dialog, "ddl-viewer", &self.dialog_focus);
         backdrop("ddl-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9846,6 +9860,7 @@ impl Workbench {
                         .child(kit::secondary_button("cmd-danger-cancel", None, self.t("common.cancel"), act("danger-cancel", cx)))
                         .child(kit::danger_button("cmd-danger-execute", Some(IconName::TriangleAlert), label, act("danger-execute", cx)).disabled(!ready)),
                 );
+            let dialog = kit::modal_focus_trap(dialog, "danger-confirm", &self.dialog_focus);
             backdrop("danger-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
         })
     }
@@ -9904,6 +9919,7 @@ impl Workbench {
                     .child(kit::secondary_button("cmd-password-cancel", None, self.t("common.cancel"), act("password-cancel", cx)))
                     .child(kit::primary_button("cmd-password-submit", Some(IconName::Plug), self.t("ui.passwordPrompt.connect"), act("password-submit", cx)).disabled(!ready)),
             );
+        let dialog = kit::modal_focus_trap(dialog, "password-prompt", &self.dialog_focus);
         backdrop("password-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -10179,7 +10195,7 @@ fn topbar_nav_item(id: &'static str, icon: IconName, label: SharedString, active
         .into_any_element()
 }
 
-fn item_icon(kind: WorkItemKind) -> IconName {
+pub(super) fn item_icon(kind: WorkItemKind) -> IconName {
     match kind {
         WorkItemKind::Query => IconName::Code,
         WorkItemKind::Table => IconName::Table,

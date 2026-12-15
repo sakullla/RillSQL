@@ -196,6 +196,63 @@ impl WorkItem {
     }
 }
 
+/// 当前工作项的单一目标/安全上下文：上下文栏、状态栏安全标记与页签共享这一份事实源。
+/// 没有活动工作项时可由对象树焦点回退出一个只读展示上下文（`item_id == None`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceContext {
+    pub item_id: Option<String>,
+    pub kind: WorkItemKind,
+    pub title: String,
+    pub connection_id: String,
+    pub connection_name: String,
+    pub database: String,
+    pub schema: String,
+    pub object: String,
+    pub engine: String,
+    pub env: String,
+    pub read_only: bool,
+    pub prod: bool,
+    pub missing: bool,
+    pub connected: Option<LinkStatus>,
+    /// 正在等待连接的连接名；非空时目标行显示“正在连接”而不是把旧目标当作已完成。
+    pub pending_connect: Option<String>,
+    pub running: bool,
+    pub uncommitted: bool,
+    pub submitting: bool,
+}
+
+impl WorkspaceContext {
+    pub fn has_item(&self) -> bool {
+        self.item_id.is_some()
+    }
+
+    /// 上下文栏展示的目标路径：查询保持“连接 / 库”语义，不注入模式；
+    /// 对象页签显示连接 / 库 / 模式 / 对象，Redis/Mongo 显示连接 / 库。
+    pub fn target_path(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let connection = if self.connection_name.trim().is_empty() {
+            self.connection_id.trim()
+        } else {
+            self.connection_name.trim()
+        };
+        if !connection.is_empty() {
+            parts.push(connection.to_owned());
+        }
+        if !self.database.trim().is_empty() {
+            parts.push(self.database.trim().to_owned());
+        }
+        if !matches!(self.kind, WorkItemKind::Query | WorkItemKind::Redis | WorkItemKind::Mongo) {
+            if !self.schema.trim().is_empty() {
+                parts.push(self.schema.trim().to_owned());
+            }
+            if !self.object.trim().is_empty() && self.kind != WorkItemKind::Overview {
+                parts.push(self.object.trim().to_owned());
+            }
+        }
+        parts.join(" / ")
+    }
+}
+
 /// 定位命中行的高亮时长。
 pub const REVEAL_FLASH: std::time::Duration = std::time::Duration::from_millis(1200);
 
@@ -6565,6 +6622,149 @@ impl WorkbenchModel {
         }
     }
 
+    // ------------------------------------------------------------ 工作项上下文
+
+    /// 从活动工作项与连接清单派生唯一的 `WorkspaceContext`；展示字段优先取连接清单的当前值，
+    /// 身份字段来自工作项/规格，草稿、结果与暂存不受影响。
+    fn workspace_context_for_tab(&self, tab: &WorkItem) -> WorkspaceContext {
+        let mut context = WorkspaceContext {
+            item_id: Some(tab.id.clone()),
+            kind: tab.kind,
+            title: tab.title.clone(),
+            connection_id: tab.connection_id.clone().unwrap_or_default(),
+            connection_name: tab.connection_name.clone().unwrap_or_default(),
+            database: tab.database.clone().unwrap_or_default(),
+            schema: String::new(),
+            object: String::new(),
+            engine: tab.engine.clone().unwrap_or_default(),
+            env: String::new(),
+            read_only: false,
+            prod: false,
+            missing: false,
+            connected: None,
+            pending_connect: None,
+            running: tab.running,
+            uncommitted: tab.uncommitted_cells,
+            submitting: tab.submitting_cells,
+        };
+        match tab.kind {
+            WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => {
+                if let Some(target) = tab.spec.as_deref().and_then(ObjectTarget::parse) {
+                    context.connection_id = target.connection_id;
+                    context.connection_name = target.connection_name;
+                    context.database = target.database;
+                    context.schema = target.schema;
+                    if matches!(tab.kind, WorkItemKind::Table | WorkItemKind::Structure) {
+                        context.object = target.name;
+                    }
+                    if !target.engine.is_empty() {
+                        context.engine = target.engine;
+                    }
+                    context.env = target.environment;
+                }
+            }
+            WorkItemKind::Overview => {
+                if let Some(target) = tab.spec.as_deref().and_then(crate::app::views::overview::OverviewTarget::parse) {
+                    context.connection_id = target.connection_id;
+                    context.connection_name = target.connection_name;
+                    context.database = target.database;
+                    context.schema = target.schema;
+                    context.engine = target.engine.as_str().to_owned();
+                    context.env = target.environment;
+                }
+            }
+            WorkItemKind::Redis | WorkItemKind::Mongo => {
+                let mut parts = tab.spec.as_deref().unwrap_or_default().splitn(4, '|');
+                if let Some(id) = parts.next().map(str::trim).filter(|id| !id.is_empty()) {
+                    context.connection_id = id.to_owned();
+                }
+                if let Some(name) = parts.next().map(str::trim).filter(|name| !name.is_empty()) {
+                    context.connection_name = name.to_owned();
+                }
+                if let Some(db) = parts.next().map(str::trim).filter(|db| !db.is_empty()) {
+                    context.database = db.to_owned();
+                }
+            }
+            WorkItemKind::Query => {}
+        }
+        if let Some(row) = self.connections.rows.iter().find(|row| row.saved.id == context.connection_id) {
+            if !row.saved.name.trim().is_empty() {
+                context.connection_name = row.saved.name.clone();
+            }
+            context.env = row.saved.env.clone();
+            context.read_only = row.saved.read_only;
+        } else if self.connections.loaded && !context.connection_id.trim().is_empty() {
+            context.missing = true;
+        }
+        context.prod = super::danger::env_is_prod(&context.env, Some(&self.env_tags));
+        context.connected = self.connections.status.get(&context.connection_id).copied();
+        context.pending_connect = self.pending_target_connection().and_then(|id| {
+            self.connections
+                .rows
+                .iter()
+                .find(|row| row.saved.id == id)
+                .map(|row| row.saved.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .or(Some(id))
+        });
+        context
+    }
+
+    /// 当前活动工作项的上下文；没有活动工作项时为 None。
+    pub fn workspace_context(&self) -> Option<WorkspaceContext> {
+        self.active_tab().map(|tab| self.workspace_context_for_tab(tab))
+    }
+
+    /// 没有活动工作项时由对象树焦点连接回退的展示上下文（仅用于上下文栏/安全标记，不提供工作项动作）。
+    pub fn fallback_workspace_context(&self) -> Option<WorkspaceContext> {
+        if self.active_tab().is_some() {
+            return None;
+        }
+        let (connection_id, engine, connection_name, database) = self.nav_focus_connection_display()?;
+        let mut context = WorkspaceContext {
+            item_id: None,
+            kind: WorkItemKind::Query,
+            title: String::new(),
+            connection_id,
+            connection_name,
+            database: String::new(),
+            schema: String::new(),
+            object: String::new(),
+            engine,
+            env: String::new(),
+            read_only: false,
+            prod: false,
+            missing: false,
+            connected: None,
+            pending_connect: None,
+            running: false,
+            uncommitted: false,
+            submitting: false,
+        };
+        if let Some(row) = self.connections.rows.iter().find(|row| row.saved.id == context.connection_id) {
+            if !row.saved.name.trim().is_empty() {
+                context.connection_name = row.saved.name.clone();
+            }
+            context.env = row.saved.env.clone();
+            context.read_only = row.saved.read_only;
+            if context.database.trim().is_empty() {
+                context.database = database;
+            }
+        } else if self.connections.loaded && !context.connection_id.trim().is_empty() {
+            context.missing = true;
+        } else {
+            context.database = database;
+        }
+        context.prod = super::danger::env_is_prod(&context.env, Some(&self.env_tags));
+        context.connected = self.connections.status.get(&context.connection_id).copied();
+        Some(context)
+    }
+
+    /// 活动工作项上下文优先，其次对象树焦点回退；都没有时为 None。
+    pub fn visible_workspace_context(&self) -> Option<WorkspaceContext> {
+        self.workspace_context().or_else(|| self.fallback_workspace_context())
+    }
+
     // ------------------------------------------------------------ 共享事务控件（ADR-5）
 
     /// 当前业务标签的事务目标：查询、网格与结构共享同一连接；其他工作区不画事务控件。
@@ -8054,6 +8254,7 @@ impl WorkbenchModel {
             node("open-exchange", "Button", "export.open", if self.exchange_open { "expanded" } else { "enabled" }, "open-exchange"),
             node("sidebar", "Navigation", "shell.sidebar.explorer", if self.shell.sidebar_open { "expanded" } else { "collapsed" }, "navigate"),
             node("tabs", "TabList", "shell.tabs.tablist", "selected", "select"),
+            node("context-bar", "Toolbar", "shell.context.title", "enabled", "toolbar"),
             node("status", "Status", "shell.statusbar.noTarget", "live", "status"),
             node("palette", "Dialog", "shell.palette.title", if self.shell.palette_open { "open" } else { "closed" }, "dialog"),
             node("density-compact", "Button", "shell.settings.densityCompact", if self.settings.density == "compact" { "selected" } else { "enabled" }, "set-density"),

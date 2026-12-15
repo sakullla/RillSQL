@@ -89,10 +89,14 @@ pub struct Workbench {
     pub(super) conn_sidebar_focus: FocusHandle,
     /// 连接模态面板自己的焦点：GPUI focus trap 的容器句柄。
     pub(super) modal_focus: FocusHandle,
+    /// 通用模态确认/密码层的焦点陷阱容器句柄（一次只开一层）。
+    pub(super) dialog_focus: FocusHandle,
     /// 模态里每个可交互控件的焦点句柄，按渲染 id 存取。
     pub(super) modal_controls: std::collections::HashMap<String, FocusHandle>,
     /// 这一帧登记过的控件动作：鼠标点击与回车激活读同一份。
     pub(super) modal_actions: std::collections::HashMap<String, super::conn_modal::ModalAction>,
+    /// 上一次渲染时（活动查询工作项, 查询窄侧栏是否打开）：关闭时把焦点还给编辑器。
+    pub(super) query_side_seen: Option<(Option<String>, bool)>,
     close_hooked: bool,
     booted: bool,
     health_task: Option<gpui_kit::Task<()>>,
@@ -460,8 +464,10 @@ impl Workbench {
             conn_launcher_focus: cx.focus_handle().tab_stop(true),
             conn_sidebar_focus: cx.focus_handle().tab_stop(true),
             modal_focus: cx.focus_handle(),
+            dialog_focus: cx.focus_handle(),
             modal_controls: std::collections::HashMap::new(),
             modal_actions: std::collections::HashMap::new(),
+            query_side_seen: None,
             close_hooked: false,
             booted: false,
             health_task: None,
@@ -3830,6 +3836,51 @@ impl Workbench {
 
     pub(super) fn active_query_context(&self) -> bool {
         self.model.shell.page == AppPage::Workspace && self.model.active_tab().is_some_and(|tab| tab.kind == WorkItemKind::Query)
+    }
+
+    /// 覆盖层与临时侧栏关闭后，焦点回到当前页面上真正可见的控件，而不是留在已消失的节点上。
+    pub(super) fn restore_visible_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.shell.page == AppPage::Workspace {
+            match self.model.active_tab().map(|tab| tab.kind) {
+                Some(WorkItemKind::Query) => {
+                    self.model.shell.focus = crate::app::FocusTarget::Editor;
+                    self.query.update(cx, |pane, _| pane.request_focus());
+                }
+                Some(WorkItemKind::Table) => {
+                    self.model.shell.focus = crate::app::FocusTarget::Grid;
+                    if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                        pane.update(cx, |pane, _| pane.request_focus());
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.restore_focus(window, cx);
+    }
+
+    /// 判断外壳当前是否被菜单、面板、模态或确认层遮住（供点击动作关闭浮层后决定是否还焦）。
+    pub(super) fn has_transient_overlay(&self, cx: &App) -> bool {
+        self.model.menu.is_some()
+            || self.model.conn_filter_menu.is_some()
+            || self.model.shell.palette_open
+            || self.model.shell.help_open
+            || self.model.exchange_open
+            || self.model.tag_manager.is_some()
+            || self.model.conn_modal.open
+            || self.model.password_prompt.is_some()
+            || self.model.close_prompt.is_some()
+            || self.model.transaction_guard.is_some()
+            || self.model.connections.confirm_delete
+            || self.model.group_delete.is_some()
+            || !self.model.open_choices.is_empty()
+            || self.model.history.confirm_clear
+            || self.model.history.confirm_delete
+            || self.model.ddl_view.as_ref().is_some_and(|view| !view.copy_only)
+            || self.model.danger.is_some()
+            || self.model.snippets.pending_delete.is_some()
+            || (self.model.shell.page == AppPage::Structure
+                && self.model.tool == WorkTool::Structure
+                && self.structure.read(cx).has_modal_overlay())
     }
 
     /// 来源只取所选工作项的数据：查询来自 QueryPane 的当前语句结果，表来自共享网格。

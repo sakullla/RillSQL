@@ -292,6 +292,10 @@ dict! {
     "common.newConnection" => "新建连接", "New connection";
     "common.openSqlite" => "打开 SQLite 文件", "Open SQLite file";
     "common.retry" => "重试", "Retry";
+    "shell.appbar.label" => "应用栏", "Application bar";
+    "shell.context.title" => "工作项上下文", "Work item context";
+    "shell.context.actions" => "工作项操作", "Work item actions";
+    "shell.context.pending" => "正在连接 {name}", "Connecting to {name}";
     "shell.nav.main" => "主导航", "Main navigation";
     "shell.nav.workspace" => "工作台", "Workbench";
     "shell.nav.connections" => "连接", "Connections";
