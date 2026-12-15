@@ -333,7 +333,7 @@ pub struct QuerySheet {
     pub full_count: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GridMode {
     Table,
     Query,
@@ -652,6 +652,71 @@ pub struct SharedGrid {
     problems_shown: bool,
     /// 最近一次确认写入失败的原因：预览保持打开，失败语句与数据库错误显示在顶部。
     commit_error: Option<CommitFailure>,
+}
+
+/// 一份查询结果/表格网格的呈现与编辑上下文快照（R4/ADR-3）。
+///
+/// 只保存呈现和编辑上下文，不复制当前窗口的数据行；离开当前窗口但仍被暂存引用的行
+/// 以及尚未写入的新增行随快照保留引用，恢复时仍能重放暂存与预览。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridContextSnapshot {
+    mode: GridMode,
+    target: GridTarget,
+    sql: String,
+    column_names: Vec<String>,
+    /// 当前非新增行的内容指纹：同一语句的新批次数据不同时不能把旧上下文套到新结果上。
+    data_signature: u64,
+    selected: bool,
+    anchor_id: String,
+    focus_id: String,
+    anchor: (usize, usize),
+    focus: (usize, usize),
+    regions: Vec<Rect>,
+    minus: Vec<Rect>,
+    scroll: usize,
+    search: String,
+    find_scope: FindScope,
+    find_current: Option<usize>,
+    filters: Vec<FilterDraft>,
+    applied_filters: Vec<FilterDraft>,
+    filter_mode: FilterMode,
+    filter_sql: String,
+    generated_sql: String,
+    applied: FilterSource,
+    applied_sql: String,
+    filter_error: Option<String>,
+    filter_hint: Option<String>,
+    sort: Option<(String, bool)>,
+    hidden: BTreeSet<String>,
+    column_order: Vec<String>,
+    frozen: Option<String>,
+    user_widths: BTreeSet<String>,
+    column_widths: Vec<(String, f32)>,
+    overlays: Vec<Overlay>,
+    /// 当前窗口外仍被暂存引用的行。
+    retained: Vec<Arc<GridRow>>,
+    /// 尚未写入的新增行及其原始位置（按下标插入回来源，保持顺序）。
+    inserted_rows: Vec<(usize, Arc<GridRow>)>,
+    failures: Vec<(String, String)>,
+    cloned: Vec<String>,
+    pristine: HashSet<(String, String)>,
+    batches: Vec<(u64, Vec<(usize, Overlay)>)>,
+    seq: u64,
+    problems: Vec<SubmitProblem>,
+    problems_shown: bool,
+    commit_error: Option<CommitFailure>,
+    preview_open: bool,
+    preview_sql: Vec<String>,
+    preview_ids: Vec<String>,
+    query_located: bool,
+    readonly_reason: String,
+}
+
+impl GridContextSnapshot {
+    /// 这份上下文是否包含尚未提交的暂存覆盖层。
+    pub fn has_uncommitted(&self) -> bool {
+        !self.overlays.is_empty()
+    }
 }
 
 /// 提交前校验发现的一处问题：按稳定行 id 与逻辑列定位，界面据此画红框并逐个定位。
@@ -3648,7 +3713,7 @@ impl SharedGrid {
             statement: None,
             message: message.to_owned(),
             written: WrittenScope::Nothing,
-            error: None,
+            error: Some(crate::grid::local_failure_info("")),
             row_id: None,
             column: None,
         };
@@ -3761,6 +3826,181 @@ impl SharedGrid {
             let _ = self.open_preview();
             self.commit_error = Some(failure);
         }
+    }
+
+    /// 当前非新增数据行（语句/表返回的原始行）的内容指纹：用于拒绝把旧上下文套到新批次上。
+    fn data_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.mode.hash(&mut hasher);
+        self.sql.hash(&mut hasher);
+        self.target.connection_id.hash(&mut hasher);
+        self.target.database.hash(&mut hasher);
+        self.target.schema.hash(&mut hasher);
+        self.target.table.hash(&mut hasher);
+        for column in &self.columns {
+            column.name.hash(&mut hasher);
+        }
+        for row in self.source.iter().filter(|row| !row.inserted) {
+            row.id.hash(&mut hasher);
+            for value in &row.values {
+                value.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// 抓取当前网格的完整编辑上下文：选择/活动格、滚动、查找、筛选草稿与已应用条件、排序、
+    /// 列显隐/顺序/宽度/冻结、暂存覆盖层、保留行、校验/预检问题与失败状态。
+    pub fn snapshot_context(&self) -> GridContextSnapshot {
+        GridContextSnapshot {
+            mode: self.mode,
+            target: self.target.clone(),
+            sql: self.sql.clone(),
+            column_names: self.columns.iter().map(|column| column.name.clone()).collect(),
+            data_signature: self.data_signature(),
+            selected: self.selected,
+            anchor_id: self.anchor_id.clone(),
+            focus_id: self.focus_id.clone(),
+            anchor: self.anchor,
+            focus: self.focus,
+            regions: self.regions.clone(),
+            minus: self.minus.clone(),
+            scroll: self.scroll,
+            search: self.search.clone(),
+            find_scope: self.find_scope,
+            find_current: self.find_current,
+            filters: self.filters.clone(),
+            applied_filters: self.applied_filters.clone(),
+            filter_mode: self.filter_mode,
+            filter_sql: self.filter_sql.clone(),
+            generated_sql: self.generated_sql.clone(),
+            applied: self.applied,
+            applied_sql: self.applied_sql.clone(),
+            filter_error: self.filter_error.clone(),
+            filter_hint: self.filter_hint.clone(),
+            sort: self.sort.clone(),
+            hidden: self.hidden.clone(),
+            column_order: self.column_order.clone(),
+            frozen: self.frozen.clone(),
+            user_widths: self.user_widths.clone(),
+            column_widths: self.columns.iter().map(|column| (column.name.clone(), column.width)).collect(),
+            overlays: self.overlays.clone(),
+            retained: self.retained.clone(),
+            inserted_rows: self
+                .source
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.inserted)
+                .map(|(index, row)| (index, Arc::clone(row)))
+                .collect(),
+            failures: self.failures.clone(),
+            cloned: self.cloned.clone(),
+            pristine: self.pristine.clone(),
+            batches: self.batches.clone(),
+            seq: self.seq,
+            problems: self.problems.clone(),
+            problems_shown: self.problems_shown,
+            commit_error: self.commit_error.clone(),
+            preview_open: self.preview_open,
+            preview_sql: self.preview_sql.clone(),
+            preview_ids: self.preview_ids.clone(),
+            query_located: self.query_located,
+            readonly_reason: self.readonly_reason.clone(),
+        }
+    }
+
+    /// 把快照恢复回当前网格。目标、语句、列清单或数据内容不同则拒绝，避免把旧上下文
+    /// 重新解释到另一份结果上；拒绝时当前状态完全不动。
+    pub fn restore_context(&mut self, snapshot: &GridContextSnapshot) -> bool {
+        if self.mode != snapshot.mode
+            || self.target.connection_id != snapshot.target.connection_id
+            || self.target.database != snapshot.target.database
+            || self.target.schema != snapshot.target.schema
+            || self.target.table != snapshot.target.table
+            || self.target.engine != snapshot.target.engine
+            || self.sql != snapshot.sql
+            || self.columns.len() != snapshot.column_names.len()
+            || self.columns.iter().zip(&snapshot.column_names).any(|(column, name)| column.name != *name)
+            || self.data_signature() != snapshot.data_signature
+        {
+            return false;
+        }
+        // 暂存引用的行必须仍能在这份结果（或快照自己保留的新增/保留行）里找到；找不到就是过期快照。
+        let known_ids: HashSet<&str> = self
+            .source
+            .iter()
+            .filter(|row| !row.inserted)
+            .map(|row| row.id.as_str())
+            .chain(snapshot.inserted_rows.iter().map(|(_, row)| row.id.as_str()))
+            .chain(snapshot.retained.iter().map(|row| row.id.as_str()))
+            .collect();
+        if snapshot.overlays.iter().any(|overlay| !overlay.row_id.is_empty() && !known_ids.contains(overlay.row_id.as_str())) {
+            return false;
+        }
+        if snapshot.overlays.iter().any(|overlay| !overlay.column_name.is_empty() && !snapshot.column_names.iter().any(|name| name == &overlay.column_name)) {
+            return false;
+        }
+        // 列状态。
+        self.hidden = snapshot.hidden.clone();
+        self.column_order = snapshot.column_order.clone();
+        self.frozen = snapshot.frozen.clone();
+        self.user_widths = snapshot.user_widths.clone();
+        for column in &mut self.columns {
+            if let Some((_, width)) = snapshot.column_widths.iter().find(|(name, _)| name == &column.name) {
+                column.width = *width;
+            }
+        }
+        // 查找、筛选、排序。
+        self.search = snapshot.search.clone();
+        self.find_scope = snapshot.find_scope;
+        self.filters = snapshot.filters.clone();
+        self.applied_filters = snapshot.applied_filters.clone();
+        self.filter_mode = snapshot.filter_mode;
+        self.filter_sql = snapshot.filter_sql.clone();
+        self.generated_sql = snapshot.generated_sql.clone();
+        self.applied = snapshot.applied;
+        self.applied_sql = snapshot.applied_sql.clone();
+        self.filter_error = snapshot.filter_error.clone();
+        self.filter_hint = snapshot.filter_hint.clone();
+        self.sort = snapshot.sort.clone();
+        // 暂存与新增行。
+        self.source.retain(|row| !row.inserted);
+        let mut inserted = snapshot.inserted_rows.clone();
+        inserted.sort_by_key(|(index, _)| *index);
+        for (index, row) in inserted {
+            let position = index.min(self.source.len());
+            self.source.insert(position, row);
+        }
+        self.retained = snapshot.retained.clone();
+        self.overlays = snapshot.overlays.clone();
+        self.failures = snapshot.failures.clone();
+        self.cloned = snapshot.cloned.clone();
+        self.pristine = snapshot.pristine.clone();
+        self.batches = snapshot.batches.clone();
+        self.seq = snapshot.seq;
+        self.commit_error = snapshot.commit_error.clone();
+        self.preview_open = snapshot.preview_open;
+        self.preview_sql = snapshot.preview_sql.clone();
+        self.preview_ids = snapshot.preview_ids.clone();
+        self.query_located = snapshot.query_located;
+        self.readonly_reason = snapshot.readonly_reason.clone();
+        self.problems = snapshot.problems.clone();
+        self.problems_shown = snapshot.problems_shown;
+        self.recompute();
+        // 重算会收拢非连续选区并重置滚动；这里按快照恢复完整选择与滚动位置。
+        self.selected = snapshot.selected;
+        self.anchor_id = snapshot.anchor_id.clone();
+        self.focus_id = snapshot.focus_id.clone();
+        self.anchor = snapshot.anchor;
+        self.focus = snapshot.focus;
+        self.regions = snapshot.regions.clone();
+        self.minus = snapshot.minus.clone();
+        self.region_drag = None;
+        self.scroll = snapshot.scroll;
+        self.find_current = snapshot.find_current.filter(|index| *index < self.find_hits.len());
+        self.clamp_scroll();
+        true
     }
 
     pub fn column_names(&self) -> Vec<String> {

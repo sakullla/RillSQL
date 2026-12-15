@@ -1076,3 +1076,175 @@ fn column_panel_rows_offer_sort_fit_and_copy_name(cx: &mut TestAppContext) {
     settle(cx);
     cx.update(|cx| assert!(pane.read(cx).pending_fit.is_empty()));
 }
+
+// ---------------------------------------------------------------- 查询结果上下文快照（ADR-3）
+
+fn query_schema() -> crate::grid::TableSchema {
+    let columns = vec![
+        session::column_of("id", "integer", true),
+        session::column_of("name", "text", false),
+        session::column_of("note", "text", false),
+    ];
+    session::schema_from_parts("sqlite", "", "people", "table", columns, vec!["id".to_owned()]).unwrap()
+}
+
+fn unlocked_query_grid(rows: Vec<Vec<Option<String>>>) -> (SharedGrid, u64) {
+    let mut grid = SharedGrid::new();
+    grid.target = target("people");
+    let token = grid.show_query_sheet_typed(
+        "SELECT id, name, note FROM people",
+        vec!["id".into(), "name".into(), "note".into()],
+        vec!["integer".into(), "text".into(), "text".into()],
+        rows,
+        false,
+        None,
+    );
+    assert!(grid.begin_unlock(true).is_ok());
+    assert!(grid.finish_locate(token, query_schema()));
+    (grid, token)
+}
+
+fn sample_query_rows() -> Vec<Vec<Option<String>>> {
+    vec![
+        vec![Some("1".into()), Some("甲".into()), Some("一".into())],
+        vec![Some("2".into()), Some("乙".into()), Some("二".into())],
+        vec![Some("3".into()), Some("丙".into()), Some("三".into())],
+    ]
+}
+
+#[test]
+fn grid_context_snapshot_round_trips_selection_scroll_filters_sort_columns_and_staging() {
+    let (mut grid, _) = unlocked_query_grid(sample_query_rows());
+    // 暂存一格并打开变更预览。
+    assert_eq!(grid.stage_text(0, 1, Some("甲改".into())), Gate::Writable);
+    let preview = grid.open_preview().unwrap();
+    // 选择、滚动、筛选、排序与列状态。
+    grid.set_filter("name", "ne", "丙");
+    assert_eq!(grid.loaded_len(), 2);
+    grid.set_sort("name", true);
+    grid.select(1, 1, false);
+    grid.scroll_to(1);
+    grid.set_column_width(1, 321.0);
+    assert!(grid.move_column(1, 1));
+    assert!(grid.freeze_to(1));
+    assert!(grid.hide_column(2));
+    let snapshot = grid.snapshot_context();
+    assert!(snapshot.has_uncommitted());
+
+    let (mut restored, _) = unlocked_query_grid(sample_query_rows());
+    assert!(restored.restore_context(&snapshot), "同一结果必须能恢复上下文");
+    assert!(restored.uncommitted(), "暂存覆盖层按行 id/列名恢复");
+    assert_eq!(restored.cell_label(0, 1), "甲改");
+    assert!(restored.preview_open(), "暂存与预览状态一起恢复");
+    assert_eq!(restored.preview_sql(), preview.as_slice());
+    assert_eq!(restored.sort_text(), grid.sort_text());
+    assert_eq!(restored.filters(), grid.filters());
+    assert_eq!(restored.applied_filter_count(), grid.applied_filter_count());
+    assert_eq!(restored.hidden_columns(), grid.hidden_columns());
+    assert_eq!(restored.frozen_column(), grid.frozen_column());
+    assert_eq!(restored.column_width(1), 321.0);
+    assert_eq!(restored.visible_columns(), grid.visible_columns());
+    assert_eq!(restored.selection_ids(), grid.selection_ids());
+    assert_eq!(restored.visible_bounds(), grid.visible_bounds());
+    assert_eq!(restored.loaded_len(), grid.loaded_len());
+
+    // 同一语句的新批次数据不同：旧快照不能套到新结果上。
+    let (mut changed, _) = unlocked_query_grid(vec![
+        vec![Some("1".into()), Some("新数据".into()), Some("一".into())],
+        vec![Some("2".into()), Some("乙".into()), Some("二".into())],
+        vec![Some("3".into()), Some("丙".into()), Some("三".into())],
+    ]);
+    assert!(!changed.restore_context(&snapshot), "数据内容变化后旧上下文必须被拒绝");
+    assert!(!changed.uncommitted(), "拒绝时当前状态不变");
+    assert_eq!(changed.cell_label(0, 1), "新数据");
+}
+
+#[gpui_kit::test]
+fn grid_pane_result_contexts_switch_restore_and_cleanup(cx: &mut TestAppContext) {
+    let (window, pane) = open(cx, 1100., 720.);
+    cx.update(|cx| plant_people(&pane, cx));
+    let sheet_a = QuerySheet {
+        sql: "SELECT id, name FROM people".into(),
+        columns: vec!["id".into(), "name".into()],
+        rows: vec![
+            vec![Some("1".into()), Some("甲".into())],
+            vec![Some("2".into()), Some("乙".into())],
+            vec![Some("3".into()), Some("丙".into())],
+        ],
+        truncated: false,
+        full_count: Some(3),
+    };
+    let sheet_b = QuerySheet {
+        sql: "SELECT id, name FROM people WHERE id <= 2".into(),
+        columns: vec!["id".into(), "name".into()],
+        rows: vec![vec![Some("1".into()), Some("甲".into())], vec![Some("2".into()), Some("乙".into())]],
+        truncated: false,
+        full_count: Some(2),
+    };
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| {
+            pane.activate_result_context("tab-1:0:0", target("people"), sheet_a.clone(), Vec::new(), cx);
+            pane.session.set_filter("name", "ne", "丙");
+            pane.session.hide_column(1);
+            pane.session.freeze_to(0);
+            pane.session.set_column_width(0, 233.0);
+            pane.session.select(1, 0, false);
+            pane.session.scroll_to(1);
+            let expected_a = (
+                pane.session.loaded_len(),
+                pane.session.hidden_columns().len(),
+                pane.session.frozen_column(),
+                pane.session.column_width(0),
+                pane.session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                pane.session.visible_bounds(),
+            );
+            pane.activate_result_context("tab-1:0:1", target("people"), sheet_b.clone(), Vec::new(), cx);
+            assert_eq!(pane.session.loaded_len(), 2, "新结果默认不带旧筛选");
+            pane.session.set_sort("name", true);
+            pane.session.select(0, 1, false);
+            let expected_b = (
+                pane.session.sort_text(),
+                pane.session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+            );
+            // 切回结果 A：先保存 B，再恢复 A 的筛选/列/选择/滚动。
+            pane.activate_result_context("tab-1:0:0", target("people"), sheet_a.clone(), Vec::new(), cx);
+            assert_eq!(
+                (
+                    pane.session.loaded_len(),
+                    pane.session.hidden_columns().len(),
+                    pane.session.frozen_column(),
+                    pane.session.column_width(0),
+                    pane.session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                    pane.session.visible_bounds(),
+                ),
+                expected_a,
+                "结果 A 的筛选/列/选择/滚动随上下文恢复"
+            );
+            // 切回结果 B：B 的排序与选择也保留。
+            pane.activate_result_context("tab-1:0:1", target("people"), sheet_b.clone(), Vec::new(), cx);
+            assert_eq!(
+                (
+                    pane.session.sort_text(),
+                    pane.session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                ),
+                expected_b,
+                "结果 B 的排序与选择保留"
+            );
+            assert_eq!(
+                pane.context_keys(),
+                vec!["tab-1:0:0".to_owned(), "tab-1:0:1".to_owned()],
+                "两份结果上下文各存一份快照"
+            );
+            // 新批次结果数据不同且复用键：旧快照过期被清理，更新后的结果保持默认状态。
+            let changed = QuerySheet { rows: vec![vec![Some("9".into()), Some("新".into())]], ..sheet_b.clone() };
+            assert!(!pane.activate_result_context("tab-1:0:1", target("people"), changed, Vec::new(), cx));
+            assert!(!pane.context_keys().iter().any(|key| key == "tab-1:0:1"), "过期快照要清掉");
+            // 关闭页签清理前缀：该页签所有上下文快照与当前键一并移除。
+            assert_eq!(pane.forget_contexts_with_prefix("tab-1:"), 1);
+            assert!(pane.context_keys().is_empty());
+            assert!(!pane.context_uncommitted());
+        });
+    });
+    let _ = window;
+    settle(cx);
+}

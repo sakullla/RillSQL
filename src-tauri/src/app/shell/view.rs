@@ -43,7 +43,11 @@ enum ExchangeStamp {
 pub struct Workbench {
     pub model: WorkbenchModel,
     pub(super) query: Entity<QueryPane>,
-    pub(super) table: Entity<GridPane>,
+    /// 每个表数据工作项各自持有独立网格：切换页签不再共享/重置同一份选择、筛选、滚动与暂存；
+    /// 关闭表页签时从表里移除并释放实体。
+    pub(super) table_panes: std::collections::HashMap<String, Entity<GridPane>>,
+    /// 网格右键请求交回外壳的统一出口，所有表网格与查询页结果共用。
+    grid_menu_sink: crate::app::views::grid::MenuSink,
     pub(super) structure: Entity<StructurePane>,
     pub(super) admin: Entity<AdminPane>,
     /// 事件 / 函数 / 存储过程 / 触发器的统一编辑器（覆盖在所有页面之上，按需打开）。
@@ -60,8 +64,6 @@ pub struct Workbench {
     applied_tags_revision: u64,
     /// 已按哪一版连接展示字段刷新过查询页的对象索引与目标名称。
     applied_display_revision: u64,
-    /// 共享表格网格当前展示的表规格；暂存必须归属到这张表对应的工作项。
-    table_view_spec: Option<String>,
     /// 交换面板显式选择的来源；切换工作项后按新工作项重建。
     exchange_kind: ExchangeSourceKind,
     exchange_item: Option<String>,
@@ -266,27 +268,10 @@ impl Workbench {
     fn build(window: &mut Window, cx: &mut Context<Self>, services: Arc<AppServices>, boot: bool) -> Self {
         let metadata_gate = Arc::clone(&services.metadata_gate);
         let query = cx.new(|cx| QueryPane::new(Arc::clone(&services), window, cx));
-        let table = cx.new(|cx| GridPane::new(Arc::clone(&services), window, cx));
-        // 外键跳转的出口：网格只算出目标和定位查询，真正打开工作项由外壳负责。
-        // 这条接线就是"跳转"与"只复制 SQL"的区别，所以必须在这里接上，而不是留给网格自己。
-        let nav_owner = cx.entity().downgrade();
-        let struct_owner = cx.entity().downgrade();
-        table.update(cx, |pane, _| {
-            pane.set_navigation_sink(Arc::new(move |navigation: crate::app::views::grid::GridNavigation, cx: &mut App| {
-                if let Some(owner) = nav_owner.upgrade() {
-                    owner.update(cx, |view, cx| view.open_reference(navigation, cx));
-                }
-            }));
-            pane.set_structure_sink(Arc::new(move |cx: &mut App| {
-                if let Some(owner) = struct_owner.upgrade() {
-                    owner.update(cx, |view, cx| view.perform("switch-to-structure", cx));
-                }
-            }));
-        });
         // 单元格右键：表格组件截住了右键，外层的 table-host / editor-host 收不到；
         // 网格把指针位置交过来，这里弹出同一个网格菜单（表数据页与查询结果共用）。
         let menu_owner = cx.entity().downgrade();
-        let grid_menu: crate::app::views::grid::MenuSink = Arc::new(move |position, cx: &mut App| {
+        let grid_menu_sink: crate::app::views::grid::MenuSink = Arc::new(move |position, cx: &mut App| {
             if let Some(owner) = menu_owner.upgrade() {
                 owner.update(cx, |view, cx| {
                     view.menu_at = position;
@@ -294,16 +279,7 @@ impl Workbench {
                 });
             }
         });
-        table.update(cx, |pane, _| pane.set_menu_sink(Arc::clone(&grid_menu)));
-        // 网格里的“提交事务”与顶部事务条同一条命令：状态只由外壳推进。
-        let transaction_owner = cx.entity().downgrade();
-        let transaction_sink: crate::app::views::grid::CommandSink = Arc::new(move |id: &str, cx: &mut App| {
-            if let Some(owner) = transaction_owner.upgrade() {
-                owner.update(cx, |view, cx| view.perform(id, cx));
-            }
-        });
-        table.update(cx, |pane, _| pane.set_transaction_sink(Arc::clone(&transaction_sink)));
-        query.update(cx, |pane, cx| pane.set_grid_menu_sink(grid_menu, cx));
+        query.update(cx, |pane, cx| pane.set_grid_menu_sink(grid_menu_sink.clone(), cx));
         // 编辑器里 Ctrl/⌘+点击对象的出口：查询页只解析出对象，树定位和结构页由外壳负责。
         let definition_owner = cx.entity().downgrade();
         query.update(cx, |pane, _| {
@@ -381,7 +357,6 @@ impl Workbench {
         let palette_owner = cx.entity().downgrade();
         let child_subscriptions = vec![
             cx.observe(&query, |_, _, cx| cx.notify()),
-            cx.observe(&table, |_, _, cx| cx.notify()),
             cx.observe(&admin, |_, _, cx| cx.notify()),
             cx.observe(&object_editor, |_, _, cx| cx.notify()),
             cx.observe(&exchange, |_, _, cx| cx.notify()),
@@ -450,7 +425,8 @@ impl Workbench {
         Self {
             model,
             query,
-            table,
+            table_panes: std::collections::HashMap::new(),
+            grid_menu_sink,
             structure,
             admin,
             object_editor,
@@ -464,7 +440,6 @@ impl Workbench {
             applied_catalog_revision: None,
             applied_tags_revision: 0,
             applied_display_revision: 0,
-            table_view_spec: None,
             exchange_kind: ExchangeSourceKind::Table,
             exchange_item: None,
             exchange_stamp: None,
@@ -656,7 +631,12 @@ impl Workbench {
         if id == "menu-grid" {
             // 网格菜单的条目取决于此刻的格子：表数据页或查询结果里那张网格现报事实。
             let table = self.model.shell.page == crate::app::AppPage::Workspace && self.model.tool == WorkTool::Table;
-            self.model.grid_menu = if table { self.table.read(cx).menu_facts() } else { self.query.read(cx).grid_menu_facts(cx) };
+            let pane = if table { self.active_table_pane(cx).or_else(|| self.first_table_pane()) } else { None };
+            self.model.grid_menu = if table {
+                pane.map(|pane| pane.read(cx).menu_facts()).unwrap_or_default()
+            } else {
+                self.query.read(cx).grid_menu_facts(cx)
+            };
         }
         if id == "menu-results" {
             self.model.results_menu = self.query.read(cx).results_menu_facts();
@@ -1058,7 +1038,7 @@ impl Workbench {
     /// 这里刻意不回退对象树选择，否则右键“对比”会带走树里另一行。
     fn grid_compare_target(&self) -> Option<crate::app::model::ObjectTarget> {
         if self.model.shell.page == crate::app::AppPage::Workspace && self.model.tool == WorkTool::Table {
-            if let Some(target) = self.table_view_spec.as_deref().and_then(crate::app::model::ObjectTarget::parse) {
+            if let Some(target) = self.model.active_tab().and_then(|tab| tab.spec.as_deref()).and_then(crate::app::model::ObjectTarget::parse) {
                 return Some(target);
             }
         }
@@ -1101,7 +1081,8 @@ impl Workbench {
     fn route_shared_grid(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
         let table = self.model.shell.page == crate::app::AppPage::Workspace && self.model.tool == WorkTool::Table;
         if table {
-            self.table.update(cx, |pane, cx| pane.command(id, cx))
+            let pane = self.active_table_pane(cx).or_else(|| self.first_table_pane())?;
+            pane.update(cx, |pane, cx| pane.command(id, cx))
         } else if self.model.shell.page == crate::app::AppPage::Workspace {
             self.query.update(cx, |pane, cx| pane.grid_command(id, cx))
         } else {
@@ -1133,18 +1114,42 @@ impl Workbench {
 
     #[cfg(test)]
     pub fn table_preview(&self, cx: &App) -> (bool, String) {
-        let pane = self.table.read(cx);
+        let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) else {
+            return (false, String::new());
+        };
+        let pane = pane.read(cx);
         (pane.preview_open(), pane.preview_text())
     }
 
     #[cfg(test)]
     pub fn table_cell(&self, row: usize, column: usize, cx: &App) -> String {
-        self.table.read(cx).cell(row, column)
+        let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) else {
+            return String::new();
+        };
+        pane.read(cx).cell(row, column)
     }
 
     #[cfg(test)]
     pub fn table_uncommitted(&self, cx: &App) -> bool {
-        self.table.read(cx).uncommitted()
+        let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) else {
+            return false;
+        };
+        pane.read(cx).uncommitted()
+    }
+
+    #[cfg(test)]
+    pub fn table_pane(&self, cx: &App) -> Option<Entity<GridPane>> {
+        self.active_table_pane(cx).or_else(|| self.first_table_pane())
+    }
+
+    #[cfg(test)]
+    pub fn table_panes_for(&self, id: &str) -> Option<Entity<GridPane>> {
+        self.table_panes.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn table_pane_count(&self) -> usize {
+        self.table_panes.len()
     }
 
     fn query_snaps(&self) -> Vec<TabSnap> {
@@ -1208,7 +1213,9 @@ impl Workbench {
     /// 变了就通知全部子视图重绘，切换密度立即生效。
     fn notify_all_panes(&mut self, cx: &mut Context<Self>) {
         self.query.update(cx, |_, cx| cx.notify());
-        self.table.update(cx, |_, cx| cx.notify());
+        for pane in self.table_panes.values() {
+            pane.update(cx, |_, cx| cx.notify());
+        }
         self.structure.update(cx, |_, cx| cx.notify());
         self.admin.update(cx, |_, cx| cx.notify());
         self.object_editor.update(cx, |_, cx| cx.notify());
@@ -1256,17 +1263,19 @@ impl Workbench {
         let preview_kb = u64::try_from(settings.preview_kb.max(1)).unwrap_or(1);
         let null_copy = settings.null_copy.clone();
         let locale = self.model.locale();
-        let locale_changed = self.table.update(cx, |pane, _| pane.set_locale(locale));
-        self.table.update(cx, |pane, cx| {
-            if locale_changed {
-                cx.notify();
-            }
-            pane.set_page_limit(page_size, cx);
-            // 上限变了就重读表数据并关掉查看面板，旧行列不再按新上限解释。
-            pane.set_preview_kb(preview_kb, cx);
-            pane.set_null_copy(&null_copy);
-            pane.set_empty_hint(settings.empty_display != "blank", cx);
-        });
+        for pane in self.table_panes.values() {
+            let locale_changed = pane.update(cx, |pane, _| pane.set_locale(locale));
+            pane.update(cx, |pane, cx| {
+                if locale_changed {
+                    cx.notify();
+                }
+                pane.set_page_limit(page_size, cx);
+                // 上限变了就重读表数据并关掉查看面板，旧行列不再按新上限解释。
+                pane.set_preview_kb(preview_kb, cx);
+                pane.set_null_copy(&null_copy);
+                pane.set_empty_hint(settings.empty_display != "blank", cx);
+            });
+        }
     }
 
     /// 事件触发：把标签快照交给查询页对齐。编辑器不在这里建，查询页画当前标签时才懒建。
@@ -1364,32 +1373,37 @@ impl Workbench {
         if !self.model.tabs.iter().any(|tab| tab.kind == WorkItemKind::Mongo) {
             self.applied_mongo = None;
         }
-        // 表格项全部关闭后，共享网格里的暂存与旧数据都不再有归属；清掉它，
-        // 避免窗口关闭被幽灵暂存阻塞，也避免重开同一张表时沿用陈旧快照。
-        let has_table_item = self.model.tabs.iter().any(|tab| tab.kind == WorkItemKind::Table);
-        if !has_table_item && self.table_view_spec.is_some() {
-            self.table.update(cx, |pane, cx| pane.clear_sheet(cx));
-            self.applied_tool = None;
-            self.table_view_spec = None;
-        }
-        let table_dirty = self.table.read(cx).uncommitted();
+        // 表页签关闭后释放它自己的网格实体与暂存；最后一个表页签关闭后不残留任何网格。
+        let table_ids: std::collections::HashSet<String> = self
+            .model
+            .tabs
+            .iter()
+            .filter(|tab| tab.kind == WorkItemKind::Table)
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.table_panes.retain(|id, _| table_ids.contains(id));
+        let table_dirty = self.table_panes.values().any(|pane| pane.read(cx).uncommitted());
         let query_dirty = self.query.read(cx).grid_uncommitted(cx);
         let structure_dirty = self.structure.read(cx).pending_changes() > 0;
         let structure_target = self.structure.read(cx).session.target.clone();
+        let active_table_writable = self.active_table_pane(cx).is_some_and(|pane| pane.read(cx).writable());
         self.model.grid_dirty = table_dirty || query_dirty;
-        self.model.grid_writable = self.table.read(cx).writable() || self.query.read(cx).grid_writable(cx);
+        self.model.grid_writable = active_table_writable || self.query.read(cx).grid_writable(cx);
         let active = self.model.active_tab.clone();
-        let table_spec = self.table_view_spec.clone();
         for tab in &mut self.model.tabs {
             match tab.kind {
                 WorkItemKind::Table => {
-                    tab.uncommitted_cells = table_dirty
-                        && table_spec
-                            .as_deref()
-                            // 按对象身份比较：连接改名/环境变化只换展示段，暂存保护不能因此被清掉。
-                            .is_some_and(|spec| tab.spec.as_deref().is_some_and(|tab_spec| same_object_spec(spec, tab_spec)));
+                    if let Some(pane) = self.table_panes.get(&tab.id) {
+                        let pane = pane.read(cx);
+                        tab.uncommitted_cells = pane.uncommitted();
+                        tab.submitting_cells = pane.committing();
+                    } else {
+                        tab.uncommitted_cells = false;
+                        tab.submitting_cells = false;
+                    }
                 }
                 WorkItemKind::Query => {
+                    tab.submitting_cells = false;
                     if query_dirty {
                         if active.as_deref() == Some(tab.id.as_str()) {
                             tab.uncommitted_cells = true;
@@ -1416,6 +1430,85 @@ impl Workbench {
         }
     }
 
+    /// 当前活动表数据工作项的独立网格实体。
+    pub(super) fn active_table_pane(&self, _cx: &App) -> Option<Entity<GridPane>> {
+        let tab = self.model.active_tab()?;
+        (tab.kind == WorkItemKind::Table).then(|| self.table_panes.get(&tab.id).cloned()).flatten()
+    }
+
+    /// 没有活动页签时（测试或手动工具）退回第一个仍存在的表网格。
+    pub(super) fn first_table_pane(&self) -> Option<Entity<GridPane>> {
+        let mut ids: Vec<&String> = self.table_panes.keys().collect();
+        ids.sort();
+        ids.first().and_then(|id| self.table_panes.get(*id).cloned())
+    }
+
+    /// 渲染时创建当前活动表数据页签的独立网格实体并接上外壳出口（实体创建需要真实 Window）。
+    /// 关闭页签后由 sync_grid_flags 释放；非活动页签等切到时再按需创建。
+    fn ensure_visible_table_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.shell.page != AppPage::Workspace || self.model.tool != WorkTool::Table {
+            return;
+        }
+        let Some((tab_id, tab_spec)) = self
+            .model
+            .active_tab()
+            .filter(|tab| tab.kind == WorkItemKind::Table)
+            .map(|tab| (tab.id.clone(), tab.spec.clone().unwrap_or_default()))
+        else {
+            return;
+        };
+        let Some(target) = parse_target(&tab_spec) else {
+            return;
+        };
+        if self.table_panes.contains_key(&tab_id) {
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let services = Arc::clone(&self.services);
+        let menu_sink = self.grid_menu_sink.clone();
+        let pane = cx.new(|cx| GridPane::new(Arc::clone(&services), window, cx));
+        let nav_owner = owner.clone();
+        let struct_owner = owner.clone();
+        let transaction_owner = owner.clone();
+        pane.update(cx, |pane, _| {
+            pane.set_navigation_sink(Arc::new(move |navigation: crate::app::views::grid::GridNavigation, cx: &mut App| {
+                if let Some(owner) = nav_owner.upgrade() {
+                    owner.update(cx, |view, cx| view.open_reference(navigation, cx));
+                }
+            }));
+            pane.set_structure_sink(Arc::new(move |cx: &mut App| {
+                if let Some(owner) = struct_owner.upgrade() {
+                    owner.update(cx, |view, cx| view.perform("switch-to-structure", cx));
+                }
+            }));
+            pane.set_menu_sink(menu_sink);
+            pane.set_transaction_sink(Arc::new(move |id: &str, cx: &mut App| {
+                if let Some(owner) = transaction_owner.upgrade() {
+                    owner.update(cx, |view, cx| view.perform(id, cx));
+                }
+            }));
+        });
+        let subscription = cx.observe(&pane, |_, _, cx| cx.notify());
+        self._child_subscriptions.push(subscription);
+        self.table_panes.insert(tab_id.clone(), pane.clone());
+        let locale = self.model.locale();
+        let page_size = u64::try_from(self.model.settings.page_size.max(1)).unwrap_or(1);
+        let preview_kb = u64::try_from(self.model.settings.preview_kb.max(1)).unwrap_or(1);
+        let null_copy = self.model.settings.null_copy.clone();
+        let empty_hint = self.model.settings.empty_display != "blank";
+        let prod = self.prod_for(&target);
+        pane.update(cx, |pane, cx| {
+            pane.set_locale(locale);
+            pane.set_page_limit(page_size, cx);
+            pane.set_preview_kb(preview_kb, cx);
+            pane.set_null_copy(&null_copy);
+            pane.set_empty_hint(empty_hint, cx);
+            pane.set_prod_target(prod);
+            pane.open_table(target, page_size, cx);
+        });
+        self.applied_tool = Some(format!("Table:{tab_id}"));
+    }
+
     fn ensure_tool(&mut self, cx: &mut Context<Self>) {
         let spec = self.model.table_spec.clone().unwrap_or_default();
         let item = self
@@ -1423,15 +1516,48 @@ impl Workbench {
             .active_tab()
             .map(|tab| format!("{}#{}", tab.id, tab.epoch))
             .unwrap_or_default();
+        // 表数据页：每个表工作项各自持有独立网格，切换页签只换显示的实体，不重读、不清暂存。
+        if self.model.shell.page == AppPage::Workspace && self.model.tool == WorkTool::Table {
+            let Some((tab_id, tab_spec)) = self
+                .model
+                .active_tab()
+                .filter(|tab| tab.kind == WorkItemKind::Table)
+                .map(|tab| (tab.id.clone(), tab.spec.clone().unwrap_or_default()))
+            else {
+                return;
+            };
+            let Some(target) = parse_target(&tab_spec) else {
+                return;
+            };
+            let Some(pane) = self.table_panes.get(&tab_id).cloned() else {
+                return;
+            };
+            let locale = self.model.locale();
+            let prod = self.prod_for(&target);
+            let page_size = u64::try_from(self.model.settings.page_size.max(1)).unwrap_or(1);
+            if !pane.read(cx).bound_to(&target) {
+                pane.update(cx, |pane, cx| {
+                    pane.set_locale(locale);
+                    pane.set_prod_target(prod);
+                    pane.open_table(target, page_size, cx);
+                });
+            } else {
+                pane.update(cx, |pane, cx| {
+                    if pane.set_locale(locale) {
+                        cx.notify();
+                    }
+                    pane.set_prod_target(prod);
+                    if pane.refresh_target_display(&target) {
+                        cx.notify();
+                    }
+                });
+            }
+            self.applied_tool = Some(format!("Table:{tab_id}"));
+            return;
+        }
         // 身份而不是完整规格：连接改名/环境变化只改展示字段，同一对象不重绑、不重读、不丢暂存。
         let key = tool_identity(self.model.tool, &spec);
         if self.applied_tool.as_deref() == Some(key.as_str()) {
-            // 展示段跟着最新规格走（改名/换环境后对比入口等仍读到当前连接名），不重绑、不重读、不丢暂存。
-            if let Some(seen) = self.table_view_spec.as_deref() {
-                if same_object_spec(seen, &spec) {
-                    self.table_view_spec = Some(spec.clone());
-                }
-            }
             return;
         }
         self.applied_tool = Some(key);
@@ -1440,19 +1566,6 @@ impl Workbench {
         };
         let locale = self.model.locale();
         match self.model.tool {
-            WorkTool::Table => {
-                // 同一张表在结构/查询间来回切换时不要重新拉取：重开会清空尚未提交的暂存。
-                if !self.table_view_spec.as_deref().is_some_and(|seen| same_object_spec(seen, &spec)) {
-                    self.table_view_spec = Some(spec.clone());
-                    let page_size = u64::try_from(self.model.settings.page_size.max(1)).unwrap_or(1);
-                    let prod = self.prod_for(&target);
-                    self.table.update(cx, |pane, cx| {
-                        pane.set_locale(locale);
-                        pane.set_prod_target(prod);
-                        pane.open_table(target, page_size, cx);
-                    });
-                }
-            }
             WorkTool::Structure => {
                 let prod = self.prod_for(&target);
                 self.structure.update(cx, |pane, _| {
@@ -1469,7 +1582,7 @@ impl Workbench {
                     pane.bind_item(target, &item);
                 });
             }
-            WorkTool::Query | WorkTool::Redis | WorkTool::Mongo | WorkTool::Overview => {}
+            WorkTool::Table | WorkTool::Query | WorkTool::Redis | WorkTool::Mongo | WorkTool::Overview => {}
         }
     }
 
@@ -1484,10 +1597,14 @@ impl Workbench {
             .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
             .collect();
         // 表数据 / 结构 / 管理页：各自绑定的目标显示。
-        self.table.update(cx, |pane, cx| {
-            let changed = pane.with_session(|session| refresh_grid_target_display(&mut session.target, &rows));
-            if changed { cx.notify(); }
-        });
+        for pane in self.table_panes.values() {
+            pane.update(cx, |pane, cx| {
+                let changed = pane.with_session(|session| refresh_grid_target_display(&mut session.target, &rows));
+                if changed {
+                    cx.notify();
+                }
+            });
+        }
         self.structure.update(cx, |pane, cx| {
             if refresh_grid_target_display(&mut pane.session.target, &rows) { cx.notify(); }
         });
@@ -1638,7 +1755,10 @@ impl Workbench {
     #[cfg(test)]
     pub fn plant_exchange_sheet(&mut self, spec: &str, columns: Vec<String>, rows: Vec<Vec<Option<String>>>, cx: &mut Context<Self>) {
         let target = parse_target(spec).expect("exchange table");
-        self.table.update(cx, |pane, cx| pane.plant_loaded(target, columns, rows, cx));
+        let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) else {
+            return;
+        };
+        pane.update(cx, |pane, cx| pane.plant_loaded(target, columns, rows, cx));
     }
 
     #[cfg(test)]
@@ -1744,20 +1864,42 @@ impl Workbench {
 
     #[cfg(test)]
     pub fn table_banner(&self, cx: &App) -> String {
-        self.table.read(cx).banner()
+        self.active_table_pane(cx)
+            .or_else(|| self.first_table_pane())
+            .map(|pane| pane.read(cx).banner())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
     pub fn commit_table_for_test(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |pane, cx| pane.commit_all_for_test(cx));
+        if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+            pane.update(cx, |pane, cx| pane.commit_all_for_test(cx));
+        }
     }
 
     #[cfg(test)]
     pub fn mark_table_dirty(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |pane, cx| {
-            pane.stage_sample_edit();
-            cx.notify();
-        });
+        if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+            let current = pane.read(cx).session_target();
+            let target = if current.connection_id.is_empty() {
+                crate::app::views::grid::GridTarget {
+                    connection_id: "notes".to_owned(),
+                    connection_name: "笔记".to_owned(),
+                    database: "main".to_owned(),
+                    schema: String::new(),
+                    table: "customers".to_owned(),
+                    engine: "sqlite".to_owned(),
+                    environment: "dev".to_owned(),
+                }
+            } else {
+                current
+            };
+            pane.update(cx, |pane, cx| {
+                pane.stage_sample_edit_for(target);
+                cx.notify();
+            });
+        }
+        self.settle(cx);
     }
 
     #[cfg(test)]
@@ -2608,9 +2750,16 @@ impl Workbench {
             return;
         }
         self.applied_tags_revision = self.model.env_tags_revision;
-        if let Some(target) = self.table_view_spec.as_deref().and_then(parse_target) {
-            let prod = self.prod_for(&target);
-            self.table.update(cx, |pane, cx| {
+        let table_prod: Vec<(Entity<GridPane>, bool)> = self
+            .table_panes
+            .values()
+            .map(|pane| {
+                let target = pane.read(cx).session_target();
+                (pane.clone(), self.prod_for(&target))
+            })
+            .collect();
+        for (pane, prod) in table_prod {
+            pane.update(cx, |pane, cx| {
                 pane.set_prod_target(prod);
                 cx.notify();
             });
@@ -3008,7 +3157,9 @@ impl Workbench {
         }
         let connection = request.target.connection_id.clone();
         self.query.update(cx, |pane, cx| pane.transaction_settled(&connection, cx));
-        self.table.update(cx, |pane, cx| pane.transaction_settled(&connection, cx));
+        for pane in self.table_panes.values() {
+            pane.update(cx, |pane, cx| pane.transaction_settled(&connection, cx));
+        }
         self.structure.update(cx, |pane, cx| {
             pane.transaction_settled(&connection);
             cx.notify();
@@ -3035,7 +3186,9 @@ impl Workbench {
         }
         if changed {
             self.query.update(cx, |_, cx| cx.notify());
-            self.table.update(cx, |_, cx| cx.notify());
+            for pane in self.table_panes.values() {
+                pane.update(cx, |_, cx| cx.notify());
+            }
             self.structure.update(cx, |_, cx| cx.notify());
         }
         changed
@@ -3055,9 +3208,11 @@ impl Workbench {
                 self.model.expand_nav_connection(id);
                 // 恢复出来的表标签可能在连接打开前读过一次并失败：连上后自动重读。
                 let id = id.clone();
-                self.table.update(cx, |pane, cx| {
-                    pane.retry_after_connect(&id, cx);
-                });
+                for pane in self.table_panes.values() {
+                    pane.update(cx, |pane, cx| {
+                        pane.retry_after_connect(&id, cx);
+                    });
+                }
                 self.structure.update(cx, |pane, cx| pane.retry_after_connect(&id, cx));
             }
             let browse = self.pending_browser.take_if(|id| connected.contains(id));
@@ -3642,7 +3797,14 @@ impl Workbench {
         self.sync_exchange_selection();
         let stamp = match self.exchange_kind {
             ExchangeSourceKind::Query => ExchangeStamp::Query(self.exchange_item.clone(), include_rows, self.query.read(cx).exchange_stamp()),
-            ExchangeSourceKind::Table => ExchangeStamp::Table(self.exchange_item.clone(), include_rows, self.table.read(cx).exchange_stamp()),
+            ExchangeSourceKind::Table => {
+                let stamp = self
+                    .active_table_pane(cx)
+                    .or_else(|| self.first_table_pane())
+                    .map(|pane| pane.read(cx).exchange_stamp())
+                    .unwrap_or((GridTarget::default(), (0, 0, 0, false), false));
+                ExchangeStamp::Table(self.exchange_item.clone(), include_rows, stamp)
+            }
         };
         if self.exchange_stamp.as_ref() != Some(&stamp) {
             let source = self.exchange_source(cx, include_rows);
@@ -3702,9 +3864,26 @@ impl Workbench {
                 }
             }
             ExchangeSourceKind::Table => {
-                let (table, columns, truncated) = self.table.read(cx).exchange_metadata();
-                let running = self.table.read(cx).fetching();
-                let preview_bytes = self.table.read(cx).sheet_preview_bytes();
+                let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) else {
+                    return ExchangeSource {
+                        kind: ExchangeSourceKind::Table,
+                        item: self.exchange_item.clone(),
+                        table: None,
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        truncated: false,
+                        running: false,
+                        label: String::new(),
+                        context: String::new(),
+                        preview_bytes: None,
+                        condition: Default::default(),
+                        query: None,
+                    };
+                };
+                let pane = pane.read(cx);
+                let (table, columns, truncated) = pane.exchange_metadata();
+                let running = pane.fetching();
+                let preview_bytes = pane.sheet_preview_bytes();
                 // 只有当前工作项的目标与网格实际表一致时才能把网格当来源；
                 // 结构页、刚切换的表和隐藏的旧表都不能混用列与行。
                 let consistent = match self.model.active_tab() {
@@ -3732,7 +3911,7 @@ impl Workbench {
                         query: None,
                     };
                 }
-                let rows = if include_rows { self.table.read(cx).exchange_sheet().2 } else { Vec::new() };
+                let rows = if include_rows { pane.exchange_sheet().2 } else { Vec::new() };
                 let label = table.as_ref().map(|table| table.table.clone()).unwrap_or_default();
                 let context = table
                     .as_ref()
@@ -3757,7 +3936,7 @@ impl Workbench {
                     context,
                     preview_bytes: Some(preview_bytes),
                     // 全表导出带的就是这一份已应用条件，导出与分页、计数同口径。
-                    condition: self.table.read(cx).exchange_condition(),
+                    condition: pane.exchange_condition(),
                     query: None,
                 }
             }
@@ -4022,7 +4201,14 @@ impl Workbench {
         if let Some(id) = self.structure.update(cx, |pane, _| pane.take_connect_request()) {
             self.model.queue_connect(super::conn_modal::ConnectIntent::new(id, super::conn_modal::ConnectAction::Expand, None));
         }
-        if let Some(id) = self.table.update(cx, |pane, _| pane.take_connect_request()) {
+        let mut table_connect = None;
+        for pane in self.table_panes.values() {
+            if let Some(id) = pane.update(cx, |pane, _| pane.take_connect_request()) {
+                table_connect = Some(id);
+                break;
+            }
+        }
+        if let Some(id) = table_connect {
             self.model.queue_connect(super::conn_modal::ConnectIntent::new(id, super::conn_modal::ConnectAction::Expand, None));
         }
         let Some(id) = self.model.active_tab().and_then(|tab| tab.connection_id.clone()).filter(|id| !id.is_empty()) else {
@@ -4068,6 +4254,8 @@ impl Render for Workbench {
         // 一帧画完，下一批事件重新计数；见 `settle_from_event`。
         self.settle_passes = 0;
         self.settle_deferred = false;
+        // 新打开/切换到的表页签在渲染时按需建立独立网格（实体创建需要真实 Window）。
+        self.ensure_visible_table_pane(window, cx);
         // 唯一的例外：对比页的交接（放入查询页、返回、运行标记）在这里也收一次。只有两次 take 和一次
         // 布尔读取，不遍历、不分配；对比页的按钮直接改它自己的实体，嵌套更新里观察回调还没轮到时，
         // 下一帧仍能拿到交接，关闭窗口的判断也不会读到旧的运行标记。
@@ -4153,15 +4341,16 @@ impl Workbench {
         if let Some((target, is_view)) = self.structure.update(cx, |pane, _| pane.take_dropped_object()) {
             let kind = if is_view { crate::catalog::model::ObjectKind::View } else { crate::catalog::model::ObjectKind::Table };
             self.model.object_dropped(&target.connection_id, &target.database, &target.schema, &target.table, kind);
-            self.table.update(cx, |pane, _| pane.invalidate_schema_cache(&target));
+            for pane in self.table_panes.values() {
+                pane.update(cx, |pane, _| pane.invalidate_schema_cache(&target));
+            }
             self.applied_tool = None;
             self.pump_nav(cx);
         }
         if let Some((old_target, new_name)) = self.structure.update(cx, |pane, _| pane.take_renamed()) {
             self.model.table_renamed(&old_target.connection_id, &old_target.database, &old_target.schema, &old_target.table, &new_name);
-            self.table.update(cx, |pane, _| pane.invalidate_schema_cache(&old_target));
-            if !self.table.read(cx).uncommitted() {
-                self.table_view_spec = None;
+            for pane in self.table_panes.values() {
+                pane.update(cx, |pane, _| pane.invalidate_schema_cache(&old_target));
             }
             self.applied_tool = None;
             self.pump_nav(cx);
@@ -4172,9 +4361,8 @@ impl Workbench {
         }
         if let Some((target, is_view)) = self.structure.update(cx, |pane, _| pane.take_modified()) {
             self.model.table_structure_changed(&target.connection_id, &target.database, &target.schema, &target.table, is_view);
-            self.table.update(cx, |pane, _| pane.invalidate_schema_cache(&target));
-            if !self.table.read(cx).uncommitted() {
-                self.table_view_spec = None;
+            for pane in self.table_panes.values() {
+                pane.update(cx, |pane, _| pane.invalidate_schema_cache(&target));
             }
             self.pump_nav(cx);
         }
@@ -4282,13 +4470,6 @@ fn tool_identity(tool: WorkTool, spec: &str) -> String {
             tool, target.connection_id, target.database, target.schema, target.name, target.engine
         ),
         None => format!("{:?}:{spec}", tool),
-    }
-}
-
-fn same_object_spec(a: &str, b: &str) -> bool {
-    match (ObjectTarget::parse(a), ObjectTarget::parse(b)) {
-        (Some(a), Some(b)) => a.same_target(&b),
-        _ => a == b,
     }
 }
 

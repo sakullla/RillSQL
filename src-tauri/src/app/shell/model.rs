@@ -147,6 +147,8 @@ pub struct WorkItem {
     /// 通过 Mod+S 或另存为已落盘的 SQL 基线，用于清掉未保存脏点并避免关闭误报；不覆盖 last_executed_sql 语义。
     pub saved_sql: Option<String>,
     pub uncommitted_cells: bool,
+    /// 表/查询结果网格正在提交写入：关闭/更新守卫必须等写入结果，不能静默丢失。
+    pub submitting_cells: bool,
     /// 表结构工作项是否有尚未应用的 DDL 变更。
     pub structure_dirty: bool,
     pub cell_note: String,
@@ -172,6 +174,7 @@ impl WorkItem {
             last_executed_sql: None,
             saved_sql: None,
             uncommitted_cells: false,
+            submitting_cells: false,
             structure_dirty: false,
             cell_note: String::new(),
             running: false,
@@ -6740,7 +6743,12 @@ impl WorkbenchModel {
     }
 
     pub fn facts(&self) -> CloseFacts {
-        let running = self.running_jobs > 0 || self.exchange_running || self.compare_running || self.redis_running || self.mongo_running || self.tabs.iter().any(|tab| tab.running);
+        let running = self.running_jobs > 0
+            || self.exchange_running
+            || self.compare_running
+            || self.redis_running
+            || self.mongo_running
+            || self.tabs.iter().any(|tab| tab.running || tab.submitting_cells);
         let uncommitted = self.grid_dirty || self.tabs.iter().any(|tab| tab.uncommitted_cells);
         let draft = self.tabs.iter().any(WorkItem::is_draft_dirty);
         CloseFacts { running, uncommitted, draft }
@@ -6751,7 +6759,7 @@ impl WorkbenchModel {
             return CloseFacts { running: false, uncommitted: false, draft: false };
         };
         CloseFacts {
-            running: tab.running,
+            running: tab.running || tab.submitting_cells,
             uncommitted: tab.uncommitted_cells,
             draft: tab.is_draft_dirty(),
         }
@@ -6763,6 +6771,12 @@ impl WorkbenchModel {
     }
 
     pub fn request_close_tab(&mut self, id: &str) {
+        if self.tabs.iter().any(|tab| tab.id == id && tab.submitting_cells) {
+            self.notice_key = Some("shell.closeGuard.submitting");
+            self.notice_detail.clear();
+            self.close_prompt = None;
+            return;
+        }
         let facts = self.tab_facts(id);
         match evaluate(facts) {
             CloseKind::Allow => self.remove_tab(id),
@@ -6779,6 +6793,11 @@ impl WorkbenchModel {
         if self.release_close {
             self.release_close = false;
             return true;
+        }
+        if self.tabs.iter().any(|tab| tab.submitting_cells) {
+            self.notice_key = Some("shell.closeGuard.windowSubmitting");
+            self.notice_detail.clear();
+            return false;
         }
         let facts = self.facts();
         match evaluate(facts) {
@@ -6826,6 +6845,14 @@ impl WorkbenchModel {
     }
 
     pub fn request_update_install(&mut self) -> Result<(), &'static str> {
+        if self.tabs.iter().any(|tab| tab.submitting_cells) {
+            let key = "shell.update.submitting";
+            self.notice_key = Some(key);
+            if self.update.offer.is_some() {
+                self.update.fail(self.text(key));
+            }
+            return Err(key);
+        }
         match update_block_key(self.facts()) {
             None => Ok(()),
             Some(key) => {
@@ -6910,8 +6937,8 @@ impl WorkbenchModel {
         }
     }
 
-    /// 关闭当前项后选一个不会清空暂存网格的邻居；优先右邻居，其次左邻居，
-    /// 都不安全时退回仍持有暂存的那张表，避免用一次关闭操作丢掉未提交修改。
+    /// 关闭当前项后选一个邻居：优先右侧邻居，其次左侧邻居。表数据页签独立持有网格，
+    /// 切换已不会清空暂存，不再因为别处有未提交修改而改变选择规则。
     fn pick_neighbour(&self, index: Option<usize>) -> Option<(String, WorkItemKind, Option<String>)> {
         let index = index?;
         let candidate = |index: usize| {
@@ -6919,21 +6946,7 @@ impl WorkbenchModel {
                 .get(index)
                 .map(|tab| (tab.id.clone(), tab.kind, tab.spec.clone()))
         };
-        let mut candidates = Vec::new();
-        for offset in [index, index.saturating_sub(1)] {
-            if let Some(item) = candidate(offset) {
-                candidates.push(item);
-            }
-        }
-        for (id, kind, spec) in candidates {
-            if !self.switch_blocked(kind, spec.as_deref()) {
-                return Some((id, kind, spec));
-            }
-        }
-        self.tabs
-            .iter()
-            .find(|tab| tab.kind == WorkItemKind::Table && tab.uncommitted_cells)
-            .map(|tab| (tab.id.clone(), tab.kind, tab.spec.clone()))
+        candidate(index).or_else(|| index.checked_sub(1).and_then(candidate))
     }
 
     fn view_shows(&self, item: &WorkItem) -> bool {
@@ -7089,6 +7102,12 @@ impl WorkbenchModel {
 
     fn close_next_queued(&mut self) {
         while let Some(id) = self.close_batch.first().cloned() {
+            if self.tabs.iter().any(|tab| tab.id == id && tab.submitting_cells) {
+                self.close_batch.remove(0);
+                self.notice_key = Some("shell.closeGuard.submitting");
+                self.notice_detail.clear();
+                continue;
+            }
             match evaluate(self.tab_facts(&id)) {
                 CloseKind::Allow => {
                     self.close_batch.remove(0);
@@ -7142,11 +7161,6 @@ impl WorkbenchModel {
             let _ = self.activate_item(&id);
             return;
         }
-        if self.switch_blocked(kind, Some(spec.as_str())) {
-            self.notice_key = Some("shell.tabs.pendingCells");
-            self.notice_detail.clear();
-            return;
-        }
         let title = self.item_title(kind, &spec);
         let id = self.next_item_id(kind);
         let epoch = next_epoch();
@@ -7174,6 +7188,7 @@ impl WorkbenchModel {
             last_executed_sql: None,
             saved_sql: None,
             uncommitted_cells: false,
+            submitting_cells: false,
             structure_dirty: false,
             cell_note: String::new(),
             running: false,
@@ -7193,23 +7208,8 @@ impl WorkbenchModel {
         refresh_item_display(kind, &spec, &row.saved.name, &row.saved.env).unwrap_or(spec)
     }
 
-    /// 当前表格尚有暂存单元格时，切到另一个表格类工作项会清空共享网格，
-    /// 因此先要求提交或撤销，避免静默丢修改。按对象身份比较：连接名/环境变化不算换表。
-    fn switch_blocked(&self, kind: WorkItemKind, spec: Option<&str>) -> bool {
-        let Some(staged) = self
-            .tabs
-            .iter()
-            .find(|item| item.kind == WorkItemKind::Table && item.uncommitted_cells)
-            .and_then(|item| item.spec.clone())
-        else {
-            return false;
-        };
-        // 只有打开另一张表会重新加载共享网格；结构/管理页不碰网格数据。
-        kind == WorkItemKind::Table && !spec.is_some_and(|spec| same_item_identity(WorkItemKind::Table, Some(&staged), spec))
-    }
-
-    /// 激活工作项并把视图、工具与目标一起切到该工作项。
-    /// 返回 false 表示被未提交的表格暂存拦下，调用方不应再改变标签选择。
+    /// 激活工作项并把视图、工具与目标一起切到该工作项。表数据页签各自持有独立网格，
+    /// 切换不再清空或阻止：选择、筛选、排序、滚动与暂存随页签保留，只在关闭/离开时确认。
     pub fn activate_item(&mut self, id: &str) -> bool {
         let Some((kind, spec)) = self
             .tabs
@@ -7219,11 +7219,6 @@ impl WorkbenchModel {
         else {
             return false;
         };
-        if self.active_tab.as_deref() != Some(id) && self.switch_blocked(kind, spec.as_deref()) {
-            self.notice_key = Some("shell.tabs.pendingCells");
-            self.notice_detail.clear();
-            return false;
-        }
         self.show_item(id, kind, spec);
         true
     }
@@ -8345,6 +8340,7 @@ fn session_to_item(tab: &SessionTab) -> Option<WorkItem> {
         last_executed_sql: tab.last_executed_sql.clone(),
         saved_sql: None,
         uncommitted_cells: false,
+        submitting_cells: false,
         structure_dirty: false,
         cell_note: String::new(),
         running: false,

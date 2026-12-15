@@ -164,7 +164,9 @@ impl Workbench {
     /// 立刻同步只读状态：变成只读时显示标识并拒绝新的暂存，变回可写时恢复可暂存。
     /// 由连接配置变更的任务回执触发（见 `receive_job`），不在 render 里；只有状态真的变了才动网格。
     pub(super) fn sync_read_only_panes(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
+        for pane in self.table_panes.values() {
+            pane.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
+        }
         self.query.update(cx, |pane, cx| pane.sync_grid_read_only(cx));
     }
 
@@ -892,9 +894,13 @@ impl Workbench {
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.model.shell.focus {
             FocusTarget::Sidebar if self.model.shell.sidebar_open => window.focus(&self.nav_focus, cx),
-            // 查询页的结果网格属于 QueryPane。公开焦点入口是编辑器；表格页才回到共享网格。
+            // 查询页的结果网格属于 QueryPane。公开焦点入口是编辑器；表格页才回到活动表页签自己的网格。
             FocusTarget::Grid if self.model.tool == super::model::WorkTool::Query => self.query.update(cx, |pane, _| pane.request_focus()),
-            FocusTarget::Grid => self.table.update(cx, |pane, _| pane.request_focus()),
+            FocusTarget::Grid => {
+                if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                    pane.update(cx, |pane, _| pane.request_focus());
+                }
+            }
             // 结构页将焦点还原给 StructurePane，确保关闭浮层后结构页内快捷键立即恢复。
             FocusTarget::Editor if self.model.shell.page == AppPage::Structure && self.model.tool == super::model::WorkTool::Structure => {
                 let handle = self.structure.update(cx, |pane, cx| pane.focus_handle(cx));
@@ -903,7 +909,11 @@ impl Workbench {
             // 查询编辑器只画在工作区；在别的页面（连接页、历史页）关掉浮层时把焦点交回工作台根，
             // 否则焦点落在已经不在界面上的浮层输入框里，Esc、方向键都没人接。
             FocusTarget::Editor if self.model.shell.page != AppPage::Workspace => window.focus(&self.focus, cx),
-            FocusTarget::Editor if self.model.tool == super::model::WorkTool::Table => self.table.update(cx, |pane, _| pane.request_focus()),
+            FocusTarget::Editor if self.model.tool == super::model::WorkTool::Table => {
+                if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                    pane.update(cx, |pane, _| pane.request_focus());
+                }
+            }
             FocusTarget::Editor => self.query.update(cx, |pane, _| pane.request_focus()),
             _ => window.focus(&self.focus, cx),
         }
@@ -3007,6 +3017,7 @@ impl Workbench {
             self.overview_page(window, cx)
         } else if table_view {
             let entity = cx.entity();
+            let pane = self.active_table_pane(cx).or_else(|| self.first_table_pane());
             div()
                 .id("table-host")
                 .flex()
@@ -3018,7 +3029,7 @@ impl Workbench {
                         this.perform("menu-grid", cx);
                     });
                 })
-                .child(self.table.clone())
+                .children(pane)
                 .into_any_element()
         } else {
             let entity = cx.entity();
@@ -3651,7 +3662,9 @@ impl Workbench {
         let selection_stats = if in_work_view && self.model.tool == WorkTool::Query {
             self.query.read(cx).active_selection_stats(cx)
         } else if in_work_view && self.model.tool == WorkTool::Table {
-            self.table.read(cx).selection_stats()
+            self.active_table_pane(cx)
+                .or_else(|| self.first_table_pane())
+                .and_then(|pane| pane.read(cx).selection_stats())
         } else {
             None
         };

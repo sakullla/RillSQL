@@ -731,7 +731,7 @@ fn reopening_the_same_item_gets_a_new_epoch_even_when_the_id_is_reused() {
 }
 
 #[test]
-fn staged_cells_block_switching_to_another_table() {
+fn switching_between_tables_keeps_each_tab_staged_cells() {
     let mut model = WorkbenchModel::new(Shell::default());
     let customers = "notes|笔记|main||customers|sqlite|dev";
     let orders = "notes|笔记|main||orders|sqlite|dev";
@@ -739,26 +739,56 @@ fn staged_cells_block_switching_to_another_table() {
     let customers_id = model.active_tab.clone().expect("customers");
     model.tabs[0].uncommitted_cells = true;
 
+    // 表数据页签各自持有独立网格：切到另一张表不再被暂存拦下，也不再清空原表暂存。
     assert!(model.dispatch(&format!("open-table:{orders}")).is_some());
-    assert_eq!(model.tabs.len(), 1, "有暂存修改时不得打开另一张表并清空网格");
-    assert_eq!(model.active_tab.as_deref(), Some(customers_id.as_str()));
-    assert_eq!(model.notice_key, Some("shell.tabs.pendingCells"));
+    assert_eq!(model.tabs.len(), 2);
+    assert_eq!(model.table_spec.as_deref(), Some(orders));
+    let orders_id = model.active_tab.clone().expect("orders");
+    assert_ne!(customers_id, orders_id);
+    assert!(model.tabs.iter().find(|tab| tab.id == customers_id).is_some_and(|tab| tab.uncommitted_cells));
 
-    // 同一张表的结构页共享同一网格，可以切换。
+    assert!(model.activate_item(&customers_id));
+    assert_eq!(model.table_spec.as_deref(), Some(customers));
+    assert!(model.tabs.iter().find(|tab| tab.id == customers_id).is_some_and(|tab| tab.uncommitted_cells));
+
+    // 同一张表的结构页与别的表的结构页都可直接打开。
     assert!(model.dispatch(&format!("open-structure-for:{customers}")).is_some());
     assert_eq!(model.tool, WorkTool::Structure);
     assert_eq!(model.shell.page, AppPage::Structure);
-
-    // 别的表的结构页不碰共享网格，也不需要先提交暂存。
     assert!(model.dispatch(&format!("open-structure-for:{orders}")).is_some());
-    assert_eq!(model.tabs.len(), 3);
-    assert_eq!(model.table_spec.as_deref(), Some(orders));
-
-    // 提交或撤销暂存后恢复切换。
-    model.tabs.iter_mut().find(|tab| tab.id == customers_id).unwrap().uncommitted_cells = false;
-    assert!(model.dispatch(&format!("open-table:{orders}")).is_some());
     assert_eq!(model.tabs.len(), 4);
     assert_eq!(model.table_spec.as_deref(), Some(orders));
+
+    // 关闭含未提交暂存的表页签仍需确认，取消后标签与暂存标记都保留。
+    use crate::app::shell::close::CloseKind;
+    model.request_close_tab(&customers_id);
+    assert_eq!(model.tabs.len(), 4);
+    let prompt = model.close_prompt.as_ref().expect("关闭前确认");
+    assert!(matches!(prompt.kind, CloseKind::Confirm { uncommitted: true, .. }));
+    assert_eq!(prompt.tab_id.as_deref(), Some(customers_id.as_str()));
+    let _ = model.dispatch("close-stay");
+    assert_eq!(model.tabs.len(), 4);
+    assert!(model.tabs.iter().find(|tab| tab.id == customers_id).is_some_and(|tab| tab.uncommitted_cells));
+}
+
+#[test]
+fn committing_tab_blocks_close_window_and_update_until_write_finishes() {
+    let mut model = WorkbenchModel::new(Shell::default());
+    let customers = "notes|笔记|main||customers|sqlite|dev";
+    assert!(model.dispatch(&format!("open-table:{customers}")).is_some());
+    let id = model.active_tab.clone().expect("table");
+    model.tabs[0].submitting_cells = true;
+    assert!(model.tab_facts(&id).running, "正在提交同样阻止关闭");
+    model.request_close_tab(&id);
+    assert_eq!(model.tabs.len(), 1, "提交进行中不得关闭页签");
+    assert!(model.close_prompt.is_none(), "不是可确认的普通关闭，而是等待写入结果");
+    assert_eq!(model.notice_key, Some("shell.closeGuard.submitting"));
+    assert!(!model.allow_system_close(), "提交进行中不得关闭窗口");
+    assert_eq!(model.notice_key, Some("shell.closeGuard.windowSubmitting"));
+    assert_eq!(model.request_update_install().unwrap_err(), "shell.update.submitting");
+    model.tabs[0].submitting_cells = false;
+    model.request_close_tab(&id);
+    assert!(model.tabs.is_empty(), "写入结束后按普通关闭流程处理");
 }
 
 #[test]
@@ -1622,6 +1652,8 @@ fn grid_edits_block_close_and_structure_admin_bind_the_target(cx: &mut gpui_kit:
     let services = services_at(&dir);
     let (window, view) = open_workbench(cx, services, false);
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|笔记|main||customers|sqlite|dev", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| view.mark_table_dirty(cx));
         window.render_frame(cx);
     })
@@ -1892,8 +1924,9 @@ fn object_tree_opens_the_table_and_structure_and_commits_through_the_shared_grid
         assert_eq!(view.read(cx).model.tool, WorkTool::Structure);
     });
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("tree-open-data", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| {
-            view.perform("tree-open-data", cx);
             view.mark_table_dirty(cx);
             view.perform("commit", cx);
             view.perform("grid-copy-row", cx);
@@ -2101,19 +2134,211 @@ fn renaming_a_connection_keeps_staged_table_protection(cx: &mut gpui_kit::TestAp
             assert!(view.model.tabs.iter().any(|tab| tab.id == id), "含暂存的表页签不得无确认关闭");
             assert!(view.model.close_prompt.is_some(), "关闭要先确认");
             view.model.close_prompt = None;
-            // 切到另一张表仍被拦下，不静默清空共享网格。
+            // 切到另一张表：独立网格保留原表暂存，不再阻止切换。
             let other = "notes|Renamed|main||orders|sqlite|prod";
             view.model.open_item(WorkItemKind::Table, other.to_owned());
-            assert!(view.model.tabs.iter().all(|tab| tab.spec.as_deref() != Some(other)), "切到另一张表要先确认");
-            assert_eq!(view.model.notice_key, Some("shell.tabs.pendingCells"));
+            assert!(view.model.tabs.iter().any(|tab| tab.spec.as_deref() == Some(other)), "另一张表可独立打开");
+            assert!(view.model.tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| tab.uncommitted_cells), "原表暂存标记保留");
             // 用改名后的规格重新打开同一张表：按身份复用，不新开、不清暂存。
             view.model.open_item(WorkItemKind::Table, "notes|Renamed|main||customers|sqlite|prod".to_owned());
-            assert_eq!(view.model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table).count(), 1);
+            assert_eq!(
+                view.model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table && tab.spec.as_deref().is_some_and(|spec| spec.contains("customers"))).count(),
+                1,
+                "同一张表按身份复用，不重复新开"
+            );
+            assert_eq!(view.model.tabs.iter().filter(|tab| tab.kind == WorkItemKind::Table).count(), 2, "另一张表页签仍各自保留");
             view.settle(cx);
             assert!(view.model.tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| tab.uncommitted_cells), "复用后未提交标记仍在");
         });
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR-3：每个表数据页签各自持有独立网格；切换页签保留选择、筛选、排序、滚动与暂存，
+/// 关闭含未提交的表页签仍要确认（取消保留），确认后释放网格实体。
+#[gpui_kit::test]
+fn table_tabs_keep_independent_grid_context_and_release_on_close(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-table-panes-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let customers = "notes|笔记|main||customers|sqlite|dev";
+    let orders = "notes|笔记|main||orders|sqlite|dev";
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform(&format!("open-table:{customers}"), cx));
+        window.render_frame(cx);
+        view.update(cx, |view, cx| view.perform(&format!("open-table:{orders}"), cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (customers_id, orders_id, customers_pane, orders_pane) = cx.update(|cx| {
+        let view = view.read(cx);
+        let customers_id = view
+            .model
+            .tabs
+            .iter()
+            .find(|tab| tab.spec.as_deref() == Some(customers))
+            .map(|tab| tab.id.clone())
+            .expect("customers 页签");
+        let orders_id = view
+            .model
+            .tabs
+            .iter()
+            .find(|tab| tab.spec.as_deref() == Some(orders))
+            .map(|tab| tab.id.clone())
+            .expect("orders 页签");
+        (
+            customers_id.clone(),
+            orders_id.clone(),
+            view.table_panes_for(&customers_id).expect("customers 网格"),
+            view.table_panes_for(&orders_id).expect("orders 网格"),
+        )
+    });
+    assert_ne!(customers_pane.entity_id(), orders_pane.entity_id(), "两个表页签不共享同一个网格实体");
+    let target_for = |spec: &str| crate::app::model::ObjectTarget::parse(spec).map(|target| crate::app::views::grid::GridTarget {
+        connection_id: target.connection_id,
+        connection_name: target.connection_name,
+        database: target.database,
+        schema: target.schema,
+        table: target.name,
+        engine: target.engine,
+        environment: target.environment,
+    });
+    cx.update(|cx| {
+        for (pane, spec, names) in [
+            (&customers_pane, customers, vec![("id", "integer"), ("name", "text"), ("note", "text")]),
+            (&orders_pane, orders, vec![("id", "integer"), ("name", "text"), ("note", "text")]),
+        ] {
+            pane.update(cx, |pane, cx| {
+                pane.plant_writable(
+                    target_for(spec).expect("target"),
+                    names,
+                    vec![vec![Some("1"), Some("甲"), Some("一")], vec![Some("2"), Some("乙"), Some("二")], vec![Some("3"), Some("丙"), Some("三")]],
+                    "id",
+                    cx,
+                );
+            });
+        }
+        // customers 有自己的选择、筛选、列状态与暂存；orders 保持干净。
+        customers_pane.update(cx, |pane, cx| {
+            pane.with_session(|session| {
+                session.select(2, 1, false);
+                session.set_filter("name", "ne", "丙");
+                session.set_sort("name", true);
+                session.hide_column(2);
+            });
+            assert!(pane.stage_cell(0, 1, "甲改"), "customers 网格暂存成功");
+            cx.notify();
+        });
+    });
+    let customers_snapshot = cx.update(|cx| {
+        customers_pane.update(cx, |pane, _| {
+            pane.with_session(|session| {
+                (
+                    session.loaded_len(),
+                    session.sort_text(),
+                    session.hidden_columns(),
+                    session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                )
+            })
+        })
+    });
+    assert!(!cx.update(|cx| orders_pane.read(cx).uncommitted()), "orders 网格没有承接 customers 的暂存");
+
+    // 切回 customers：同一个实体、同一份上下文。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, _| {
+            assert!(view.model.activate_item(&customers_id));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let pane = view.read(cx).table_panes_for(&customers_id).expect("customers 网格仍在");
+        assert_eq!(pane.entity_id(), customers_pane.entity_id(), "切页签不重建网格");
+        let restored = pane.update(cx, |pane, _| {
+            pane.with_session(|session| {
+                (
+                    session.loaded_len(),
+                    session.sort_text(),
+                    session.hidden_columns(),
+                    session.selection_ids().map(|(a, b)| (a.to_owned(), b.to_owned())),
+                    session.uncommitted(),
+                )
+            })
+        });
+        let (loaded, sort, hidden, selection, dirty) = restored;
+        assert_eq!((loaded, sort, hidden, selection), customers_snapshot, "选择/筛选/排序/列状态保留");
+        assert_eq!(pane.read(cx).cell(0, 1), "甲改", "暂存值仍在");
+        assert!(dirty);
+        let view = view.read(cx);
+        assert_eq!(view.model.active_tab.as_deref(), Some(customers_id.as_str()));
+        assert!(view.model.tabs.iter().find(|tab| tab.id == orders_id).is_some_and(|tab| !tab.uncommitted_cells));
+    });
+
+    // 提交进行中：外壳把标签标记为正在提交，关闭/窗口/更新守卫全部阻止，不静默丢写入结果。
+    cx.update(|cx| {
+        customers_pane.update(cx, |pane, _| pane.set_committing_for_test(true));
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.settle(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let tab = view.model.tabs.iter().find(|tab| tab.id == customers_id).expect("表页签");
+            assert!(tab.submitting_cells, "格子正在提交的状态同步到工作项");
+            view.model.request_close_tab(&customers_id);
+            assert!(view.model.tabs.iter().any(|tab| tab.id == customers_id), "提交进行中不得关闭");
+            assert!(view.model.close_prompt.is_none(), "应等待写入结果而不是弹普通关闭确认");
+            assert!(!view.model.allow_system_close());
+            assert_eq!(view.model.request_update_install().unwrap_err(), "shell.update.submitting");
+        });
+    });
+    cx.update(|cx| customers_pane.update(cx, |pane, _| pane.set_committing_for_test(false)));
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.settle(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 关闭含未提交的表页签：先确认；取消后标签、网格与暂存都保留。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.request_close_tab(&customers_id);
+            assert!(view.model.close_prompt.is_some(), "含未提交的表页签关闭前要确认");
+            view.perform("close-stay", cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.model.tabs.iter().any(|tab| tab.id == customers_id), "取消后标签保留");
+        assert!(view.table_panes_for(&customers_id).is_some(), "取消后网格实体保留");
+        let pane = view.table_panes_for(&customers_id).expect("pane");
+        assert!(pane.update(cx, |pane, _| pane.with_session(|session| session.uncommitted())), "取消后暂存保留");
+    });
+
+    // 确认离开：网格实体被工作区释放，剩余表页签不受影响。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.request_close_tab(&customers_id);
+            view.perform("close-leave", cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.model.tabs.iter().all(|tab| tab.id != customers_id));
+        assert!(view.table_panes_for(&customers_id).is_none(), "关闭表页签后释放对应网格实体");
+        assert_eq!(view.table_pane_count(), 1, "剩余表页签各自保留自己的网格");
+        assert!(view.table_panes_for(&orders_id).is_some());
+        assert!(!view.model.grid_dirty, "关闭后不残留孤儿暂存");
+    });
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// 连接改名/环境变化后，已打开的结构、表数据、管理页页内目标显示（横幅里的连接名与环境）同步刷新，
@@ -2373,7 +2598,7 @@ fn foreign_key_jump_opens_the_referenced_row_and_keeps_the_source_state(cx: &mut
         window.render_frame(cx);
     })
     .unwrap();
-    let table = cx.update(|cx| view.read(cx).table.clone());
+    let table = cx.update(|cx| view.read(cx).table_pane(cx).expect("表网格"));
     let books = cx.update(|cx| {
         view.read(cx)
             .model
@@ -2491,6 +2716,15 @@ fn second_workbench_commit_stays_on_preview_without_writing(cx: &mut gpui_kit::T
             .unwrap()
     });
     let (window, view) = open_workbench(cx, services, false);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|笔记|main||customers|sqlite|dev", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        pump_for(cx, window, &view, std::time::Duration::from_secs(30), |view, app| view.table_cell(0, 1, app) == "甲"),
+        "表数据先读出来"
+    );
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
             view.model.shell.page = AppPage::Workspace;
@@ -2677,10 +2911,13 @@ fn exchange_commands_prompt_map_cancel_and_fail_from_the_workbench(cx: &mut gpui
     assert!(!dump_path.exists());
     assert_eq!(people_count(&source), 1);
 
-    cx.update_window(window, |_, _, cx| {
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|笔记|main||people|sqlite|local", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| {
             view.plant_exchange_sheet("notes|笔记|main||people|sqlite|local", vec!["name".to_owned()], vec![vec![Some("甲".to_owned())]], cx);
         });
+        window.render_frame(cx);
     })
     .unwrap();
 
@@ -3205,6 +3442,8 @@ fn exchange_loaded_export_omits_uncommitted_cells(cx: &mut gpui_kit::TestAppCont
     let (window, view) = open_workbench(cx, services, false);
 
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|笔记|main||customers|sqlite|dev", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| {
             view.mark_table_dirty(cx);
             view.perform("open-exchange", cx);
@@ -3364,11 +3603,14 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
     let (window, view) = open_workbench(cx, services, false);
     let csv_opened = csv.canonicalize().unwrap();
     let target_opened = target.canonicalize().unwrap();
-    cx.update_window(window, |_, _, cx| {
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|笔记|main||people|sqlite|local", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| {
             view.plant_exchange_sheet("notes|笔记|main||people|sqlite|local", vec!["name".into()], vec![vec![Some("甲".into())]], cx);
             view.perform("open-exchange", cx);
         });
+        window.render_frame(cx);
     })
     .unwrap();
 
@@ -9588,6 +9830,8 @@ fn exchange_rows_are_lazy_cached_and_released_when_hidden(cx: &mut gpui_kit::Tes
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|Notes|main||items|sqlite|local", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| {
             view.plant_exchange_sheet("notes|Notes|main||items|sqlite|local", vec!["body".into()], (0..10_000).map(|_| vec![Some("x".repeat(256))]).collect(), cx);
         });
@@ -17814,9 +18058,18 @@ fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppCo
     std::fs::create_dir_all(&dir).unwrap();
     let services = services_at(&dir);
     let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, 1360., 800.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.open_item(WorkItemKind::Table, "notes|笔记|main||customers|sqlite|dev".into());
+            view.settle(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.table.update(cx, |pane, cx| {
+            let pane = view.active_table_pane(cx).expect("表网格");
+            pane.update(cx, |pane, cx| {
                 pane.plant_writable(
                     crate::app::views::grid::GridTarget {
                         connection_id: "notes".into(),
@@ -17871,7 +18124,14 @@ fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppCo
     })
     .unwrap();
 
-    let table_read_only = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).table.read(cx).connection_read_only_for_test());
+    let table_read_only = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            view.read(cx)
+                .table_pane(cx)
+                .map(|pane| pane.read(cx).connection_read_only_for_test())
+                .unwrap_or(false)
+        })
+    };
     // 查询结果网格是否按「连接为只读」处理：只读原因走菜单事实，连接只读时是连接本身那条文案。
     let query_read_only = |cx: &mut gpui_kit::TestAppContext| {
         cx.update(|cx| {
@@ -17904,9 +18164,18 @@ fn connection_config_job_receipts_sync_open_grids_and_render_does_not(cx: &mut g
     std::fs::create_dir_all(&dir).unwrap();
     let services = services_at(&dir);
     let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, 1360., 800.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.open_item(WorkItemKind::Table, "notes|笔记|main||customers|sqlite|dev".into());
+            view.settle(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.table.update(cx, |pane, cx| {
+            let pane = view.active_table_pane(cx).expect("表网格");
+            pane.update(cx, |pane, cx| {
                 pane.plant_writable(
                     crate::app::views::grid::GridTarget {
                         connection_id: "notes".into(),
@@ -17925,7 +18194,14 @@ fn connection_config_job_receipts_sync_open_grids_and_render_does_not(cx: &mut g
             });
         });
     });
-    let table_read_only = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).table.read(cx).connection_read_only_for_test());
+    let table_read_only = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update(|cx| {
+            view.read(cx)
+                .table_pane(cx)
+                .map(|pane| pane.read(cx).connection_read_only_for_test())
+                .unwrap_or(false)
+        })
+    };
     assert!(!table_read_only(cx));
 
     // 配置变了，但没有任何事件：只渲染不改变子实体。
@@ -17944,7 +18220,11 @@ fn connection_config_job_receipts_sync_open_grids_and_render_does_not(cx: &mut g
         });
     });
     assert!(
-        pump_for(cx, window, &view, std::time::Duration::from_secs(30), |view, app| view.table.read(app).connection_read_only_for_test()),
+        pump_for(cx, window, &view, std::time::Duration::from_secs(30), |view, app| {
+            view.table_pane(app)
+                .map(|pane| pane.read(app).connection_read_only_for_test())
+                .unwrap_or(false)
+        }),
         "保存连接的回执落地后，已打开的表数据网格要同步成只读"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -19804,7 +20084,7 @@ async fn t9_scenario(
                 view.update(cx, |view, cx| view.sync_read_only_panes(cx));
             });
             t9_wait(cx, 400).await;
-            let reason = cx.update(|cx| view.read(cx).table.read(cx).menu_facts().readonly_reason);
+            let reason = cx.update(|cx| view.read(cx).table_pane(cx).expect("表网格").read(cx).menu_facts().readonly_reason);
             println!("T9 table grid readonly_reason={reason}");
             if reason.trim().is_empty() {
                 return Err("只读连接的表数据网格没有给出只读原因".to_owned());

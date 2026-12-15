@@ -45,7 +45,7 @@ pub fn message_key(scope: CloseScope, kind: CloseKind) -> Option<&'static str> {
     }
 }
 
-/// 更新安装的门禁：沿用关闭守卫的判定，但只挡会丢失的工作（运行中的任务、未提交修改）。
+/// 更新安装的门禁：沿用关闭守卫的判定，但只挡会丢失的工作（运行中任务、未提交修改）。
 pub fn update_block_key(facts: CloseFacts) -> Option<&'static str> {
     // 未执行的查询草稿随会话写盘、重启后恢复：安装前会再写一次会话，所以草稿不挡更新。
     // 挡住更新的只有会丢的东西——运行中的任务与未提交的表格/结构修改。
@@ -71,13 +71,14 @@ mod tests {
 
     #[test]
     fn running_uncommitted_and_draft_stay_distinct() {
-        assert_eq!(evaluate(CloseFacts { running: true, uncommitted: true, draft: true }), CloseKind::BlockedRunning);
+        let facts = |running, uncommitted, draft| CloseFacts { running, uncommitted, draft };
+        assert_eq!(evaluate(facts(true, true, true)), CloseKind::BlockedRunning);
         assert_eq!(
-            evaluate(CloseFacts { running: false, uncommitted: true, draft: false }),
+            evaluate(facts(false, true, false)),
             CloseKind::Confirm { uncommitted: true, draft: false }
         );
         assert_eq!(
-            evaluate(CloseFacts { running: false, uncommitted: false, draft: true }),
+            evaluate(facts(false, false, true)),
             CloseKind::Confirm { uncommitted: false, draft: true }
         );
         assert_eq!(
@@ -85,11 +86,11 @@ mod tests {
             Some("shell.closeGuard.windowBoth")
         );
         assert_eq!(message_key(CloseScope::Tab, CloseKind::Confirm { uncommitted: false, draft: true }), Some("shell.closeGuard.tabDraft"));
-        assert_eq!(update_block_key(CloseFacts { running: true, uncommitted: false, draft: false }), Some("shell.update.busy"));
-        assert_eq!(update_block_key(CloseFacts { running: false, uncommitted: true, draft: false }), Some("shell.update.pending"));
-        assert_eq!(update_block_key(CloseFacts { running: false, uncommitted: false, draft: true }), None, "草稿随会话保存，不挡更新");
-        assert_eq!(update_block_key(CloseFacts { running: false, uncommitted: true, draft: true }), Some("shell.update.pending"));
-        assert_eq!(update_block_key(CloseFacts { running: false, uncommitted: false, draft: false }), None);
+        assert_eq!(update_block_key(facts(true, false, false)), Some("shell.update.busy"));
+        assert_eq!(update_block_key(facts(false, true, false)), Some("shell.update.pending"));
+        assert_eq!(update_block_key(facts(false, false, true)), None, "草稿随会话保存，不挡更新");
+        assert_eq!(update_block_key(facts(false, true, true)), Some("shell.update.pending"));
+        assert_eq!(update_block_key(facts(false, false, false)), None);
         assert!(!draft_pending("query", "select 1", Some("select 1")));
         assert!(draft_pending("query", "select 1", None));
         assert!(!draft_pending("query", "  ", None));

@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub use session::{display_banner, operation_banner, prove_single_table, GridMode, GridTarget, QuerySheet, SelectionStats, SharedGrid};
+pub use session::{display_banner, operation_banner, prove_single_table, GridContextSnapshot, GridMode, GridTarget, QuerySheet, SelectionStats, SharedGrid};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, InputEvent, InputState, Rope};
@@ -346,15 +346,122 @@ fn review_label_key(in_transaction: bool) -> &'static str {
     if in_transaction { "grid.changes.apply" } else { "grid.changes.review" }
 }
 
-/// 一次网格写入的回执文案：应用与最终提交必须分开说（R4）。
-fn commit_notice(report: &crate::grid::commands::CommitDto, locale: Locale) -> String {    match report.effect {
+/// 一次网格写入的回执文案：应用与最终提交必须分开说（R4）；成功提示使用驱动报告的实际影响行数。
+fn commit_notice(report: &crate::grid::commands::CommitDto, locale: Locale) -> String {
+    let count = report.applied.len().to_string();
+    let rows = report.affected_rows.to_string();
+    match report.effect {
         crate::transaction::TransactionEffect::ImplicitCommit => i18n::text(locale, "grid.commit.implicitCommit").to_owned(),
         crate::transaction::TransactionEffect::Unknown => i18n::text(locale, "grid.commit.unknown").to_owned(),
         crate::transaction::TransactionEffect::Aborted => i18n::text(locale, "grid.commit.aborted").to_owned(),
-        _ if report.applied_not_committed => i18n::text(locale, "grid.commit.appliedNotCommitted").to_owned(),
-        _ if report.committed => i18n::fill(&i18n::text(locale, "grid.commit.committed"), &[("count", &report.applied.len().to_string())]),
-        _ => report.failed.as_ref().map(|failed| failed.message.clone()).unwrap_or_default(),
+        _ if report.applied_not_committed => i18n::fill(&i18n::text(locale, "grid.commit.appliedNotCommitted"), &[("count", &count), ("rows", &rows)]),
+        _ if report.committed => i18n::fill(&i18n::text(locale, "grid.commit.committed"), &[("count", &count), ("rows", &rows)]),
+        _ => report
+            .failed
+            .as_ref()
+            .map(|failed| localize_grid_failure_message(&failed.message, Some(&failed.error), locale))
+            .unwrap_or_default(),
     }
+}
+
+/// 来源标签键：失败来自服务器、传输、超时、取消还是本地校验。
+fn failure_source_key(source: crate::error_info::FailureSource) -> &'static str {
+    use crate::error_info::FailureSource;
+    match source {
+        FailureSource::Server => "grid.failure.source.server",
+        FailureSource::Transport => "grid.failure.source.transport",
+        FailureSource::Timeout => "grid.failure.source.timeout",
+        FailureSource::Cancelled => "grid.failure.source.cancelled",
+        FailureSource::ReadOnly => "grid.failure.source.readOnly",
+        FailureSource::Risk => "grid.failure.source.risk",
+        FailureSource::LocalValidation => "grid.failure.source.localValidation",
+        FailureSource::Unknown => "grid.failure.source.unknown",
+    }
+}
+
+/// 分类标签键：只在能确定类别时映射，无法识别保持未识别，不猜测。
+fn failure_category_key(category: crate::error_info::ErrorCategory) -> &'static str {
+    use crate::error_info::ErrorCategory;
+    match category {
+        ErrorCategory::Syntax => "grid.failure.category.syntax",
+        ErrorCategory::MissingObject => "grid.failure.category.missingObject",
+        ErrorCategory::MissingColumn => "grid.failure.category.missingColumn",
+        ErrorCategory::TypeOrConstraint => "grid.failure.category.typeOrConstraint",
+        ErrorCategory::Permission => "grid.failure.category.permission",
+        ErrorCategory::Authentication => "grid.failure.category.authentication",
+        ErrorCategory::TransactionAborted => "grid.failure.category.transactionAborted",
+        ErrorCategory::Timeout => "grid.failure.category.timeout",
+        ErrorCategory::ConnectionLost => "grid.failure.category.connectionLost",
+        ErrorCategory::Cancelled => "grid.failure.category.cancelled",
+        ErrorCategory::ReadOnly => "grid.failure.category.readOnly",
+        ErrorCategory::RiskBlocked => "grid.failure.category.riskBlocked",
+        ErrorCategory::Unrecognized => "grid.failure.category.unrecognized",
+    }
+}
+
+/// 把网格提交路径里本地生成的程序文案按当前界面语言呈现；数据库/驱动原文逐字保留不翻译。
+fn localize_grid_failure_message(message: &str, error: Option<&crate::error_info::ErrorInfo>, locale: Locale) -> String {
+    if locale == Locale::ZhCn || message.is_empty() {
+        return message.to_owned();
+    }
+    let local = error.is_none_or(|error| error.source == crate::error_info::FailureSource::LocalValidation || error.raw_message.is_empty());
+    if !local {
+        return message.to_owned();
+    }
+    let mapped = if message == "只有数据表可以新增、修改或删除，视图不行" {
+        Some(i18n::text(locale, "grid.failure.local.viewOnly"))
+    } else if message == "没有要修改的列" {
+        Some(i18n::text(locale, "grid.failure.local.noColumns"))
+    } else if message == "新增没有写入行，已停止。已成功的语句不撤销。" {
+        Some(i18n::text(locale, "grid.failure.local.insertNoRows"))
+    } else if message == "数据库里已找不到这一行，不能修改或删除" {
+        Some(i18n::text(locale, "grid.failure.local.rowMissing"))
+    } else if let Some(count) = message.strip_prefix("影响 ").and_then(|rest| rest.split_once(" 行，已停止")).map(|(count, _)| count) {
+        Some(i18n::fill(&i18n::text(locale, "grid.failure.local.tooManyRows"), &[("count", count)]))
+    } else if let Some(column) = message.strip_prefix("新增行缺少必填字段 ") {
+        Some(i18n::fill(&i18n::text(locale, "grid.failure.local.missingRequired"), &[("column", column)]))
+    } else if message.starts_with("这张表没有主键") || message.starts_with("主键值不完整") || message.starts_with("主键值里有空值") {
+        let update = message.ends_with("修改");
+        let key = if message.starts_with("这张表没有主键") {
+            if update { "grid.failure.local.noKeyUpdate" } else { "grid.failure.local.noKeyDelete" }
+        } else if message.starts_with("主键值不完整") {
+            if update { "grid.failure.local.incompleteKeyUpdate" } else { "grid.failure.local.incompleteKeyDelete" }
+        } else if update {
+            "grid.failure.local.nullKeyUpdate"
+        } else {
+            "grid.failure.local.nullKeyDelete"
+        };
+        Some(i18n::text(locale, key))
+    } else if message == "无法唯一确定这一行，不能修改" {
+        Some(i18n::text(locale, "grid.failure.local.unlocatedUpdate"))
+    } else if message == "无法唯一确定这一行，不能删除" {
+        Some(i18n::text(locale, "grid.failure.local.unlocatedDelete"))
+    } else if message == "预览内容不能写回" {
+        Some(i18n::text(locale, "grid.failure.local.previewContent"))
+    } else if message == "类型未知，不能编辑" {
+        Some(i18n::text(locale, "grid.failure.local.unknownType"))
+    } else if message == "几何类型不能从格子保存" {
+        Some(i18n::text(locale, "grid.failure.local.geometry"))
+    } else if message == "不能判断写回方式，不能编辑" {
+        Some(i18n::text(locale, "grid.failure.local.unmappedWrite"))
+    } else if message == "这不是十六进制" {
+        Some(i18n::text(locale, "grid.failure.local.notHex"))
+    } else if message == "不能写成布尔字面量" {
+        Some(i18n::text(locale, "grid.failure.local.notBool"))
+    } else if message == "JSON 不合法，不能写回" {
+        Some(i18n::text(locale, "grid.failure.local.invalidJson"))
+    } else if message.starts_with("当前事务已中止：先回滚或回滚到保存点") {
+        Some(i18n::text(locale, "grid.failure.local.txAborted"))
+    } else if message.starts_with("事务结果未知：先核对或回滚事务") {
+        Some(i18n::text(locale, "grid.failure.local.txUnknown"))
+    } else if message == "没有表名" {
+        Some(i18n::text(locale, "grid.failure.local.noTable"))
+    } else {
+        message
+            .strip_prefix("未知排序 ")
+            .map(|column| i18n::fill(&i18n::text(locale, "grid.failure.local.unknownSort"), &[("column", column)]))
+    };
+    mapped.unwrap_or_else(|| message.to_owned())
 }
 
 /// 写入失败时“哪些已写入、哪些未写入”的说明：按事务模式区分，手动事务里提醒还要提交事务（R2）。
@@ -462,6 +569,10 @@ pub struct GridPane {
     schema_cache: Option<(GridTarget, Option<Arc<crate::connections::SessionHealth>>, SchemaDto)>,
     /// 本面板里用户解锁过的查询结果（目标 + 语句）：切换结果页签再切回时保持解锁。
     unlocked_sheets: std::collections::HashSet<String>,
+    /// 按结果上下文键保存的网格上下文快照（ADR-3）。快照不含大对象数据行副本。
+    grid_contexts: std::collections::HashMap<String, session::GridContextSnapshot>,
+    /// 当前这份查询结果对应的上下文键；结果切换的统一入口据此先保存旧上下文再恢复目标上下文。
+    current_context_key: Option<String>,
     next_offset: u64,
     counting: Option<u64>,
     count_sequence: u64,
@@ -813,6 +924,8 @@ impl GridPane {
             fetching: false,
             schema_cache: None,
             unlocked_sheets: std::collections::HashSet::new(),
+            grid_contexts: std::collections::HashMap::new(),
+            current_context_key: None,
             next_offset: 0,
             counting: None,
             count_sequence: 0,
@@ -1247,6 +1360,36 @@ impl GridPane {
         body(&mut self.session)
     }
 
+    /// 当前网格绑定的目标（展示字段随连接清单刷新）。
+    pub fn session_target(&self) -> GridTarget {
+        self.session.target.clone()
+    }
+
+    /// 当前网格是否已经绑定到同一对象（按连接/库/模式/表/引擎身份比较，不比较展示名与环境）。
+    pub fn bound_to(&self, target: &GridTarget) -> bool {
+        !self.session.target.connection_id.is_empty()
+            && self.session.mode == GridMode::Table
+            && self.session.target.connection_id == target.connection_id
+            && self.session.target.database == target.database
+            && self.session.target.schema == target.schema
+            && self.session.target.table == target.table
+            && self.session.target.engine == target.engine
+    }
+
+    /// 同一对象的展示字段刷新（连接改名/环境标签变化）：不重绑、不重读、不丢暂存。
+    pub fn refresh_target_display(&mut self, target: &GridTarget) -> bool {
+        let mut changed = false;
+        if !target.connection_name.is_empty() && self.session.target.connection_name != target.connection_name {
+            self.session.target.connection_name = target.connection_name.clone();
+            changed = true;
+        }
+        if self.session.target.environment != target.environment {
+            self.session.target.environment = target.environment.clone();
+            changed = true;
+        }
+        changed
+    }
+
     pub fn exchange_metadata(&self) -> (Option<TableRef>, Vec<String>, bool) { self.session.exchange_metadata() }
 
     /// 交换/导出看到的那份已应用条件：与分页请求、计数取同一个函数，不再各算一套。
@@ -1304,6 +1447,97 @@ impl GridPane {
         }
         self.sync_table(cx);
         self.schedule_locate(token, cx);
+    }
+
+    /// 抓取当前网格的完整编辑上下文（选择/滚动/筛选/排序/列状态/暂存/问题）。
+    pub fn snapshot_context(&self) -> session::GridContextSnapshot {
+        self.session.snapshot_context()
+    }
+
+    /// 把一份上下文快照恢复到当前网格；目标/语句/列或数据不匹配时拒绝并保持原状。
+    pub fn restore_context(&mut self, snapshot: &session::GridContextSnapshot, cx: &mut Context<Self>) -> bool {
+        if !self.session.restore_context(snapshot) {
+            return false;
+        }
+        self.counting = None;
+        self.count_scope = None;
+        self.pending_page = None;
+        self.clear_notice();
+        self.sync_table(cx);
+        cx.notify();
+        true
+    }
+
+    /// 按结果上下文键保存当前网格上下文；返回是否确实保存了内容。
+    pub fn store_context(&mut self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        let snapshot = self.session.snapshot_context();
+        self.grid_contexts.insert(key.to_owned(), snapshot);
+        self.current_context_key = Some(key.to_owned());
+        true
+    }
+
+    /// 切到一个查询结果上下文：先保存当前上下文，再装载目标结果，最后恢复目标快照。
+    /// 目标快照与装载出来的结果不匹配时丢弃该快照（过期清理），保持新结果默认状态。
+    pub fn activate_result_context(
+        &mut self,
+        key: &str,
+        target: GridTarget,
+        sheet: QuerySheet,
+        column_types: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(previous) = self.current_context_key.clone().filter(|previous| !previous.is_empty()) {
+            let snapshot = self.session.snapshot_context();
+            self.grid_contexts.insert(previous, snapshot);
+        }
+        self.show_query_typed(target, sheet, column_types, cx);
+        self.current_context_key = Some(key.to_owned());
+        let Some(snapshot) = self.grid_contexts.get(key).cloned() else {
+            return false;
+        };
+        if self.session.restore_context(&snapshot) {
+            self.counting = None;
+            self.count_scope = None;
+            self.pending_page = None;
+            self.sync_table(cx);
+            cx.notify();
+            true
+        } else {
+            self.grid_contexts.remove(key);
+            false
+        }
+    }
+
+    /// 丢弃一个结果上下文的快照（新批次清理当前批次、取消固定或关闭页签时调用）。
+    pub fn forget_context(&mut self, key: &str) -> bool {
+        if self.current_context_key.as_deref() == Some(key) {
+            self.current_context_key = None;
+        }
+        self.grid_contexts.remove(key).is_some()
+    }
+
+    /// 丢弃匹配前缀的全部快照（页签关闭时清理该页签名下所有当前批次快照）。
+    pub fn forget_contexts_with_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.grid_contexts.len();
+        self.grid_contexts.retain(|key, _| !key.starts_with(prefix));
+        if self.current_context_key.as_deref().is_some_and(|key| key.starts_with(prefix)) {
+            self.current_context_key = None;
+        }
+        before - self.grid_contexts.len()
+    }
+
+    pub fn context_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.grid_contexts.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// 当前结果上下文是否还有未提交暂存（用于关闭守卫与查询页签未提交标记）。
+    pub fn context_uncommitted(&self) -> bool {
+        self.grid_contexts.values().any(session::GridContextSnapshot::has_uncommitted)
     }
 
     /// “解锁编辑”：对这份结果自己的语句（去注释）证明单表并读主键；通过后可编辑，不通过把原因留在标签旁。
@@ -3786,6 +4020,11 @@ impl GridPane {
         self.committing
     }
 
+    #[cfg(test)]
+    pub fn set_committing_for_test(&mut self, committing: bool) {
+        self.committing = committing;
+    }
+
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
         if self.committing {
             return;
@@ -3831,10 +4070,11 @@ impl GridPane {
                     // 部分失败：数据库错误之外还要说清失败之前的语句落到了哪里——
                     // 手动事务里它们还没提交，必须提醒用户提交事务。
                     let scope = session::WrittenScope::of(&report);
+                    let reason = localize_grid_failure_message(&failed.message, Some(&failed.error), self.locale);
                     let notice = if scope == session::WrittenScope::Nothing {
-                        failed.message.clone()
+                        reason
                     } else {
-                        format!("{} {}", failed.message, written_scope_text(scope, self.session.preview_sql().len(), self.locale))
+                        format!("{} {}", reason, written_scope_text(scope, self.session.preview_sql().len(), self.locale))
                     };
                     self.set_error_notice(notice);
                 } else {
@@ -3846,7 +4086,8 @@ impl GridPane {
             }
             Err(message) => {
                 self.session.keep_failure(&message);
-                self.set_error_notice(message);
+                let shown = localize_grid_failure_message(&message, None, self.locale);
+                self.set_error_notice(shown);
             }
         }
         if self.session.preview_open() {
@@ -6617,11 +6858,37 @@ impl GridPane {
         )
     }
 
-    /// 预览顶部的写入失败说明：数据库错误、失败的那条语句，以及已写入/未写入的范围。
+    /// 预览顶部的写入失败说明：来源、原始原因、错误码/补充、失败语句、对应行/列，以及已写入/未写入的范围。
     fn render_commit_failure(&self, failure: &session::CommitFailure, p: &Palette, cx: &App) -> gpui_kit::AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let scope = SharedString::from(written_scope_text(failure.written, self.session.preview_sql().len(), locale));
+        let reason = localize_grid_failure_message(&failure.message, failure.error.as_ref(), locale);
+        let meta = failure.error.as_ref().map(|error| {
+            let source = i18n::fill(&i18n::text(locale, "grid.failure.source"), &[("source", &i18n::text(locale, failure_source_key(error.source)))]);
+            let category = i18n::fill(&i18n::text(locale, "grid.failure.category"), &[("category", &i18n::text(locale, failure_category_key(error.category)))]);
+            let mut parts = vec![source, category];
+            if let Some(code) = error.code.as_deref().filter(|code| !code.trim().is_empty()) {
+                parts.push(i18n::fill(&i18n::text(locale, "grid.failure.code"), &[("code", code)]));
+            }
+            if let Some(detail) = error.detail.as_deref().filter(|detail| !detail.trim().is_empty()) {
+                parts.push(i18n::fill(&i18n::text(locale, "grid.failure.detail"), &[("detail", detail)]));
+            }
+            if let Some(hint) = error.hint.as_deref().filter(|hint| !hint.trim().is_empty()) {
+                parts.push(i18n::fill(&i18n::text(locale, "grid.failure.hint"), &[("hint", hint)]));
+            }
+            parts.join(" · ")
+        });
+        let location = {
+            let mut parts = Vec::new();
+            if let Some(row) = failure.row_id.as_deref().filter(|row| !row.is_empty()) {
+                parts.push(i18n::fill(&i18n::text(locale, "grid.failure.row"), &[("row", row)]));
+            }
+            if let Some(column) = failure.column.as_deref().filter(|column| !column.is_empty()) {
+                parts.push(i18n::fill(&i18n::text(locale, "grid.failure.column"), &[("column", column)]));
+            }
+            (!parts.is_empty()).then(|| i18n::fill(&i18n::text(locale, "grid.failure.location"), &[("location", &parts.join(" · "))]))
+        };
         div()
             .id("grid-preview-error")
             .debug_selector(|| "grid-preview-error".to_owned())
@@ -6645,7 +6912,10 @@ impl GridPane {
                     .child(kit::icon(IconName::CircleAlert, 13., p.danger))
                     .child(t("grid.preview.failedTitle")),
             )
-            .child(div().text_size(px(TypeScale::SM)).text_color(p.text).child(SharedString::from(failure.message.clone())))
+            .when_some(meta, |this, meta| {
+                this.child(div().id("grid-failure-meta").text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(meta)))
+            })
+            .child(div().id("grid-failure-reason").text_size(px(TypeScale::SM)).text_color(p.text).child(SharedString::from(reason)))
             .when_some(failure.statement.clone(), |this, statement| {
                 this.child(kit::eyebrow(t("grid.preview.failedStatement"), p)).child(
                     div()
@@ -6657,6 +6927,9 @@ impl GridPane {
                         .text_color(p.text)
                         .child(SharedString::from(statement)),
                 )
+            })
+            .when_some(location, |this, location| {
+                this.child(div().id("grid-failure-location").text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(location)))
             })
             .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(scope))
             .into_any_element()
@@ -7842,8 +8115,7 @@ impl GridPane {
     }
 
     pub fn stage_sample_edit(&mut self) {
-        use session::{column_of, schema_from_parts, GridColumn, GridRow};
-        self.session.target = GridTarget {
+        let target = GridTarget {
             connection_id: "notes".to_owned(),
             connection_name: "笔记".to_owned(),
             database: "main".to_owned(),
@@ -7852,10 +8124,17 @@ impl GridPane {
             engine: "sqlite".to_owned(),
             environment: "dev".to_owned(),
         };
+        self.stage_sample_edit_for(target);
+    }
+
+    /// 测试用：按当前网格绑定的目标装一份带暂存的示例表（用于外壳关闭/暂存保护用例）。
+    pub fn stage_sample_edit_for(&mut self, target: GridTarget) {
+        use session::{column_of, schema_from_parts, GridColumn, GridRow};
+        self.session.target = target.clone();
         let schema = schema_from_parts(
-            "sqlite",
-            "",
-            "customers",
+            &target.engine,
+            &target.schema,
+            &target.table,
             "table",
             vec![column_of("id", "integer", true), column_of("name", "text", false)],
             vec!["id".to_owned()],
@@ -7897,6 +8176,8 @@ impl GridPane {
             Some(1),
             Some(schema),
         );
+        self.fetching = false;
+        self.session.token = self.session.token.saturating_add(1);
         // 指向 name 列，后续的显式 NULL、复制和预览都作用在这一格。
         self.session.select(0, 1, false);
         let _ = self.session.stage_text(0, 1, Some("乙".into()));
@@ -7939,6 +8220,9 @@ impl GridPane {
         }
         self.session.locale = self.locale;
         self.session.load_local(grid_columns, grid_rows, Some(count), Some(schema));
+        // 测试夹具直接给出一份已加载快照：取消可能仍在途的初始读取，避免迟到结果覆盖夹具。
+        self.fetching = false;
+        self.session.token = self.session.token.saturating_add(1);
         self.sync_table(cx);
     }
 
@@ -8003,6 +8287,8 @@ impl GridPane {
             .collect::<Vec<_>>();
         let count = grid_rows.len() as i64;
         self.session.load_local(grid_columns, grid_rows, Some(count), None);
+        self.fetching = false;
+        self.session.token = self.session.token.saturating_add(1);
         self.sync_table(cx);
     }
 }
@@ -13724,14 +14010,18 @@ mod transaction_receipt_tests {
 
     #[test]
     fn the_grid_receipt_separates_applied_from_committed() {
-        let mut applied = report(TransactionEffect::StillActive);        applied.applied_not_committed = true;
+        let mut applied = report(TransactionEffect::StillActive);
+        applied.applied_not_committed = true;
         assert!(commit_notice(&applied, Locale::ZhCn).contains("尚未提交"), "应用不等于提交");
         assert!(commit_notice(&applied, Locale::En).contains("not committed"));
 
         let mut committed = report(TransactionEffect::Unchanged);
         committed.committed = true;
+        committed.affected_rows = 7;
         assert!(commit_notice(&committed, Locale::En).contains("committed"));
         assert!(!commit_notice(&committed, Locale::En).contains("not committed"), "自动提交下不提示未提交");
+        assert!(commit_notice(&committed, Locale::En).contains('7'), "成功回执使用实际影响行数：{}", commit_notice(&committed, Locale::En));
+        assert!(commit_notice(&committed, Locale::ZhCn).contains('7'));
 
         let implicit = report(TransactionEffect::ImplicitCommit);
         assert!(commit_notice(&implicit, Locale::En).contains("implicitly committed"));
@@ -13751,6 +14041,42 @@ mod transaction_receipt_tests {
             ..report(TransactionEffect::StillActive)
         };
         assert_eq!(commit_notice(&failed, Locale::ZhCn), "boom", "失败原因原样显示");
+    }
+
+    #[test]
+    fn local_commit_messages_are_localized_in_english_without_translating_raw_server_text() {
+        let local = crate::grid::local_failure_info("");
+        let localized = localize_grid_failure_message("只有数据表可以新增、修改或删除，视图不行", Some(&local), Locale::En);
+        assert_eq!(localized, "Only tables can take inserts, updates or deletes; views cannot.");
+        assert!(!localized.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)));
+        assert_eq!(
+            localize_grid_failure_message("影响 3 行，已停止。已成功的语句不撤销。", Some(&local), Locale::En),
+            "Affected 3 rows; execution stopped. Earlier successful statements are not rolled back."
+        );
+        // 数据库/服务器原文即使在英文界面也逐字保留，不翻译。
+        let raw = "Duplicate entry 'A1' for key 'code'";
+        let server = crate::grid::database_failure_info("INSERT INTO people (code) VALUES ('A1')", raw);
+        assert_eq!(localize_grid_failure_message(raw, Some(&server), Locale::En), raw);
+        // 失败来源/分类/定位文案中英文齐全。
+        let keys = crate::i18n::catalog_keys();
+        for key in [
+            "grid.failure.source.server",
+            "grid.failure.source.localValidation",
+            "grid.failure.source.unknown",
+            "grid.failure.category.unrecognized",
+            "grid.failure.row",
+            "grid.failure.column",
+            "grid.failure.location",
+            "grid.failure.code",
+            "grid.failure.detail",
+            "grid.failure.hint",
+            "grid.preview.partlyUnconfirmed",
+        ] {
+            assert!(keys.contains(&key), "{key} 必须在字典里");
+            for locale in [Locale::ZhCn, Locale::En] {
+                assert_ne!(i18n::text(locale, key), key, "{key}");
+            }
+        }
     }
 }
 
