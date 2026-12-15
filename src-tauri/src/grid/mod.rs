@@ -24,8 +24,10 @@ pub(crate) fn local_failure_info(sql: &str) -> ErrorInfo {
 }
 
 /// 数据库执行失败产生的诊断。网格执行通道目前只回传驱动/服务器原文：
-/// 能由文本确认的超时/断连按共享回退规则标注为推断；其余执行错误按服务器拒绝处理，
-/// 类别保持 `Unrecognized`，不猜测具体原因，也不覆盖原文。
+/// - 能由共享文本回退确认的断连/语句超时按共享规则标注为推断（写入语句为未知）；
+/// - 明确识别为服务器拒绝的原文归为服务器拒绝，即使其中带 timeout 也不当作断连；
+/// - 其余无法确认来源的文本保持 `Unknown`：可能写入的语句仍是写入未知，
+///   不能把“没认出来”强改成已拒绝/未写入。
 pub(crate) fn database_failure_info(sql: &str, message: &str) -> ErrorInfo {
     let (_, mut info) = crate::query::exec::classify_failure_with(
         "",
@@ -33,16 +35,46 @@ pub(crate) fn database_failure_info(sql: &str, message: &str) -> ErrorInfo {
         &crate::query::exec::Failure::plain(message),
         false,
     );
-    let lower = message.to_ascii_lowercase();
-    // “锁等待超时/死锁”是服务器对语句的拒绝，不是传输中断；不能因为带 timeout 就标成写入未知。
-    let server_side_wait = lower.contains("lock wait timeout") || lower.contains("deadlock");
-    if info.source == FailureSource::Unknown || (server_side_wait && info.source == FailureSource::Transport) {
+    if is_explicit_server_rejection(message) {
         info.source = FailureSource::Server;
         info.category = ErrorCategory::Unrecognized;
         info.write_outcome = crate::error_info::write_outcome(info.effect, info.source);
-        info.inferred = false;
+        info.inferred = true;
     }
     info
+}
+
+/// 文本能明确确认是服务器拒绝了语句（约束、锁等待超时、死锁等）。
+/// 不在这里猜传输中断：没认出来的错误保持 `Unknown`，按保守写入未知处理。
+fn is_explicit_server_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        // PostgreSQL `lock_timeout` 与 MySQL `innodb_lock_wait_timeout`：服务器确认拒绝，不是连接中断。
+        "lock timeout",
+        "lock wait timeout",
+        "deadlock",
+        // 约束与唯一冲突（SQLite / PostgreSQL / MySQL / SQL Server 常见原文）。
+        "unique constraint",
+        "duplicate entry",
+        "duplicate key",
+        "constraint failed",
+        "constraint violation",
+        "not-null constraint",
+        "not null constraint",
+        "check constraint",
+        "foreign key constraint",
+        // 权限、语法与对象不存在的明确服务器拒绝。
+        "permission denied",
+        "access denied",
+        "authentication failed",
+        "syntax error",
+        "no such table",
+        "no such column",
+        "readonly database",
+        "read-only",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// 语句已经发出，但驱动报告的影响行数与单行变更不符（例如更新/删除命中多行）。

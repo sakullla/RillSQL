@@ -10006,7 +10006,7 @@ mod submit_tests {
                 sql: "INSERT INTO accounts (code) VALUES ('A1')".into(),
                 label: String::new(),
                 message: message.to_owned(),
-                error: crate::grid::database_failure_info("", message),
+                error: crate::grid::database_failure_info("INSERT INTO accounts (code) VALUES ('A1')", message),
             }),
             pending_ids: Vec::new(),
             rolled_back: false,
@@ -10217,28 +10217,35 @@ mod submit_tests {
 
     #[test]
     fn a_first_write_with_unknown_outcome_is_not_reported_as_nothing_written() {
-        let mut grid = accounts();
-        assert_eq!(grid.stage_text_by_id("1", 2, Some("乙".into())), Gate::Writable);
-        grid.open_preview().unwrap();
-        let id = grid.confirm_request().unwrap().changes[0].id.clone();
-        let mut dto = report(&[], Some((&id, "connection closed")));
-        dto.committed = false;
-        grid.apply_commit(&dto);
-        let failure = grid.commit_error().cloned().expect("失败说明");
-        assert_eq!(
-            failure.written,
-            WrittenScope::Unconfirmed(0),
-            "首条写入在连接中断后结果未知，不能按 applied 为空推断未写入"
-        );
-        assert!(!failure.nothing_written());
-        assert_eq!(failure.row_id.as_deref(), Some("1"), "失败关联到暂存行");
-        assert_eq!(failure.column.as_deref(), Some("name"), "一次列修改失败关联到具体列");
-        assert_eq!(
-            failure.error.as_ref().map(|error| error.write_outcome),
-            Some(crate::error_info::WriteOutcome::Unknown)
-        );
-        assert!(grid.preview_open(), "未知结果保留暂存与预览，等待核对而不是盲目重试");
-        assert_eq!(grid.staged_summary().failed, 1);
+        for message in [
+            "connection closed",
+            "An established connection was aborted by the software in your host machine. (os error 10053)",
+            "unexpected end of input",
+        ] {
+            let mut grid = accounts();
+            assert_eq!(grid.stage_text_by_id("1", 2, Some("乙".into())), Gate::Writable);
+            grid.open_preview().unwrap();
+            let id = grid.confirm_request().unwrap().changes[0].id.clone();
+            let mut dto = report(&[], Some((&id, message)));
+            dto.committed = false;
+            grid.apply_commit(&dto);
+            let failure = grid.commit_error().cloned().expect("失败说明");
+            assert_eq!(
+                failure.written,
+                WrittenScope::Unconfirmed(0),
+                "首条写入在连接中断/未识别传输错误后结果未知，不能按 applied 为空推断未写入：{message}"
+            );
+            assert!(!failure.nothing_written());
+            assert_eq!(failure.row_id.as_deref(), Some("1"), "失败关联到暂存行");
+            assert_eq!(failure.column.as_deref(), Some("name"), "一次列修改失败关联到具体列");
+            assert_eq!(
+                failure.error.as_ref().map(|error| error.write_outcome),
+                Some(crate::error_info::WriteOutcome::Unknown),
+                "{message}"
+            );
+            assert!(grid.preview_open(), "未知结果保留暂存与预览，等待核对而不是盲目重试");
+            assert_eq!(grid.staged_summary().failed, 1);
+        }
     }
 
     #[test]

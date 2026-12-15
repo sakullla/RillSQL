@@ -139,6 +139,28 @@ fn local_commit_failures_and_driver_errors_keep_structured_write_facts() {
     assert_eq!(rejected.category, ErrorCategory::Unrecognized);
     assert_eq!(rejected.write_outcome, WriteOutcome::Rejected);
     assert_eq!(rejected.raw_message, "UNIQUE constraint failed: customers.email");
+    // 未识别的传输/协议错误不能猜成服务器拒绝：写入结果保持未知。
+    for message in [
+        "An established connection was aborted by the software in your host machine. (os error 10053)",
+        "unexpected end of input",
+    ] {
+        let unknown = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", message);
+        assert_eq!(unknown.source, FailureSource::Unknown, "{message}");
+        assert_eq!(unknown.write_outcome, WriteOutcome::Unknown, "{message}");
+        assert_eq!(unknown.raw_message, message);
+    }
+    // PostgreSQL lock_timeout 含 timeout 但属于服务器拒绝，不能误报连接丢失/写入未知。
+    let lock_timeout = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", "canceling statement due to lock timeout");
+    assert_eq!(lock_timeout.source, FailureSource::Server);
+    assert_eq!(lock_timeout.category, ErrorCategory::Unrecognized);
+    assert_eq!(lock_timeout.write_outcome, WriteOutcome::Rejected);
+    assert!(lock_timeout.inferred, "没有结构化信号时文本回退要明确标注");
+    let lock_wait = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", "Lock wait timeout exceeded; try restarting transaction");
+    assert_eq!(lock_wait.source, FailureSource::Server);
+    assert_eq!(lock_wait.write_outcome, WriteOutcome::Rejected);
+    let deadlock = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", "Deadlock found when trying to get lock; try restarting transaction");
+    assert_eq!(deadlock.source, FailureSource::Server);
+    assert_eq!(deadlock.write_outcome, WriteOutcome::Rejected);
     let mismatch = crate::grid::unknown_write_failure_info("UPDATE customers SET name = 'x' WHERE id = 1");
     assert!(mismatch.raw_message.is_empty(), "影响行数不符是本地结果判断，不伪造服务器原文");
     assert_eq!(mismatch.write_outcome, WriteOutcome::Unknown);

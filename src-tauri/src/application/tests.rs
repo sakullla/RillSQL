@@ -663,6 +663,21 @@ fn local_grid_compile_errors_do_not_abort_a_postgres_transaction() {
     assert_eq!(postgres.snapshot().unwrap().state, TransactionState::Aborted);
 }
 
+#[test]
+fn a_postgres_lock_timeout_is_a_server_rejection_and_aborts_the_transaction() {
+    let postgres = dialected(ConnEngine::Postgres);
+    let begin = postgres.begin(None).unwrap();
+    postgres.acknowledge(&begin.statement, ControlOutcome::Confirmed).unwrap();
+    let message = "canceling statement due to lock timeout";
+    let error = crate::grid::database_failure_info("UPDATE customers SET name = 'x' WHERE id = 1", message);
+    assert_eq!(error.source, FailureSource::Server);
+    assert_eq!(error.write_outcome, WriteOutcome::Rejected);
+    assert_ne!(error.write_outcome, WriteOutcome::Unknown);
+    let effect = super::grid::observe_failed_commit(&postgres, &error, message);
+    assert_eq!(effect, TransactionEffect::Aborted, "服务器拒绝的语句让 PostgreSQL 事务中止，而不是未知");
+    assert_eq!(postgres.snapshot().unwrap().state, TransactionState::Aborted);
+}
+
 fn staged_receipt(steps: Vec<(&str, StepStatus, &str)>) -> crate::ddl::Receipt {
     crate::ddl::Receipt {
         blocked: Vec::new(),

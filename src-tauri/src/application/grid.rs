@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::connections::transaction::{ExecutionLease, TransactionCoordinator};
 use crate::connections::{CatalogSession, Service};
-use crate::error_info::{FailureSource, WriteOutcome};
+use crate::error_info::{ErrorInfo, FailureSource, WriteOutcome};
 use crate::grid::commands::{
     ChangeArg, ColumnDto, CommitDto, CommitRequest, CountDto, CountRequest, ExportDto, ExportRequest, FailedDto, FilterArg, ForeignKeyDto, PageDto, PageRequest, RowDto, SchemaDto, SortArg, StepDto,
     TableRef,
@@ -308,21 +308,7 @@ pub async fn commit(service: &Service, request: &CommitRequest, confirmed: bool)
         }
         if let Some(failed) = &report.failed {
             if failed.database_error {
-                let outcome = if failed.error.write_outcome == WriteOutcome::Unknown {
-                    // 连接中断/超时发生在可能写入的语句上：结果无法确认，事务不能再宣称仍可用（R6）。
-                    let reason = if failed.error.source == FailureSource::Transport {
-                        UnknownReason::ConnectionLost
-                    } else {
-                        UnknownReason::UnrecognizedEffect
-                    };
-                    StatementOutcome::Unconfirmed(reason)
-                } else if coordinator.error_may_have_ended_transaction(failed.error.code.as_deref(), &failed.message) {
-                    // 数据库可能自行回滚了整个事务（死锁、磁盘错误）：不继续宣称事务活动（R10）。
-                    StatementOutcome::Unconfirmed(UnknownReason::UnrecognizedEffect)
-                } else {
-                    StatementOutcome::Failed(coordinator.statement_failure(failed.error.code.as_deref(), &failed.message))
-                };
-                effect = coordinator.observe_statement(outcome);
+                effect = observe_failed_commit(coordinator, &failed.error, &failed.message);
             }
         }
     }
@@ -352,6 +338,26 @@ pub async fn commit(service: &Service, request: &CommitRequest, confirmed: bool)
         applied_not_committed: applied && state == TransactionState::Active,
         committed: applied && state == TransactionState::Idle,
     })
+}
+
+/// 把网格提交里数据库拒绝的那一条登记到共享事务：写入结果未知时事务也不能再宣称仍可用（R6）；
+/// 其他失败按方言归类（PostgreSQL 语句错误中止事务、死锁/磁盘错误按未知处理）。
+pub(crate) fn observe_failed_commit(coordinator: &TransactionCoordinator, error: &ErrorInfo, message: &str) -> TransactionEffect {
+    let outcome = if error.write_outcome == WriteOutcome::Unknown {
+        // 连接中断/超时发生在可能写入的语句上：结果无法确认，事务不能再宣称仍可用（R6）。
+        let reason = if error.source == FailureSource::Transport {
+            UnknownReason::ConnectionLost
+        } else {
+            UnknownReason::UnrecognizedEffect
+        };
+        StatementOutcome::Unconfirmed(reason)
+    } else if coordinator.error_may_have_ended_transaction(error.code.as_deref(), message) {
+        // 数据库可能自行回滚了整个事务（死锁、磁盘错误）：不继续宣称事务活动（R10）。
+        StatementOutcome::Unconfirmed(UnknownReason::UnrecognizedEffect)
+    } else {
+        StatementOutcome::Failed(coordinator.statement_failure(error.code.as_deref(), message))
+    };
+    coordinator.observe_statement(outcome)
 }
 
 /// 中止或未知事务里不再发送写入：先让使用者回滚或核对，不能把新写入塞进无法确认的事务（R8、R10）。
