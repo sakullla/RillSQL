@@ -2242,6 +2242,76 @@ fn renaming_a_connection_refreshes_redis_and_mongo_pane_names(cx: &mut gpui_kit:
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 连接改名 + 环境改生产后，无活动页签时状态栏/顶栏的焦点回落摘要用新名与新环境，
+/// 连接根节点的短复制也复制新名；树节点内部快照不重建。
+#[gpui_kit::test]
+fn renaming_a_connection_updates_focus_fallback_summary_and_short_copy(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-rename-focus-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let conn = crate::catalog::hierarchy::connection_node_id("notes");
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let mut row = record_for("notes", "笔记", Engine::Sqlite);
+            row.saved.env = "dev".into();
+            view.model.connections.rows.push(row);
+            view.model.connections.status.insert("notes".into(), LinkStatus::Connected);
+            let nav = nav_connection(Engine::Sqlite, "notes", "笔记", Vec::new());
+            assert!(view.model.apply_navigation(&[nav], false));
+            assert!(view.model.nav.set_focus(&conn));
+            assert!(view.model.active_tab.is_none());
+        });
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let summary = view.active_target_summary().expect("改名前的焦点回落摘要");
+        assert_eq!((summary.2.as_str(), summary.4.as_str()), ("笔记", "dev"));
+    });
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let row = view.model.connections.rows.iter_mut().find(|row| row.saved.id == "notes").expect("连接记录");
+            row.saved.name = "Renamed".into();
+            row.saved.env = "prod".into();
+            view.model.env_tags = vec![crate::connections::model::EnvTag {
+                id: "prod".into(),
+                label: "生产".into(),
+                tone: "prod".into(),
+                position: 3,
+            }];
+            view.model.refresh_connection_display();
+        });
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let raw = view.model.nav.focus_node().expect("焦点节点");
+        assert_eq!(raw.connection_name, "笔记", "树节点结构保真，不重建");
+        let summary = view.active_target_summary().expect("无活动页签时的焦点回落摘要");
+        assert_eq!(summary.0, "notes");
+        assert_eq!((summary.2.as_str(), summary.4.as_str()), ("Renamed", "prod"), "状态栏/顶栏摘要用新名与新环境");
+    });
+    let label = cx
+        .update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.settle(cx));
+            window.render_frame(cx);
+            window.find("status-target").label().map(str::to_owned)
+        })
+        .unwrap()
+        .expect("状态栏目标有可读标签");
+    assert!(label.contains("Renamed"), "状态栏焦点回落显示新名：{label}");
+    assert!(!label.contains("笔记"), "状态栏不能残留旧连接名：{label}");
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| view.perform(&format!("nav-copy-short:{conn}"), cx));
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.model.copied, "Renamed", "⌘C 复制连接根节点显示新连接名");
+        assert_ne!(view.model.copied, "笔记");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn batch_close_skips_running_items_without_closing_them() {
     let mut model = WorkbenchModel::new(Shell::default());

@@ -910,7 +910,7 @@ impl Workbench {
     }
 
     /// 活动连接/数据库目标摘要（顶栏与状态栏共用同一份事实源）。
-    fn active_target_summary(&self) -> Option<(String, String, String, String, String, bool, bool)> {
+    pub(super) fn active_target_summary(&self) -> Option<(String, String, String, String, String, bool, bool)> {
         let tab_target = self.model.active_tab().filter(|tab| tab.connection_id.is_some()).map(|tab| {
             (
                 tab.connection_id.clone().unwrap_or_default(),
@@ -919,11 +919,7 @@ impl Workbench {
                 tab.database.clone().unwrap_or_default(),
             )
         });
-        let tree_target = || {
-            self.model.nav.focus_node().filter(|node| !node.connection_id.is_empty()).map(|node| {
-                (node.connection_id.clone(), node.engine.as_str().to_owned(), node.connection_name.clone(), node.database.clone())
-            })
-        };
+        let tree_target = || self.model.nav_focus_connection_display();
         let (connection_id, engine, name, database) = if self.model.active_tab().is_some() { tab_target } else { tab_target.or_else(tree_target) }?;
         let env = self
             .model

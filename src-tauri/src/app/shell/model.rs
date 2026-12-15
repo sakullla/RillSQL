@@ -5814,9 +5814,10 @@ impl WorkbenchModel {
             return true;
         }
         if let Some(rest) = id.strip_prefix("nav-copy-name:") {
-            // 库/模式行复制自己的名字；对象行仍按引擎层级写限定名。
+            // 库/模式行复制自己的名字；对象行仍按引擎层级写限定名；连接行用当前清单里的展示名。
             let text = match self.nav.node(rest).map(|node| (node.kind, node.name.clone(), node.stale)) {
                 Some((NavKind::Database | NavKind::Schema, name, false)) => Some(name),
+                Some((NavKind::Connection, _, false)) => Some(self.nav_connection_name(rest)),
                 Some((NavKind::Object, _, false)) => self.nav_target(rest).map(|object| nav::qualified_name(&object)),
                 _ => None,
             };
@@ -5831,16 +5832,18 @@ impl WorkbenchModel {
             return true;
         }
         if let Some(rest) = id.strip_prefix("nav-copy-short:") {
-            // ⌘C：只复制这一行自己的名字（对象不带库/模式前缀）。
-            match self.nav.node(rest) {
-                Some(node) if !node.stale && !node.name.is_empty() => {
-                    let name = node.name.clone();
-                    self.copy_to_clipboard(name);
-                }
-                _ => {
-                    self.notice_key = Some("catalog.tree.staleObject");
-                    self.notice_detail.clear();
-                }
+            // ⌘C：只复制这一行自己的名字（对象不带库/模式前缀）；连接根节点按当前连接清单取展示名。
+            let node = self.nav.node(rest).map(|node| (node.kind, node.name.clone(), node.connection_id.clone(), node.stale));
+            let name = match node {
+                Some((NavKind::Connection, _, connection_id, false)) => self.nav_connection_name(&connection_id),
+                Some((_, name, _, false)) => name,
+                _ => String::new(),
+            };
+            if !name.is_empty() {
+                self.copy_to_clipboard(name);
+            } else {
+                self.notice_key = Some("catalog.tree.staleObject");
+                self.notice_detail.clear();
             }
             return true;
         }
@@ -6428,6 +6431,14 @@ impl WorkbenchModel {
 
     pub(super) fn nav_connection_name(&self, connection_id: &str) -> String {
         self.lookup_connection_name(connection_id).unwrap_or_else(|| connection_id.to_owned())
+    }
+
+    /// 对象树焦点行对应的连接目标摘要：没有活动页签时供状态栏与顶栏回落显示，
+    /// 连接名按当前连接清单归一化，不沿用树节点快照里的旧名。
+    pub(super) fn nav_focus_connection_display(&self) -> Option<(String, String, String, String)> {
+        let node = self.nav.focus_node().filter(|node| !node.connection_id.is_empty())?;
+        let name = self.nav_connection_name(&node.connection_id);
+        Some((node.connection_id.clone(), node.engine.as_str().to_owned(), name, node.database.clone()))
     }
 
     /// 当前连接清单里的展示名；清单还没同步时退回目录快照。没有可用名字返回 None。
