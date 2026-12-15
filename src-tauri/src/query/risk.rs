@@ -389,31 +389,25 @@ fn is_ddl(lead: &str) -> bool {
 }
 
 /// 这条语句是否只读（不产生任何后果，直接执行）。
+///
+/// 与只读守卫、写入未知判定共用 [`split::statement_effect`] 的保守效果分类；
+/// 另外放行确定不执行内层写入的只读入口：不带 ANALYZE 的 EXPLAIN、只读元数据过程与 HELP。
 fn readonly(engine: &str, text: &str) -> bool {
     let lead = split::first_keyword(text);
     if lead.is_empty() {
         return true;
     }
-    // 会话设置、事务控制与只读元数据语句不产生数据后果。
     match lead.as_str() {
         "HELP" => return true,
-        // 事务控制、USE 与 SET：与只读守卫用同一个判定——整条语句只有它自己的合法词时没有后果；
-        // 后面还接着别的语句（T-SQL 批次可以首尾相接，如 `BEGIN … DBCC … END`、`SET NOCOUNT ON` 接 DBCC）
-        // 或带服务端级设置时不能直通。
-        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "SAVE" | "USE" | "SET" => {
-            return split::is_guarded_read_only(engine, text);
-        }
-        // EXPLAIN ANALYZE 与 ANALYZE 开头（MariaDB 的实际执行分析）会真的执行内层语句：
-        // 与只读守卫用同一个判定，内层是写语句时不能直通。
-        // `EXPLAIN (ANALYZE, FORMAT JSON) …` 的选项在括号里，顶层词取不到，所以按任意层级的代码词找 ANALYZE。
-        "EXPLAIN" | "ANALYZE" | "ANALYSE" => {
-            let executes = lead != "EXPLAIN"
-                || split::all_code_words(engine, text).iter().any(|(word, _, _)| matches!(word.as_str(), "ANALYZE" | "ANALYSE"));
+        // 不带 ANALYZE 的 EXPLAIN 不执行内层语句（`EXPLAIN (ANALYZE, …)` 的选项在括号里，按任意层级代码词判断）。
+        // 只有真的会执行内层语句时才交给保守的效果分类。
+        "EXPLAIN" => {
+            let executes = split::all_code_words(engine, text)
+                .iter()
+                .any(|(word, _, _)| matches!(word.as_str(), "ANALYZE" | "ANALYSE"));
             if !executes {
-                // 不带 ANALYZE 的 EXPLAIN 不执行内层语句，只读直通。
                 return true;
             }
-            return split::is_guarded_read_only(engine, text);
         }
         "EXEC" | "EXECUTE" => {
             let words = Words::of(engine, text);
@@ -423,18 +417,9 @@ fn readonly(engine: &str, text: &str) -> bool {
         }
         _ => {}
     }
-    if split::is_clearly_read_only(engine, text) {
-        return true;
-    }
-    // 各引擎共有的只读查询写法：VALUES / TABLE 后面不会跟着写入动作。
-    if !matches!(lead.as_str(), "VALUES" | "TABLE") {
-        return false;
-    }
-    let dialect = crate::adapters::query::side_effect_words_named(engine);
-    let (words, _) = split::top_level_words(engine, text);
-    !words.iter().any(|(word, _, _)| {
-        split::WRITE_WORDS.contains(&word.as_str()) || dialect.contains(&word.as_str())
-    })
+    // 事务控制、会话语句（会话级 SET、USE）、只读查询与 VALUES/TABLE：与只读守卫同一结论——
+    // 整段只能是它自己的合法词（`SET GLOBAL`、`BEGIN … DBCC … END` 等一律按可能写入）。
+    !matches!(split::statement_effect(engine, text), crate::error_info::StatementEffect::MayWrite)
 }
 
 /// 只读的元数据存储过程：这些名字只读元数据，不修改数据。

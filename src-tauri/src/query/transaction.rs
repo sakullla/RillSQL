@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::connections::transaction::TransactionCoordinator;
+use crate::error_info::{ErrorInfo, FailureSource, WriteOutcome};
 use crate::transaction::{
     ControlMatch, ControlOutcome, ControlSql, ControlStatement, ImplicitCommitVerdict,
     StatementFailure, StatementOutcome, TransactionEffect, TransactionState, UnknownReason,
@@ -75,6 +76,8 @@ pub(crate) struct StatementTrial {
     pub elapsed_ms: Option<u64>,
     pub error_at: Option<ErrorAt>,
     pub error_code: Option<String>,
+    /// 失败语句的共享诊断材料（来源/类别/原文/码/位置/detail/hint/写入结果）；成功或本地拒绝为 None。
+    pub error: Option<ErrorInfo>,
     /// 这条语句对事务的效果；没有事务面或没有登记时为 None。
     pub transaction: Option<TransactionEffect>,
     /// 语句是否真的交给驱动执行（本地拒绝与不需要下发的控制语句不计）。
@@ -150,6 +153,8 @@ struct Ran {
     failure: Option<Failure>,
     extras: ResultExtras,
     spent: Duration,
+    /// 失败语句的共享诊断（驱动层生成）；成功或替身驱动为 None。
+    error: Option<ErrorInfo>,
 }
 
 impl Ran {
@@ -207,15 +212,30 @@ impl StatementTrial {
         let status = ran.status();
         let message = ran.message();
         let mut extras = ran.extras;
+        // 存储过程/多结果集已返回部分结果之后失败：写入结果不能断言为已拒绝。
+        let had_partial = extras.partial.is_some() || !extras.more.is_empty();
+        let failure_at = ran.failure.as_ref().and_then(|failure| failure.at);
+        let failure_code = ran.failure.as_ref().and_then(|failure| failure.code.clone());
+        let info_at = ran.error.as_ref().and_then(|info| info.position);
+        let info_code = ran.error.as_ref().and_then(|info| info.code.clone());
         let (error_at, error_code, value) = match ran.outcome {
             Ok(value) => (None, None, Some(value)),
             // 中途失败：语句按失败登记，已经读到的结果集照样保留。
-            Err(StatementStop::Error { at, code, .. }) => (at, code, extras.partial.take()),
+            Err(StatementStop::Error { at, code, .. }) => {
+                (info_at.or(at).or(failure_at), info_code.or(code).or(failure_code), extras.partial.take())
+            }
+            // 未知与取消同样保留驱动给出的码与位置（不再因为结局不同而丢掉）。
             Err(StatementStop::Unknown { .. } | StatementStop::Cancelled { .. }) => {
                 extras = ResultExtras::default();
-                (None, None, None)
+                (info_at.or(failure_at), info_code.or(failure_code), None)
             }
         };
+        let mut error = ran.error;
+        if let Some(info) = error.as_mut() {
+            if had_partial && info.write_outcome == WriteOutcome::Rejected {
+                info.write_outcome = WriteOutcome::Unknown;
+            }
+        }
         Self {
             status,
             message,
@@ -231,6 +251,7 @@ impl StatementTrial {
             },
             error_at,
             error_code,
+            error,
             transaction: None,
             attempted: true,
             ambiguous_control: false,
@@ -252,6 +273,7 @@ fn refused(message: String) -> StatementTrial {
         elapsed_ms: None,
         error_at: None,
         error_code: None,
+        error: None,
         transaction: None,
         attempted: false,
         ambiguous_control: false,
@@ -278,6 +300,7 @@ async fn run(
         outcome,
         failure,
         extras,
+        error,
     } = report;
     Ran {
         sent: sent.sql,
@@ -286,13 +309,18 @@ async fn run(
         failure,
         extras,
         spent,
+        error,
     }
 }
 
 /// 普通语句：成功/失败按方言登记，MySQL/MariaDB 的隐式提交单独报告（R9）。
 fn ordinary(transactions: Option<&TransactionCoordinator>, body: &str, ran: Ran) -> StatementTrial {
-    let confirmed_error = matches!(&ran.outcome, Err(StatementStop::Error { message, .. })
-        if super::exec::is_statement_timeout(message) || !super::exec::is_disconnect(message));
+    // 只有明确的语句拒绝/只读语句失败才允许继续后续语句；传输中断（即使语句已证明只读）不继续发送。
+    let confirmed_error = matches!(&ran.outcome, Err(StatementStop::Error { .. }))
+        && !matches!(
+            ran.error.as_ref().map(|info| info.source),
+            Some(FailureSource::Transport)
+        );
     let Some(transactions) = transactions.filter(|transactions| transactions.is_transactional())
     else {
         let mut trial = StatementTrial::new(ran);
@@ -426,6 +454,7 @@ fn acknowledge(
             elapsed_ms: None,
             error_at: None,
             error_code: None,
+            error: None,
             transaction: None,
             attempted: false,
             ambiguous_control: false,

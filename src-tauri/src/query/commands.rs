@@ -725,6 +725,7 @@ mod result_set_tests {
             elapsed_ms: Some(2),
             error_at: None,
             error_code: None,
+            error: None,
             transaction: None,
             extras,
         }

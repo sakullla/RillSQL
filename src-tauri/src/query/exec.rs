@@ -7,10 +7,13 @@ use std::time::{Duration, Instant};
 use crate::connections::transaction::TransactionCoordinator;
 use crate::connections::CancelTransport;
 use crate::connections::CatalogSession;
+use crate::error_info::{ErrorCategory, ErrorInfo, FailureSource};
 use crate::transaction::{TransactionEffect, TransactionSnapshot};
 
+pub use crate::error_info::ErrorAt;
+
 use super::cancel::{self, CancelView};
-use super::split::{self, is_write, Piece};
+use super::split::{self, Piece};
 use super::transaction::StatementTrial;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,22 +45,15 @@ impl ResultExtras {
     }
 }
 
-/// 驱动报出的错误位置，相对于出错的那一条语句。
-/// Char 是语句内从 0 开始的字符偏移（PostgreSQL 的 position 换算而来）；
-/// Line 是语句内从 1 开始的行号（MySQL 的 "at line N"、SQL Server 的行号）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
-pub enum ErrorAt {
-    Char(usize),
-    Line(usize),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatementStop {
     /// at 只在驱动确实给出位置时才有；没有位置（如 SQLite）就是 None，不推测。
     /// code 是驱动给出的结构化错误码（PostgreSQL 的 SQLSTATE 等）；驱动不给时为 None，界面再从文本里找。
+    /// message 是驱动给出的原始消息；本地说明不拼进这里（来源/类别/写入结果在 [`ErrorInfo`] 里）。
     Error { message: String, at: Option<ErrorAt>, code: Option<String> },
+    /// 可能写入的语句在断连/超时后结果无法确认。message 是驱动原文；可得的码与位置在 [`Failure`]/[`ErrorInfo`] 里保留。
     Unknown { message: String },
+    /// 取消（得到确认的取消或数据库报告的中断）。message 是驱动原文；可得的码与位置同样保留。
     Cancelled { message: String },
 }
 
@@ -121,6 +117,8 @@ pub struct StatementReport {
     pub transaction: Option<TransactionEffect>,
     /// 第一个结果集之外的结果集与警告（存储过程调用）。
     pub extras: ResultExtras,
+    /// 失败语句的共享诊断材料（来源/类别/原始消息/码/位置/detail/hint/写入结果）；成功或没有诊断时为 None。
+    pub error: Option<ErrorInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,25 +154,81 @@ pub fn refuse_message(current: &str, requested: &str) -> String {
     crate::i18n::fill(&crate::i18n::text(crate::i18n::interface_locale(), "query.exec.refuseDatabase"), &[("current", current), ("requested", requested)])
 }
 
+/// 把一次驱动失败归成语句结局与共享诊断材料（R5、R6）。
+///
+/// - 结构化信号（适配器给出的来源/类别/错误码）优先；只有完全没有结构化信号时才做文本回退，
+///   并在 [`ErrorInfo::inferred`] 里明确标注，绝不覆盖已有的结构化字段。
+/// - 写入未知判定与只读守卫、风险判定共用保守效果分类 [`split::statement_effect`]：
+///   可能写入或事务控制的语句在断连/超时/取消后为 [`StatementStop::Unknown`]；
+///   已证明只读的语句仍是普通错误，不误报写入未知。
+/// - 原始消息保持驱动给出的文本，不拼本地说明；超时/取消/未知时同样保留可得的码与位置。
+pub fn classify_failure_with(
+    engine: &str,
+    sql: &str,
+    failure: &Failure,
+    cancel_requested: bool,
+) -> (StatementStop, ErrorInfo) {
+    let effect = split::statement_effect(engine, sql);
+    let structured = failure.source != FailureSource::Unknown
+        || failure.category != ErrorCategory::Unrecognized
+        || failure.code.is_some();
+    let mut source = failure.source;
+    let mut category = failure.category;
+    let mut inferred = failure.inferred;
+    let cancel_message = cancel_requested && cancel::is_cancel_error(&failure.message);
+    if matches!(category, ErrorCategory::Cancelled) || source == FailureSource::Cancelled {
+        source = FailureSource::Cancelled;
+        category = ErrorCategory::Cancelled;
+    } else if matches!(category, ErrorCategory::Timeout) || source == FailureSource::Timeout {
+        source = FailureSource::Timeout;
+        category = ErrorCategory::Timeout;
+    } else if cancel_message {
+        source = FailureSource::Cancelled;
+        category = ErrorCategory::Cancelled;
+        inferred = !structured;
+    } else if !structured {
+        // 文本回退（明确标注）：只在没有结构化来源/类别/码时使用。
+        if is_statement_timeout(&failure.message) {
+            source = FailureSource::Timeout;
+            category = ErrorCategory::Timeout;
+            inferred = true;
+        } else if is_disconnect(&failure.message) {
+            source = FailureSource::Transport;
+            category = ErrorCategory::ConnectionLost;
+            inferred = true;
+        }
+    }
+    let outcome = crate::error_info::write_outcome(effect, source);
+    let stop = match source {
+        FailureSource::Cancelled => StatementStop::Cancelled { message: failure.message.clone() },
+        FailureSource::Timeout | FailureSource::Transport if effect.may_write() => {
+            StatementStop::Unknown { message: failure.message.clone() }
+        }
+        _ => StatementStop::Error { message: failure.message.clone(), at: failure.at, code: failure.code.clone() },
+    };
+    let info = ErrorInfo {
+        source,
+        category,
+        raw_message: failure.message.clone(),
+        code: failure.code.clone(),
+        detail: failure.detail.clone(),
+        hint: failure.hint.clone(),
+        position: failure.at,
+        write_outcome: outcome,
+        effect,
+        statement: None,
+        result_set: None,
+        sent_sql: None,
+        inferred,
+    };
+    (stop, info)
+}
+
+/// 兼容入口：只有原始消息的旧调用（没有结构化信号时走文本回退并明确标注）。
+/// 真实执行路径用 [`classify_failure_with`] 传入适配器给出的结构化信号与错误码/位置。
+#[cfg_attr(not(test), allow(dead_code))] // 供测试替身与事务 live 测试复现应用层分类；真实执行路径走 classify_failure_with
 pub fn classify_failure(sql: &str, message: String, cancel_requested: bool) -> StatementStop {
-    if cancel_requested && cancel::is_cancel_error(&message) {
-        return StatementStop::Cancelled { message };
-    }
-    if is_statement_timeout(&message) {
-        return StatementStop::Error {
-            message: format!("执行超时，语句已停止。{message}"),
-            at: None,
-            code: None,
-        };
-    }
-    // 事务控制语句的断连同样无法确认结局：COMMIT/ROLLBACK 可能已经在服务器上执行，
-    // 不能因为 is_write 只覆盖数据写入就把它登记成普通的“语句被拒绝”。
-    if is_disconnect(&message) && (is_write(sql) || split::is_transaction_control(sql)) {
-        return StatementStop::Unknown {
-            message: format!("连接中断，无法确认写入是否完成。不会自动重放。{message}"),
-        };
-    }
-    StatementStop::Error { message, at: None, code: None }
+    classify_failure_with("", sql, &Failure::plain(message), cancel_requested).0
 }
 
 /// 执行前的改写只在一处插入或替换文本（行数上限）。把改写后文本里的字符偏移映射回原文：
@@ -201,18 +255,73 @@ pub fn map_rewritten_char(original: &str, rewritten: &str, offset: usize) -> usi
     prefix.min(source.len())
 }
 
-/// 驱动一层的失败：文本照旧，另外带上驱动给出的错误位置。
+/// 驱动一层的失败：原始消息、结构化错误码、位置、detail/hint 与来源信号分开保存（R5、R6）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
+    /// 驱动/服务器给出的原始消息，不拼本地说明。
     pub message: String,
     pub at: Option<ErrorAt>,
     /// 驱动给出的结构化错误码；只在驱动错误对象里确实有时才填，不从文本猜。
     pub code: Option<String>,
+    /// 服务器 DETAIL（单独保存，不拼进原始消息）。
+    pub detail: Option<String>,
+    /// 服务器 HINT（单独保存）。
+    pub hint: Option<String>,
+    /// 适配器给出的来源信号；无法确定时为 [`FailureSource::Unknown`]。
+    pub source: FailureSource,
+    /// 适配器把结构化错误码/已验证信号映射出的共享类别；无法确定时为 [`ErrorCategory::Unrecognized`]。
+    pub category: ErrorCategory,
+    /// 类别/来源来自文本回退（没有结构化信号时）的明确标注。
+    pub inferred: bool,
+}
+
+impl Failure {
+    /// 只有原始消息、还没有任何结构化信号的失败。
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            at: None,
+            code: None,
+            detail: None,
+            hint: None,
+            source: FailureSource::Unknown,
+            category: ErrorCategory::Unrecognized,
+            inferred: false,
+        }
+    }
+
+    pub fn with_position(mut self, at: Option<ErrorAt>) -> Self {
+        self.at = at;
+        self
+    }
+
+    pub fn with_code(mut self, code: Option<String>) -> Self {
+        self.code = code;
+        self
+    }
+
+    pub fn with_detail_hint(mut self, detail: Option<String>, hint: Option<String>) -> Self {
+        self.detail = detail;
+        self.hint = hint;
+        self
+    }
+
+    pub fn with_signal(mut self, source: FailureSource, category: ErrorCategory) -> Self {
+        self.source = source;
+        self.category = category;
+        self
+    }
+
+    /// 明确标注类别/来源来自文本解析回退（不是结构化信号）。
+    pub fn inferred(mut self) -> Self {
+        self.inferred = true;
+        self
+    }
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { message, at: None, code: None }
+        Self::plain(message)
     }
 }
 
@@ -223,7 +332,8 @@ pub fn elapsed_ms(spent: Duration) -> u64 {
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
-/// 语句超时的报错文案。这些词同样带 timeout / interrupted，必须先于断连判定，否则写入会被误标成结果未知。
+/// 语句超时的报错文案（文本回退）。适配器给出结构化超时信号时不再看文本；
+/// 这些词同样带 timeout / interrupted，必须先于断连判定，否则写入会被误标成结果未知。
 pub fn is_statement_timeout(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
@@ -251,6 +361,7 @@ pub fn timeout_reset_statements(engine: &str) -> Vec<String> {
     crate::adapters::query::syntax_named(engine).map(|syntax| syntax.timeout_reset_statements()).unwrap_or_default()
 }
 
+/// 连接/传输失败的文本回退（适配器给出结构化来源信号时不再看文本）。
 pub fn is_disconnect(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
@@ -282,18 +393,20 @@ pub fn is_disconnect(message: &str) -> bool {
 pub struct DriverReport {
     pub sent: CappedSql,
     pub outcome: Result<StatementValue, StatementStop>,
-    /// 驱动原始失败（含结构化错误码）。事务登记用它按方言判定事务影响；
-    /// `StatementStop::Unknown` 不会丢掉错误码。
+    /// 驱动原始失败（含结构化错误码、位置、detail/hint 与来源信号）。事务登记用它按方言判定事务影响；
+    /// `StatementStop::Unknown`/`Cancelled` 不会丢掉错误码与位置。
     pub failure: Option<Failure>,
     /// 第一个结果集之外的东西（存储过程的其余结果集、警告）；没有时为空。
     pub extras: ResultExtras,
+    /// 失败时的共享诊断材料（来源/类别/写入结果/位置/码/原文）；成功或替身驱动没有时为 None。
+    pub error: Option<ErrorInfo>,
 }
 
 impl DriverReport {
     /// 没有改写、直接发出原语句的结果。给测试替身用：真实驱动都经 cap_result_sql_detail。
     #[cfg(test)]
     pub fn unchanged(sql: &str, outcome: Result<StatementValue, StatementStop>) -> Self {
-        Self { sent: CappedSql::unchanged(sql), outcome, failure: None, extras: ResultExtras::default() }
+        Self { sent: CappedSql::unchanged(sql), outcome, failure: None, extras: ResultExtras::default(), error: None }
     }
 }
 
@@ -473,6 +586,7 @@ fn statement_report(sql: String, trial: StatementTrial) -> StatementReport {
         error_code: trial.error_code,
         transaction: trial.transaction,
         extras: trial.extras,
+        error: trial.error,
     }
 }
 
@@ -492,6 +606,7 @@ fn skipped(sql: String, message: &str) -> StatementReport {
         elapsed_ms: None,
         error_at: None,
         error_code: None,
+        error: None,
         transaction: None,
         extras: ResultExtras::default(),
     }
@@ -737,23 +852,31 @@ impl StatementDriver for LiveDriver {
             Ok((value, extras)) => (Ok(value), extras),
             Err((failure, extras)) => (Err(failure), *extras),
         };
-        // 成功语句刷新空闲计时；断线类错误挂起 suspect 标记，交轮询探活确认（R4）。
-        // 语句超时的报错同样带 timeout 字样，不算断线。
-        match &result {
-            Ok(_) => self.transport.note_activity(),
+        // 事务登记要按方言看错误码：StatementStop 的归类可能已经把写入断连折成 Unknown。
+        // 共享诊断在驱动层生成：保留原始消息、结构化码/位置、detail/hint 与来源信号。
+        let cancel_requested = cancel.load(Ordering::SeqCst);
+        let (outcome, failure, error) = match result {
+            Ok(value) => (Ok(value), None, None),
             Err(failure) => {
-                if is_disconnect(&failure.message) && !is_statement_timeout(&failure.message) {
+                let (stop, mut info) = classify_failure_with(&self.engine, sql, &failure, cancel_requested);
+                info.statement = Some(index);
+                if capped.rewrite.is_some() {
+                    info.sent_sql = Some(capped.sql.clone());
+                }
+                (Err(stop), Some(failure), Some(info))
+            }
+        };
+        // 成功语句刷新空闲计时；真正的传输中断挂起 suspect 标记，交轮询探活确认（R4）。
+        // 超时、取消与服务器拒绝不算断线。
+        match &error {
+            None => self.transport.note_activity(),
+            Some(info) => {
+                if info.source == FailureSource::Transport && info.category != ErrorCategory::Timeout {
                     self.transport.note_disconnect();
                 }
             }
         }
-        // 事务登记要按方言看错误码：StatementStop 的归类可能已经把写入断连折成 Unknown。
-        let failure = result.as_ref().err().cloned();
-        let outcome = result.map_err(|failure| match classify_failure(sql, failure.message, cancel.load(Ordering::SeqCst)) {
-            StatementStop::Error { message, .. } => StatementStop::Error { message, at: failure.at, code: failure.code },
-            other => other,
-        });
-        DriverReport { sent: capped, outcome, failure, extras }
+        DriverReport { sent: capped, outcome, failure, extras, error }
     }
 
     fn paused(&self) -> Duration {
@@ -768,7 +891,11 @@ impl StatementDriver for LiveDriver {
         match &result {
             Ok(_) => self.transport.note_activity(),
             Err(failure) => {
-                if is_disconnect(&failure.message) {
+                // 探针失败同样按结构化来源/文本回退判断断线（超时不算断线）。
+                if (failure.source == FailureSource::Transport
+                    || (failure.source == FailureSource::Unknown && is_disconnect(&failure.message)))
+                    && !(failure.category == ErrorCategory::Timeout || is_statement_timeout(&failure.message))
+                {
                     self.transport.note_disconnect();
                 }
             }

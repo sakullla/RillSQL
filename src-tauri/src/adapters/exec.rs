@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::connections::{CancelTransport, CatalogSession};
-use crate::query::exec::{attach_failure, refuse_message, database_gate, DatabaseGate, ErrorAt, Failure, ResultExtras, RowSink, StatementValue};
+use crate::query::exec::{attach_failure, refuse_message, database_gate, DatabaseGate, Failure, ResultExtras, RowSink, StatementValue};
 use crate::query::split;
 
 use super::{mysql, postgres, redis, sqlite, sqlserver};
@@ -177,14 +177,12 @@ impl Attached {
         let plain = |value: StatementValue| (value, ResultExtras::default());
         let bare = |failure: Failure| (failure, Box::default());
         match self {
-            Self::Scripted => Err(bare(Failure::from("这个连接没有连着可查询的数据库".to_owned()))),
-            Self::Sqlite(pool) => sqlite::exec::sqlite_run(pool, sent, limit, cancel, sink, index).await.map(plain).map_err(|message| bare(Failure::from(message))),
-            Self::Mysql(conn) => mysql::exec::mysql_run(conn, transport, sent, limit, cancel, sink, index)
-                .await
-                .map_err(|(message, extras)| (Failure { at: mysql::exec::mysql_error_line(&message).map(ErrorAt::Line), message, code: None }, extras)),
+            Self::Scripted => Err(bare(Failure::plain("这个连接没有连着可查询的数据库"))),
+            Self::Sqlite(pool) => sqlite::exec::sqlite_run(pool, sent, limit, cancel, sink, index).await.map(plain).map_err(bare),
+            Self::Mysql(conn) => mysql::exec::mysql_run(conn, transport, sent, limit, cancel, sink, index).await,
             Self::Postgres(client) => postgres::exec::postgres_run(client, sent, sql, limit, cancel, sink, index).await.map(plain).map_err(bare),
             Self::Sqlserver(client) => sqlserver::exec::sqlserver_run(client, sent, limit, cancel, sink, index).await.map(plain).map_err(bare),
-            Self::Redis(conn) => redis::console::redis_query_run(conn, sent, limit, cancel, sink, index).await.map(plain).map_err(|message| bare(Failure::from(message))),
+            Self::Redis(conn) => redis::console::redis_query_run(conn, sent, limit, cancel, sink, index).await.map(plain).map_err(|message| bare(Failure::plain(message))),
         }
     }
 

@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::adapters::exec::looks_like_rows;
+use crate::error_info::{ErrorCategory, FailureSource};
 use crate::query::exec::{
     limit_target, peel_trailing_semi, read_u64, replace_count, reveal_rows, scan_top, skip_noise, AutoRewrite, CappedSql, CountSpan, ErrorAt, Failure, RowSink,
     StatementValue,
@@ -37,16 +38,47 @@ fn tds_error_at(err: &tiberius::error::Error) -> Option<ErrorAt> {
     }
 }
 
-/// SQL Server 服务器错误号（如 2627 主键冲突）；不是服务器报错时没有错误号。
-fn tds_error_code(err: &tiberius::error::Error) -> Option<String> {
+/// SQL Server 服务器错误号（如 2627 主键冲突）在 [`tds_failure`] 里转成结构化码与共享类别。
+fn tds_failure(err: &tiberius::error::Error) -> Failure {
+    let message = crate::error_text::chain(err);
     match err {
-        tiberius::error::Error::Server(token) => Some(token.code().to_string()),
-        _ => None,
+        tiberius::error::Error::Server(token) => {
+            let code = token.code();
+            let (source, category) = tds_signal(code);
+            Failure::plain(message)
+                .with_position(tds_error_at(err))
+                .with_code(Some(code.to_string()))
+                .with_signal(source, category)
+        }
+        // 驱动/传输层失败：超时单独归类，其余按断线/未知。没有服务器错误号，不冒充服务器拒绝。
+        tiberius::error::Error::Io { kind, .. } => {
+            let (source, category) = if *kind == std::io::ErrorKind::TimedOut {
+                (FailureSource::Timeout, ErrorCategory::Timeout)
+            } else {
+                (FailureSource::Transport, ErrorCategory::ConnectionLost)
+            };
+            Failure::plain(message).with_signal(source, category)
+        }
+        _ => Failure::plain(message).with_signal(FailureSource::Transport, ErrorCategory::Unrecognized),
     }
 }
 
-fn tds_failure(err: &tiberius::error::Error) -> Failure {
-    Failure { message: crate::error_text::chain(err), at: tds_error_at(err), code: tds_error_code(err) }
+/// 服务器错误号到共享类别：只映射已核对的错误号；认不出时 Unrecognized，不用文本猜。
+fn tds_signal(code: u32) -> (FailureSource, ErrorCategory) {
+    use ErrorCategory::*;
+    match code {
+        102 | 103 | 105 | 156 | 170 | 174 | 319 => (FailureSource::Server, Syntax),
+        207 => (FailureSource::Server, MissingColumn),
+        208 => (FailureSource::Server, MissingObject),
+        206 | 241 | 242 | 245 | 257 | 515 | 547 | 2601 | 2627 | 2628 | 8114 | 8115 | 8152 => {
+            (FailureSource::Server, TypeOrConstraint)
+        }
+        229 | 230 | 262 | 297 | 300 => (FailureSource::Server, Permission),
+        18450 | 18452 | 18456 | 18470 | 4060 => (FailureSource::Server, Authentication),
+        1205 => (FailureSource::Server, TransactionAborted),
+        1222 => (FailureSource::Timeout, Timeout),
+        _ => (FailureSource::Server, Unrecognized),
+    }
 }
 
 pub(in crate::adapters) async fn sqlserver_current(client: &std::sync::Arc<tokio::sync::Mutex<crate::connections::drivers::TdsClient>>) -> Result<String, String> {
@@ -435,5 +467,32 @@ mod datetime_offset_tests {
         let day = days(2024, 1, 2);
         assert_eq!(text(day, instant, 0), text(day, instant, 120));
         assert_eq!(text(day, instant, 120), text(day, instant, -300));
+    }
+}
+
+#[cfg(test)]
+mod error_signal_tests {
+    use super::*;
+
+    #[test]
+    fn server_codes_map_to_shared_categories_and_unknown_stays_unrecognized() {
+        assert_eq!(tds_signal(102), (FailureSource::Server, ErrorCategory::Syntax));
+        assert_eq!(tds_signal(156), (FailureSource::Server, ErrorCategory::Syntax));
+        assert_eq!(tds_signal(208), (FailureSource::Server, ErrorCategory::MissingObject));
+        assert_eq!(tds_signal(207), (FailureSource::Server, ErrorCategory::MissingColumn));
+        assert_eq!(tds_signal(2627), (FailureSource::Server, ErrorCategory::TypeOrConstraint));
+        assert_eq!(tds_signal(547), (FailureSource::Server, ErrorCategory::TypeOrConstraint));
+        assert_eq!(tds_signal(229), (FailureSource::Server, ErrorCategory::Permission));
+        assert_eq!(tds_signal(18456), (FailureSource::Server, ErrorCategory::Authentication));
+        assert_eq!(tds_signal(1205), (FailureSource::Server, ErrorCategory::TransactionAborted));
+        assert_eq!(tds_signal(1222), (FailureSource::Timeout, ErrorCategory::Timeout));
+        assert_eq!(tds_signal(99999), (FailureSource::Server, ErrorCategory::Unrecognized));
+    }
+
+    #[test]
+    fn module_line_numbers_still_never_map_to_the_user_statement() {
+        assert_eq!(sqlserver_error_at(3, ""), Some(ErrorAt::Line(3)));
+        assert_eq!(sqlserver_error_at(3, "dbo.audit_orders"), None);
+        assert_eq!(sqlserver_error_at(0, ""), None);
     }
 }

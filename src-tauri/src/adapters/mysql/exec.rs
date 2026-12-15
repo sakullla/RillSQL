@@ -10,7 +10,8 @@ use mysql_async::prelude::Queryable;
 use crate::adapters::exec::to_hex;
 use crate::adapters::SqlSyntax;
 use crate::connections::CancelTransport;
-use crate::query::exec::{chunk_rows, database_gate, refuse_message, DatabaseGate, ResultExtras, RowSink, StatementValue};
+use crate::error_info::{ErrorCategory, FailureSource};
+use crate::query::exec::{chunk_rows, database_gate, refuse_message, DatabaseGate, ErrorAt, Failure, ResultExtras, RowSink, StatementValue};
 
 /// MySQL / MariaDB 的语法错误写在文本里："... near 'x' at line N"。取最后一处，行号从 1 开始。
 pub(crate) fn mysql_error_line(message: &str) -> Option<usize> {
@@ -18,6 +19,59 @@ pub(crate) fn mysql_error_line(message: &str) -> Option<usize> {
     let at = lower.rfind("at line ")?;
     let digits: String = lower[at + "at line ".len()..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
     digits.parse::<usize>().ok().filter(|line| *line > 0)
+}
+
+/// 服务器错误号到共享类别：只映射已核对的码；认不出时 Unrecognized，不按文本猜。
+/// MySQL 与 MariaDB 共用这套映射（两者错误号一致或互相兼容）。
+fn mysql_signal(code: u16) -> (FailureSource, ErrorCategory) {
+    use ErrorCategory::*;
+    match code {
+        // 语法/解析错误。
+        1064 | 1149 => (FailureSource::Server, Syntax),
+        // 对象/库不存在。
+        1049 | 1051 | 1146 => (FailureSource::Server, MissingObject),
+        // 列不存在。
+        1054 => (FailureSource::Server, MissingColumn),
+        // 非空、唯一/主键、外键、check、默认值、数据过长/越界、截断。
+        1048 | 1062 | 1169 | 1364 | 1406 | 1451 | 1452 | 1264 | 1292 | 3819 | 4025 => {
+            (FailureSource::Server, TypeOrConstraint)
+        }
+        // 权限与认证。
+        1044 | 1142 | 1143 | 1227 | 1370 => (FailureSource::Server, Permission),
+        1045 | 1698 => (FailureSource::Server, Authentication),
+        // 死锁牺牲品/锁等待超时把事务交给数据库结束。
+        1205 | 1213 => (FailureSource::Server, TransactionAborted),
+        // 语句超时（MySQL 的 max_execution_time、MariaDB 的 max_statement_time）。
+        3024 | 1969 => (FailureSource::Timeout, Timeout),
+        // 语句被中断（取消 / KILL）。
+        1317 => (FailureSource::Server, Cancelled),
+        // 连接被服务器关闭/踢出。
+        1053 | 1152 | 1927 | 2006 | 2013 | 2055 => (FailureSource::Transport, ConnectionLost),
+        _ => (FailureSource::Server, Unrecognized),
+    }
+}
+
+/// 驱动错误 → 结构化失败。服务器错误保留错误号与消息；传输/驱动层错误不冒充服务器拒绝。
+fn mysql_failure(err: &mysql_async::Error) -> Failure {
+    let message = crate::error_text::chain(err);
+    match err {
+        mysql_async::Error::Server(server) => {
+            let (source, category) = mysql_signal(server.code);
+            Failure::plain(message)
+                .with_position(mysql_error_line(&server.message).map(ErrorAt::Line))
+                .with_code(Some(server.code.to_string()))
+                .with_signal(source, category)
+        }
+        mysql_async::Error::Io(_) | mysql_async::Error::Driver(_) => {
+            Failure::plain(message).with_signal(FailureSource::Transport, ErrorCategory::ConnectionLost)
+        }
+        _ => Failure::plain(message).with_signal(FailureSource::Transport, ErrorCategory::Unrecognized),
+    }
+}
+
+/// 本地取消：没有服务器错误对象，来源是取消。
+fn mysql_cancelled() -> Failure {
+    Failure::plain("已取消").with_signal(FailureSource::Cancelled, ErrorCategory::Cancelled)
 }
 
 async fn checkout_mysql_pool(pool: &mysql_async::Pool, wait: Duration) -> Result<mysql_async::Conn, String> {
@@ -79,16 +133,16 @@ async fn read_more_sets(
     limit: usize,
     cancel: &Arc<AtomicBool>,
     extras: &mut ResultExtras,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     loop {
         if result.is_empty() {
             // 过程在某个结果集之后失败（例如 SIGNAL）时，驱动把服务端错误挂在待读结果上，
             // is_empty 看不到它：再读一次把错误取出来，不能让 drop_result 静默吞掉。
-            result.next().await.map_err(|err| crate::error_text::chain(&err))?;
+            result.next().await.map_err(|err| mysql_failure(&err))?;
             return Ok(());
         }
         if cancel.load(Ordering::SeqCst) {
-            return Err("已取消".to_owned());
+            return Err(mysql_cancelled());
         }
         let column_meta: Vec<(String, mysql_async::consts::ColumnType, u16)> = result
             .columns_ref()
@@ -98,7 +152,7 @@ async fn read_more_sets(
         if column_meta.is_empty() {
             extras.affected = Some(result.affected_rows());
             // 没有行的 OK 包：读一次就前进到下一个结果集。
-            let _ = result.next().await.map_err(|err| crate::error_text::chain(&err))?;
+            let _ = result.next().await.map_err(|err| mysql_failure(&err))?;
             continue;
         }
         let mut value = StatementValue {
@@ -110,9 +164,9 @@ async fn read_more_sets(
         };
         loop {
             if cancel.load(Ordering::SeqCst) {
-                return Err("已取消".to_owned());
+                return Err(mysql_cancelled());
             }
-            let Some(row) = result.next().await.map_err(|err| crate::error_text::chain(&err))? else {
+            let Some(row) = result.next().await.map_err(|err| mysql_failure(&err))? else {
                 break;
             };
             if value.rows.len() >= limit {
@@ -150,14 +204,14 @@ pub(in crate::adapters) async fn mysql_run(
     cancel: &Arc<AtomicBool>,
     sink: &dyn RowSink,
     index: usize,
-) -> Result<(StatementValue, ResultExtras), (String, Box<ResultExtras>)> {
+) -> Result<(StatementValue, ResultExtras), (Failure, Box<ResultExtras>)> {
     // 握手包里的线程 id 就是 CONNECTION_ID()；不再为每条语句多走一次网络往返。
     transport.set_mysql_connection_id(u64::from(conn.id()));
     let call = is_call(bounded);
     let mut extras = ResultExtras::default();
-    let outcome: Result<StatementValue, String> = {
+    let outcome: Result<StatementValue, Failure> = {
         // 读取上限已由 LiveDriver 改写过，这里发出去的就是实际语句。
-        let mut result = conn.query_iter(bounded.to_owned()).await.map_err(|err| (crate::error_text::chain(&err), Box::default()))?;
+        let mut result = conn.query_iter(bounded.to_owned()).await.map_err(|err| (mysql_failure(&err), Box::default()))?;
         // 第一个结果集就失败时只在取消后收尾（与此前一致）；读完第一个结果集之后总是收掉剩余结果。
         let mut drain = true;
         let outcome = match mysql_first_set(&mut result, limit, cancel, sink, index, call).await {
@@ -166,20 +220,20 @@ pub(in crate::adapters) async fn mysql_run(
                 if exhausted && call {
                     match read_more_sets(&mut result, limit, cancel, &mut extras).await {
                         Ok(()) => Ok(value),
-                        Err(message) => {
+                        Err(failure) => {
                             // 中途出错：已经收到的结果集保留，语句按失败登记。
                             extras.partial = Some(value);
-                            Err(message)
+                            Err(failure)
                         }
                     }
                 } else {
                     Ok(value)
                 }
             }
-            Err((message, partial)) => {
+            Err((failure, partial)) => {
                 extras.partial = partial;
                 drain = cancel.load(Ordering::SeqCst);
-                Err(message)
+                Err(failure)
             }
         };
         if drain {
@@ -201,13 +255,13 @@ pub(in crate::adapters) async fn mysql_run(
             }
             Ok((value, extras))
         }
-        Err(message) => {
+        Err(failure) => {
             if !call {
                 extras = ResultExtras::default();
             }
             // 失败时 SHOW WARNINGS 会把这条错误再列一遍：错误已经按失败登记，这里只留真正的警告。
             extras.warnings.retain(|warning| !warning.starts_with("Error "));
-            Err((message, Box::new(extras)))
+            Err((failure, Box::new(extras)))
         }
     }
 }
@@ -222,7 +276,7 @@ async fn mysql_first_set(
     sink: &dyn RowSink,
     index: usize,
     call: bool,
-) -> Result<(StatementValue, bool), (String, Option<StatementValue>)> {
+) -> Result<(StatementValue, bool), (Failure, Option<StatementValue>)> {
     let column_meta: Vec<(String, mysql_async::consts::ColumnType, u16)> = result
         .columns_ref()
         .iter()
@@ -233,7 +287,7 @@ async fn mysql_first_set(
     if columns.is_empty() {
         let affected = result.affected_rows();
         // OK 包没有行：读一次前进到下一个结果集（没有就结束），同一条连接才能执行下一条。
-        let _ = result.next().await.map_err(|err| (crate::error_text::chain(&err), None))?;
+        let _ = result.next().await.map_err(|err| (mysql_failure(&err), None))?;
         let value = StatementValue {
             columns,
             column_types,
@@ -252,7 +306,7 @@ async fn mysql_first_set(
         affected: None,
     };
     let fail = |err: mysql_async::Error, rows: &[Vec<Option<String>>], truncated: bool| {
-        (crate::error_text::chain(&err), call.then(|| snapshot(rows, truncated)))
+        (mysql_failure(&err), call.then(|| snapshot(rows, truncated)))
     };
     let mut rows = Vec::new();
     let mut truncated = false;
@@ -261,7 +315,7 @@ async fn mysql_first_set(
     loop {
         if cancel.load(Ordering::SeqCst) {
             // 调用方收掉剩余结果（drop_result），同一条连接才能执行下一条。
-            return Err(("已取消".to_owned(), None));
+            return Err((mysql_cancelled(), None));
         }
         let row = if let Some(row) = pending.take() {
             row
@@ -296,7 +350,7 @@ async fn mysql_first_set(
             match peek {
                 None => return Ok((partial, true)),
                 Some(next) => {
-                    sink.pause(cancel).await.map_err(|message| (message, None))?;
+                    sink.pause(cancel).await.map_err(|message| (Failure::plain(message), None))?;
                     rows = partial.rows;
                     pending = Some(next);
                 }
@@ -309,7 +363,7 @@ async fn mysql_first_set(
             // CALL 没有 LIMIT：剩余的行读完丢弃，后面的结果集与最后的 OK 包才能接着读。
             loop {
                 if cancel.load(Ordering::SeqCst) {
-                    return Err(("已取消".to_owned(), None));
+                    return Err((mysql_cancelled(), None));
                 }
                 match result.next().await {
                     Ok(Some(_)) => {}
@@ -463,6 +517,35 @@ fn mysql_date_text(kind: mysql_async::consts::ColumnType, year: u16, month: u8, 
         MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2 | MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 => format!("{date} {time}"),
         _ if hour == 0 && minute == 0 && second == 0 && micros == 0 => date,
         _ => format!("{date} {time}"),
+    }
+}
+
+#[cfg(test)]
+mod mysql_error_signal_tests {
+    use super::*;
+
+    #[test]
+    fn server_codes_map_to_shared_categories_and_unknown_stays_unrecognized() {
+        assert_eq!(mysql_signal(1064), (FailureSource::Server, ErrorCategory::Syntax));
+        assert_eq!(mysql_signal(1146), (FailureSource::Server, ErrorCategory::MissingObject));
+        assert_eq!(mysql_signal(1054), (FailureSource::Server, ErrorCategory::MissingColumn));
+        assert_eq!(mysql_signal(1062), (FailureSource::Server, ErrorCategory::TypeOrConstraint));
+        assert_eq!(mysql_signal(1452), (FailureSource::Server, ErrorCategory::TypeOrConstraint));
+        assert_eq!(mysql_signal(1142), (FailureSource::Server, ErrorCategory::Permission));
+        assert_eq!(mysql_signal(1045), (FailureSource::Server, ErrorCategory::Authentication));
+        assert_eq!(mysql_signal(1213), (FailureSource::Server, ErrorCategory::TransactionAborted));
+        assert_eq!(mysql_signal(3024), (FailureSource::Timeout, ErrorCategory::Timeout));
+        assert_eq!(mysql_signal(1969), (FailureSource::Timeout, ErrorCategory::Timeout));
+        assert_eq!(mysql_signal(1317), (FailureSource::Server, ErrorCategory::Cancelled));
+        assert_eq!(mysql_signal(2013), (FailureSource::Transport, ErrorCategory::ConnectionLost));
+        assert_eq!(mysql_signal(9999), (FailureSource::Server, ErrorCategory::Unrecognized));
+    }
+
+    #[test]
+    fn error_line_is_only_from_the_driver_text() {
+        assert_eq!(mysql_error_line("... near 'x' at line 4"), Some(4));
+        assert_eq!(mysql_error_line("no line here"), None);
+        assert_eq!(mysql_error_line("at line 0"), None);
     }
 }
 

@@ -166,9 +166,12 @@ pub fn is_identifier_quote(ch: char) -> bool {
     identifier_quote_chars().contains(&ch)
 }
 
-/// 驱动错误原文里的错误码。各驱动写法不同，这里认常见的几种：
+/// 驱动错误原文里的错误码（**文本回退**）。各驱动写法不同，这里认常见的几种：
 /// `ERROR 1064 (42000)` / `1064 (42000):`（数字码 + SQLSTATE）、`SQLSTATE 42601` / `SQLSTATE[42S02]`、
 /// `code: 2627` / `(code 1)`。认不出时返回 None，不猜。
+///
+/// 只作为没有结构化错误码时的回退使用；结构化错误码（驱动的错误对象给出的码）始终优先，
+/// 这里的结果不得覆盖它。查询路径的结构化码见各引擎适配器的失败信号。
 pub fn error_code(message: &str) -> Option<String> {
     let bytes = message.as_bytes();
     // 数字码紧跟括号里的五位 SQLSTATE。

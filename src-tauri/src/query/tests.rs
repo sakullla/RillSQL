@@ -462,22 +462,196 @@ fn timeout_statements_match_each_engine_and_none_disables_them() {
     assert!(exec::timeout_reset_statements("sqlite").is_empty());
 }
 
+/// R6：可能写入的语句超时后写入结果未知（不能写成“已停止”）；已证明只读的语句超时仍是普通错误。
+/// 原始消息保持驱动原文，本地说明不拼进去。
 #[test]
-fn statement_timeouts_report_as_error_instead_of_unknown() {
+fn statement_timeouts_keep_writes_unknown_and_reads_error() {
     for message in [
         "canceling statement due to statement timeout",
         "Query execution was interrupted, maximum statement execution time exceeded",
         "Query execution was interrupted (max_statement_time exceeded)",
         "max_execution_time exceeded",
     ] {
-        let stop = classify_failure("UPDATE t SET n = 1", message.to_owned(), false);
-        match stop {
-            StatementStop::Error { message: text, .. } => assert!(text.starts_with("执行超时，语句已停止。"), "{text}"),
-            other => panic!("语句超时不能落到 {other:?}：{message}"),
+        let unknown = classify_failure("UPDATE t SET n = 1", message.to_owned(), false);
+        match unknown {
+            StatementStop::Unknown { message: text } => assert_eq!(text, message, "原文保持逐字不变：{text}"),
+            other => panic!("可能写入的语句超时不能落到 {other:?}：{message}"),
+        }
+        let read = classify_failure("SELECT 1", message.to_owned(), false);
+        match read {
+            StatementStop::Error { message: text, .. } => assert_eq!(text, message, "本地说明不拼入服务器原文"),
+            other => panic!("已证明只读的语句超时不能落到 {other:?}：{message}"),
         }
     }
     let unknown = classify_failure("UPDATE t SET n = 1", "connection reset by peer".to_owned(), false);
     assert!(matches!(unknown, StatementStop::Unknown { .. }));
+}
+
+/// 共享的保守效果分类：只读守卫、风险判定与写入未知判定用同一个结论（R5、R6）。
+#[test]
+fn statement_effect_is_shared_by_guard_risk_and_write_unknown() {
+    use crate::error_info::StatementEffect;
+    for (engine, sql, expected) in [
+        ("postgres", "SELECT 1", StatementEffect::ProvenReadOnly),
+        ("postgres", "SHOW TABLES", StatementEffect::ProvenReadOnly),
+        ("mysql", "USE shop", StatementEffect::ProvenReadOnly),
+        ("mysql", "SET SESSION max_connections = 50", StatementEffect::ProvenReadOnly),
+        ("postgres", "BEGIN", StatementEffect::TransactionControl),
+        ("postgres", "COMMIT", StatementEffect::TransactionControl),
+        ("sqlserver", "SAVE TRANSACTION [before_import]", StatementEffect::ProvenReadOnly),
+        ("postgres", "UPDATE t SET n = 1", StatementEffect::MayWrite),
+        ("postgres", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", StatementEffect::MayWrite),
+        ("sqlserver", "SELECT * INTO new_table FROM orders", StatementEffect::MayWrite),
+        ("sqlserver", "EXEC dbo.purge_orders", StatementEffect::MayWrite),
+        ("mysql", "SET GLOBAL max_connections = 50", StatementEffect::MayWrite),
+        ("sqlite", "PRAGMA journal_mode = WAL", StatementEffect::MayWrite),
+        ("postgres", "SELECT 'unterminated", StatementEffect::MayWrite),
+    ] {
+        assert_eq!(split::statement_effect(engine, sql), expected, "{engine}: {sql}");
+        // 只读守卫的放行集合 = 已证明只读 + 事务控制（与效果分类同一结论）。
+        let guarded = !matches!(split::statement_effect(engine, sql), StatementEffect::MayWrite);
+        assert_eq!(split::is_guarded_read_only(engine, sql), guarded, "{engine}: {sql}");
+    }
+    // 风险判定：与效果分类同一只读判定——只读与会话级 SET 直通，写入/服务端级设置要确认。
+    assert!(super::risk::assess("postgres", "SELECT 1").statements.is_empty());
+    assert!(super::risk::assess("mysql", "SET SESSION max_connections = 50").statements.is_empty());
+    assert!(!super::risk::assess("postgres", "DELETE FROM t").statements.is_empty());
+    assert!(!super::risk::assess("postgres", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d").statements.is_empty());
+    assert!(!super::risk::assess("mysql", "SET GLOBAL max_connections = 50").statements.is_empty());
+    assert!(super::risk::assess("postgres", "UPDATE t SET n = 1 WHERE id = 1").statements.is_empty(), "有 WHERE 的普通写入不命中具体后果，直通行为不变");
+    // 写入未知：同一批语句里只读语句为普通错误，可能写入/事务控制为未知。
+    for sql in ["UPDATE t SET n = 1", "INSERT INTO t VALUES (1)", "DELETE FROM t", "COMMIT", "BEGIN\nUPDATE t SET n = 1\nEND"] {
+        let stop = classify_failure(sql, "connection reset by peer".to_owned(), false);
+        assert!(matches!(stop, StatementStop::Unknown { .. }), "{sql} 断连应为未知，实际 {stop:?}");
+    }
+    for sql in ["SELECT 1", "SHOW TABLES", "VALUES (1)"] {
+        let stop = classify_failure(sql, "connection reset by peer".to_owned(), false);
+        assert!(matches!(stop, StatementStop::Error { .. }), "{sql} 断连不应误报写入未知，实际 {stop:?}");
+    }
+}
+
+/// 结构化信号优先：错误码/位置/detail/hint/来源在超时、取消、未知时都不丢；文本回退明确标注且不覆盖结构化字段。
+#[test]
+fn structured_failure_signals_are_kept_and_text_is_only_a_marked_fallback() {
+    use crate::error_info::{ErrorCategory, FailureSource, StatementEffect, WriteOutcome};
+
+    // 结构化超时：码与位置保留，可能写入 → 未知、写入结果未知。
+    let timeout = exec::Failure::plain("canceling statement due to statement timeout")
+        .with_code(Some("57014".to_owned()))
+        .with_position(Some(exec::ErrorAt::Char(7)))
+        .with_signal(FailureSource::Timeout, ErrorCategory::Timeout);
+    let (stop, info) = exec::classify_failure_with("postgres", "UPDATE t SET n = 1", &timeout, false);
+    assert!(matches!(stop, StatementStop::Unknown { .. }), "{stop:?}");
+    assert_eq!(info.raw_message, "canceling statement due to statement timeout", "不拼本地说明");
+    assert_eq!(info.code.as_deref(), Some("57014"));
+    assert_eq!(info.position, Some(exec::ErrorAt::Char(7)));
+    assert_eq!(info.effect, StatementEffect::MayWrite);
+    assert_eq!(info.write_outcome, WriteOutcome::Unknown);
+    assert_eq!((info.source, info.category), (FailureSource::Timeout, ErrorCategory::Timeout));
+    assert!(!info.inferred, "结构化信号不算文本回退");
+
+    // 已证明只读的语句超时：普通错误，不误报写入未知。
+    let (stop, info) = exec::classify_failure_with("postgres", "SELECT 1", &timeout, false);
+    assert!(matches!(stop, StatementStop::Error { .. }), "{stop:?}");
+    assert_eq!(info.write_outcome, WriteOutcome::NotApplicable);
+    assert!(matches!(stop, StatementStop::Error { code: Some(code), .. } if code == "57014"));
+
+    // 结构化服务器拒绝：原始消息、码、位置、detail/hint 分开保留。
+    let server = exec::Failure::plain("duplicate key value violates unique constraint")
+        .with_code(Some("23505".to_owned()))
+        .with_position(Some(exec::ErrorAt::Char(12)))
+        .with_detail_hint(Some("Key (id)=(1) already exists.".to_owned()), Some("use another id".to_owned()))
+        .with_signal(FailureSource::Server, ErrorCategory::TypeOrConstraint);
+    let (stop, info) = exec::classify_failure_with("postgres", "INSERT INTO t VALUES (1)", &server, false);
+    assert!(matches!(stop, StatementStop::Error { .. }));
+    assert_eq!(info.detail.as_deref(), Some("Key (id)=(1) already exists."));
+    assert_eq!(info.hint.as_deref(), Some("use another id"));
+    assert_eq!(info.raw_message, "duplicate key value violates unique constraint", "detail/hint 不拼进原文");
+    assert_eq!(info.write_outcome, WriteOutcome::Rejected);
+
+    // 文本回退：没有结构化信号时才解析，并标注 inferred。
+    let text = exec::Failure::plain("connection reset by peer".to_owned());
+    let (stop, info) = exec::classify_failure_with("postgres", "UPDATE t SET n = 1", &text, false);
+    assert!(matches!(stop, StatementStop::Unknown { .. }));
+    assert!(info.inferred, "文本回退必须明确标注");
+    assert_eq!((info.source, info.category), (FailureSource::Transport, ErrorCategory::ConnectionLost));
+
+    // 结构化码存在时不走文本猜测：未映射的码保持 Unrecognized。
+    let unknown_code = exec::Failure::plain("connection reset by peer")
+        .with_code(Some("ZZ999".to_owned()))
+        .with_signal(FailureSource::Server, ErrorCategory::Unrecognized);
+    let (_, info) = exec::classify_failure_with("postgres", "UPDATE t SET n = 1", &unknown_code, false);
+    assert_eq!(info.category, ErrorCategory::Unrecognized);
+    assert_eq!(info.source, FailureSource::Server, "结构化来源不被文本覆盖");
+    assert!(!info.inferred);
+
+    // 取消：码与位置同样保留，写入结果未知（可能写入）。
+    let cancelled = exec::Failure::plain("canceling statement due to user request")
+        .with_code(Some("57014".to_owned()))
+        .with_position(Some(exec::ErrorAt::Char(3)))
+        .with_signal(FailureSource::Server, ErrorCategory::Cancelled);
+    let (stop, info) = exec::classify_failure_with("postgres", "UPDATE t SET n = 1", &cancelled, true);
+    assert!(matches!(stop, StatementStop::Cancelled { .. }));
+    assert_eq!(info.code.as_deref(), Some("57014"));
+    assert_eq!(info.position, Some(exec::ErrorAt::Char(3)));
+    assert_eq!(info.write_outcome, WriteOutcome::Unknown);
+}
+
+/// 未知与取消的语句报告同样带上驱动给出的码与位置（由驱动层结构化失败带入）。
+#[tokio::test]
+async fn unknown_and_cancelled_reports_keep_code_and_position() {
+    struct SignalDriver {
+        failure: exec::Failure,
+        cancel_requested: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl StatementDriver for SignalDriver {
+        async fn run(&self, sql: &str, _limit: usize, cancel: &Arc<AtomicBool>) -> exec::DriverReport {
+            if self.cancel_requested {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            let (stop, info) = exec::classify_failure_with("postgres", sql, &self.failure, self.cancel_requested);
+            exec::DriverReport {
+                sent: exec::CappedSql::unchanged(sql),
+                outcome: Err(stop),
+                failure: Some(self.failure.clone()),
+                extras: Default::default(),
+                error: Some(info),
+            }
+        }
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let disconnected = SignalDriver {
+        failure: exec::Failure::plain("connection reset by peer")
+            .with_code(Some("08006".to_owned()))
+            .with_position(Some(exec::ErrorAt::Line(2)))
+            .with_signal(crate::error_info::FailureSource::Transport, crate::error_info::ErrorCategory::ConnectionLost),
+        cancel_requested: false,
+    };
+    let report = run_batch(&[piece("UPDATE t SET n = 1")], 100, &flag, false, &disconnected, None).await;
+    assert_eq!(report.status, "unknown");
+    let statement = &report.statements[0];
+    assert_eq!(statement.status, "unknown");
+    assert_eq!(statement.error_code.as_deref(), Some("08006"), "未知失败不丢码");
+    assert_eq!(statement.error_at, Some(exec::ErrorAt::Line(2)), "未知失败不丢位置");
+    let info = statement.error.as_ref().expect("失败语句带共享诊断");
+    assert_eq!(info.raw_message, "connection reset by peer", "不拼本地说明");
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancelled = SignalDriver {
+        failure: exec::Failure::plain("canceling statement due to user request")
+            .with_code(Some("57014".to_owned()))
+            .with_position(Some(exec::ErrorAt::Char(9)))
+            .with_signal(crate::error_info::FailureSource::Server, crate::error_info::ErrorCategory::Cancelled),
+        cancel_requested: true,
+    };
+    let report = run_batch(&[piece("SELECT pg_sleep(10)")], 100, &flag, false, &cancelled, None).await;
+    assert_eq!(report.status, "cancelled");
+    let statement = &report.statements[0];
+    assert_eq!(statement.error_code.as_deref(), Some("57014"), "取消不丢码");
+    assert_eq!(statement.error_at, Some(exec::ErrorAt::Char(9)), "取消不丢位置");
 }
 
 #[tokio::test]
@@ -2614,7 +2788,7 @@ impl StatementDriver for Capping {
         } else {
             Ok(ok_count())
         };
-        exec::DriverReport { sent: capped, outcome, failure: None, extras: Default::default() }
+        exec::DriverReport { sent: capped, outcome, failure: None, extras: Default::default(), error: None }
     }
 }
 
@@ -3262,11 +3436,15 @@ impl StatementDriver for FailingCall {
         }
         let message = "ERROR 1644 (45000): order check failed".to_owned();
         let extras = exec::ResultExtras { partial: Some(set("first", "1")), more: vec![set("second", "2")], ..Default::default() };
+        let failure = exec::Failure::plain(message.clone())
+            .with_code(Some("1644".to_owned()))
+            .with_signal(crate::error_info::FailureSource::Server, crate::error_info::ErrorCategory::Unrecognized);
         exec::DriverReport {
             sent: exec::CappedSql::unchanged(sql),
-            outcome: Err(StatementStop::Error { message: message.clone(), at: None, code: Some("1644".to_owned()) }),
-            failure: Some(exec::Failure { message, at: None, code: Some("1644".to_owned()) }),
+            outcome: Err(StatementStop::Error { message, at: None, code: Some("1644".to_owned()) }),
+            failure: Some(failure),
             extras,
+            error: None,
         }
     }
 }

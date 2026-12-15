@@ -107,6 +107,9 @@ pub fn first_keyword(sql: &str) -> String {
     word
 }
 
+/// 只按首个关键字判断的旧辅助函数（启动页/日志等展示用，不参与写入未知或只读守卫判定）。
+/// 写入未知判定统一使用 [`statement_effect`]：同一条语句不会因为两套规则不一致而一边按只读、一边按写入。
+#[cfg_attr(not(test), allow(dead_code))] // 只给展示与 live 测试日志用
 pub fn is_write(sql: &str) -> bool {
     matches!(
         first_keyword(sql).as_str(),
@@ -257,28 +260,58 @@ fn control_offender(words: &[(String, usize, usize)], dialect: &[&str]) -> Optio
     None
 }
 
-/// 只读连接守卫用的只读判定（R1）。
+/// 共享的保守语句效果分类：只读守卫、风险判定与写入未知判定都从这里取结论（R5、R6）。
 ///
-/// 比 [`is_clearly_read_only`] 多放行不改变服务器数据的语句：事务控制、`USE`、不含
-/// `GLOBAL`/`PERSIST` 的会话 `SET`、`VALUES` / `TABLE` 查询，以及 `ANALYZE` / `ANALYSE` 后接只读查询
-/// （MariaDB 的实际执行分析）。控制/会话语句按语句形态放行：整条语句只能由它自己语法的词构成，
-/// 后面还接着别的语句（T-SQL 批次可以首尾相接）时不可放行。其余一律按「会写入或无法判定」处理：
-/// `PRAGMA`、`EXEC`、`CALL`、切分被拒、含歧义反斜杠转义、任意层级出现写入词。判定不出时调用方按拦截处理。
-pub fn is_guarded_read_only(engine: &str, sql: &str) -> bool {
+/// 单条/整段 SQL 逐条分类：任意一条无法证明就按 [`StatementEffect::MayWrite`]（保守）；
+/// 整段里出现明确的事务控制语句且没有写入时归为 [`StatementEffect::TransactionControl`]；
+/// 全部都能证明只读时才是 [`StatementEffect::ProvenReadOnly`]。
+/// 切分被拒绝、没有语句、含歧义反斜杠转义同样按可能写入处理。
+pub fn statement_effect(engine: &str, sql: &str) -> crate::error_info::StatementEffect {
+    use crate::error_info::StatementEffect;
     let report = split_sql(engine, sql);
     if report.refusal.is_some() || report.pieces.is_empty() {
-        return false;
+        return StatementEffect::MayWrite;
     }
     let dialect = crate::adapters::query::side_effect_words_named(engine);
     let executable = crate::adapters::query::lexis_named(engine).executable_comments;
-    report.pieces.iter().all(|piece| {
+    let mut effect = StatementEffect::ProvenReadOnly;
+    for piece in &report.pieces {
         let scan = scan_code_words(engine, &piece.text, false, executable);
         // 字符串里的反斜杠读法取决于设置或前缀时，引号边界可能移位：按写入处理。
         if scan.mode_dependent {
-            return false;
+            return StatementEffect::MayWrite;
         }
-        guarded_piece_is_read_only(&scan.words, &dialect)
-    })
+        match piece_effect(&scan.words, &dialect) {
+            StatementEffect::MayWrite => return StatementEffect::MayWrite,
+            StatementEffect::TransactionControl => effect = StatementEffect::TransactionControl,
+            StatementEffect::ProvenReadOnly => {}
+        }
+    }
+    effect
+}
+
+/// 一条语句（全层级代码词）的保守效果。明确的事务控制语句单独归类，其余可放行的只读语句为 ProvenReadOnly。
+fn piece_effect(words: &[(String, usize, usize)], dialect: &[&str]) -> crate::error_info::StatementEffect {
+    use crate::error_info::StatementEffect;
+    let Some((lead, _, _)) = words.first() else { return StatementEffect::MayWrite };
+    if TRANSACTION_CONTROL_LEADS.contains(&lead.as_str()) && control_offender(words, dialect).is_none() {
+        return StatementEffect::TransactionControl;
+    }
+    if guarded_piece_is_read_only(words, dialect) {
+        StatementEffect::ProvenReadOnly
+    } else {
+        StatementEffect::MayWrite
+    }
+}
+
+/// 只读连接守卫用的只读判定（R1）。
+///
+/// 使用与风险判定、写入未知判定相同的保守效果分类 [`statement_effect`]：只放行已证明只读的语句
+/// 与明确的事务控制语句（`BEGIN`/`COMMIT`、`USE`、不含 `GLOBAL`/`PERSIST` 的会话 `SET`、
+/// `VALUES` / `TABLE` 查询、`ANALYZE` 后接只读查询）。其余一律按「会写入或无法判定」处理：
+/// `PRAGMA`、`EXEC`、`CALL`、切分被拒、含歧义反斜杠转义、任意层级出现写入词。判定不出时调用方按拦截处理。
+pub fn is_guarded_read_only(engine: &str, sql: &str) -> bool {
+    !matches!(statement_effect(engine, sql), crate::error_info::StatementEffect::MayWrite)
 }
 
 /// 一条语句（全层级代码词）是否可放行。只读查询额外要求没有方言副作用词。

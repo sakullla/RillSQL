@@ -8,6 +8,7 @@ mod ddl;
 mod diagram;
 mod dropped;
 mod dump;
+mod error_info;
 mod error_text;
 mod export;
 mod grid;
