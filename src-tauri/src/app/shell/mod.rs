@@ -28,3 +28,5 @@ pub use view::Workbench;
 mod tests;
 #[cfg(test)]
 mod overview_tests;
+#[cfg(test)]
+mod ux_verification;

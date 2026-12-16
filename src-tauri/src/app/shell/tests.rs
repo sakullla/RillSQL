@@ -10173,7 +10173,7 @@ async fn saving_a_connection_does_not_count_as_a_successful_open() {
 
 // ------------------------------------------------------------ 连接启动台与全局模态（T3）
 
-fn record_for(id: &str, name: &str, engine: Engine) -> ConnectionRecord {
+pub(super) fn record_for(id: &str, name: &str, engine: Engine) -> ConnectionRecord {
     let mut draft = sample_draft(engine);
     draft.name = name.into();
     ConnectionRecord {
@@ -19975,7 +19975,7 @@ fn t9_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 /// RGBA8、无过滤、单个 IDAT 的 PNG。
-fn t9_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+pub(super) fn t9_png(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
     let stride = width as usize * 4;
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);
     for row in 0..height as usize {
@@ -20128,7 +20128,7 @@ fn t9_inflate(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// 读回自己写出的 PNG：逐块校验 CRC、还原 deflate、核对 Adler32 与像素。
-fn t9_png_decode(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+pub(super) fn t9_png_decode(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     if bytes.len() < 8 || bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
         return Err("PNG 签名不对".to_owned());
@@ -20456,11 +20456,11 @@ async fn t9_read_customers(path: std::path::PathBuf) -> Result<Vec<(i64, String,
     rx.await.map_err(|error| error.to_string())?
 }
 
-async fn t9_wait(cx: &mut gpui_kit::AsyncApp, millis: u64) {
+pub(super) async fn t9_wait(cx: &mut gpui_kit::AsyncApp, millis: u64) {
     cx.background_executor().timer(std::time::Duration::from_millis(millis)).await;
 }
 
-async fn t9_poll<F>(cx: &mut gpui_kit::AsyncApp, millis: u64, mut ready: F) -> bool
+pub(super) async fn t9_poll<F>(cx: &mut gpui_kit::AsyncApp, millis: u64, mut ready: F) -> bool
 where
     F: FnMut(&mut gpui_kit::AsyncApp) -> bool,
 {
@@ -20477,7 +20477,7 @@ where
     }
 }
 
-fn t9_open_window(
+pub(super) fn t9_open_window(
     cx: &mut gpui_kit::App,
     services: Arc<AppServices>,
     width: f32,
@@ -20504,7 +20504,7 @@ fn t9_open_window(
     (window, view)
 }
 
-async fn t9_resize(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncApp, width: f32, height: f32) {
+pub(super) async fn t9_resize(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncApp, width: f32, height: f32) {
     let size = gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height));
     window.update(cx, |_, window, _| window.resize(size)).expect("resize");
     for _ in 0..240 {
