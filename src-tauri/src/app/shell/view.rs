@@ -150,7 +150,8 @@ pub struct Workbench {
     nav_refresh_tasks: std::collections::HashMap<Option<String>, futures::future::AbortHandle>,
     nav_revision: std::collections::HashMap<String, u64>,
     nav_reads: std::collections::HashMap<String, (String, futures::future::AbortHandle)>,
-    object_search_abort: Option<futures::future::AbortHandle>,
+    /// 侧栏与命令面板各持自己的取消句柄：打开/清空命令面板不能掐断侧栏正在进行的搜索。
+    object_search_aborts: [Option<futures::future::AbortHandle>; 2],
     nav_gate: Arc<crate::catalog::nav_read::MetadataGate>,
     /// 定义查看器的只读编辑器（SQL 高亮），按读取编号填入文本。
     pub(super) ddl_editor: Option<(u64, Entity<gpui_kit::component::input::EditorState>)>,
@@ -226,7 +227,7 @@ impl Drop for Workbench {
     fn drop(&mut self) {
         for (_, handle) in self.nav_reads.values() { handle.abort(); }
         for handle in self.nav_refresh_tasks.values() { handle.abort(); }
-        if let Some(handle) = self.object_search_abort.take() { handle.abort(); }
+        for handle in self.object_search_aborts.iter_mut().filter_map(Option::take) { handle.abort(); }
     }
 }
 
@@ -504,7 +505,7 @@ impl Workbench {
             nav_refresh_tasks: std::collections::HashMap::new(),
             nav_revision: std::collections::HashMap::new(),
             nav_reads: std::collections::HashMap::new(),
-            object_search_abort: None,
+            object_search_aborts: [None, None],
             nav_gate: metadata_gate,
             ddl_editor: None,
             explorer_scroll: gpui_kit::ScrollHandle::new(),
@@ -2521,14 +2522,16 @@ impl Workbench {
     /// 统一对象搜索：侧栏与命令面板共用同一模型；只读取已打开会话，不自动连接、不执行写操作。
     fn pump_object_search(&mut self, cx: &mut Context<Self>) {
         while let Some(dispatch) = self.model.take_object_search_dispatch() {
-            if let Some(previous) = self.object_search_abort.take() {
+            // 只取消同一入口上一轮读取；另一个入口（例如命令面板打开时清空自身）不能被连带取消。
+            let slot = dispatch.kind.index();
+            if let Some(previous) = self.object_search_aborts[slot].take() {
                 previous.abort();
             }
             if dispatch.targets.is_empty() {
                 continue;
             }
             let (handle, abort) = futures::future::AbortHandle::new_pair();
-            self.object_search_abort = Some(handle);
+            self.object_search_aborts[slot] = Some(handle);
             let services = Arc::clone(&self.services);
             let gate = Arc::clone(&self.nav_gate);
             let view = cx.entity().downgrade();

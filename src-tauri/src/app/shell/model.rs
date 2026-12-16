@@ -4981,8 +4981,9 @@ impl WorkbenchModel {
                 if self.connections.row_status(&id) == LinkStatus::Connected {
                     self.toggle_nav_connection(&id);
                 } else {
+                    // 失败连接的重试走统一入口：保留失败时挂起的原动作，不降级成 Expand。
                     self.expand_nav_connection(&id);
-                    self.queue_connect(ConnectIntent::new(id, ConnectAction::Expand, None));
+                    self.retry_or_connect_row(&id);
                 }
                 None
             }
@@ -5055,8 +5056,9 @@ impl WorkbenchModel {
                     if self.connections.row_status(&id) == LinkStatus::Connected {
                         self.toggle_nav_connection(&id);
                     } else {
+                        // 右方向键和鼠标点击/Enter 一样保留失败连接挂起的原动作。
                         self.expand_nav_connection(&id);
-                        self.queue_connect(ConnectIntent::new(id, ConnectAction::Expand, None));
+                        self.retry_or_connect_row(&id);
                     }
                     None
                 } else if !forward && expanded {

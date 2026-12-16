@@ -11240,6 +11240,72 @@ fn filtering_to_nothing_shows_one_clear_no_match_row() {
 }
 
 #[gpui_kit::test]
+fn escape_and_no_match_button_clear_the_object_filter_in_the_window(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir, ids) = object_tree_workbench(cx, 1360., false);
+    let before: Vec<bool> = ids.expanded.iter().map(|id| cx.update(|cx| view.read(cx).model.nav.is_expanded(id))).collect();
+    // 本地树过滤现在由独立入口打开：只有过滤输入框存在时才接收输入。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("explorer-tree-filter-toggle", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("explorer-tree-filter").is_some(), "过滤入口打开后显示本地过滤框");
+        window.click("field-ObjectFilter", cx);
+        window.input("invoice", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "invoice");
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.model.object_filter.is_empty(), "Esc 清空筛选框内容与模型");
+        assert!(view.model.nav.query().is_empty(), "Esc 结束树搜索");
+        let after: Vec<bool> = ids.expanded.iter().map(|id| view.model.nav.is_expanded(id)).collect();
+        assert_eq!(after, before, "Esc 后恢复展开");
+    });
+
+    // 无命中：行内按钮清除，框内文字同步清空（再输入时从空框开始）。
+    cx.update_window(window, |_, window, cx| {
+        window.click("field-ObjectFilter", cx);
+        window.input("zzzz", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "zzzz");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("explorer-clear-filter").is_some(), "无命中行的清除按钮可见");
+        window.click("explorer-clear-filter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.model.object_filter.is_empty(), "按钮清空筛选词");
+        assert!(view.model.nav.query().is_empty(), "按钮结束树搜索");
+        assert!(!view.model.explorer_rows().iter().any(|row| matches!(row, super::explorer::ExplorerItem::NoMatch)), "清除后恢复列表");
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("explorer-clear-filter").is_none(), "清除后无命中按钮消失");
+        assert!(window.try_find("field-ObjectFilter").is_some(), "过滤入口仍保持打开");
+        window.click("field-ObjectFilter", cx);
+        window.input("ord", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).model.nav.query().to_owned()),
+        "ord",
+        "框内文字已被清空，不残留 zzzz"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
 fn hundreds_of_connections_render_only_the_visible_explorer_rows(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-shell-many-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -21741,6 +21807,46 @@ fn failed_connect_retry_replays_original_action_and_preserves_target() {
 }
 
 #[test]
+fn failed_connection_keyboard_enter_and_right_arrow_retry_preserve_original_action() {
+    use super::conn_modal::{ConnectAction, ConnectIntent};
+    use super::explorer::ExplorerRow;
+    use super::menus::NavKey;
+    let spec = "pg|Atlas|app|public|orders|postgres|dev".to_owned();
+
+    // Enter：失败连接上挂起的打开表动作原样重放，不降级成 Expand。
+    let mut enter_model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    enter_model.queue_connect(ConnectIntent::new("pg", ConnectAction::OpenData, Some(spec.clone())));
+    enter_model.connections.status.insert("pg".into(), LinkStatus::Failed);
+    enter_model.fail_pending_intents();
+    enter_model.explorer_current = Some(ExplorerRow::Connection("pg".into()));
+    assert_eq!(enter_model.nav_key(NavKey::Enter), None);
+    assert_eq!(enter_model.connections.row_status("pg"), LinkStatus::Connecting);
+    assert!(
+        enter_model.connect_intents.iter().any(|intent| intent.action == ConnectAction::OpenData && intent.spec.as_deref() == Some(spec.as_str())),
+        "Enter 重试保留原动作与对象规格：{:?}",
+        enter_model.connect_intents
+    );
+    assert!(enter_model.connect_intents.iter().all(|intent| intent.action != ConnectAction::Expand), "Enter 不把重试降级成单纯展开");
+
+    // 右方向键：失败连接上的执行查询动作与回放命令同样保留。
+    let mut arrow_model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    let mut queued = ConnectIntent::new("pg", ConnectAction::Run, None);
+    queued.replay = Some("execute-query".into());
+    arrow_model.queue_connect(queued);
+    arrow_model.connections.status.insert("pg".into(), LinkStatus::Failed);
+    arrow_model.fail_pending_intents();
+    arrow_model.explorer_current = Some(ExplorerRow::Connection("pg".into()));
+    assert_eq!(arrow_model.nav_step(true), None);
+    assert_eq!(arrow_model.connections.row_status("pg"), LinkStatus::Connecting);
+    assert!(
+        arrow_model.connect_intents.iter().any(|intent| intent.action == ConnectAction::Run && intent.replay.as_deref() == Some("execute-query")),
+        "右方向键重试保留原动作与回放命令：{:?}",
+        arrow_model.connect_intents
+    );
+    assert!(arrow_model.connect_intents.iter().all(|intent| intent.action != ConnectAction::Expand), "右方向键不把重试降级成单纯展开");
+}
+
+#[test]
 fn connection_ui_state_derives_password_auth_network_and_keeps_read_only_separate() {
     use crate::app::views::connections::{connection_failure_kind, ConnectionFailureKind, ConnectionUiState};
     use crate::connections::stages::StageKind;
@@ -22085,6 +22191,126 @@ fn object_search_failure_and_uncovered_reasons_are_copyable_and_localized(cx: &m
         let _ = cx.update_window(window, |_, window, _| window.remove_window());
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[gpui_kit::test]
+fn sidebar_search_survives_command_palette_open_and_close_while_loading(cx: &mut gpui_kit::TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = std::env::temp_dir().join(format!("rillsql-search-slot-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = dir.join("items.sqlite");
+    let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(dir.join("connections.sqlite")))));
+    let database_for_setup = database.clone();
+    jobs::runtime().block_on(async move {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database_for_setup).create_if_missing(true))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, note TEXT)").execute(&pool).await.unwrap();
+        pool.close().await;
+    });
+    jobs::runtime().block_on(services.connections.open_sqlite_for_test("notes", "笔记", &database)).expect("sqlite session");
+    // 另一个连接拿住写锁：侧栏对象搜索会在元数据读取上真正停在加载态，直到提交释放。
+    let locker = jobs::runtime().block_on(async {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(false))
+            .await
+            .unwrap();
+        sqlx::query("BEGIN EXCLUSIVE").execute(&pool).await.unwrap();
+        pool
+    });
+    let (window, view) = open_workbench(cx, Arc::clone(&services), false);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.rows = vec![record_for("notes", "笔记", Engine::Sqlite)];
+            view.model.connections.status.insert("notes".into(), LinkStatus::Connected);
+            view.model.shell.sidebar_open = true;
+            view.model.set_field(DraftField::ObjectSearch, "ord".into());
+            view.settle(cx);
+            cx.notify();
+        });
+    });
+    assert!(cx.update(|cx| {
+        let slot = &view.read(cx).model.object_search.sidebar;
+        slot.query == "ord" && slot.loading && slot.pending == 1
+    }));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-search-loading").is_some(), "慢查询期间侧栏显示加载态");
+    })
+    .unwrap();
+
+    // 侧栏结果回来前打开命令面板、切到对象范围再关闭；命令面板清空自己的槽不能掐断侧栏读取。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("command-palette", cx)));
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("palette-scope:objects", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(!cx.update(|cx| view.read(cx).model.shell.palette_open), "Esc 关闭命令面板");
+    assert!(cx.update(|cx| {
+        let slot = &view.read(cx).model.object_search.sidebar;
+        slot.query == "ord" && slot.loading && slot.pending == 1
+    }), "命令面板打开/切换/关闭不能取消侧栏搜索槽");
+
+    // 释放锁：侧栏搜索应继续完成并显示结果，不能永久停在“正在搜索”。
+    jobs::runtime().block_on(async {
+        sqlx::query("COMMIT").execute(&locker).await.unwrap();
+        locker.close().await;
+    });
+    let started = std::time::Instant::now();
+    let mut ready = false;
+    while started.elapsed() < std::time::Duration::from_secs(10) {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        ready = cx.update(|cx| {
+            let slot = &view.read(cx).model.object_search.sidebar;
+            !slot.loading
+                && slot.pending == 0
+                && slot.report().is_some_and(|report| report.hits.iter().any(|hit| hit.name() == "orders"))
+        });
+        if ready {
+            break;
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(25));
+    }
+    assert!(ready, "侧栏搜索被跨入口取消后永久停在加载态");
+    assert!(cx.update(|cx| !view.read(cx).model.object_search.palette.loading && view.read(cx).model.object_search.palette.query.is_empty()));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-search-loading").is_none(), "结果返回后不再显示加载态");
+        assert!(window.try_find("search-hit-s:0").is_some(), "恢复显示侧栏结果");
+    })
+    .unwrap();
+
+    // 关闭命令面板后仍能在这个入口重新搜索。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.set_field(DraftField::ObjectSearch, "order".into());
+            view.settle(cx);
+            cx.notify();
+        });
+    });
+    let started = std::time::Instant::now();
+    let mut searched_again = false;
+    while started.elapsed() < std::time::Duration::from_secs(10) {
+        cx.run_until_parked();
+        searched_again = cx.update(|cx| {
+            let slot = &view.read(cx).model.object_search.sidebar;
+            slot.query == "order" && !slot.loading && slot.report().is_some_and(|report| !report.hits.is_empty())
+        });
+        if searched_again {
+            break;
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(25));
+    }
+    assert!(searched_again, "侧栏搜索在命令面板关闭后可重新搜索");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[gpui_kit::test]

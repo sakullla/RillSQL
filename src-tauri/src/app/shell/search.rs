@@ -52,6 +52,14 @@ impl SearchSlotKind {
             _ => None,
         }
     }
+
+    /// 每个入口各自持有一份在途读取的取消句柄；一个入口起新查询或清空时只取消自己。
+    pub fn index(self) -> usize {
+        match self {
+            SearchSlotKind::Sidebar => 0,
+            SearchSlotKind::Palette => 1,
+        }
+    }
 }
 
 /// 一轮对象搜索在一条入口上的状态；侧栏与命令面板各持一份，共用同一套组装与判定。
