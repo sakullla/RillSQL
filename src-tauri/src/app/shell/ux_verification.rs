@@ -21,6 +21,8 @@
 //! 只使用隔离数据目录、合成 SQLite 夹具与通用名称（shop-main / demo-uat / pg-demo /
 //! customers / orders 等），不读取用户配置或真实环境数据。
 
+#[cfg(test)]
+mod matrix {
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,8 +41,8 @@ use futures::FutureExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt;
 
-use super::model::WorkItemKind;
-use super::view::Workbench;
+use crate::app::shell::model::WorkItemKind;
+use crate::app::shell::view::Workbench;
 
 macro_rules! ensure {
     ($cond:expr, $($arg:tt)*) => {
@@ -217,9 +219,9 @@ fn ux_fixture(data: &Path) -> UxFixture {
             .map_err(|error| error.message())
             .expect("save pg-demo");
         let mut rows = vec![
-            super::tests::record_for("shop-main", "shop-main", Engine::Sqlite),
-            super::tests::record_for("demo-uat", "demo-uat", Engine::Sqlite),
-            super::tests::record_for("pg-demo", "pg-demo", Engine::Postgres),
+            crate::app::shell::tests::record_for("shop-main", "shop-main", Engine::Sqlite),
+            crate::app::shell::tests::record_for("demo-uat", "demo-uat", Engine::Sqlite),
+            crate::app::shell::tests::record_for("pg-demo", "pg-demo", Engine::Postgres),
         ];
         for row in &mut rows {
             row.saved.env = "dev".to_owned();
@@ -416,7 +418,7 @@ async fn apply_cell(
             break;
         }
         cx.update(|cx| view.update(cx, |view, cx| view.perform("editor-theme-next", cx)));
-        super::tests::t9_wait(cx, 30).await;
+        crate::app::shell::tests::t9_wait(cx, 30).await;
     }
     let current = cx.update(|cx| ThemePreset::parse(&view.read(cx).model.settings.editor_theme));
     ensure!(current == cell.preset, "主题预设没有切到 {:?}，实际 {:?}", cell.preset, current);
@@ -437,7 +439,7 @@ async fn ux_render(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncAp
             })
             .map_err(|error| error.to_string())?;
     }
-    super::tests::t9_wait(cx, 20).await;
+    crate::app::shell::tests::t9_wait(cx, 20).await;
     Ok(())
 }
 
@@ -448,7 +450,7 @@ async fn ux_shot(
     stem: &str,
     cell: UxCell,
 ) -> Result<(), String> {
-    super::tests::t9_wait(cx, 30).await;
+    crate::app::shell::tests::t9_wait(cx, 30).await;
     let image = window
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
@@ -470,10 +472,10 @@ async fn ux_shot(
         cell.width
     );
     let path = out.join(format!("{stem}.png"));
-    let encoded = super::tests::t9_png(pixels, width, height);
+    let encoded = crate::app::shell::tests::t9_png(pixels, width, height);
     ensure!(!encoded.is_empty() && encoded.starts_with(&PNG_MAGIC), "{stem}: PNG 编码为空或签名不对");
     std::fs::write(&path, &encoded).map_err(|error| format!("{stem}: 写 PNG 失败：{error}"))?;
-    let (decoded_width, decoded_height, decoded) = super::tests::t9_png_decode(&path)?;
+    let (decoded_width, decoded_height, decoded) = crate::app::shell::tests::t9_png_decode(&path)?;
     ensure!(
         decoded_width == width && decoded_height == height && decoded == *pixels,
         "{stem}: 写出的 PNG 读回后与离屏画面不一致"
@@ -489,8 +491,8 @@ fn seed_search(view: &mut Workbench, fixture: &UxFixture) -> Result<(), String> 
         CatalogHit, ConnectionSearchPart, EngineSearchResult, SearchFailure, SearchFailureKind, TruncatedScope, UnsearchedScope,
     };
     let mut rows = fixture.rows.clone();
-    rows.push(super::tests::record_for("cache", "cache", Engine::Redis));
-    rows.push(super::tests::record_for("docs", "docs", Engine::Mongodb));
+    rows.push(crate::app::shell::tests::record_for("cache", "cache", Engine::Redis));
+    rows.push(crate::app::shell::tests::record_for("docs", "docs", Engine::Mongodb));
     view.model.connections.rows = rows;
     view.model.connections.loaded = true;
     view.model.welcome.has_connections = true;
@@ -499,7 +501,7 @@ fn seed_search(view: &mut Workbench, fixture: &UxFixture) -> Result<(), String> 
     view.model.connections.status.insert("cache".into(), LinkStatus::Connected);
     view.model.connections.status.insert("docs".into(), LinkStatus::Connected);
     view.model.shell.sidebar_open = true;
-    view.model.begin_object_search(super::search::SearchSlotKind::Sidebar, "ord".into());
+    view.model.begin_object_search(crate::app::shell::search::SearchSlotKind::Sidebar, "ord".into());
     let dispatch = view.model.take_object_search_dispatch().ok_or_else(|| "对象搜索没有生成派发".to_owned())?;
     ensure!(view.model.pending.is_empty(), "对象搜索不能自动连接");
     let result = EngineSearchResult {
@@ -723,7 +725,7 @@ async fn prepare_rich_error(
     });
     ux_render(window, cx, 2).await?;
     cx.update(|cx| view.update(cx, |view, cx| view.perform("run-script", cx)));
-    let done = super::tests::t9_poll(cx, 15000, |cx| {
+    let done = crate::app::shell::tests::t9_poll(cx, 15000, |cx| {
         cx.update(|cx| {
             let pane = view.read(cx).query.read(cx);
             pane.executed() && !pane.running()
@@ -881,10 +883,10 @@ async fn query_cancel_summary(
     });
     ux_render(window, cx, 2).await?;
     cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
-    let started = super::tests::t9_poll(cx, 5000, |cx| cx.update(|cx| view.read(cx).query.read(cx).running())).await;
+    let started = crate::app::shell::tests::t9_poll(cx, 5000, |cx| cx.update(|cx| view.read(cx).query.read(cx).running())).await;
     ensure!(started, "{stem}: 取消用例的查询没有进入运行态");
     cx.update(|cx| view.update(cx, |view, cx| view.perform("request-cancel", cx)));
-    let done = super::tests::t9_poll(cx, 20000, |cx| {
+    let done = crate::app::shell::tests::t9_poll(cx, 20000, |cx| {
         cx.update(|cx| {
             let pane = view.read(cx).query.read(cx);
             !pane.running() && pane.executed()
@@ -1165,7 +1167,7 @@ async fn result_source_draft_change(
     });
     ux_render(window, cx, 2).await?;
     cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
-    let done = super::tests::t9_poll(cx, 15000, |cx| {
+    let done = crate::app::shell::tests::t9_poll(cx, 15000, |cx| {
         cx.update(|cx| {
             let pane = view.read(cx).query.read(cx);
             pane.executed() && !pane.running()
@@ -1284,7 +1286,7 @@ async fn connection_password(
             view.model
                 .connections
                 .rows
-                .push(super::tests::record_for("orders-archive", "orders-archive", Engine::Sqlite));
+                .push(crate::app::shell::tests::record_for("orders-archive", "orders-archive", Engine::Sqlite));
             view.model.connections.status.insert("orders-archive".into(), LinkStatus::Connecting);
             view.model.connections.status.insert("pg-demo".into(), LinkStatus::Failed);
             view.model
@@ -1860,7 +1862,7 @@ async fn run_case(
 ) -> Result<u32, String> {
     let before = UX_FILES.load(Ordering::Relaxed) as u32;
     let outcome = std::panic::AssertUnwindSafe(async {
-        let (window, view) = cx.update(|cx| super::tests::t9_open_window(cx, Arc::clone(&fixture.services), cell.width, cell.height));
+        let (window, view) = cx.update(|cx| crate::app::shell::tests::t9_open_window(cx, Arc::clone(&fixture.services), cell.width, cell.height));
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 seed_model(view, fixture);
@@ -1868,7 +1870,7 @@ async fn run_case(
             });
         });
         apply_cell(cx, &view, cell).await?;
-        super::tests::t9_resize(window, cx, cell.width, cell.height).await;
+        crate::app::shell::tests::t9_resize(window, cx, cell.width, cell.height).await;
         let rendered = window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
@@ -1958,7 +1960,7 @@ fn workspace_core_ux_offscreen_matrix() {
         cx.spawn(async move |cx| {
             // 保活窗口：最后一个窗口关闭时 GPUI 事件循环会结束，用例窗口逐个关闭后仍需继续。
             let (keepalive_window, keepalive_view) =
-                cx.update(|cx| super::tests::t9_open_window(cx, Arc::clone(&fixture.services), 320., 240.));
+                cx.update(|cx| crate::app::shell::tests::t9_open_window(cx, Arc::clone(&fixture.services), 320., 240.));
             let mut failures: Vec<String> = Vec::new();
             let mut report_lines: Vec<String> = Vec::new();
             let mut scenarios = 0u32;
@@ -2107,7 +2109,7 @@ fn workspace_core_ux_offscreen_matrix() {
             let _ = keepalive_window.update(cx, |_, window, _| window.remove_window());
             drop(keepalive_view);
             drop(fixture);
-            super::tests::t9_wait(cx, 80).await;
+            crate::app::shell::tests::t9_wait(cx, 80).await;
             failures_sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(failures);
             cx.update(|cx| cx.quit());
         })
@@ -2135,4 +2137,5 @@ fn workspace_core_ux_offscreen_matrix() {
         failures.len(),
         failures.join(" | ")
     );
+}
 }
