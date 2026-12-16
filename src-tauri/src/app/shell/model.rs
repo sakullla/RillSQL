@@ -30,7 +30,8 @@ use super::close::{draft_pending_with_saved, evaluate, message_key, update_block
 use super::conn_modal::{ConnectAction, ConnectIntent, ConnectionModal, IntentOrigin, ModalControl};
 use super::explorer::{focus_rows, ExplorerItem, ExplorerRow};
 use super::layout::{
-    clamp_history_preview, clamp_sidebar, layout_with_sidebar, painted_frame_with_sidebar, unbreakable_px, ChromeLayout, PaintedFrame, HISTORY_PREVIEW_DEFAULT,
+    clamp_history_preview, clamp_sidebar, layout_with_sidebar_metrics, painted_frame_with_sidebar, unbreakable_px, ChromeLayout, PaintedFrame,
+    HISTORY_PREVIEW_DEFAULT,
     SIDEBAR_DEFAULT,
 };
 use super::menus::{flatten_items, tree_menu_items_with_selection, MenuPlace, MenuTarget, NavKey, ObjectFacts, OpenMenu};
@@ -1169,7 +1170,12 @@ impl WorkbenchModel {
     }
 
     pub fn layout(&self) -> ChromeLayout {
-        layout_with_sidebar(self.viewport_width, self.shell.sidebar_open, self.sidebar_width as i32)
+        layout_with_sidebar_metrics(
+            self.viewport_width,
+            self.shell.sidebar_open,
+            self.sidebar_width as i32,
+            self.shell.density.metrics(),
+        )
     }
 
     pub fn painted(&self) -> PaintedFrame {

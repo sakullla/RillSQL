@@ -12,8 +12,8 @@ use gpui_kit::{
 use crate::i18n::{self, Locale};
 use crate::ui::kit::{self, Metrics, Palette, Radius, TypeScale};
 
+#[cfg(test)]
 const ZERO_PX: f32 = 0.;
-const TARGET_DB_MAX_W: f32 = 140.;
 use crate::ui::kit::ScrollAreaExt as _;
 
 use super::QueryPane;
@@ -115,9 +115,8 @@ pub fn resolved_focus(
 }
 
 /// 目标按钮上一帧的位置（窗口坐标）。没有点击坐标时（键盘、状态栏、执行被拦下）选择器贴着它弹出。
-pub type ButtonBounds = std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<Pixels>>>>;
-
 /// 选择器的锚点：紧贴按钮左下角边界，鼠标点按钮与键盘/状态栏打开保持一致对齐。
+#[cfg(test)]
 pub fn anchor_for(bounds: Option<gpui_kit::Bounds<Pixels>>) -> Point<Pixels> {
     match bounds {
         Some(area) => gpui_kit::point(area.origin.x, area.origin.y + area.size.height),
@@ -129,116 +128,6 @@ pub fn anchor_for(bounds: Option<gpui_kit::Bounds<Pixels>>) -> Point<Pixels> {
 /// 免得启动瞬间把每个标签都标成“已不存在”。
 pub fn target_missing(known: bool, choices: &[TargetChoice], connection_id: &str) -> bool {
     known && !connection_id.is_empty() && !choices.iter().any(|choice| choice.id == connection_id)
-}
-
-/// 目标按钮：引擎徽标 + 连接名 › 库名 + 可选环境徽标 + 下拉箭头。没有目标时提示选择。
-#[allow(clippy::too_many_arguments)]
-pub fn button(open: bool, choices: &[TargetChoice], known: bool, connection_id: &str, connection_name: &str, database: &str, engine: &str, env_tone: &str, env_label: &str, max_width: f32, bounds: &ButtonBounds, locale: Locale, metrics: Metrics, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
-    let t = |key: &str| SharedString::from(i18n::text(locale, key));
-    let has_target = !connection_id.is_empty();
-    let connected = choices.iter().any(|choice| choice.id == connection_id && choice.connected);
-    let missing = target_missing(known, choices, connection_id);
-    let env_tint = (has_target && !missing && !env_tone.is_empty()).then(|| kit::env_tint(env_tone, p)).flatten();
-    let env_bar = (has_target && !missing && !env_tone.is_empty()).then(|| kit::env_accent_bar(env_tone, p)).flatten();
-    let env_badge = (has_target && !missing && !env_label.is_empty()).then(|| {
-        div()
-            .id("query-connection-env")
-            .test_support()
-            .aria_label(SharedString::from(format!("{env_tone}:{env_label}")))
-            .flex_none()
-            .child(kit::env_tag(env_tone, SharedString::from(env_label.to_owned()), p))
-    });
-    let owner = entity.clone();
-    let tooltip = if missing {
-        Some(t("ui.query.targetMissing"))
-    } else {
-        (has_target && !open).then(|| SharedString::from(format!("{connection_name} › {database}")))
-    };
-    kit::interactive_states(div().id("query-connection"), p, false)
-        .test_support()
-        .role(gpui_kit::Role::Button)
-        .aria_label(if missing { t("ui.query.targetMissing") } else { t("ui.query.chooseTarget") })
-        .tooltip_text_opt(tooltip.filter(|_| !open))
-        .h(px(metrics.control_h))
-        .min_w_0()
-        .flex_shrink(1.)
-        .max_w(px(max_width))
-        .overflow_hidden()
-        .px(px(kit::Space::MD))
-        .flex()
-        .items_center()
-        .gap(px(kit::Space::SM))
-        .rounded(px(Radius::CONTROL))
-        .border_1()
-        .border_color(if open {
-            p.accent
-        } else if missing {
-            p.warn
-        } else if let Some((fg, _)) = env_tint {
-            fg.opacity(0.45)
-        } else {
-            p.line_soft
-        })
-        .bg(if open {
-            p.accent_soft
-        } else if let Some((_, soft)) = env_tint {
-            soft
-        } else {
-            p.chrome
-        })
-        .hover(move |style| style.border_color(if let Some((fg, _)) = env_tint { fg.opacity(0.65) } else { p.line }).bg(p.hover))
-        .text_size(px(TypeScale::SM))
-        .children(env_bar)
-        .when(has_target, |this| {
-            this.child(div().flex_none().child(kit::engine_badge(engine, 16.)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_shrink(1.)
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(missing, |this| this.text_color(p.warn).line_through())
-                        .child(SharedString::from(if connection_name.is_empty() { connection_id.to_owned() } else { connection_name.to_owned() })),
-                )
-                .child(div().flex_none().child(if missing {
-                    kit::icon(IconName::TriangleAlert, 12., p.warn).into_any_element()
-                } else {
-                    kit::status_dot(if connected { p.ok } else { p.line_strong }).into_any_element()
-                }))
-                .child(div().flex_none().child(kit::icon(IconName::ChevronRight, 12., p.text_faint)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_shrink(1.)
-                        .flex()
-                        .items_center()
-                        .gap(px(kit::Space::XS))
-                        .child(div().flex_none().child(kit::icon(IconName::Database, 12., p.text_muted)))
-                        .child(div().min_w_0().flex_shrink(1.).max_w(px(TARGET_DB_MAX_W)).truncate().text_color(if database.is_empty() { p.text_faint } else { p.text }).child(if database.is_empty() { t("ui.query.chooseDatabase") } else { SharedString::from(database.to_owned()) })),
-                )
-                .when_some(env_badge, |this, tag| {
-                    this.child(tag)
-                })
-        })
-        .when(!has_target, |this| {
-            this.child(div().flex_none().child(kit::icon(IconName::Database, 14., p.text_muted)))
-                .child(div().min_w_0().truncate().text_color(p.text_muted).child(t("ui.query.chooseTarget")))
-        })
-        .child(div().flex_none().child(kit::icon(IconName::ChevronDown, 12., p.text_faint)))
-        // 记下按钮在窗口里的位置：状态栏点目标、或执行时发现目标已不存在，都从这里弹出同一个选择器。
-        .child({
-            let bounds = bounds.clone();
-            gpui_kit::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
-        })
-        .relative()
-        .on_click({
-            let bounds = bounds.clone();
-            move |event: &gpui_kit::ClickEvent, _, cx| {
-                let at = if bounds.get().is_some() { anchor_for(bounds.get()) } else { event.position() };
-                owner.update(cx, |pane, cx| pane.toggle_target_picker(at, cx));
-            }
-        })
-        .into_any_element()
 }
 
 /// 双栏弹层。filter 已转小写；connecting 是当前查询工作项正在等待连接的那条连接（只属于发起项）。
@@ -528,19 +417,6 @@ pub fn popover(
         .child(div().flex_1().min_h_0().flex().child(left).child(right))
         .child(footer);
     Some(deferred(anchored().position(anchor).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(kit::Space::MD)).child(div().pt(px(kit::Space::XS)).child(panel))).with_priority(2).into_any_element())
-}
-
-trait TooltipOpt: Sized {
-    fn tooltip_text_opt(self, text: Option<SharedString>) -> Self;
-}
-
-impl<E: gpui_kit::StatefulInteractiveElement + kit::Tip> TooltipOpt for E {
-    fn tooltip_text_opt(self, text: Option<SharedString>) -> Self {
-        match text {
-            Some(text) => self.tooltip_text(text),
-            None => self,
-        }
-    }
 }
 
 #[cfg(test)]

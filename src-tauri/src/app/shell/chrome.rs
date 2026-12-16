@@ -2621,7 +2621,7 @@ impl Workbench {
     /// 任一入口（开始、提交、回滚、保存点、隔离/模式）都作用于 R2 的同一个用户事务；命令结果由
     /// 视图执行并推进快照，其他标签在下一帧或轮询兜底时看到同一状态。
     #[inline(never)]
-    pub(super) fn transaction_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn transaction_bar(&mut self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure) {
             return None;
         }
@@ -2659,9 +2659,17 @@ impl Workbench {
             if !actions.begin || busy {
                 return None;
             }
-            let button = kit::secondary_button(transaction::BEGIN, Some(IconName::CircleDot), t("transaction.action.begin"), act(transaction::BEGIN, cx))
-                .small()
-                .tooltip(t("transaction.status.autoTip"));
+            let button: AnyElement = if compact {
+                kit::icon_button(transaction::BEGIN, IconName::CircleDot, t("transaction.action.begin"), act(transaction::BEGIN, cx))
+                    .xsmall()
+                    .tooltip(t("transaction.status.autoTip"))
+                    .into_any_element()
+            } else {
+                kit::secondary_button(transaction::BEGIN, Some(IconName::CircleDot), t("transaction.action.begin"), act(transaction::BEGIN, cx))
+                    .small()
+                    .tooltip(t("transaction.status.autoTip"))
+                    .into_any_element()
+            };
             return Some(
                 div()
                     .id("transaction-quick")
@@ -2680,19 +2688,18 @@ impl Workbench {
             .test_support()
             .debug_selector(|| "transaction-bar".to_owned())
             .flex_none()
-            .w_full()
-            .min_h(px(metrics.strip_h()))
-            .px(px(Space::SM))
-            .py(px(Space::XXS))
+            .h(px(metrics.control_h))
+            .px(px(if compact { Space::XS } else { Space::SM }))
             .flex()
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
-            .gap(px(Space::SM))
+            .gap(px(if compact { Space::XXS } else { Space::XS }))
             .rounded(px(Radius::CONTROL))
             .border_1()
             .border_color(p.line_soft)
             .bg(banner_bg)
             .text_size(px(TypeScale::SM))
+            .when(compact, |this| this.text_size(px(TypeScale::XS)))
             .child(kit::status_dot(if idle { p.line_strong } else { state_fg }))
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if idle { p.text_muted } else { state_fg }).child(t(transaction::state_key(state))));
         if snapshot.unresolved.is_some() {
@@ -2701,131 +2708,218 @@ impl Workbench {
             let label = i18n::fill(&i18n::text(locale, "transaction.unresolved.state"), &[("state", &state)]);
             row = row.child(kit::pill(SharedString::from(label), p.warn, p.warn_soft));
         }
-        // 一句说明：命令回执优先，其次是状态提示。它占掉中间的剩余宽度，按钮固定在右侧。
-        let note: Option<SharedString> = if ui.busy {
-            Some(t("transaction.busy"))
-        } else if let Some(key) = ui.message_key.filter(|key| *key != "transaction.effect.began" && *key != "transaction.effect.stillActive") {
-            // “事务已开始”和左侧状态说的是同一件事，不重复；改为显示状态提示。
-            Some(SharedString::from(if ui.message_detail.trim().is_empty() {
-                self.model.text(key)
+        // 宽屏保留说明文字；窄内容列只留内联状态与紧凑动作，控制栏总高不超两行。
+        if !compact {
+            let note: Option<SharedString> = if ui.busy {
+                Some(t("transaction.busy"))
+            } else if let Some(key) = ui.message_key.filter(|key| *key != "transaction.effect.began" && *key != "transaction.effect.stillActive") {
+                // “事务已开始”和左侧状态说的是同一件事，不重复；改为显示状态提示。
+                Some(SharedString::from(if ui.message_detail.trim().is_empty() {
+                    self.model.text(key)
+                } else {
+                    format!("{}：{}", self.model.text(key), ui.message_detail.trim())
+                }))
             } else {
-                format!("{}：{}", self.model.text(key), ui.message_detail.trim())
-            }))
-        } else {
-            snapshot
-                .unresolved
-                .as_ref()
-                .map(|_| transaction::unresolved_hint_key())
-                .or_else(|| transaction::banner_hint_key(state))
-                .map(t)
-        };
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(TypeScale::XS))
-                .text_color(p.text_muted)
-                .children(note),
-        );
-        if advanced {
-            if let Some(isolation) = snapshot.settings.isolation.as_ref() {
-                row = row.child(kit::pill(t(&transaction::isolation_label_key(isolation)), p.text_muted, p.hover));
-            }
-            if let Some(mode) = snapshot.settings.mode.as_ref() {
-                row = row.child(kit::pill(t(&transaction::mode_label_key(mode)), p.text_muted, p.hover));
-            }
-            // 已有保存点：每个都可就地部分回滚；支持释放的方言再给一个释放按钮。
-            for name in &snapshot.savepoints {
-                let rollback = transaction::TransactionCommand::savepoint_rollback_id(name.as_str());
+                snapshot
+                    .unresolved
+                    .as_ref()
+                    .map(|_| transaction::unresolved_hint_key())
+                    .or_else(|| transaction::banner_hint_key(state))
+                    .map(t)
+            };
+            if note.is_some() {
                 row = row.child(
-                    kit::tool_button(rollback.clone(), Some(IconName::CornerDownLeft), SharedString::from(name.as_str()), act(rollback, cx))
-                        .small()
-                        .tooltip(t("transaction.savepoint.rollback"))
-                        .disabled(busy || !(state == crate::transaction::TransactionState::Active || actions.savepoint_recovery)),
+                    div()
+                        .min_w(px(Space::ZERO))
+                        .max_w(px(ControlSize::FORM_MIN_W))
+                        .flex_shrink(1.)
+                        .truncate()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(p.text_muted)
+                        .children(note),
                 );
-                if capabilities.release_savepoint {
-                    let release = transaction::TransactionCommand::savepoint_release_id(name.as_str());
+            }
+        }
+        if advanced {
+            if compact {
+                if actions.savepoints || actions.savepoint_recovery {
+                    let open = ui.menu == Some(TransactionMenu::Savepoints);
                     row = row.child(
-                        kit::icon_button(release.clone(), IconName::X, t("transaction.savepoint.release"), act(release, cx))
+                        kit::icon_button(transaction::SAVEPOINT_MENU, IconName::Bookmark, t("transaction.action.savepoint"), act(transaction::SAVEPOINT_MENU, cx))
                             .xsmall()
-                            .disabled(busy || state != crate::transaction::TransactionState::Active),
+                            .selected(open)
+                            .tooltip(t("transaction.action.savepoint"))
+                            .disabled(busy),
+                    );
+                }
+                if actions.isolation {
+                    let open = ui.menu == Some(TransactionMenu::Isolation);
+                    row = row.child(
+                        kit::icon_button(transaction::ISOLATION_MENU, IconName::Layers, t("transaction.action.isolation"), act(transaction::ISOLATION_MENU, cx))
+                            .xsmall()
+                            .selected(open)
+                            .tooltip(t("transaction.action.isolation"))
+                            .disabled(busy),
+                    );
+                }
+                if actions.mode {
+                    let open = ui.menu == Some(TransactionMenu::Mode);
+                    row = row.child(
+                        kit::icon_button(transaction::MODE_MENU, IconName::SlidersHorizontal, t("transaction.action.mode"), act(transaction::MODE_MENU, cx))
+                            .xsmall()
+                            .selected(open)
+                            .tooltip(t("transaction.action.mode"))
+                            .disabled(busy),
+                    );
+                }
+            } else {
+                if let Some(isolation) = snapshot.settings.isolation.as_ref() {
+                    row = row.child(kit::pill(t(&transaction::isolation_label_key(isolation)), p.text_muted, p.hover));
+                }
+                if let Some(mode) = snapshot.settings.mode.as_ref() {
+                    row = row.child(kit::pill(t(&transaction::mode_label_key(mode)), p.text_muted, p.hover));
+                }
+                // 已有保存点：每个都可就地部分回滚；支持释放的方言再给一个释放按钮。
+                for name in &snapshot.savepoints {
+                    let rollback = transaction::TransactionCommand::savepoint_rollback_id(name.as_str());
+                    row = row.child(
+                        kit::tool_button(rollback.clone(), Some(IconName::CornerDownLeft), SharedString::from(name.as_str()), act(rollback, cx))
+                            .small()
+                            .tooltip(t("transaction.savepoint.rollback"))
+                            .disabled(busy || !(state == crate::transaction::TransactionState::Active || actions.savepoint_recovery)),
+                    );
+                    if capabilities.release_savepoint {
+                        let release = transaction::TransactionCommand::savepoint_release_id(name.as_str());
+                        row = row.child(
+                            kit::icon_button(release.clone(), IconName::X, t("transaction.savepoint.release"), act(release, cx))
+                                .xsmall()
+                                .disabled(busy || state != crate::transaction::TransactionState::Active),
+                        );
+                    }
+                }
+                if actions.savepoints || actions.savepoint_recovery {
+                    let open = ui.menu == Some(TransactionMenu::Savepoints);
+                    row = row.child(
+                        kit::tool_button(transaction::SAVEPOINT_MENU, Some(IconName::Bookmark), t("transaction.action.savepoint"), act(transaction::SAVEPOINT_MENU, cx))
+                            .small()
+                            .selected(open)
+                            .disabled(busy),
+                    );
+                }
+                if actions.isolation {
+                    let open = ui.menu == Some(TransactionMenu::Isolation);
+                    row = row.child(
+                        kit::tool_button(transaction::ISOLATION_MENU, Some(IconName::Layers), t("transaction.action.isolation"), act(transaction::ISOLATION_MENU, cx))
+                            .small()
+                            .selected(open)
+                            .disabled(busy),
+                    );
+                }
+                if actions.mode {
+                    let open = ui.menu == Some(TransactionMenu::Mode);
+                    row = row.child(
+                        kit::tool_button(transaction::MODE_MENU, Some(IconName::SlidersHorizontal), t("transaction.action.mode"), act(transaction::MODE_MENU, cx))
+                            .small()
+                            .selected(open)
+                            .disabled(busy),
                     );
                 }
             }
-            if actions.savepoints || actions.savepoint_recovery {
-                let open = ui.menu == Some(TransactionMenu::Savepoints);
-                row = row.child(
-                    kit::tool_button(transaction::SAVEPOINT_MENU, Some(IconName::Bookmark), t("transaction.action.savepoint"), act(transaction::SAVEPOINT_MENU, cx))
-                        .small()
-                        .selected(open)
-                        .disabled(busy),
-                );
-            }
-            if actions.isolation {
-                let open = ui.menu == Some(TransactionMenu::Isolation);
-                row = row.child(
-                    kit::tool_button(transaction::ISOLATION_MENU, Some(IconName::Layers), t("transaction.action.isolation"), act(transaction::ISOLATION_MENU, cx))
-                        .small()
-                        .selected(open)
-                        .disabled(busy),
-                );
-            }
-            if actions.mode {
-                let open = ui.menu == Some(TransactionMenu::Mode);
-                row = row.child(
-                    kit::tool_button(transaction::MODE_MENU, Some(IconName::SlidersHorizontal), t("transaction.action.mode"), act(transaction::MODE_MENU, cx))
-                        .small()
-                        .selected(open)
-                        .disabled(busy),
-                );
-            }
         }
         if actions.resolve {
-            row = row
-                .child(
-                    kit::secondary_button(transaction::RESOLVE_COMMITTED, Some(IconName::Check), t("transaction.resolve.committed"), act(transaction::RESOLVE_COMMITTED, cx))
-                        .small()
-                        .disabled(busy),
-                )
-                .child(
-                    kit::secondary_button(transaction::RESOLVE_ROLLED_BACK, Some(IconName::RotateCcw), t("transaction.resolve.rolledBack"), act(transaction::RESOLVE_ROLLED_BACK, cx))
-                        .small()
-                        .disabled(busy),
-                );
+            if compact {
+                row = row
+                    .child(
+                        kit::icon_button(transaction::RESOLVE_COMMITTED, IconName::Check, t("transaction.resolve.committed"), act(transaction::RESOLVE_COMMITTED, cx))
+                            .xsmall()
+                            .tooltip(t("transaction.resolve.committed"))
+                            .disabled(busy),
+                    )
+                    .child(
+                        kit::icon_button(transaction::RESOLVE_ROLLED_BACK, IconName::RotateCcw, t("transaction.resolve.rolledBack"), act(transaction::RESOLVE_ROLLED_BACK, cx))
+                            .xsmall()
+                            .tooltip(t("transaction.resolve.rolledBack"))
+                            .disabled(busy),
+                    );
+            } else {
+                row = row
+                    .child(
+                        kit::secondary_button(transaction::RESOLVE_COMMITTED, Some(IconName::Check), t("transaction.resolve.committed"), act(transaction::RESOLVE_COMMITTED, cx))
+                            .small()
+                            .disabled(busy),
+                    )
+                    .child(
+                        kit::secondary_button(transaction::RESOLVE_ROLLED_BACK, Some(IconName::RotateCcw), t("transaction.resolve.rolledBack"), act(transaction::RESOLVE_ROLLED_BACK, cx))
+                            .small()
+                            .disabled(busy),
+                    );
+            }
         }
         // 自动提交 + 高级事务选项空闲时仍在这里保留开始入口；状态栏只显示状态文字，不重复动作。
         if idle && actions.begin {
-            row = row.child(
+            let button: AnyElement = if compact {
+                kit::icon_button(transaction::BEGIN, IconName::CircleDot, t("transaction.action.begin"), act(transaction::BEGIN, cx))
+                    .xsmall()
+                    .tooltip(t("transaction.status.autoTip"))
+                    .disabled(busy)
+                    .into_any_element()
+            } else {
                 kit::secondary_button(transaction::BEGIN, Some(IconName::CircleDot), t("transaction.action.begin"), act(transaction::BEGIN, cx))
                     .small()
                     .tooltip(t("transaction.status.autoTip"))
-                    .disabled(busy),
-            );
+                    .disabled(busy)
+                    .into_any_element()
+            };
+            row = row.child(button);
         }
         // 回滚在左、提交在右：提交是这一行唯一的主操作。
         if actions.rollback {
-            row = row.child(
+            let button: AnyElement = if compact {
+                kit::icon_button(transaction::ROLLBACK, IconName::RotateCcw, t("transaction.action.rollback"), act(transaction::ROLLBACK, cx))
+                    .xsmall()
+                    .tooltip(t("transaction.action.rollback"))
+                    .disabled(busy)
+                    .into_any_element()
+            } else {
                 kit::secondary_button(transaction::ROLLBACK, Some(IconName::RotateCcw), t("transaction.action.rollback"), act(transaction::ROLLBACK, cx))
                     .small()
-                    .disabled(busy),
-            );
+                    .disabled(busy)
+                    .into_any_element()
+            };
+            row = row.child(button);
         }
         if actions.commit {
-            row = row.child(
+            let button: AnyElement = if compact {
+                kit::icon_button(transaction::COMMIT, IconName::Check, t("transaction.action.commit"), act(transaction::COMMIT, cx))
+                    .xsmall()
+                    .selected(true)
+                    .tooltip(t("transaction.action.commit"))
+                    .disabled(busy)
+                    .into_any_element()
+            } else {
                 kit::primary_button(transaction::COMMIT, Some(IconName::Check), t("transaction.action.commit"), act(transaction::COMMIT, cx))
                     .small()
-                    .disabled(busy),
-            );
+                    .disabled(busy)
+                    .into_any_element()
+            };
+            row = row.child(button);
         }
-        let mut column = div().id("transaction-frame").w_full().flex_none().flex().flex_col().gap(px(Space::XXS)).child(row);
+        let mut column = div()
+            .id("transaction-frame")
+            .test_support()
+            .relative()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(Space::XXS))
+            .child(row);
         if let Some(menu) = ui.menu.filter(|_| advanced) {
             let options = match menu {
                 TransactionMenu::Savepoints => self.transaction_savepoint_menu(&snapshot, actions, busy, &p, cx),
                 TransactionMenu::Isolation => self.transaction_setting_menu(true, &snapshot, &capabilities, busy, &p, cx),
                 TransactionMenu::Mode => self.transaction_setting_menu(false, &snapshot, &capabilities, busy, &p, cx),
             };
-            column = column.child(options);
+            column = column.child(div().absolute().top(px(metrics.control_h + Space::XXS)).left_0().child(options));
         }
         Some(column.into_any_element())
     }

@@ -7633,8 +7633,8 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
         let (editor_before, grid_before) = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                let run = check(window, "query-act-execute-query");
-                let picker = check(window, "query-connection");
+                let run = check(window, "context-act-run");
+                let picker = check(window, "context-bar-target");
                 let grid = check(window, "query-grid");
                 let log = check(window, "query-log-tab");
                 let editor = check(window, "query-editor");
@@ -7660,8 +7660,8 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
             window.render_frame(cx);
             let side = check(window, "query-side-panel");
             let grid = check(window, "query-grid");
-            let picker = check(window, "query-connection");
-            let run = check(window, "query-act-execute-query");
+            let picker = check(window, "context-bar-target");
+            let run = check(window, "context-act-run");
             apart("右侧面板/结果表格", side, grid);
             apart("右侧面板/执行", side, run);
             apart("右侧面板/连接选择", side, picker);
@@ -8043,7 +8043,7 @@ fn query_workspace_scenario(cx: &mut gpui_kit::TestAppContext) -> [bool; 6] {
             window.render_frame(cx);
             window.click("query-side-toggle", cx);
             window.render_frame(cx);
-            let toolbar = window.find("query-act-execute-query").visible() && window.find("query-connection").visible();
+            let toolbar = window.find("context-act-run").visible() && window.find("context-bar-target").visible();
             let outline = window.find("query-outline").visible();
             let grid = window.find("query-grid").visible();
             let record = window.find("grid-record-close").visible();
@@ -9694,7 +9694,7 @@ fn query_editor_runs_mysql_and_redis_fixtures(cx: &mut gpui_kit::TestAppContext)
             view.model.open_bound_query("SELECT 1".into(), Some("mysql".into()), Some("mysql".into()), Some("rillsql".into()), Some("mysql".into()));
         });
         window.render_frame(cx);
-        window.click("query-act-execute-query", cx);
+        window.click("context-act-run", cx);
     }).unwrap();
     assert!(pump_until(cx, window, &view, |view, cx| view.query_cell(0, 0, cx) == "1" && !view.model.active_tab().unwrap().running), "SELECT 1");
     cx.update_window(window, |_, window, cx| {
@@ -9716,7 +9716,7 @@ fn query_editor_runs_mysql_and_redis_fixtures(cx: &mut gpui_kit::TestAppContext)
             tab.draft = format!("HGET {key}");
         });
         window.render_frame(cx);
-        window.click("query-act-execute-query", cx);
+        window.click("context-act-run", cx);
     }).unwrap();
     assert!(pump_until(cx, window, &view, |view, cx| view.query_cell(0, 0, cx).contains("wrong number of arguments") && !view.model.active_tab().unwrap().running));
     // A browser on db0 and a query tab on db8 must keep independent selections.
@@ -9724,7 +9724,7 @@ fn query_editor_runs_mysql_and_redis_fixtures(cx: &mut gpui_kit::TestAppContext)
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, _| view.model.active_mut().unwrap().draft = format!("HGET {key} state"));
         window.render_frame(cx);
-        window.click("query-act-execute-query", cx);
+        window.click("context-act-run", cx);
     }).unwrap();
     assert!(pump_until(cx, window, &view, |view, cx| view.query_cell(0, 0, cx) == "ready" && !view.model.active_tab().unwrap().running), "HGET key field");
     let (browser, _) = services.connections.redis_session("redis").unwrap();
@@ -9829,7 +9829,7 @@ fn adapter_smoke_connects_browses_and_queries_fixture_engines(cx: &mut gpui_kit:
                 view.model.open_bound_query(sql.into(), Some(id.into()), Some(id.into()), Some(database.into()), Some(id.into()));
             });
             window.render_frame(cx);
-            window.click("query-act-execute-query", cx);
+            window.click("context-act-run", cx);
         }).unwrap();
         assert!(
             pump_until(cx, window, &view, |view, cx| view.query_cell(0, 0, cx) == expected && !view.model.active_tab().unwrap().running),
@@ -9850,7 +9850,7 @@ fn adapter_smoke_connects_browses_and_queries_fixture_engines(cx: &mut gpui_kit:
             view.model.open_bound_query("GET rillsql:string:welcome".into(), Some("redis".into()), Some("redis".into()), Some("0".into()), Some("redis".into()));
         });
         window.render_frame(cx);
-        window.click("query-act-execute-query", cx);
+        window.click("context-act-run", cx);
     }).unwrap();
     assert!(
         pump_until(cx, window, &view, |view, cx| view.query_cell(0, 0, cx).contains("Redis 夹具") && !view.model.active_tab().unwrap().running),
@@ -10548,7 +10548,7 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
     // 等这次执行收尾，工具条回到「运行」按钮。
     assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()));
     // 工具条那颗「运行」按钮接的也是这条入口：已连接时直接执行，不再排连接。
-    cx.update_window(window, |_, window, cx| window.click("query-act-execute-query", cx)).unwrap();
+    cx.update_window(window, |_, window, cx| window.click("context-act-run", cx)).unwrap();
     assert!(
         pump_until(cx, window, &view, |view, cx| view.query_runs(cx) == runs_before + 2),
         "工具条的运行按钮走同一条执行路径"
@@ -16746,29 +16746,43 @@ fn query_toolbar_compacts_for_docked_sidebar_at_900px(cx: &mut gpui_kit::TestApp
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.render_frame(cx);
-        let content_width = view.read(cx).model.layout().content_width;
+        let layout = view.read(cx).model.layout();
+        let content_width = layout.content_width;
         assert_eq!(content_width, 666, "900px 视口扣除 234px 停靠侧栏后内容宽应为 666px");
-        assert!(
-            window.try_find("query-act-run-script").is_none(),
-            "QueryPane 收到 666px 内容宽后应进入 narrow 紧凑模式（隐藏运行全部）"
-        );
-        let content = window.find("workbench-content").bounds();
-        let content_left = f32::from(content.origin.x);
-        let content_right = f32::from(content.origin.x + content.size.width);
-        assert!((content_right - content_left - 666.).abs() <= 1.5, "实际内容列宽应约为 666px");
+        assert!(super::layout::context_two_line(content_width), "666px 内容列宽下上下文栏应切两行");
+        // 查询页只保留编辑辅助与侧栏开关：运行/停止、目标选择与事务控件唯一归外壳上下文栏。
         for id in [
             "query-act-execute-query",
+            "query-act-request-cancel",
+            "query-act-run-script",
             "query-connection",
             "query-tx-controls",
             "query-tx-rollback",
             "query-tx-commit",
+        ] {
+            assert!(window.try_find(id).is_none(), "900px 停靠侧栏下查询页不再重复 {id}");
+        }
+        let content = window.find("workbench-content").bounds();
+        let content_left = f32::from(content.origin.x);
+        let content_right = f32::from(content.origin.x + content.size.width);
+        assert!((content_right - content_left - 666.).abs() <= 1.5, "实际内容列宽应约为 666px");
+        let context = window.find("context-bar").bounds();
+        assert!((f32::from(context.size.height) - layout.context_height as f32).abs() <= 1.0, "上下文栏实际高度与布局高度一致");
+        for id in [
+            "context-bar-target",
+            "context-act-run",
+            "context-act-run-script",
+            "context-act-format",
+            "context-act-explain",
+            "tx-rollback",
+            "tx-commit",
             "query-act-format",
             "query-act-explain",
             "query-side-toggle",
             "query-more",
         ] {
             let el = window.find(id);
-            assert!(el.visible(), "900px 停靠侧栏下查询工具栏控件 {id} 应可见");
+            assert!(el.visible(), "900px 停靠侧栏下控件 {id} 应可见");
             let b = el.bounds();
             let left = f32::from(b.origin.x);
             let right = f32::from(b.origin.x + b.size.width);
@@ -17821,8 +17835,8 @@ fn query_target_button_resolves_custom_prod_and_info_env_tags(cx: &mut gpui_kit:
             cx.notify();
         });
         window.render_frame(cx);
-        let live_badge = window.find("query-connection-env");
-        assert!(live_badge.visible(), "自定义 prod 标签应在查询目标胶囊上显示安全徽标");
+        let live_badge = window.find("context-env");
+        assert!(live_badge.visible(), "自定义 prod 标签应在上下文栏目标上显示安全徽标");
         assert_eq!(live_badge.label(), Some("prod:线上主库"), "自定义 prod 标签应按 EnvTag.tone 与 label 解析");
 
         view.update(cx, |view, cx| {
@@ -17834,8 +17848,8 @@ fn query_target_button_resolves_custom_prod_and_info_env_tags(cx: &mut gpui_kit:
             cx.notify();
         });
         window.render_frame(cx);
-        let stg_badge = window.find("query-connection-env");
-        assert!(stg_badge.visible(), "自定义 staging(tone=info) 标签应在查询目标胶囊上显示");
+        let stg_badge = window.find("context-env");
+        assert!(stg_badge.visible(), "自定义 staging(tone=info) 标签应在上下文栏目标上显示");
         assert_eq!(stg_badge.label(), Some("info:预发"), "id=staging 且 tone=info 的自定义标签不应被误判为 amber test");
 
         view.update(cx, |view, cx| {
@@ -17847,7 +17861,7 @@ fn query_target_button_resolves_custom_prod_and_info_env_tags(cx: &mut gpui_kit:
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.try_find("query-connection-env").is_none(), "无环境标签的连接不应渲染多余徽标");
+        assert!(window.try_find("context-env").is_none(), "无环境标签的连接不应渲染多余徽标");
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(dir);
@@ -19396,6 +19410,18 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
         assert!(window.try_find("status-target").is_none(), "状态栏不再重复目标或目标选择动作");
         assert!(window.try_find("status-jobs").is_none(), "状态栏不再显示无归属运行指示");
         assert!(window.try_find("status-tab-count").is_none(), "页签列表入口只归独立页签栏");
+        for id in [
+            "query-act-execute-query",
+            "query-act-request-cancel",
+            "query-act-run-script",
+            "query-connection",
+            "query-tx-controls",
+            "query-tx-commit",
+            "query-tx-rollback",
+            "query-context-target",
+        ] {
+            assert!(window.try_find(id).is_none(), "目标/运行/事务动作唯一归上下文栏，查询页不再重复 {id}");
+        }
 
         let target = window.find("context-bar-target");
         assert!(target.visible(), "上下文栏显示当前工作项目标");
@@ -19441,6 +19467,9 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
             assert!(el.visible(), "活动事务提供 {id}");
             assert!(inside_bounds(el.bounds(), context), "{id} 归上下文栏");
             assert!(!inside_bounds(el.bounds(), status), "{id} 不在状态栏重复");
+        }
+        for id in ["query-tx-controls", "query-tx-commit", "query-tx-rollback"] {
+            assert!(window.try_find(id).is_none(), "活动事务唯一归上下文栏，查询页不再重复 {id}");
         }
         if window.try_find("transaction-bar").is_some() {
             assert!(inside_bounds(window.find("transaction-bar").bounds(), context), "事务条位于上下文栏内");
@@ -19751,12 +19780,34 @@ fn special_work_items_and_global_pages_keep_their_entries_under_new_chrome(cx: &
         assert_eq!(target, "Shop / shop / public", "概览目标显示连接/库/模式");
     })
     .unwrap();
+    // 专属工作项各自仍渲染专属控件/可见内容，不只停留在页签与上下文栏。
+    for (kind, specific) in [
+        (WorkItemKind::Redis, "redis-pane"),
+        (WorkItemKind::Mongo, "mongo-pane"),
+        (WorkItemKind::Overview, "overview-header"),
+    ] {
+        let item_id = ids.iter().find_map(|(id, item_kind)| (*item_kind == kind).then(|| id.clone())).expect("special item");
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                let _ = view.model.activate_item(&item_id);
+                view.settle(cx);
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find(specific).visible(), "{kind:?} 专属内容 {specific} 应可见");
+            assert!(window.find("context-bar").visible(), "{kind:?} 仍显示统一上下文栏");
+        })
+        .unwrap();
+    }
 
     // 全局页面不显示工作区页签栏/上下文栏，但保留各自专属入口与返回工作台入口。
-    for (command, page, entry) in [
-        ("connections", AppPage::Connections, "conn-new"),
-        ("history", AppPage::History, "history-empty-query"),
-        ("settings", AppPage::Settings, "settings-page"),
+    for (command, page, entry, secondary) in [
+        ("connections", AppPage::Connections, "conn-new", "launcher-transfer-menu"),
+        ("history", AppPage::History, "history-empty-query", "history-filter-connection"),
+        ("settings", AppPage::Settings, "settings-page", "settings-nav"),
     ] {
         cx.update(|cx| {
             view.update(cx, |view, cx| {
@@ -19772,6 +19823,7 @@ fn special_work_items_and_global_pages_keep_their_entries_under_new_chrome(cx: &
             assert!(window.try_find("tabs").is_none(), "{command} 全局页不显示工作区页签栏");
             assert!(window.try_find("context-bar").is_none(), "{command} 全局页不显示工作项上下文栏");
             assert!(window.find(entry).visible(), "{command} 保留专属入口 {entry}");
+            assert!(window.find(secondary).visible(), "{command} 保留专属入口/内容 {secondary}");
             assert!(window.find("topbar-back-workspace").visible(), "{command} 保留返回工作台入口");
         })
         .unwrap();
@@ -19784,6 +19836,213 @@ fn special_work_items_and_global_pages_keep_their_entries_under_new_chrome(cx: &
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_context_bar_geometry(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<super::view::Workbench>, note: &str) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let layout = view.read(cx).model.layout();
+        let metrics = view.read(cx).metrics();
+        let bar = window.find("context-bar");
+        assert!(bar.visible(), "{note}: 上下文栏可见");
+        let bar_bounds = bar.bounds();
+        let bar_h = f32::from(bar_bounds.size.height);
+        let two_line_h = super::layout::context_bar_height(metrics, true) as f32;
+        assert!((bar_h - layout.context_height as f32).abs() <= 1.0, "{note}: 实际高度 {bar_h} 应与布局高度 {} 一致", layout.context_height);
+        assert!(bar_h <= two_line_h + 1.0, "{note}: 上下文栏高度 {bar_h} 不应超过两行 {two_line_h}");
+        let viewport = window.viewport_size();
+        assert!(f32::from(bar_bounds.origin.x) >= -0.5 && f32::from(bar_bounds.origin.x + bar_bounds.size.width) <= f32::from(viewport.width) + 0.5, "{note}: 上下文栏不越出视口");
+
+        let target_bounds = window.find("context-bar-target").bounds();
+        let actions_bounds = window.find("context-bar-actions").bounds();
+        assert!(inside_bounds(target_bounds, bar_bounds), "{note}: 目标在上下文栏内 {target_bounds:?} / {bar_bounds:?}");
+        assert!(inside_bounds(actions_bounds, bar_bounds), "{note}: 操作区在上下文栏内 {actions_bounds:?} / {bar_bounds:?}");
+        assert!(!bounds_overlap(target_bounds, actions_bounds), "{note}: 目标与操作区不重叠");
+
+        let mut leaves: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = Vec::new();
+        for id in [
+            "context-act-run",
+            "context-act-stop",
+            "context-act-run-script",
+            "context-act-format",
+            "context-act-explain",
+            "context-act-preview",
+            "context-act-discard",
+            "context-act-refresh",
+            "tx-begin",
+            "tx-commit",
+            "tx-rollback",
+            "tx-savepoint-menu",
+            "tx-isolation-menu",
+            "tx-mode-menu",
+            "tx-resolve:committed",
+            "tx-resolve:rolled-back",
+        ] {
+            if let Some(el) = window.try_find(id) {
+                if !el.visible() {
+                    continue;
+                }
+                let b = el.bounds();
+                assert!(inside_bounds(b, bar_bounds), "{note}: {id} 在上下文栏内 {b:?} / {bar_bounds:?}");
+                assert!(!bounds_overlap(b, target_bounds), "{note}: {id} 不与目标重叠");
+                for (other, ob) in &leaves {
+                    assert!(!bounds_overlap(b, *ob), "{note}: {id} 与 {other} 不重叠 {b:?} / {ob:?}");
+                }
+                leaves.push((id, b));
+            }
+        }
+        if let Some(scrim) = window.try_find("sidebar-scrim") {
+            let scrim_bounds = scrim.bounds();
+            assert!(
+                f32::from(scrim_bounds.top()) >= f32::from(bar_bounds.bottom()) - 0.5,
+                "{note}: 覆盖侧栏遮罩不应盖住上下文栏：scrim={scrim_bounds:?} bar={bar_bounds:?}"
+            );
+            for (id, b) in &leaves {
+                assert!(
+                    f32::from(b.bottom()) <= f32::from(scrim_bounds.top()) + 0.5,
+                    "{note}: {id} 不被遮罩覆盖"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn context_bar_height_tracks_content_width_locales_states_long_target_and_scrim(cx: &mut gpui_kit::TestAppContext) {
+    let _interface_locale = InterfaceLocaleGuard::new();
+    for width in [640., 760., 900., 1360.] {
+        for locale_cmd in ["locale-zh", "locale-en"] {
+            let (window, view, dir) = sqlite_notes_workbench_sized(cx, false, width, 900.);
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.model.open_bound_query("SELECT 1".into(), Some("notes".into()), Some("笔记".into()), Some("main".into()), Some("sqlite".into()));
+                    view.perform(locale_cmd, cx);
+                    if width <= 640. {
+                        view.model.shell.sidebar_open = true;
+                    }
+                    view.settle(cx);
+                    cx.notify();
+                });
+            });
+            let note = format!("{width} {locale_cmd}");
+            assert_context_bar_geometry(cx, window, &view, &format!("{note} 空闲自动提交"));
+
+            // 活动事务。
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("tx-begin", cx)));
+            assert!(
+                pump_until(cx, window, &view, |view, _| {
+                    view.services
+                        .connections
+                        .transaction_snapshot("notes")
+                        .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Active)
+                }),
+                "{note}: 进入活动事务"
+            );
+            assert_context_bar_geometry(cx, window, &view, &format!("{note} 活动事务"));
+
+            // 高级事务选项（活动 + 空闲）。
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("tx-adv-on", cx)));
+            assert_context_bar_geometry(cx, window, &view, &format!("{note} 活动事务+高级"));
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("tx-rollback", cx)));
+            assert!(
+                pump_until(cx, window, &view, |view, _| {
+                    view.services
+                        .connections
+                        .transaction_snapshot("notes")
+                        .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Idle)
+                }),
+                "{note}: 回滚回到空闲"
+            );
+            assert_context_bar_geometry(cx, window, &view, &format!("{note} 空闲高级事务"));
+
+            // 旧事务结果未核对：即使当前会话空闲，事务条仍可见并给出核对入口。
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("tx-adv-off", cx)));
+            cx.update(|cx| {
+                view.update(cx, |view, _| {
+                    let coordinator = view.services.connections.transaction_coordinator("notes").expect("事务协调器");
+                    use crate::transaction::{ControlOutcome, ControlStatement, UnknownReason};
+                    coordinator.acknowledge(&ControlStatement::Begin { mode: None }, ControlOutcome::Confirmed).unwrap();
+                    coordinator
+                        .acknowledge(&ControlStatement::Commit { chain: false }, ControlOutcome::Unconfirmed(UnknownReason::ControlUnconfirmed))
+                        .unwrap();
+                    coordinator.reconnect(UnknownReason::ConnectionLost);
+                });
+            });
+            assert_context_bar_geometry(cx, window, &view, &format!("{note} 未核对旧事务"));
+            cx.update(|cx| view.update(cx, |view, cx| view.perform("tx-resolve:committed", cx)));
+            assert!(
+                pump_until(cx, window, &view, |view, _| {
+                    view.services
+                        .connections
+                        .transaction_snapshot("notes")
+                        .is_some_and(|snapshot| snapshot.unresolved.is_none())
+                }),
+                "{note}: 核对清掉旧事务"
+            );
+
+            // 长目标：关键目标仍完整可读（无障碍名称与提示），但不能把上下文栏撑出两行。
+            let long_name = "客户订单归档与结算连接的完整名称-".repeat(4);
+            let long_db = "archive_and_settlement_reporting_with_very_long_suffix";
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    if let Some(row) = view.model.connections.rows.iter_mut().find(|row| row.saved.id == "notes") {
+                        row.saved.name = long_name.clone();
+                    }
+                    if let Some(tab) = view.model.active_mut() {
+                        tab.connection_name = Some(long_name.clone());
+                        tab.database = Some(long_db.to_owned());
+                    }
+                    view.settle(cx);
+                    cx.notify();
+                });
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let label = window.find("context-bar-target").label().unwrap_or_default().to_owned();
+                assert!(label.contains(&long_name) && label.contains(long_db), "{note}: 长目标完整可读：{label}");
+            })
+            .unwrap();
+            assert_context_bar_geometry(cx, window, &view, &format!("{note} 长目标"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn table_context_bar_owns_preview_discard_refresh_and_grid_keeps_staged_facts(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = sqlite_notes_workbench(cx, false);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("open-table:notes|笔记|main||item|sqlite|dev", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        pump_until(cx, window, &view, |view, cx| {
+            view.model.active_tab().is_some_and(|tab| tab.kind == WorkItemKind::Table)
+                && view.active_table_pane(cx).is_some_and(|pane| !pane.read(cx).fetching())
+        }),
+        "表数据页加载完成"
+    );
+    let pane = cx.update(|cx| view.read(cx).active_table_pane(cx)).expect("表数据网格");
+    cx.update(|cx| pane.update(cx, |pane, cx| { let _ = pane.command("grid-insert", cx); }));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        for id in ["context-act-preview", "context-act-discard", "context-act-refresh"] {
+            let el = window.find(id);
+            assert!(el.visible(), "表数据上下文栏提供 {id}");
+            assert!(inside_bounds(el.bounds(), window.find("context-bar").bounds()), "{id} 位于上下文栏内");
+        }
+        assert!(window.find("grid-staged-summary").visible(), "网格内保留暂存摘要事实");
+        for id in ["grid-preview", "grid-discard", "grid-refresh", "grid-commit-transaction"] {
+            assert!(window.try_find(id).is_none(), "网格内不再重复上下文栏动作 {id}");
+        }
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 // ============================================================================

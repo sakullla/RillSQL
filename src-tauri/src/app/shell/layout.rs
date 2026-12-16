@@ -6,9 +6,10 @@ use crate::ui::kit::{Metrics, Space};
 /// 零活动栏极简外壳：常驻左侧活动栏已移除，全局导航轻入口并入应用栏。
 pub const RAIL_WIDTH: i32 = 0;
 
-/// 工作项上下文栏在视口窄于该宽度时自动换成两行（目标行 + 操作行）。
+/// 工作项上下文栏在内容列宽窄于该宽度时自动换成两行（目标行 + 操作行）。
 pub const CONTEXT_TWO_LINE_BELOW: i32 = 761;
 
+/// `width` 是内容列宽（已扣除停靠侧栏），不是视口宽度：900px 停靠侧栏后内容只有 666px，同样要换两行。
 pub fn context_two_line(width: i32) -> bool {
     width < CONTEXT_TWO_LINE_BELOW
 }
@@ -68,7 +69,7 @@ pub struct ChromeLayout {
     pub toolbar_height: i32,
     /// 独立页签栏高度。
     pub tab_height: i32,
-    /// 工作项上下文栏单行高度；窄宽自动换成两行，实际绘制由弹性换行撑开。
+    /// 工作项上下文栏高度：由内容列宽决定单行或两行；绘制时按该高度约束内容，不因长目标或事务行额外增高。
     pub context_height: i32,
     pub status_height: i32,
     pub overflow: i32,
@@ -82,6 +83,11 @@ impl ChromeLayout {
 }
 
 pub fn layout_with_sidebar(width: i32, sidebar_open: bool, sidebar_width: i32) -> ChromeLayout {
+    layout_with_sidebar_metrics(width, sidebar_open, sidebar_width, Metrics::standard())
+}
+
+/// 与 `layout_with_sidebar` 相同，但按当前密度指标计算上下文栏高度，保证绘制高度与遮罩偏移一致。
+pub fn layout_with_sidebar_metrics(width: i32, sidebar_open: bool, sidebar_width: i32, metrics: Metrics) -> ChromeLayout {
     // 零活动栏模式：不再占用左侧固定宽度，内容区从 0px 起算。
     let activity_width = RAIL_WIDTH;
     let sidebar_width = clamp_sidebar(sidebar_width as f32) as i32;
@@ -109,7 +115,6 @@ pub fn layout_with_sidebar(width: i32, sidebar_open: bool, sidebar_width: i32) -
     if toolbar > width {
         overflow += toolbar - width;
     }
-    let metrics = Metrics::standard();
     ChromeLayout {
         width,
         activity_width,
@@ -119,7 +124,7 @@ pub fn layout_with_sidebar(width: i32, sidebar_open: bool, sidebar_width: i32) -
         menu_height: 26,
         toolbar_height: metrics.topbar_h as i32,
         tab_height: metrics.tabs_h as i32,
-        context_height: context_bar_height(metrics, context_two_line(width)),
+        context_height: context_bar_height(metrics, context_two_line(content_width)),
         status_height: metrics.status_h as i32,
         overflow,
     }
@@ -256,6 +261,13 @@ mod tests {
         assert!(context_two_line(760));
         assert!(!context_two_line(900));
         assert!(!context_two_line(1360));
+        // 断点跟内容列宽走：900px 视口停靠侧栏后只剩 666px，上下文栏改用两行高度。
+        let docked = layout_with_sidebar(900, true, SIDEBAR_DEFAULT as i32);
+        assert_eq!(docked.content_width, 666);
+        assert!(context_two_line(docked.content_width));
+        assert_eq!(docked.context_height, context_bar_height(metrics, true));
+        let wide = layout_with_sidebar(1360, false, SIDEBAR_DEFAULT as i32);
+        assert_eq!(wide.context_height, context_bar_height(metrics, false));
     }
 
     #[test]

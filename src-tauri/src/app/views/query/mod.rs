@@ -197,8 +197,6 @@ pub struct QueryPane {
     owner: Option<gpui_kit::WeakEntity<crate::app::shell::Workbench>>,
     /// 外壳已经送来过一次连接清单；之前不判断“绑定的连接已不存在”。
     targets_known: bool,
-    /// 目标按钮上一帧的位置：没有点击坐标时选择器从这里弹出。
-    target_button: target::ButtonBounds,
     variable_values: HashMap<String, String>,
     /// 等着确认的那一批（风险确认或变量输入）是不是「实际执行分析」：确认后沿原路径重新发起时，
     /// 执行任务据此在发语句之前做只读前置判定。每次产生新的确认面板时覆盖。
@@ -251,7 +249,6 @@ pub struct QueryPane {
     /// 观察结果网格的选区统计变化，驱动外壳状态栏实时更新。
     _grid_watch: gpui_kit::Subscription,
     /// 外壳同步过来的环境标签目录，用于将连接环境 ID 解析为语义色调与展示标签。
-    env_tags: Vec<crate::connections::model::EnvTag>,
     /// 公开设置：编辑器字号/配色、查询读取行数、预览上限、对象上限、空值文本。
     editor_font: i64,
     editor_theme: String,
@@ -792,7 +789,6 @@ impl QueryPane {
             targets: Vec::new(),
             owner: None,
             targets_known: false,
-            target_button: Default::default(),
             variable_values: HashMap::new(),
             pending_analyze: false,
             side: HashMap::new(),
@@ -832,7 +828,6 @@ impl QueryPane {
             split_ratios: HashMap::new(),
             split_dragging: false,
             _grid_watch: grid_watch,
-            env_tags: Vec::new(),
             editor_font: 13,
             editor_theme: "auto".to_owned(),
             page_size: 100,
@@ -908,44 +903,6 @@ impl QueryPane {
 
     pub fn remember_environments(&mut self, pairs: Vec<(String, String)>) {
         self.desk.remember_environments(pairs);
-    }
-
-    pub fn remember_env_tags(&mut self, tags: Vec<crate::connections::model::EnvTag>) {
-        self.env_tags = tags;
-    }
-
-    /// 按外壳一致的 `EnvTag` 规则将连接环境 ID 解析为 `(tone, label)`；无标签或 `none` 返回 `None`。
-    fn resolve_env_display(&self, env: &str) -> Option<(String, String)> {
-        let trimmed = env.trim();
-        if trimmed.is_empty() || trimmed == crate::connections::model::ENV_NONE {
-            return None;
-        }
-        let matched = self.env_tags.iter().find(|tag| tag.id == trimmed);
-        let tone = matched
-            .map(|tag| tag.tone.trim())
-            .filter(|tone| !tone.is_empty())
-            .unwrap_or(trimmed)
-            .to_owned();
-        let label = matched
-            .map(|tag| tag.label.trim())
-            .filter(|label| !label.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let builtin = match trimmed.to_ascii_lowercase().as_str() {
-                    "prod" | "production" => Some("ui.conn.env.prod"),
-                    "test" | "staging" => Some("ui.conn.env.test"),
-                    "dev" | "development" => Some("ui.conn.env.dev"),
-                    _ => None,
-                };
-                if let Some(key) = builtin {
-                    i18n::text(self.locale, key)
-                } else {
-                    let key = format!("ui.conn.env.{trimmed}");
-                    let value = i18n::text(self.locale, &key);
-                    if value == key { trimmed.to_owned() } else { value }
-                }
-            });
-        Some((tone, label))
     }
 
     /// 外壳密度下发到查询页；变了返回 true，调用方据此重绘。
@@ -3055,6 +3012,16 @@ impl QueryPane {
         self.desk.active_id().and_then(|id| self.editors.get(id)).is_some_and(|editor| editor.read(cx).caret().chars > 0)
     }
 
+    /// 外壳上下文栏据此把主运行文案切成“运行选中”；选择事实只从编辑器取一份。
+    pub fn has_run_selection(&self, cx: &App) -> bool {
+        self.has_selection(cx)
+    }
+
+    /// 上下文栏在风险确认等待期间显示的状态文案。
+    pub fn risk_waiting_label(locale: Locale) -> String {
+        risk_panel::waiting_label(locale)
+    }
+
     /// 一条执行快照到达界面：中间批次也要立刻落到结果和网格上，
     /// 否则分批读取的行要等到终态才显示。返回 false 表示这次执行已经结束。
     fn apply_run_snapshot(&mut self, ticket: &Ticket, result: Result<RunDto, String>, cx: &mut Context<Self>) -> bool {
@@ -3485,12 +3452,20 @@ impl QueryPane {
         cx.notify();
     }
 
-    /// 没有点击坐标时打开选择器（状态栏的目标、执行时发现目标已不存在）。已经开着就不动。
+    /// 在外壳上下文栏的点击位置打开目标选择器；已经开着就不动。
+    pub fn open_target_picker_at(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
+        if self.target_picker.anchor.is_some() {
+            return;
+        }
+        self.toggle_target_picker(at, cx);
+    }
+
+    /// 没有点击坐标时打开选择器（执行时发现目标已不存在）。已经开着就不动。
     pub fn open_target_picker(&mut self, cx: &mut Context<Self>) {
         if self.target_picker.anchor.is_some() {
             return;
         }
-        let at = target::anchor_for(self.target_button.get());
+        let at = gpui_kit::point(px(Space::LG), px(48.));
         self.toggle_target_picker(at, cx);
     }
 
@@ -4459,8 +4434,9 @@ impl Render for QueryPane {
 
         // 各区域在各自不内联的函数里搭建：未优化构建不复用栈槽，整页写在一个函数里时单帧近 800 KB，
         // 叠上外壳与布局递归会撑爆 Windows 主线程默认 1 MB 栈（调试版启动即崩）。
-        let toolbar = self.render_toolbar(running, &p, metrics, &entity, cx);
+        let toolbar = self.render_toolbar(&p, metrics, &entity);
         let context_bar = self.render_context_bar(running, &p, metrics, &entity, cx);
+        let target_popover = self.render_target_popover(&p, metrics, &entity, cx);
         let layout = self.result_layout();
         // 三种结果布局按标签各自保存：全屏时不画编辑器，收起时只画编辑器和底部细栏。
         // 结果表格始终是同一个实体，切换布局时滚动位置与选区不丢。
@@ -4513,21 +4489,14 @@ impl Render for QueryPane {
             .child(toolbar)
             .child(context_bar)
             .child(div().id("query-body").flex_1().min_h_0().child(body))
+            .children(target_popover)
             .children(risks)
     }
 }
 
 impl QueryPane {
-    /// 主运行按钮固定最小槽位宽度：空闲（运行）与执行中（停止）切换时不引发工具栏横向跳动。
-    const RUN_SLOT_MIN_W: f32 = 76.;
     /// 视口窄于它时次要工具收成纯图标（保留完整快捷键提示），避免 900px 中窄屏顶栏溢出。
     const COMPACT_TOOLS_WIDTH: f32 = 980.;
-    /// 活动事务直出时提前收敛次要工具为纯图标，保证 900px 视口下所有右侧控件完整可见。
-    const COMPACT_TX_TOOLS_WIDTH: f32 = 1120.;
-    const TARGET_MAX_W_WIDE: f32 = 360.;
-    const TARGET_MAX_W_MEDIUM: f32 = 220.;
-    const TARGET_MAX_W_NARROW: f32 = 240.;
-    const TARGET_MAX_W_NARROW_TX: f32 = 160.;
     const ERROR_SUMMARY_MAX_W: f32 = 360.;
     const CONTEXT_REASON_MAX_W: f32 = 280.;
 
@@ -4541,10 +4510,6 @@ impl QueryPane {
         let target = self.desk.target();
         let results_exist = !self.desk.results().is_empty() || !self.desk.pinned().is_empty();
         let source = self.shown_result_target();
-        let target_line = match target.as_ref() {
-            Some(target) => i18n::fill(&i18n::text(locale, "query.context.target"), &[("target", &diagnostic::target_text(Some(target)))]),
-            None => i18n::text(locale, "query.context.noTarget"),
-        };
         let mut source_text = String::new();
         let mut source_changed = false;
         if results_exist {
@@ -4650,8 +4615,7 @@ impl QueryPane {
             .gap(px(Space::SM))
             .bg(p.surface)
             .border_b_1()
-            .border_color(p.line_soft)
-            .child(item("query-context-target", target_line, p.text_muted));
+            .border_color(p.line_soft);
         if !source_text.is_empty() {
             bar = bar.child(item("query-context-source", source_text, if source_changed { p.warn } else { p.text_muted }));
         }
@@ -4675,64 +4639,13 @@ impl QueryPane {
         bar.into_any_element()
     }
 
-    /// 单行高信噪比控制条：
-    /// 左侧主动作（溪流青蓝运行/停止 + 运行全部）+ 紧凑目标选择胶囊（含生产标）+ 活动事务显式控件；
-    /// 右侧次要工具（格式化、执行计划、打开文件、更多折叠菜单）+ 右侧面板开关。
+    /// 查询页工具条只保留编辑辅助（格式化、执行计划、打开文件、更多折叠菜单）与右侧面板开关；
+    /// 目标选择、运行/停止与事务动作唯一归外壳工作项上下文栏。
     #[inline(never)]
-    fn render_toolbar(&self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
+    fn render_toolbar(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        // 没有选区时“运行”执行光标所在语句，有选区时只执行选中部分：按钮文字直接说清楚这次会跑什么。
-        let selected = self.has_selection(cx);
-        let run: AnyElement = if !running && self.desk.pending_risks().is_some() {
-            // 等待风险确认：运行按钮换成状态，点它把焦点送回确认框。
-            // 按钮被模态遮罩盖住，点击落在遮罩上（attend-risks：聚焦确认框并闪烁），自身只是状态。
-            kit::secondary_button("query-act-awaiting-confirm", Some(IconName::TriangleAlert), SharedString::from(risk_panel::waiting_label(locale)), |_, _, _| {})
-            .into_any_element()
-        } else if running {
-            kit::danger_button("query-act-request-cancel", Some(IconName::Square), t("ui.query.stop"), pane_act("request-cancel", entity))
-                .tooltip(SharedString::from(format!(
-                    "{} · {}",
-                    i18n::text(locale, "ui.query.stop"),
-                    kit::shortcut(crate::app::keymap::command_chord("request-cancel").unwrap_or("Mod+."))
-                )))
-                .into_any_element()
-        } else {
-            let (label, tip) = if selected {
-                (t("query.run.selection"), i18n::text(locale, "query.run.selectionTip"))
-            } else {
-                (t("ui.query.run"), i18n::text(locale, "query.editor.menu.runCurrent"))
-            };
-            kit::primary_button("query-act-execute-query", Some(IconName::Play), label, pane_act("execute-query", entity))
-                .tooltip(SharedString::from(format!(
-                    "{tip} · {}",
-                    kit::shortcut(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"))
-                )))
-                .into_any_element()
-        };
-        let run_slot = div()
-            .id("query-run-slot")
-            .test_support()
-            .flex_none()
-            .min_w(px(Self::RUN_SLOT_MIN_W))
-            .flex()
-            .items_center()
-            .child(run);
-        let more = self.render_more_menu(entity);
-        let tx_controls = self.render_active_transaction(running, p, metrics, entity);
-        let has_active_tx = tx_controls.is_some();
-        let compact_tools = self.narrow
-            || (self.viewport_width > 0.
-                && (self.viewport_width < Self::COMPACT_TOOLS_WIDTH
-                    || (has_active_tx && self.viewport_width < Self::COMPACT_TX_TOOLS_WIDTH)));
-        let target_max_w = if self.narrow {
-            if has_active_tx { Self::TARGET_MAX_W_NARROW_TX } else { Self::TARGET_MAX_W_NARROW }
-        } else if has_active_tx && self.viewport_width > 0. && self.viewport_width < Self::COMPACT_TX_TOOLS_WIDTH {
-            Self::TARGET_MAX_W_MEDIUM
-        } else {
-            Self::TARGET_MAX_W_WIDE
-        };
-        let pickers = self.render_target_pickers(target_max_w, p, entity, cx);
+        let compact_tools = self.narrow || (self.viewport_width > 0. && self.viewport_width < Self::COMPACT_TOOLS_WIDTH);
         let format_tip = SharedString::from(format!(
             "{} · {}",
             i18n::text(locale, "query.editor.menu.format"),
@@ -4754,6 +4667,7 @@ impl QueryPane {
         };
         // 计划入口是一个带菜单的按钮：预估（Mod+Shift+E 仍是预估）与实际执行分析。
         let explain_btn: AnyElement = self.render_explain_menu(compact_tools, explain_tip, entity);
+        let more = self.render_more_menu(entity);
         div()
             .id("query-toolbar")
             .test_support()
@@ -4766,20 +4680,6 @@ impl QueryPane {
             .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
-            // 分组：执行 | 目标（含事务） | 编辑辅助 | 视图，组间用竖线分隔、组内间距一致。
-            .child(run_slot)
-            // 第二个按钮是“运行全部”：执行期间保持占位并禁用，避免工具栏按钮横向跳动。
-            .when(!self.narrow, |this| {
-                let chord = crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter");
-                this.child(
-                    kit::secondary_button("query-act-run-script", Some(IconName::ListOrdered), t("query.run.all"), pane_act("run-script", entity))
-                        .disabled(running)
-                        .tooltip(SharedString::from(format!("{} · {}", i18n::text(locale, "query.run.allTip"), kit::shortcut(chord)))),
-                )
-            })
-            .child(kit::vline(p))
-            .children(pickers)
-            .children(tx_controls)
             .child(div().flex_1().min_w(px(Space::XS)))
             .child(
                 div()
@@ -4792,16 +4692,16 @@ impl QueryPane {
                     .child(format_btn)
                     .child(explain_btn)
                     .when(!compact_tools, |this| {
-                this.child(
-                    div().flex_none().child(
-                        kit::icon_button("query-act-open-sql", IconName::FolderOpen, t("shell.command.openFile"), pane_act("open-sql-file", entity))
-                            .tooltip(SharedString::from(format!(
-                                "{} · {}",
-                                i18n::text(locale, "shell.command.openFile"),
-                                kit::shortcut(crate::app::keymap::command_chord("open-file").unwrap_or_default())
-                            ))),
-                    ),
-                )
+                        this.child(
+                            div().flex_none().child(
+                                kit::icon_button("query-act-open-sql", IconName::FolderOpen, t("shell.command.openFile"), pane_act("open-sql-file", entity))
+                                    .tooltip(SharedString::from(format!(
+                                        "{} · {}",
+                                        i18n::text(locale, "shell.command.openFile"),
+                                        kit::shortcut(crate::app::keymap::command_chord("open-file").unwrap_or_default())
+                                    ))),
+                            ),
+                        )
                     })
                     .child(more),
             )
@@ -4815,87 +4715,6 @@ impl QueryPane {
                 ),
             )
             .into_any_element()
-    }
-
-    /// 活动事务直出控件：仅在当前连接处于非自动提交事务态（Active / Aborted / Unknown）时显示，
-    /// 让提交与回滚在查询顶栏触手可及，空闲态完全隐身以保持高信噪比。
-    #[inline(never)]
-    fn render_active_transaction(&self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> Option<AnyElement> {
-        let target = self.desk.target()?;
-        let snapshot = self.services.connections.transaction_snapshot(&target.connection_id)?;
-        let state = snapshot.state;
-        if state == crate::transaction::TransactionState::Idle {
-            return None;
-        }
-        let locale = self.locale;
-        let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let (fg, bg) = match state {
-            crate::transaction::TransactionState::Active => (p.accent_text, p.accent_soft),
-            crate::transaction::TransactionState::Aborted => (p.warn, p.warn_soft),
-            crate::transaction::TransactionState::Unknown => (p.danger, p.danger_soft),
-            crate::transaction::TransactionState::Idle => (p.text_muted, p.chrome),
-        };
-        let can_commit = state == crate::transaction::TransactionState::Active;
-        let can_rollback = matches!(state, crate::transaction::TransactionState::Active | crate::transaction::TransactionState::Aborted);
-        let mut group = div()
-            .id("query-tx-controls")
-            .test_support()
-            .flex_none()
-            .h(px(metrics.control_h))
-            .px(px(Space::XS))
-            .flex()
-            .items_center()
-            .gap(px(Space::XS))
-            .rounded(px(Radius::CONTROL))
-            .bg(bg)
-            .child(
-                div()
-                    .id("query-tx-status")
-                    .test_support()
-                    .px(px(Space::XS))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .text_size(px(TypeScale::XS))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .child(kit::status_dot(fg))
-                    .child(t(crate::app::shell::transaction::state_key(state))),
-            );
-        if can_rollback {
-            let rollback_btn: AnyElement = if self.narrow {
-                kit::icon_button("query-tx-rollback", IconName::RotateCcw, t("transaction.action.rollback"), pane_act("query-tx-rollback", entity))
-                    .xsmall()
-                    .disabled(running)
-                    .tooltip(t("transaction.action.rollback"))
-                    .into_any_element()
-            } else {
-                kit::secondary_button("query-tx-rollback", Some(IconName::RotateCcw), t("transaction.action.rollback"), pane_act("query-tx-rollback", entity))
-                    .small()
-                    .disabled(running)
-                    .tooltip(t("transaction.action.rollback"))
-                    .into_any_element()
-            };
-            group = group.child(rollback_btn);
-        }
-        if can_commit {
-            let commit_btn: AnyElement = if self.narrow {
-                kit::icon_button("query-tx-commit", IconName::Check, t("transaction.action.commit"), pane_act("query-tx-commit", entity))
-                    .xsmall()
-                    .selected(true)
-                    .disabled(running)
-                    .tooltip(t("transaction.action.commit"))
-                    .into_any_element()
-            } else {
-                kit::primary_button("query-tx-commit", Some(IconName::Check), t("transaction.action.commit"), pane_act("query-tx-commit", entity))
-                    .small()
-                    .disabled(running)
-                    .tooltip(t("transaction.action.commit"))
-                    .into_any_element()
-            };
-            group = group.child(commit_btn);
-        }
-        Some(group.into_any_element())
     }
 
     /// 计划入口按钮：点开是「预估执行计划 / 实际执行分析」两项菜单。
@@ -4974,28 +4793,16 @@ impl QueryPane {
             .into_any_element()
     }
 
-    /// 紧凑目标选择胶囊：引擎徽标、连接名 › 库名与生产环境提醒；点开双栏弹层。
+    /// 目标选择弹层：触发按钮唯一归外壳上下文栏，这里只画由它打开的双栏弹层。
     #[inline(never)]
-    fn render_target_pickers(&self, max_width: f32, p: &Palette, entity: &Entity<QueryPane>, cx: &App) -> Vec<AnyElement> {
-        // 一个“实例 › 库”按钮，点开是双栏弹层（连接 | 库）；弹层是 deferred 浮层，挂在哪儿都画在最上面。
-        let metrics = self.density.metrics();
+    fn render_target_popover(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> Option<AnyElement> {
         let target = self.desk.target();
-        let (connection_id, database, engine) = target
+        let (connection_id, database) = target
             .as_ref()
-            .map(|target| (target.connection_id.clone(), target.database.clone(), target.engine.clone()))
+            .map(|target| (target.connection_id.clone(), target.database.clone()))
             .unwrap_or_default();
-        // 连接改名后外壳下发新展示名：目标按钮用最新名字，执行目标身份（连接 + 库）不变。
-        let connection_name = self
-            .desk
-            .active_id()
-            .and_then(|id| self.tab_connection_names.get(id).cloned())
-            .or_else(|| target.as_ref().map(|target| target.connection_name.clone()))
-            .unwrap_or_default();
-        let env = self.desk.environment_of(&connection_id);
-        let (env_tone, env_label) = self.resolve_env_display(&env).unwrap_or_default();
-        let mut items = vec![target::button(self.target_picker.anchor.is_some(), &self.target_choices, self.targets_known, &connection_id, &connection_name, &database, &engine, &env_tone, &env_label, max_width, &self.target_button, self.locale, metrics, p, entity)];
         let filter = self.target_filter(cx);
-        if let Some(popover) = target::popover(
+        target::popover(
             &self.target_picker,
             &self.target_choices,
             (&connection_id, &database),
@@ -5007,10 +4814,7 @@ impl QueryPane {
             entity,
             self.frame_spinner(4),
             self.pending_target.as_deref(),
-        ) {
-            items.push(popover);
-        }
-        items
+        )
     }
 
     /// 普通分栏容器：支持上下（Vertical）与宽屏左右（Horizontal）切换、拖拽调比与双击复位。
@@ -7464,8 +7268,8 @@ mod tests {
             assert!(!pane.read(cx).running(), "确认前一条都不发送");
             let modal = window.find("query-risks");
             assert!(modal.visible(), "风险确认是模态框");
-            assert!(window.find("query-act-awaiting-confirm").visible(), "工具栏显示等待确认");
-            assert!(window.try_find("query-act-execute-query").is_none());
+            assert!(window.try_find("query-act-awaiting-confirm").is_none(), "运行/等待确认状态唯一归外壳上下文栏");
+            assert!(window.try_find("query-act-execute-query").is_none(), "查询页工具栏不再重复运行入口");
             // 20 条语句：正文独立滚动，底部按钮完整落在模态框和窗口里。
             let card = modal.bounds();
             let viewport = window.viewport_size();
@@ -7484,7 +7288,7 @@ mod tests {
             window.render_frame(cx);
             assert!(!pane.read(cx).awaiting_risk_confirmation());
             assert!(window.try_find("query-risks").is_none(), "取消后模态框消失");
-            assert!(window.find("query-act-execute-query").visible(), "取消后运行按钮恢复");
+            assert!(window.try_find("query-act-execute-query").is_none(), "查询页工具栏不承载运行按钮");
             let editor = pane.read(cx).editors.get("q").cloned().expect("编辑器");
             assert!(editor.read(cx).is_focused(window, cx), "取消后焦点回到编辑器");
             // 可以再次执行：再次进入确认。
@@ -8947,7 +8751,7 @@ mod tests {
         .unwrap();
     }
 
-    /// 没有选区时“运行”就是执行当前语句：工具条的第二个按钮给“运行全部”，选中文本后主按钮改说“运行选中”。
+    /// 选区事实供外壳上下文栏决定“运行/运行选中”文案；查询页工具栏不再重复运行入口。
     #[gpui_kit::test]
     fn the_run_button_names_what_it_will_run(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
@@ -8956,19 +8760,19 @@ mod tests {
                 let _ = pane.sync(&[bound("a", "select 1;\nselect 2;")], Some("a"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            assert_eq!(window.find("query-act-execute-query").label(), Some("运行"));
-            assert!(window.try_find("query-act-run-script").is_some(), "运行全部在工具条上");
-            assert!(window.try_find("query-act-run-current").is_none(), "不再放一个和“运行”重复的按钮");
+            assert!(!pane.read(cx).has_run_selection(cx), "无选区时外壳上下文栏显示运行");
+            assert!(window.try_find("query-act-execute-query").is_none(), "查询页工具栏不再重复运行入口");
+            assert!(window.try_find("query-act-run-script").is_none(), "运行全部只归外壳上下文栏");
             assert!(window.try_find("query-results-empty").is_some(), "空结果页列出三种执行方式");
             let editor = pane.read(cx).editors.get("a").cloned().unwrap();
             editor.update(cx, |editor, cx| editor.select_range(10..18, cx));
             window.render_frame(cx);
             window.render_frame(cx);
-            assert_eq!(window.find("query-act-execute-query").label(), Some("运行选中"));
+            assert!(pane.read(cx).has_run_selection(cx), "选中文本后外壳上下文栏改为运行选中");
             editor.update(cx, |editor, cx| editor.select_range(2..2, cx));
             window.render_frame(cx);
             window.render_frame(cx);
-            assert_eq!(window.find("query-act-execute-query").label(), Some("运行"));
+            assert!(!pane.read(cx).has_run_selection(cx), "取消选区后恢复运行");
         })
         .unwrap();
     }
@@ -9801,10 +9605,10 @@ mod tests {
                 pane.targets_known = true;
             });
             window.render_frame(cx);
-            assert_eq!(window.find("query-connection").label(), Some("选择连接与库"), "还在的连接照常显示");
+            assert!(window.try_find("query-connection").is_none(), "目标按钮唯一归外壳上下文栏");
             pane.update(cx, |pane, cx| pane.retain_saved_targets(&[], cx));
             window.render_frame(cx);
-            assert_eq!(window.find("query-connection").label(), Some("这条连接已不存在，请重新选择执行目标"));
+            assert!(window.try_find("query-connection").is_none(), "查询页工具栏不再重复目标按钮");
             // 照样点运行：不发出执行，说明原因并直接打开目标选择器。
             pane.update(cx, |pane, cx| pane.command("execute-query", cx));
             window.render_frame(cx);
@@ -9878,8 +9682,7 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("query-target-empty").is_some(), "空清单给出说明");
             assert!(window.try_find("query-target-new-connection").is_some(), "并给出新建连接的入口");
-            let button = window.find("query-connection");
-            assert_eq!(button.label(), Some("这条连接已不存在，请重新选择执行目标"), "绑定的 notes 已不在清单里");
+            assert!(window.try_find("query-connection").is_none(), "目标按钮唯一归外壳上下文栏");
             window.click("query-target-new-connection", cx);
             window.render_frame(cx);
             assert!(window.try_find("query-target-popover").is_none(), "点新建后关闭弹层");
@@ -10510,7 +10313,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn r4_toolbar_keeps_run_script_placeholder_while_running(cx: &mut TestAppContext) {
+    fn r4_toolbar_keeps_only_editor_assists_and_no_duplicate_run_controls(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
         cx.update_window(window, |_, window, cx| {
             pane.update(cx, |pane, cx| {
@@ -10518,9 +10321,9 @@ mod tests {
                 let _ = pane.desk.begin_run(&pane.services.tasks, RunScope::Script, None);
             });
             window.render_frame(cx);
-            assert!(window.try_find("query-act-request-cancel").is_some(), "执行中主按钮切为停止");
-            let run_all = window.try_find("query-act-run-script").expect("执行期间运行全部仍应保留占位不跳动");
-            assert_eq!(run_all.disabled(), Some(true), "执行期间运行全部应为禁用态");
+            for id in ["query-act-execute-query", "query-act-request-cancel", "query-act-run-script", "query-connection", "query-tx-controls"] {
+                assert!(window.try_find(id).is_none(), "运行/停止/目标/事务控件唯一归外壳上下文栏：{id}");
+            }
             assert!(window.try_find("query-act-format").is_some());
             assert!(window.try_find("query-act-explain").is_some());
             assert!(window.try_find("query-side-toggle").is_some());
@@ -10914,7 +10717,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn t3_toolbar_shows_explicit_active_transaction_controls_and_keeps_run_slot_stable(cx: &mut TestAppContext) {
+    fn t3_toolbar_does_not_duplicate_active_transaction_or_run_controls(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("rillsql-t3-query-tx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -10945,33 +10748,32 @@ mod tests {
             });
             window.render_frame(cx);
 
-            // 空闲态：主运行按钮就绪、无事务直出控件。
-            assert!(window.try_find("query-act-execute-query").is_some());
-            assert!(window.try_find("query-tx-controls").is_none(), "空闲态不显示活动事务控件");
-            let idle_slot = window.find("query-run-slot").bounds();
+            // 空闲态：查询页工具栏不再重复运行、目标与事务控件。
+            for id in ["query-act-execute-query", "query-run-slot", "query-connection", "query-tx-controls"] {
+                assert!(window.try_find(id).is_none(), "空闲态查询页工具栏不应重复 {id}");
+            }
 
-            // 模拟进入活动事务：顶栏直接出现状态、回滚、提交控件。
+            // 模拟进入活动事务：查询页工具栏同样不直出提交/回滚，唯一事务动作归外壳上下文栏。
             let coordinator = services.connections.transaction_coordinator("notes").expect("SQLite 会话应有事务协调器");
             coordinator
                 .acknowledge(&crate::transaction::ControlStatement::Begin { mode: None }, crate::transaction::ControlOutcome::Confirmed)
                 .unwrap();
             window.render_frame(cx);
 
-            assert!(window.try_find("query-tx-controls").is_some(), "活动事务时顶栏应直出事务控件");
-            assert!(window.try_find("query-tx-status").is_some());
-            assert!(window.try_find("query-tx-commit").is_some());
-            assert!(window.try_find("query-tx-rollback").is_some());
+            for id in ["query-tx-controls", "query-tx-status", "query-tx-commit", "query-tx-rollback"] {
+                assert!(window.try_find(id).is_none(), "活动事务时查询页工具栏不应重复 {id}");
+            }
 
-            // 执行中：主按钮切为停止，但运行槽位宽度与左边界保持稳定不跳动。
+            // 执行中：查询页工具栏不出现停止/运行全部按钮，只保留编辑辅助。
             pane.update(cx, |pane, _| {
                 let _ = pane.desk.begin_run(&pane.services.tasks, RunScope::Script, None);
             });
             window.render_frame(cx);
 
-            assert!(window.try_find("query-act-request-cancel").is_some());
-            let running_slot = window.find("query-run-slot").bounds();
-            assert_eq!(idle_slot.origin.x, running_slot.origin.x, "运行槽位左边界不应跳动");
-            assert_eq!(idle_slot.size.width, running_slot.size.width, "运行与停止切换时槽位宽度应保持稳定");
+            assert!(window.try_find("query-act-request-cancel").is_none());
+            assert!(window.try_find("query-act-run-script").is_none());
+            assert!(window.try_find("query-act-format").is_some());
+            assert!(window.try_find("query-act-explain").is_some());
         })
         .unwrap();
 
@@ -11015,16 +10817,10 @@ mod tests {
                 });
                 window.render_frame(cx);
 
-                for id in [
-                    "query-run-slot",
-                    "query-connection",
-                    "query-tx-controls",
-                    "query-tx-rollback",
-                    "query-tx-commit",
-                    "query-act-format",
-                    "query-act-explain",
-                    "query-side-toggle",
-                ] {
+                for id in ["query-run-slot", "query-connection", "query-tx-controls", "query-tx-rollback", "query-tx-commit"] {
+                    assert!(window.try_find(id).is_none(), "{width}px: 查询页工具栏不再重复 {id}");
+                }
+                for id in ["query-act-format", "query-act-explain", "query-side-toggle"] {
                     let bounds = window.find(id).bounds();
                     assert!(f32::from(bounds.size.width) > 0., "{width}px: {id} 宽度应大于 0");
                     assert!(f32::from(bounds.left()) >= 0., "{width}px: {id} 不应左溢出 ({:?})", bounds);
@@ -11035,15 +10831,8 @@ mod tests {
                     );
                 }
 
-                let tx_bounds = window.find("query-tx-controls").bounds();
                 let format_bounds = window.find("query-act-format").bounds();
                 let side_bounds = window.find("query-side-toggle").bounds();
-                assert!(
-                    f32::from(format_bounds.left()) >= f32::from(tx_bounds.right()) - 0.5,
-                    "{width}px: 格式化按钮不应与活动事务控件重叠 (tx right={:.1}, format left={:.1})",
-                    f32::from(tx_bounds.right()),
-                    f32::from(format_bounds.left())
-                );
                 assert!(
                     f32::from(side_bounds.left()) >= f32::from(format_bounds.right()),
                     "{width}px: 侧栏按钮应在格式化按钮右侧且不重叠"
@@ -11097,19 +10886,27 @@ mod tests {
             assert!(pane.read(cx).narrow, "666px 可用宽度应触发 narrow 模式");
             assert!(!pane.read(cx).side_open(), "narrow 模式下右侧面板应默认收起");
             assert!(window.try_find("query-side-panel").is_none(), "右侧面板默认收起时不渲染");
-            assert!(window.try_find("query-act-run-script").is_none(), "narrow 模式下隐藏运行全部");
+            for id in ["query-act-run-script", "query-act-execute-query", "query-connection", "query-tx-controls"] {
+                assert!(window.try_find(id).is_none(), "narrow 模式下查询页工具栏不再重复 {id}");
+            }
 
-            let tx_bounds = window.find("query-tx-controls").bounds();
             let format_bounds = window.find("query-act-format").bounds();
             let side_bounds = window.find("query-side-toggle").bounds();
-            let right_group_w = f32::from(side_bounds.right()) - f32::from(format_bounds.left());
-            let required_w = f32::from(tx_bounds.right()) + right_group_w + 18.0;
             assert!(
-                required_w <= 666.0,
-                "666px 可用宽度下工具栏总占用 {:.1}px 不应溢出 666px（左段右边界={:.1}，右段宽={:.1}）",
-                required_w,
-                f32::from(tx_bounds.right()),
-                right_group_w
+                f32::from(side_bounds.left()) >= f32::from(format_bounds.right()) - 0.5,
+                "666px 可用宽度下编辑辅助与侧栏开关不重叠"
+            );
+            let viewport = window.viewport_size();
+            assert!(
+                f32::from(side_bounds.right()) <= f32::from(viewport.width) + 0.5,
+                "工具栏右边界 {:.1} 不应溢出窗口 {}",
+                f32::from(side_bounds.right()),
+                f32::from(viewport.width)
+            );
+            let right_group_w = f32::from(side_bounds.right()) - f32::from(format_bounds.left());
+            assert!(
+                right_group_w <= 666.0,
+                "666px 可用宽度下编辑辅助与侧栏开关总占用 {right_group_w:.1}px 不应溢出 666px"
             );
         })
         .unwrap();
@@ -11436,8 +11233,8 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(window.find("query-context-bar").visible(), "上下文栏可见");
-            let target = window.find("query-context-target").label().unwrap_or_default().to_owned();
-            assert!(target.contains("笔记") && target.contains("main"), "显示当前目标：{target}");
+            assert!(window.try_find("query-context-target").is_none(), "当前目标唯一归外壳上下文栏，不在上下文事实栏重复");
+            assert!(window.try_find("query-connection").is_none(), "查询页工具栏不再重复目标选择器");
             let source = window.find("query-context-source").label().unwrap_or_default().to_owned();
             assert!(source.contains("结果来源") && source.contains("笔记") && source.contains("main"), "显示结果来源：{source}");
             assert!(window.find("query-load-more").visible(), "同一目标上的截断结果可以加载更多");

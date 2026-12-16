@@ -1182,12 +1182,12 @@ impl Workbench {
         }
     }
 
-    /// 状态栏的目标在查询页上就是“换执行目标”：直接弹出查询页的目标选择器。
-    pub(super) fn open_query_target_picker(&mut self, cx: &mut Context<Self>) {
+    /// 上下文栏的目标点击：直接在该位置弹出查询页的目标选择器。
+    pub(super) fn open_query_target_picker(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
         let on_query = self.model.shell.page == crate::app::AppPage::Workspace
             && self.model.active_tab().is_some_and(|tab| tab.kind.is_query());
         if on_query {
-            self.query.update(cx, |pane, cx| pane.open_target_picker(cx));
+            self.query.update(cx, |pane, cx| pane.open_target_picker_at(at, cx));
         }
     }
 
@@ -1300,12 +1300,10 @@ impl Workbench {
         let context = self.active_query_context();
         // 密度和语言一样每帧下发：消息页、右侧面板的行高与控件高度立即跟着变。
         let density = self.model.shell.density;
-        let env_tags = self.model.env_tags.clone();
         // 待连接目标按发起它的活动查询工作项取：切到别的页签不会显示或绑定到别人的连接。
         let pending_target = self.model.pending_target_connection();
         let effect = self.query.update(cx, |pane, cx| {
             pane.remember_environments(environments);
-            pane.remember_env_tags(env_tags);
             pane.set_query_timeout_sec(timeout);
             pane.set_pending_target(pending_target.as_deref(), cx);
             if pane.set_density(density) {
@@ -1470,7 +1468,6 @@ impl Workbench {
         let pane = cx.new(|cx| GridPane::new(Arc::clone(&services), window, cx));
         let nav_owner = owner.clone();
         let struct_owner = owner.clone();
-        let transaction_owner = owner.clone();
         pane.update(cx, |pane, _| {
             pane.set_navigation_sink(Arc::new(move |navigation: crate::app::views::grid::GridNavigation, cx: &mut App| {
                 if let Some(owner) = nav_owner.upgrade() {
@@ -1483,11 +1480,6 @@ impl Workbench {
                 }
             }));
             pane.set_menu_sink(menu_sink);
-            pane.set_transaction_sink(Arc::new(move |id: &str, cx: &mut App| {
-                if let Some(owner) = transaction_owner.upgrade() {
-                    owner.update(cx, |view, cx| view.perform(id, cx));
-                }
-            }));
         });
         let subscription = cx.observe(&pane, |_, _, cx| cx.notify());
         self._child_subscriptions.push(subscription);

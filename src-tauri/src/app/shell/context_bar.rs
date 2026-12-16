@@ -12,7 +12,7 @@ use gpui_kit::{
 use crate::i18n;
 use crate::ui::kit::{self, IconSize, Palette, Radius, Space, Tip as _, TypeScale};
 
-use super::chrome::{act, item_icon, status_parts};
+use super::chrome::{act, env_tone, item_icon, status_parts};
 use super::layout::context_two_line;
 use super::model::WorkItemKind;
 use super::view::Workbench;
@@ -24,7 +24,14 @@ impl Workbench {
         let context = self.model.visible_workspace_context()?;
         let p = Palette::of(cx);
         let m = self.metrics();
-        let wide = !context_two_line(self.model.viewport_width);
+        let layout = self.model.layout();
+        let two_line = context_two_line(layout.content_width);
+        let wide = !two_line;
+        // 宽屏单行，窄内容列两行；高度与布局使用同一份内容列宽与行数，长目标/事务行不再把栏撑高。
+        let bar_height = layout.context_height as f32;
+        // 事务控件带完整文案时（运行+运行全部+编辑辅助+事务设置/保存点/提交/回滚）约需 1470px 内容宽；
+        // 不够就收敛成图标+提示，保住单行，不把操作行挤换到第三行。
+        let compact_tx = two_line || layout.content_width < 1500;
         let locale = self.model.locale();
         let target_path = context.target_path();
         let pending = context.pending_connect.clone();
@@ -46,6 +53,8 @@ impl Workbench {
         };
         let hint = missing_suffix.clone().unwrap_or_else(|| i18n::text(locale, "ui.status.switchTargetHint"));
         let target_icon = icon_for_kind(context.kind);
+        let env_badge_tone = env_tone(&context.env, &self.model.env_tags).to_owned();
+        let env_badge_label = self.env_text(&context.env);
         let connected = context.connected;
         let health = connected
             .filter(|status| pending.is_none() && *status != LinkStatus::Connected)
@@ -63,7 +72,7 @@ impl Workbench {
             .items_center()
             .gap(px(Space::SM))
             .min_w(px(Space::ZERO))
-            .min_h(px(m.control_h))
+            .h(px(m.control_h))
             .px(px(Space::SM))
             .rounded(px(Radius::CONTROL))
             .border_1()
@@ -99,13 +108,21 @@ impl Workbench {
                     .aria_label(SharedString::from(target_text.clone()))
                     .min_w(px(Space::ZERO))
                     .flex_1()
-                    .whitespace_normal()
+                    .whitespace_nowrap()
+                    .truncate()
                     .text_size(px(TypeScale::SM))
                     .font_weight(if context.prod { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                     .child(SharedString::from(target_text)),
             )
             .when_some(if pending.is_none() { self.env_pill(&context.env, &p) } else { None }, |this, pill| {
-                this.child(div().id("context-env").test_support().flex_none().child(pill))
+                this.child(
+                    div()
+                        .id("context-env")
+                        .test_support()
+                        .aria_label(SharedString::from(format!("{env_badge_tone}:{env_badge_label}")))
+                        .flex_none()
+                        .child(pill),
+                )
             })
             .when_some(if pending.is_none() { self.read_only_pill("context-readonly", context.read_only, &p) } else { None }, |this, pill| {
                 this.child(pill)
@@ -126,10 +143,10 @@ impl Workbench {
                         .child(kit::status_dot(color)),
                 )
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.perform("status-target", cx);
                 this.restore_focus(window, cx);
-                this.open_query_target_picker(cx);
+                this.open_query_target_picker(event.position(), cx);
             }));
 
         let mut actions = div()
@@ -138,8 +155,9 @@ impl Workbench {
             .role(Role::Toolbar)
             .aria_label(self.t("shell.context.actions"))
             .flex()
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
+            .h(px(m.control_h))
             .gap(px(Space::SM))
             .min_w(px(Space::ZERO))
             .when(wide, |this| this.flex_none())
@@ -176,17 +194,33 @@ impl Workbench {
                                 .child(kit::status_dot(p.accent))
                                 .child(self.t("query.status.running")),
                         );
+                    } else if self.query.read(cx).awaiting_risk_confirmation() {
+                        actions = actions.child(
+                            kit::secondary_button(
+                                "context-act-awaiting-confirm",
+                                Some(gpui_kit::assets::IconName::TriangleAlert),
+                                SharedString::from(crate::app::views::query::QueryPane::risk_waiting_label(locale)),
+                                |_, _, _| {},
+                            )
+                            .tooltip(self.t("shell.tabs.awaitingConfirm")),
+                        );
                     } else {
+                        let selected = self.query.read(cx).has_run_selection(cx);
+                        let (label_key, tip_key) = if selected {
+                            ("query.run.selection", "query.run.selectionTip")
+                        } else {
+                            ("ui.query.run", "query.editor.menu.runCurrent")
+                        };
                         actions = actions.child(
                             kit::primary_button(
                                 "context-act-run",
                                 Some(gpui_kit::assets::IconName::Play),
-                                self.t("ui.query.run"),
+                                self.t(label_key),
                                 act("execute-query", cx),
                             )
                             .tooltip(SharedString::from(format!(
                                 "{} · {}",
-                                i18n::text(locale, "query.editor.menu.runCurrent"),
+                                i18n::text(locale, tip_key),
                                 kit::shortcut(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"))
                             ))),
                         );
@@ -261,20 +295,24 @@ impl Workbench {
                             (pane.committing(), pane.uncommitted(), pane.fetching(), pane.writable())
                         };
                         if uncommitted {
+                            let in_transaction = self
+                                .services
+                                .connections
+                                .transaction_snapshot(&context.connection_id)
+                                .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Active);
                             let label = if committing {
                                 self.t("grid.preview.committing")
                             } else {
-                                self.t("grid.changes.review")
+                                self.t(crate::app::views::grid::review_label_key(in_transaction))
                             };
-                            actions = actions.child(
-                                kit::primary_button(
-                                    "context-act-preview",
-                                    Some(gpui_kit::assets::IconName::Eye),
-                                    label,
-                                    act("grid-preview", cx),
-                                )
-                                .disabled(committing),
-                            );
+                            let preview = kit::primary_button(
+                                "context-act-preview",
+                                Some(gpui_kit::assets::IconName::Eye),
+                                label,
+                                act("grid-preview", cx),
+                            )
+                            .disabled(committing);
+                            actions = actions.child(if in_transaction { preview.tooltip(self.t("grid.changes.applyHint")) } else { preview });
                             actions = actions.child(
                                 kit::tool_button(
                                     "context-act-discard",
@@ -299,7 +337,7 @@ impl Workbench {
                 _ => {}
             }
         }
-        if let Some(transaction) = self.transaction_bar(cx) {
+        if let Some(transaction) = self.transaction_bar(compact_tx, cx) {
             actions = actions.child(transaction);
         }
 
@@ -310,8 +348,8 @@ impl Workbench {
             .aria_label(self.t("shell.context.title"))
             .flex_none()
             .w_full()
+            .h(px(bar_height))
             .min_w(px(Space::ZERO))
-            .min_h(px(m.control_h + Space::XS * 2.))
             .px(px(Space::LG))
             .py(px(Space::XS))
             .flex()

@@ -338,11 +338,8 @@ pub type MenuSink = Arc<dyn Fn(gpui_kit::Point<gpui_kit::Pixels>, &mut App)>;
 /// 表数据页切换到表结构页的出口签名。
 pub type ActionSink = Arc<dyn Fn(&mut App)>;
 
-/// 页面把事务控件动作交回外壳的出口签名：与顶部共享事务条走同一个 `perform`。
-pub type CommandSink = Arc<dyn Fn(&str, &mut App)>;
-
 /// 活动事务里网格的主操作是“应用变更”，不是“预览并提交变更”：最终提交只由事务控件完成（R4）。
-fn review_label_key(in_transaction: bool) -> &'static str {
+pub(crate) fn review_label_key(in_transaction: bool) -> &'static str {
     if in_transaction { "grid.changes.apply" } else { "grid.changes.review" }
 }
 
@@ -610,7 +607,6 @@ pub struct GridPane {
     menu_area: GridMenuArea,
     structure_sink: Option<ActionSink>,
     /// 事务控件动作的出口：外壳执行同一条命令，页面不自己驱动事务状态。
-    transaction_sink: Option<CommandSink>,
     /// 行头双击等表格事件里不能重入，绘制前再打开完整值查看。
     pending_viewer: bool,
     /// 右侧纵向记录视图是否打开；它始终显示网格的焦点行。
@@ -951,7 +947,6 @@ impl GridPane {
             menu_sink: None,
             menu_area: GridMenuArea::Cell,
             structure_sink: None,
-            transaction_sink: None,
             pending_viewer: false,
             record_open: false,
             side_width: RECORD_SIDE_DEFAULT,
@@ -1072,11 +1067,6 @@ impl GridPane {
     /// 切换到当前对象的表结构视图，由外壳注入。
     pub fn set_structure_sink(&mut self, sink: ActionSink) {
         self.structure_sink = Some(sink);
-    }
-
-    /// 网格里的“提交事务”等动作交回外壳：事务状态只由共享快照推进。
-    pub fn set_transaction_sink(&mut self, sink: CommandSink) {
-        self.transaction_sink = Some(sink);
     }
 
     /// 表结构在结构页刚执行变更后：丢掉列结构缓存，切回表数据时重新读取最新列清单。
@@ -5690,7 +5680,6 @@ impl GridPane {
                     actions = actions.child(kit::tool_button("mark-delete", Some(IconName::Trash), t("grid.action.deleteShort"), pane_click(entity, "mark-delete")));
                 }
             }
-            actions = actions.child(grid_icon("grid-refresh", IconName::RefreshCw, t("grid.menu.refresh"), entity.clone()));
             actions = actions.child(kit::vline(p)).child(self.render_copy_menu(entity));
             if let Some(sink) = self.structure_sink.clone() {
                 actions = actions.child(kit::tool_button(
@@ -5720,31 +5709,6 @@ impl GridPane {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let count = |key: &str, value: usize| SharedString::from(i18n::fill(&i18n::text(locale, key), &[("count", &value.to_string())]));
-        let preview = {
-            let entity = entity.clone();
-            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-                entity.update(cx, |pane, cx| {
-                    let _ = pane.command("grid-preview", cx);
-                });
-            }
-        };
-        // 活动事务里这次只把变更加入当前事务：按钮与提示都改述为“应用”，最终提交由事务控件完成。
-        let in_transaction = self
-            .services
-            .connections
-            .transaction_snapshot(&self.session.target.connection_id)
-            .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Active);
-        let apply_label = t(review_label_key(in_transaction));
-        let mut apply = kit::primary_button("grid-preview", Some(IconName::Eye), apply_label, preview);
-        if in_transaction {
-            apply = apply.tooltip(t("grid.changes.applyHint"));
-        }
-        let commit = self.transaction_sink.clone().filter(|_| in_transaction).map(|sink| {
-            kit::secondary_button("grid-commit-transaction", Some(IconName::Check), t("transaction.action.commit"), move |_, _, cx| {
-                sink(crate::app::shell::transaction::COMMIT, cx);
-            })
-            .tooltip(t("grid.tx.hint"))
-        });
         let (can_undo_cell, can_undo_row) = self
             .session
             .focus_cell()
@@ -5757,6 +5721,7 @@ impl GridPane {
         Some(
             div()
                 .id("grid-staged-summary")
+                .test_support()
                 .debug_selector(|| "grid-staged-summary".to_owned())
                 .flex_none()
                 .flex()
@@ -5798,10 +5763,7 @@ impl GridPane {
                         .child(div().flex_1())
                         .child(kit::tool_button("grid-jump-staged", Some(IconName::LocateFixed), t("grid.changes.locate"), pane_click(entity, "grid-jump-staged")))
                         .child(kit::icon_button("grid-undo-cell", IconName::Undo2, t("grid.write.undoCell"), pane_click(entity, "grid-undo-cell")).disabled(!can_undo_cell))
-                        .child(kit::icon_button("grid-undo-row", IconName::RotateCcw, t("grid.write.undoRow"), pane_click(entity, "grid-undo-row")).disabled(!can_undo_row))
-                        .child(kit::tool_button("grid-discard", Some(IconName::X), t("grid.changes.discard"), pane_click(entity, "grid-discard")))
-                        .child(apply)
-                        .children(commit),
+                        .child(kit::icon_button("grid-undo-row", IconName::RotateCcw, t("grid.write.undoRow"), pane_click(entity, "grid-undo-row")).disabled(!can_undo_row)),
                 )
                 .into_any_element(),
         )
@@ -9118,9 +9080,10 @@ mod pane_tests {
         }).unwrap();
     }
 
-    /// 640 宽的窗口里网格只有约 560 宽：工具条换行，“预览变更”等右端动作完整可见、可点，不被裁掉。
+    /// 640 宽的窗口里网格只有约 560 宽：工具条换行，暂存事实条右端动作完整可见、不被裁掉；
+    /// 预览/放弃/刷新动作唯一归外壳上下文栏，网格内部不再重复按钮。
     #[gpui_kit::test]
-    fn narrow_toolbar_wraps_instead_of_clipping_the_preview_button(cx: &mut TestAppContext) {
+    fn narrow_toolbar_wraps_instead_of_clipping_staged_summary_controls(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt;
         let dir = std::env::temp_dir().join(format!("rillsql-grid-narrow-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -9137,9 +9100,11 @@ mod pane_tests {
         cx.update_window(window, |_, window, cx| {
             plant(&pane, cx);
             window.render_frame(cx);
-            // 没有未提交修改时不常驻“预览变更”：工具条只有查找、筛选、范围、新增、刷新与记录视图。
-            assert!(window.try_find("grid-preview").is_none(), "干净的网格不显示预览按钮");
-            for id in ["grid-record-toggle", "grid-insert", "grid-refresh", "grid-range-label"] {
+            // 网格内部不再重复预览/刷新/放弃按钮：预览、放弃、刷新唯一归外壳上下文栏。
+            for id in ["grid-preview", "grid-refresh", "grid-discard"] {
+                assert!(window.try_find(id).is_none(), "干净的网格不显示重复入口 {id}");
+            }
+            for id in ["grid-record-toggle", "grid-insert", "grid-range-label"] {
                 let el = window.find(id);
                 assert!(el.visible(), "{id} 应可见");
                 let b = el.bounds();
@@ -9152,15 +9117,23 @@ mod pane_tests {
             assert!(f32::from(find.origin.x) >= -0.5 && f32::from(find.origin.x + find.size.width) <= width + 0.5, "查找按钮被裁切：{find:?}");
         })
         .unwrap();
-        // 暂存一处修改后出现未提交修改条：预览按钮在条上，同样完整可见、可点。
+        // 暂存一处修改后出现未提交修改事实条：摘要与定位/撤销动作完整可见，预览按钮仍只归外壳。
         cx.update(|cx| pane.update(cx, |pane, cx| { let _ = pane.command("grid-insert", cx); }));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let el = window.find("grid-preview");
-            assert!(el.visible());
-            let b = el.bounds();
-            assert!(f32::from(b.origin.x + b.size.width) <= width + 0.5, "预览按钮被裁切：{b:?}");
-            window.click("grid-preview", cx);
+            let summary = window.find("grid-staged-summary");
+            assert!(summary.visible(), "暂存修改条可见");
+            let b = summary.bounds();
+            assert!(f32::from(b.origin.x) >= -0.5 && f32::from(b.origin.x + b.size.width) <= width + 0.5, "暂存修改条被裁切：{b:?}");
+            for id in ["grid-jump-staged", "grid-undo-cell", "grid-undo-row"] {
+                let el = window.find(id);
+                assert!(el.visible(), "{id} 应可见");
+                let bounds = el.bounds();
+                assert!(f32::from(bounds.origin.x) >= -0.5 && f32::from(bounds.origin.x + bounds.size.width) <= width + 0.5, "{id} 被裁切：{bounds:?}");
+            }
+            for id in ["grid-preview", "grid-discard", "grid-commit-transaction"] {
+                assert!(window.try_find(id).is_none(), "网格内部不再重复 {id}");
+            }
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -13962,11 +13935,14 @@ mod filter_ui_tests {
                 });
                 window.render_frame(cx);
                 assert!(window.try_find("grid-jump-column").is_none(), "dark={dark} 工具栏只保留一个“列”入口");
-                for id in ["grid-find-toggle", "grid-filter-add", "grid-columns-manage", "grid-range-label", "grid-insert", "grid-refresh", "grid-record-toggle"] {
+                for id in ["grid-find-toggle", "grid-filter-add", "grid-columns-manage", "grid-range-label", "grid-insert", "grid-record-toggle"] {
                     let el = window.find(id);
                     assert!(el.visible(), "dark={dark} {id} 应可见");
                     let b = el.bounds();
                     assert!(f32::from(b.origin.x) >= -0.5 && f32::from(b.origin.x + b.size.width) <= 640.5, "dark={dark} {id} 被裁切：{b:?}");
+                }
+                for id in ["grid-refresh", "grid-preview", "grid-discard", "grid-commit-transaction"] {
+                    assert!(window.try_find(id).is_none(), "dark={dark} 网格内部不重复 {id}");
                 }
                 // 2) 暂存修改并打开生产环境预览：回车不得直接确认写入，必须显式点按。
                 pane.update(cx, |pane, cx| {
