@@ -2919,7 +2919,19 @@ impl Workbench {
                 TransactionMenu::Isolation => self.transaction_setting_menu(true, &snapshot, &capabilities, busy, &p, cx),
                 TransactionMenu::Mode => self.transaction_setting_menu(false, &snapshot, &capabilities, busy, &p, cx),
             };
-            column = column.child(div().absolute().top(px(metrics.control_h + Space::XXS)).left_0().child(options));
+            // 菜单延后绘制并贴在事务控件下方、限制在窗口内：上下文栏之下后画的查询工具条/正文不再遮住它，
+            // 绝对占位不参与上下文栏排版，展开菜单不改变两行高度。
+            column = column.child(
+                div().absolute().top_full().right_0().child(
+                    gpui_kit::deferred(
+                        gpui_kit::anchored()
+                            .anchor(gpui_kit::Anchor::TopRight)
+                            .snap_to_window_with_margin(px(Space::MD))
+                            .child(options),
+                    )
+                    .with_priority(4),
+                ),
+            );
         }
         Some(column.into_any_element())
     }
@@ -2982,16 +2994,20 @@ impl Workbench {
         let mut row = div()
             .id("transaction-savepoint-menu")
             .test_support()
+            .occlude()
             .flex_none()
-            .px(px(Space::LG))
+            .max_w(px(ControlSize::PICKER_MAX_W))
+            .px(px(Space::MD))
             .py(px(Space::XS))
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(Space::SM))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line);
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(Radius::PANEL))
+            .shadow_lg();
         if actions.savepoints {
             let name = transaction::suggested_savepoint(snapshot);
             let id = transaction::TransactionCommand::savepoint_create_id(&name);
@@ -3033,16 +3049,20 @@ impl Workbench {
         let mut row = div()
             .id("transaction-setting-menu")
             .test_support()
+            .occlude()
             .flex_none()
-            .px(px(Space::LG))
+            .max_w(px(ControlSize::PICKER_MAX_W))
+            .px(px(Space::MD))
             .py(px(Space::XS))
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(Space::SM))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line);
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(Radius::PANEL))
+            .shadow_lg();
         let mut choices: Vec<(Option<&str>, String, bool)> = vec![(None, "transaction.menu.default".to_owned(), current.is_none())];
         for item in support.options {
             let key = if isolation { transaction::isolation_label_key(item.id) } else { transaction::mode_label_key(item.id) };

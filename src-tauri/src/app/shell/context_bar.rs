@@ -6,7 +6,7 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px, relative,
 };
 
 use crate::i18n;
@@ -34,6 +34,7 @@ impl Workbench {
         let compact_tx = two_line || layout.content_width < 1500;
         let locale = self.model.locale();
         let target_path = context.target_path();
+        let target_path_empty = target_path.is_empty();
         let pending = context.pending_connect.clone();
         let target_text = if let Some(name) = pending.as_deref() {
             i18n::fill(&i18n::text(locale, "shell.context.pending"), &[("name", name)])
@@ -52,6 +53,13 @@ impl Workbench {
             None => target_text.clone(),
         };
         let hint = missing_suffix.clone().unwrap_or_else(|| i18n::text(locale, "ui.status.switchTargetHint"));
+        // 完整目标文本进 tooltip 与可访问说明，不能只在 aria_label 里；渲染时连接名可省略，库/模式/对象保留完整。
+        let target_tooltip = format!("{target_text}\n{hint}");
+        let (target_prefix, target_tail) = if pending.is_some() || target_path_empty {
+            (target_text.clone(), None)
+        } else {
+            target_segments(&context)
+        };
         let target_icon = icon_for_kind(context.kind);
         let env_badge_tone = env_tone(&context.env, &self.model.env_tags).to_owned();
         let env_badge_label = self.env_text(&context.env);
@@ -67,7 +75,8 @@ impl Workbench {
             .test_support()
             .role(Role::Button)
             .aria_label(SharedString::from(aria_target))
-            .tooltip_text(SharedString::from(hint))
+            .aria_description(SharedString::from(target_tooltip.clone()))
+            .tooltip_text(SharedString::from(target_tooltip))
             .flex()
             .items_center()
             .gap(px(Space::SM))
@@ -108,11 +117,36 @@ impl Workbench {
                     .aria_label(SharedString::from(target_text.clone()))
                     .min_w(px(Space::ZERO))
                     .flex_1()
+                    .flex()
+                    .items_center()
                     .whitespace_nowrap()
-                    .truncate()
                     .text_size(px(TypeScale::SM))
                     .font_weight(if context.prod { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .child(SharedString::from(target_text)),
+                    .child(
+                        div()
+                            .id("context-bar-target-prefix")
+                            .test_support()
+                            .aria_label(SharedString::from(target_prefix.clone()))
+                            .min_w(px(Space::ZERO))
+                            .flex_1()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(SharedString::from(target_prefix)),
+                    )
+                    .when_some(target_tail, |this, tail| {
+                        this.child(
+                            div()
+                                .id("context-bar-target-tail")
+                                .test_support()
+                                .aria_label(SharedString::from(tail.clone()))
+                                .flex_none()
+                                .max_w(relative(0.9))
+                                .min_w(px(Space::ZERO))
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(SharedString::from(tail)),
+                        )
+                    }),
             )
             .when_some(if pending.is_none() { self.env_pill(&context.env, &p) } else { None }, |this, pill| {
                 this.child(
@@ -370,4 +404,31 @@ impl Workbench {
 
 fn icon_for_kind(kind: WorkItemKind) -> gpui_kit::assets::IconName {
     item_icon(kind)
+}
+
+/// 把目标路径拆成“连接名 + 库/模式/对象尾部”：窄宽只省略连接名，关键库/模式/对象保持完整可见。
+fn target_segments(context: &super::model::WorkspaceContext) -> (String, Option<String>) {
+    let connection = if context.connection_name.trim().is_empty() {
+        context.connection_id.trim().to_owned()
+    } else {
+        context.connection_name.trim().to_owned()
+    };
+    let mut tail: Vec<String> = Vec::new();
+    if !context.database.trim().is_empty() {
+        tail.push(context.database.trim().to_owned());
+    }
+    if !matches!(context.kind, WorkItemKind::Query | WorkItemKind::Redis | WorkItemKind::Mongo) {
+        if !context.schema.trim().is_empty() {
+            tail.push(context.schema.trim().to_owned());
+        }
+        if !context.object.trim().is_empty() && context.kind != WorkItemKind::Overview {
+            tail.push(context.object.trim().to_owned());
+        }
+    }
+    if tail.is_empty() {
+        return (connection, None);
+    }
+    let joined = tail.join(" / ");
+    let tail = if connection.is_empty() { joined } else { format!(" / {joined}") };
+    (connection, Some(tail))
 }

@@ -15846,9 +15846,60 @@ fn the_shared_transaction_bar_begins_commits_and_reads_one_snapshot(cx: &mut gpu
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| view.perform("tx-isolation-menu", cx));
         window.render_frame(cx);
+        window.render_frame(cx);
+        let menu = window.find("transaction-setting-menu");
+        assert!(menu.visible(), "隔离级别选项菜单可见");
+        let menu_bounds = menu.bounds();
+        let bar_bounds = window.find("transaction-bar").bounds();
+        let viewport = window.viewport_size();
+        assert!(f32::from(menu_bounds.origin.y) >= f32::from(bar_bounds.origin.y + bar_bounds.size.height) - 1.0, "菜单锚在事务条下方：{menu_bounds:?} / {bar_bounds:?}");
+        assert!(f32::from(menu_bounds.origin.x) >= -0.5 && f32::from(menu_bounds.origin.x + menu_bounds.size.width) <= f32::from(viewport.width) + 0.5, "菜单横向不越出窗口：{menu_bounds:?}");
+        assert!(f32::from(menu_bounds.origin.y + menu_bounds.size.height) <= f32::from(viewport.height) + 0.5, "菜单纵向不越出窗口：{menu_bounds:?}");
+        // 菜单下方是查询工具条与正文：悬停与点击必须命中菜单选项而不是被后画的层挡住。
+        window.hover("tx-isolation:read_uncommitted", cx);
+        window.render_frame(cx);
+        window.click("tx-isolation:read_uncommitted", cx);
     })
     .unwrap();
-    assert!(find(cx, "transaction-setting-menu"), "隔离级别选项展开");
+    assert!(
+        pump_until(cx, window, &view, |view, _| {
+            view.services
+                .connections
+                .transaction_snapshot("notes")
+                .is_some_and(|snapshot| snapshot.settings.isolation.as_deref() == Some("read_uncommitted"))
+        }),
+        "点击隔离级别菜单选项后落到共享设置"
+    );
+    assert!(pump_until(cx, window, &view, |view, _| !view.transaction_busy()), "隔离级别设置收尾");
+    assert!(!find(cx, "transaction-setting-menu"), "选择选项后菜单收起");
+
+    // 模式菜单同样锚在覆盖层，选项可点并落到共享设置。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.perform("tx-mode-menu", cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let menu = window.find("transaction-setting-menu");
+        assert!(menu.visible(), "事务模式菜单可见");
+        let menu_bounds = menu.bounds();
+        let viewport = window.viewport_size();
+        assert!(f32::from(menu_bounds.origin.x) >= -0.5 && f32::from(menu_bounds.origin.x + menu_bounds.size.width) <= f32::from(viewport.width) + 0.5, "模式菜单横向不越出窗口：{menu_bounds:?}");
+        assert!(f32::from(menu_bounds.origin.y + menu_bounds.size.height) <= f32::from(viewport.height) + 0.5, "模式菜单纵向不越出窗口：{menu_bounds:?}");
+        window.hover("tx-mode:immediate", cx);
+        window.render_frame(cx);
+        window.click("tx-mode:immediate", cx);
+    })
+    .unwrap();
+    assert!(
+        pump_until(cx, window, &view, |view, _| {
+            view.services
+                .connections
+                .transaction_snapshot("notes")
+                .is_some_and(|snapshot| snapshot.settings.mode.as_deref() == Some("immediate"))
+        }),
+        "点击模式菜单选项后落到共享设置"
+    );
+    assert!(pump_until(cx, window, &view, |view, _| !view.transaction_busy()), "模式设置收尾");
+    assert!(!find(cx, "transaction-setting-menu"), "选择模式后菜单收起");
 
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |view, cx| view.perform("tx-begin", cx));
@@ -15863,6 +15914,7 @@ fn the_shared_transaction_bar_begins_commits_and_reads_one_snapshot(cx: &mut gpu
         }),
         "开始事务落到共享快照"
     );
+    assert!(pump_until(cx, window, &view, |view, _| !view.transaction_busy()), "开始事务收尾完成");
     cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
     assert!(find(cx, "tx-commit"), "活动事务显示提交入口");
     assert!(!find(cx, "tx-begin"), "活动事务不再显示开始入口，部分回滚用保存点");
@@ -15887,15 +15939,27 @@ fn the_shared_transaction_bar_begins_commits_and_reads_one_snapshot(cx: &mut gpu
         "关闭标签不结束连接事务"
     );
 
-    // 保存点入口可达：菜单里给出新建保存点，创建后共享快照记下名称。
+    // 保存点入口可达：菜单里给出新建保存点，菜单在覆盖层可见可点，创建后共享快照记下名称。
+    let savepoint_name = cx.update(|cx| {
+        let snapshot = view.read(cx).services.connections.transaction_snapshot("notes").expect("事务快照");
+        crate::app::shell::transaction::suggested_savepoint(&snapshot)
+    });
+    let savepoint_id = crate::app::shell::transaction::TransactionCommand::savepoint_create_id(&savepoint_name);
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| view.perform("tx-savepoint-menu", cx));
         window.render_frame(cx);
-    })
-    .unwrap();
-    assert!(find(cx, "transaction-savepoint-menu"), "保存点菜单展开");
-    cx.update_window(window, |_, _, cx| {
-        view.update(cx, |view, cx| view.perform("tx-savepoint-create:sp1", cx));
+        window.render_frame(cx);
+        let menu = window.find("transaction-savepoint-menu");
+        assert!(menu.visible(), "保存点菜单可见");
+        let menu_bounds = menu.bounds();
+        let bar_bounds = window.find("transaction-bar").bounds();
+        let viewport = window.viewport_size();
+        assert!(f32::from(menu_bounds.origin.y) >= f32::from(bar_bounds.origin.y + bar_bounds.size.height) - 1.0, "保存点菜单锚在事务条下方：{menu_bounds:?} / {bar_bounds:?}");
+        assert!(f32::from(menu_bounds.origin.x) >= -0.5 && f32::from(menu_bounds.origin.x + menu_bounds.size.width) <= f32::from(viewport.width) + 0.5, "保存点菜单横向不越出窗口：{menu_bounds:?}");
+        assert!(f32::from(menu_bounds.origin.y + menu_bounds.size.height) <= f32::from(viewport.height) + 0.5, "保存点菜单纵向不越出窗口：{menu_bounds:?}");
+        window.hover(savepoint_id.clone(), cx);
+        window.render_frame(cx);
+        window.click(savepoint_id.clone(), cx);
     })
     .unwrap();
     assert!(
@@ -15903,9 +15967,9 @@ fn the_shared_transaction_bar_begins_commits_and_reads_one_snapshot(cx: &mut gpu
             view.services
                 .connections
                 .transaction_snapshot("notes")
-                .is_some_and(|snapshot| snapshot.savepoints.iter().any(|name| name.as_str() == "sp1"))
+                .is_some_and(|snapshot| snapshot.savepoints.iter().any(|name| name.as_str() == savepoint_name))
         }),
-        "保存点创建登记到共享快照"
+        "点击保存点菜单选项后保存点登记到共享快照"
     );
 
     cx.update_window(window, |_, _, cx| {
@@ -20001,8 +20065,26 @@ fn context_bar_height_tracks_content_width_locales_states_long_target_and_scrim(
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
-                let label = window.find("context-bar-target").label().unwrap_or_default().to_owned();
-                assert!(label.contains(&long_name) && label.contains(long_db), "{note}: 长目标完整可读：{label}");
+                let target = window.find("context-bar-target");
+                let label = target.label().unwrap_or_default().to_owned();
+                assert!(label.contains(&long_name) && label.contains(long_db), "{note}: 长目标可访问名称完整：{label}");
+                let description = target.description().unwrap_or_default().to_owned();
+                assert!(
+                    description.contains(&long_name) && description.contains(long_db),
+                    "{note}: 完整目标 tooltip 覆盖连接与库：{description}"
+                );
+                let target_bounds = target.bounds();
+                let tail = window.find("context-bar-target-tail");
+                assert!(tail.visible(), "{note}: 库/模式尾部实际渲染可见");
+                let tail_label = tail.label().unwrap_or_default().to_owned();
+                assert!(tail_label.contains(long_db), "{note}: 尾部元素承载关键库名：{tail_label}");
+                let tail_bounds = tail.bounds();
+                assert!(inside_bounds(tail_bounds, target_bounds), "{note}: 尾部文本留在目标内未被裁切：{tail_bounds:?} / {target_bounds:?}");
+                assert!(f32::from(tail_bounds.size.width) > 0.0, "{note}: 尾部文本有实际宽度");
+                let prefix = window.find("context-bar-target-prefix");
+                assert!(inside_bounds(prefix.bounds(), target_bounds), "{note}: 连接名留在目标内");
+                assert!(!bounds_overlap(prefix.bounds(), tail_bounds), "{note}: 连接名省略不影响库/模式尾部显示");
+                assert!(f32::from(tail_bounds.right()) <= f32::from(target_bounds.right()) + 0.5, "{note}: 关键尾部不被目标右缘截断");
             })
             .unwrap();
             assert_context_bar_geometry(cx, window, &view, &format!("{note} 长目标"));
