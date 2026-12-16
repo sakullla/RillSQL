@@ -3893,56 +3893,94 @@ fn tree_object(connection_id: &str, connection_name: &str, engine: &str, databas
     }
 }
 
+/// 命令面板对象范围走统一搜索模型：命中来自 SearchReport（对象/列带类型与完整路径），
+/// 不再是旧的“已加载表/视图索引”快速打开。
 #[test]
-fn quick_open_lists_loaded_tables_and_views_and_opens_the_matching_target() {
+fn quick_open_object_scope_uses_unified_search_hits_and_opens_the_matching_target() {
+    use crate::catalog::model::{Engine, ObjectKind};
+    use crate::catalog::search::{
+        CatalogHit, ConnectionSearchPart, EngineSearchResult, SearchStatus, UnsearchedReason,
+    };
     let mut model = WorkbenchModel::new(Shell::default());
-    let orders = tree_object("pg", "销售库", "postgres", "shop", "public", "orders", "table");
-    let report = tree_object("pg", "销售库", "postgres", "shop", "public", "order_view", "view");
-    // Redis 的键不是关系型表，不能出现在快速打开里。
-    let session = tree_object("redis", "缓存", "redis", "0", "", "session", "table");
-    assert!(model.set_catalog(&[orders.clone(), report, session], ""));
+    model.connections.rows = vec![record_for("pg", "销售库", Engine::Postgres)];
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
     model.shell.palette_tables_only = true;
-
     let entries = model.palette_entries();
-    let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
-    assert_eq!(labels, vec!["orders", "order_view"], "快速打开只列真实表 / 视图");
-    assert!(entries.iter().all(|entry| matches!(entry.group, "table" | "view")), "命令和连接不应混入快速打开");
-    assert_eq!(entries[0].group, "table", "表标注为表");
-    assert_eq!(entries[1].group, "view", "视图有自己的类型，不再共用“表”");
-    // 断开连接后旧索引不再冒充可打开对象；已删除连接即使状态还停在 Connected 也不能列出。
-    model
-        .connections
-        .status
-        .insert("pg".into(), crate::app::views::connections::LinkStatus::Disconnected);
-    assert!(model.palette_entries().is_empty(), "断开连接后不列旧对象");
-    model
-        .connections
-        .status
-        .insert("pg".into(), crate::app::views::connections::LinkStatus::Connected);
-    assert!(model.palette_entries().is_empty(), "连接记录已删除时不得列旧对象");
-    model.connections.status.remove("pg");
-    assert_eq!(model.palette_entries().len(), 2, "状态未知时保留已读取索引");
+    assert!(entries.is_empty(), "对象范围空查询不发旧索引条目");
 
-    let target = crate::app::views::query::object_spec(&orders, "");
-    let wanted = format!("open-table:{target}");
-    assert_eq!(entries[0].id, wanted);
-    assert_eq!(entries[0].detail, "shop.public · 销售库");
+    model.set_object_search_query(super::search::SearchSlotKind::Palette, "ord".into());
+    let dispatch = model.take_object_search_dispatch().expect("统一搜索调度");
+    assert_eq!(dispatch.targets.len(), 1, "只查询已连接的关系型连接，不自动连接");
+    assert!(model.pending.is_empty(), "搜索不自动连接");
+    let result = EngineSearchResult {
+        hits: vec![
+            CatalogHit::Object {
+                database: "shop".into(),
+                schema: "public".into(),
+                name: "orders".into(),
+                kind: ObjectKind::Table,
+                signature: String::new(),
+                relation: String::new(),
+            },
+            CatalogHit::Column {
+                database: "shop".into(),
+                schema: "public".into(),
+                object: "orders".into(),
+                object_kind: ObjectKind::Table,
+                column: "order_id".into(),
+                data_type: "bigint".into(),
+            },
+        ],
+        databases: vec!["shop".into()],
+        kinds: vec![ObjectKind::Table],
+        ..EngineSearchResult::default()
+    };
+    assert!(model.apply_object_search_part(dispatch.generation, ConnectionSearchPart::searched("pg", "销售库", Engine::Postgres, result)));
+    let report = model.object_search.palette.report().expect("统一报告");
+    assert_eq!(report.status, SearchStatus::Complete);
+    assert_eq!(report.hits.len(), 2);
+    let entries = model.palette_entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].group, "table");
+    assert_eq!(entries[0].label, "orders");
+    assert_eq!(entries[0].detail, "销售库 / shop / public / orders", "命中带完整路径");
+    assert_eq!(entries[1].group, "column");
+    assert_eq!(entries[1].label, "order_id");
+    assert_eq!(entries[1].detail, "销售库 / shop / public / orders / order_id", "列命中带所属对象完整路径");
+    assert_eq!(entries[0].label_key, "catalog.kind.table");
+    assert_eq!(entries[1].label_key, "catalog.kind.column");
 
+    let target = crate::app::views::query::object_spec(&tree_object("pg", "销售库", "postgres", "shop", "public", "orders", "table"), "dev");
     let effect = model.dispatch(&entries[0].id);
     assert!(matches!(effect, Some(crate::app::Effect::None)));
     assert_eq!(model.tabs.len(), 1);
     assert_eq!(model.tabs[0].kind, WorkItemKind::Table);
-    assert_eq!(model.tabs[0].spec.as_deref(), Some(target.as_str()), "选中后打开的就是这个目标");
-    assert_eq!(model.executions, 0, "快速打开不执行 SQL");
-    assert!(model.pending.is_empty(), "快速打开不应排队其他任务");
+    assert_eq!(model.tabs[0].spec.as_deref(), Some(target.as_str()), "打开命中的对象目标");
+    assert_eq!(model.executions, 0, "打开对象不执行 SQL");
+    assert!(model.pending.is_empty(), "打开对象不应排队其他任务");
 
-    // 普通命令面板仍组合命令、连接和对象。
-    model.shell.palette_tables_only = false;
-    let all = model.palette_entries();
-    assert!(all.iter().any(|entry| entry.group == "command"));
-    assert!(all.iter().any(|entry| entry.group == "table" && entry.label == "orders"));
-    assert_eq!(all.iter().filter(|entry| entry.group == "table").count(), 1, "表只算表");
-    assert_eq!(all.iter().filter(|entry| entry.group == "view").count(), 1, "视图单独算一类");
+    // 列命中：Enter 打开所属表并定位列，Shift+Enter 打开结构。
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Palette, 1, false));
+    assert_eq!(model.pending_column_focus.as_ref().map(|(_, column)| column.as_str()), Some("order_id"));
+    let spec = model.active_tab().and_then(|tab| tab.spec.clone()).unwrap_or_default();
+    assert!(spec.contains("|orders|"), "{spec}");
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Palette, 1, true));
+    assert_eq!(model.active_tab().map(|tab| tab.kind), Some(WorkItemKind::Structure));
+
+    // Redis/Mongo 不在对象搜索范围：不发起会话搜索、不伪造命中，明确进入未搜索报告。
+    let mut outside = WorkbenchModel::new(Shell::default());
+    outside.connections.rows = vec![record_for("cache", "缓存", Engine::Redis), record_for("docs", "文档", Engine::Mongodb)];
+    outside.connections.status.insert("cache".into(), LinkStatus::Connected);
+    outside.connections.status.insert("docs".into(), LinkStatus::Connected);
+    outside.set_object_search_query(super::search::SearchSlotKind::Palette, "map".into());
+    let dispatch = outside.take_object_search_dispatch().expect("空目标也要发取消/完成调度");
+    assert!(dispatch.targets.is_empty(), "Redis/Mongo 不进入会话查询目标");
+    let report = outside.object_search.palette.report().expect("统一报告");
+    assert_eq!(report.status, SearchStatus::Incomplete, "覆盖不完整不能判无匹配");
+    assert!(report.hits.is_empty());
+    assert_eq!(report.coverage.unsearched_connections.len(), 2);
+    assert!(report.coverage.unsearched_connections.iter().all(|item| item.reason == UnsearchedReason::UnsupportedEngine));
+    assert!(outside.pending.is_empty(), "搜索不自动连接");
 }
 
 #[test]
@@ -3962,10 +4000,14 @@ fn catalog_index_tolerates_future_object_kinds_without_quick_open_leak() {
         .collect();
     assert_eq!(grouped, vec!["orders", "orders_touch"], "分组后仍保留触发器");
 
+    let all = model.palette_entries();
+    assert!(
+        all.iter().any(|entry| entry.group == "trigger" && entry.label == "orders_touch"),
+        "命令面板本地对象不再只限制表/视图：{all:?}"
+    );
     model.shell.palette_tables_only = true;
     let entries = model.palette_entries();
-    let palette: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
-    assert_eq!(palette, vec!["orders"], "快速打开只列可打开的表 / 视图");
+    assert!(entries.is_empty(), "对象范围已迁移到统一搜索，不再从旧表/视图索引伪造条目");
 }
 
 #[test]
@@ -4076,11 +4118,11 @@ fn tree_retry_starts_only_the_refresh_task() {
 
     let mut empty = WorkbenchModel::new(Shell::default());
     empty.shell.palette_tables_only = true;
-    assert_eq!(empty.palette_empty_key(), "ui.palette.noObjects");
+    assert_eq!(empty.palette_empty_key(), "ui.objectSearch.prompt", "对象范围空查询先提示输入");
     assert!(empty.set_catalog(&[tree_object("pg", "销售库", "postgres", "shop", "public", "orders", "table")], ""));
-    empty.palette_query = "missing".into();
+    empty.set_field(DraftField::PaletteQuery, "missing".into());
     assert_eq!(empty.palette_entries().len(), 0);
-    assert_eq!(empty.palette_empty_key(), "ui.explorer.noMatch");
+    assert_eq!(empty.palette_empty_key(), "ui.objectSearch.incomplete", "没有已连接连接时不能显示无匹配");
 }
 
 fn wait_for_tree(
@@ -4131,28 +4173,58 @@ fn quick_open_lists_the_loaded_tree_and_opens_without_running_sql(cx: &mut gpui_
     })
     .unwrap();
     assert!(wait_for_tree(cx, window, &view), "对象索引没有同步");
-
-    cx.update_window(window, |_, window, cx| {
+    // 这条真实会话已在服务里打开：模型侧登记连接记录并标记已连接（搜索只在已连接会话上执行，不自动连接）。
+    cx.update(|cx| {
         view.update(cx, |view, cx| {
+            if !view.model.connections.rows.iter().any(|row| row.saved.id == "notes") {
+                view.model.connections.rows.push(record_for("notes", "笔记", Engine::Sqlite));
+            }
+            view.model.connections.status.insert("notes".into(), LinkStatus::Connected);
             view.perform("quick-open", cx);
-            let entries = view.model.palette_entries();
-            let item = entries.iter().find(|entry| entry.label == "item").expect("快速打开没有 item");
-            assert_eq!(item.group, "table");
-            let report = entries.iter().find(|entry| entry.label == "item_view").expect("快速打开没有视图");
-            assert_eq!(report.group, "view", "视图按自己的类型标注");
-            assert!(entries.iter().all(|entry| matches!(entry.group, "table" | "view")), "快速打开只含表 / 视图");
-            assert!(view.model.text("shell.paletteGroup.views") != view.model.text("shell.paletteGroup.tables"), "表与视图标注文案不同");
-            let id = item.id.clone();
-            let spec = id.strip_prefix("open-table:").expect("open-table 目标").to_owned();
-            view.perform(&id, cx);
-            let tab = view.model.active_tab().expect("打开的表工作项");
-            assert_eq!(tab.kind, WorkItemKind::Table);
-            assert_eq!(tab.spec.as_deref(), Some(spec.as_str()));
-            assert!(!view.query_executed(cx), "快速打开不应执行 SQL");
+            view.model.set_field(DraftField::PaletteQuery, "item".into());
+            cx.notify();
+        })
+    });
+    // 统一对象搜索在真实 SQLite 会话上异步执行；等报告回来再核对命中、类型、路径与打开结果。
+    let started = std::time::Instant::now();
+    let mut ready = false;
+    while started.elapsed() < std::time::Duration::from_secs(30) {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        ready = cx.update(|cx| {
+            let model = &view.read(cx).model;
+            let report = model.object_search.palette.report();
+            report.is_some_and(|report| !report.hits.is_empty()) && !model.object_search.palette.loading
         });
-        window.render_frame(cx);
-    })
-    .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(25));
+    }
+    assert!(ready, "真实连接上的统一对象搜索没有返回结果");
+    let entries = cx.update(|cx| view.read(cx).model.palette_entries());
+    let item = entries.iter().find(|entry| entry.label == "item").expect("统一搜索没有 item");
+    assert_eq!(item.group, "table");
+    assert!(item.detail.contains("item"), "命中带完整路径：{}", item.detail);
+    let report = entries.iter().find(|entry| entry.label == "item_view").expect("统一搜索没有视图");
+    assert_eq!(report.group, "view", "视图按自己的类型标注");
+    assert!(entries.iter().all(|entry| matches!(entry.group, "table" | "view" | "column")), "对象范围只来自统一搜索命中");
+    let item_id = item.id.clone();
+    let item_spec = cx.update(|cx| {
+        let model = &view.read(cx).model;
+        let row = model.connections.rows.iter().find(|row| row.saved.id == "notes").cloned();
+        row.map(|row| crate::app::model::ObjectTarget::new("notes", row.saved.name, "main", "", "item", "sqlite", row.saved.env).spec())
+    });
+    cx.update(|cx| view.update(cx, |view, cx| view.perform(&item_id, cx)));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let tab = view.model.active_tab().expect("打开的表工作项");
+        assert_eq!(tab.kind, WorkItemKind::Table);
+        if let Some(spec) = item_spec {
+            assert_eq!(tab.spec.as_deref(), Some(spec.as_str()));
+        }
+        assert!(!view.query_executed(cx), "打开命中对象不应执行 SQL");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5421,14 +5493,10 @@ fn same_named_objects_in_two_connections_never_cross_targets() {
     let right_spec = crate::app::views::query::object_spec(&right, "");
     assert_ne!(left_spec, right_spec, "同名表在两个连接下必须是两个目标");
 
-    // 快速打开列出两条，各自携带完整目标。
-    model.shell.palette_tables_only = true;
-    let entries = model.palette_entries();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].id, format!("open-table:{left_spec}"));
-    assert_eq!(entries[1].id, format!("open-table:{right_spec}"));
-    assert!(model.dispatch(&entries[0].id).is_some());
-    assert!(model.dispatch(&entries[1].id).is_some());
+    // 同名对象仍可通过各自完整目标打开（命令面板 All 的本地索引或直接目标命令）；
+    // 这里用同一打开命令验证身份不串。
+    assert!(model.dispatch(&format!("open-table:{left_spec}")).is_some());
+    assert!(model.dispatch(&format!("open-table:{right_spec}")).is_some());
     assert_eq!(model.tabs.len(), 2, "不同目标必须是两个工作项");
     assert_eq!(model.tabs[0].connection_id.as_deref(), Some("c1"));
     assert_eq!(model.tabs[1].connection_id.as_deref(), Some("c2"));
@@ -7775,7 +7843,7 @@ fn locale_theme_and_density_refresh_existing_inputs_tree_and_palette(cx: &mut gp
             let row = window.find(gpui_kit::SharedString::from(format!("nav-{group}")));
             (
                 row.label().map(str::to_owned),
-                window.find("field-ObjectFilter").label().map(str::to_owned),
+                window.find("field-ObjectSearch").label().map(str::to_owned),
                 f32::from(row.bounds().size.height),
             )
         })
@@ -7789,7 +7857,7 @@ fn locale_theme_and_density_refresh_existing_inputs_tree_and_palette(cx: &mut gp
             window.render_frame(cx);
             (
                 window.find(gpui_kit::SharedString::from(format!("nav-{group}"))).label().map(str::to_owned),
-                window.find("field-ObjectFilter").label().map(str::to_owned),
+                window.find("field-ObjectSearch").label().map(str::to_owned),
             )
         })
         .unwrap();
@@ -13893,45 +13961,6 @@ fn opening_sql_file_preserves_filename_title_and_connection_target() {
     assert_eq!(after_locale.title, "driver_ranking_report.sql");
 }
 
-/// 搜索结果：命中少的库直接展开，命中多的库先收起并标出命中数；搜索期间任何层级都能手动折叠 / 展开，
-/// 清除搜索后回到原来的展开现场。
-#[test]
-fn nav_search_opens_small_branches_collapses_large_ones_and_stays_toggleable() {
-    use crate::catalog::hierarchy::SEARCH_AUTO_OPEN;
-    use crate::catalog::model::{ObjectKind, ObjectRow};
-    let mut model = seeded_model(vec![record_for("main", "Main", Engine::Mysql)]);
-    model.connections.status.insert("main".into(), LinkStatus::Connected);
-    let few: Vec<ObjectRow> = vec![ObjectRow::fresh("invoice_info", ObjectKind::Table), ObjectRow::fresh("orders", ObjectKind::Table)];
-    let many: Vec<ObjectRow> = (0..SEARCH_AUTO_OPEN + 5).map(|i| ObjectRow::fresh(format!("invoice_log_{i}"), ObjectKind::Table)).collect();
-    model.apply_navigation(&[nav_connection(Engine::Mysql, "main", "Main", vec![nav_database("small", few), nav_database("big", many)])], false);
-    let conn = crate::catalog::hierarchy::connection_node_id("main");
-    model.nav_search("invoice");
-    let rows = model.nav_rows_for("main");
-    let small = rows.iter().find(|row| row.label == "small").expect("命中少的库在结果里");
-    let big = rows.iter().find(|row| row.label == "big").expect("命中多的库在结果里");
-    assert!(small.expanded, "命中少的库默认展开");
-    assert!(!big.expanded, "命中多的库默认收起");
-    assert_eq!(big.search_hits, SEARCH_AUTO_OPEN + 5, "收起的库标出命中数");
-    assert!(rows.iter().any(|row| row.label == "invoice_info"));
-    assert!(!rows.iter().any(|row| row.label.starts_with("invoice_log_")), "收起的库不把几十张表铺出来");
-
-    // 搜索期间可以折叠展开的库、展开收起的库。
-    let small_id = small.id.clone();
-    let big_id = big.id.clone();
-    let _ = model.dispatch(&format!("nav-toggle:{small_id}"));
-    let _ = model.dispatch(&format!("nav-toggle:{big_id}"));
-    let rows = model.nav_rows_for("main");
-    assert!(!rows.iter().any(|row| row.label == "invoice_info"), "搜索中折叠生效");
-    assert!(rows.iter().any(|row| row.label.starts_with("invoice_log_")), "搜索中展开生效");
-    assert!(model.nav_connection_expanded("main"), "连接在搜索中默认展开");
-    model.toggle_nav_connection("main");
-    assert!(model.nav_rows_for("main").is_empty(), "搜索中连接也能收起");
-
-    model.nav_clear_search();
-    assert!(!model.nav.is_expanded(&big_id), "清除搜索后不残留搜索里的展开");
-    let _ = conn;
-}
-
 /// 跟随系统主题：窗口外观事件经 ApplyTheme 落到实际绘制主题，显式偏好不被覆盖，
 /// 重复外观不重复应用，草稿、标签和后台任务现场原样保留。
 /// GPUI 的 TestWindow::simulate_appearance_change 只在 gpui crate 内可达，这里直接驱动
@@ -14248,12 +14277,15 @@ fn object_tree_search_hits_loading_errors_and_long_names_coexist_with_hover_acti
             window.hover(format!("nav-{}", ids.audit), cx);
             assert!(window.try_find(format!("nav-quick-data-{}", ids.audit)).is_none(), "{tag}: 失败对象没有快捷打开");
 
+            // 本地树过滤是独立入口：显式打开过滤模式后输入才进入本地树过滤。
+            window.click("explorer-filter-toggle", cx);
+            window.render_frame(cx);
             window.click("field-ObjectFilter", cx);
             window.input("invoice", cx);
             window.render_frame(cx);
         })
         .unwrap();
-        assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "invoice", "{tag}: 筛选框输入进入树搜索");
+        assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "invoice", "{tag}: 筛选框输入进入本地树过滤");
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let sidebar = window.find("sidebar").bounds();
@@ -14280,16 +14312,10 @@ fn object_tree_search_hits_loading_errors_and_long_names_coexist_with_hover_acti
             );
             assert!(window.find(format!("nav-match-{}", ids.audit)).visible(), "{tag}: 失败对象的命中段可见");
 
-            // 容器上的命中数：在名称区之外，不出侧栏。
-            let hits = window.find(format!("nav-hits-{schema}"));
-            assert!(hits.visible(), "{tag}: 模式行标出命中数");
-            let hits = hits.bounds();
-            let name = window.find(format!("nav-name-{schema}")).bounds();
-            assert!(f32::from(name.right()) <= f32::from(hits.left()) + 0.5, "{tag}: 命中数不压在名称上");
-            assert!(f32::from(hits.right()) <= f32::from(sidebar.right()) + 0.5, "{tag}: 命中数不出侧栏");
-
-            // 在命中数上右键：菜单属于这一行，并且画在视口里。
-            window.right_click(format!("nav-hits-{schema}"), cx);
+            // 过滤时容器行不出侧栏，右键菜单属于这一行且画在视口里。
+            let container = window.find(format!("nav-{schema}")).bounds();
+            assert!(f32::from(container.right()) <= f32::from(sidebar.right()) + 0.5, "{tag}: 过滤中的模式行不出侧栏");
+            window.right_click(format!("nav-{schema}"), cx);
             window.render_frame(cx);
             let item = window.find("ctx-tree-copy-name");
             assert!(item.visible(), "{tag}: 右键菜单项可见");
@@ -14322,7 +14348,6 @@ fn object_tree_search_hits_loading_errors_and_long_names_coexist_with_hover_acti
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find(format!("nav-match-{}", ids.long)).is_none(), "{tag}: 清除后不残留高亮");
-            assert!(window.try_find(format!("nav-hits-{schema}")).is_none(), "{tag}: 清除后不残留命中数");
             assert!(window.find(format!("nav-{}", ids.recent)).visible(), "{tag}: 未命中的视图重新出现");
             assert!(window.find(format!("nav-{}", ids.orders)).visible(), "{tag}: 未命中的 orders 重新出现");
         })
@@ -14503,274 +14528,6 @@ fn table_rename_and_drop_sync_open_tabs_and_invalidate_tree_details() {
     // 删除表后自动收起已失效的干净数据与结构标签页。
     model.object_dropped("pg", "shop", "public", "orders_v2", ObjectKind::Table);
     assert!(model.tabs.iter().all(|tab| !matches!(tab.kind, WorkItemKind::Table | WorkItemKind::Structure)));
-}
-
-// ---------------------------------------------------------------- R1 对象树搜索清除
-
-/// 已展开到对象的 PG 连接；搜索“ord”时服务端另外命中一张未分页的表和一个没读过的库。
-fn search_clear_model() -> (WorkbenchModel, usize, Vec<super::model::SearchBatch>, Vec<String>) {
-    use crate::catalog::hierarchy::{connection_node_id, database_node_id, group_node_id, schema_node_id};
-    use crate::catalog::model::{ObjectKind, ObjectRow};
-    let orders = ObjectRow::table("orders", Some(1));
-    let people = ObjectRow::table("people", Some(1));
-    let pg = nav_connection(Engine::Postgres, "pg", "销售库", vec![nav_database("shop", vec![orders, people])]);
-    let mut model = WorkbenchModel::new(Shell::default());
-    model.connections.rows = vec![record_for("pg", "销售库", Engine::Postgres)];
-    model.connections.status.insert("pg".to_owned(), LinkStatus::Connected);
-    model.apply_navigation(&[pg], false);
-    expand_all(
-        &mut model,
-        &[
-            connection_node_id("pg"),
-            database_node_id("pg", "shop"),
-            schema_node_id("pg", "shop", "public"),
-            group_node_id("pg", "shop", "public", ObjectKind::Table),
-        ],
-    );
-    let before = model.nav_rows().len();
-    let archive = ObjectRow::table("order_archive", Some(9));
-    let cold = ObjectRow::table("order_cold", Some(3));
-    let provisional = vec![
-        nav_id("pg", "shop", "public", &archive),
-        database_node_id("pg", "cold"),
-        nav_id("pg", "cold", "public", &cold),
-    ];
-    let hits = vec![(
-        "pg".to_owned(),
-        "销售库".to_owned(),
-        Engine::Postgres,
-        vec![("shop".to_owned(), "public".to_owned(), archive), ("cold".to_owned(), "public".to_owned(), cold)],
-    )];
-    (model, before, hits, provisional)
-}
-
-fn queued_searches(model: &WorkbenchModel) -> (usize, usize) {
-    let search = model.nav_requests.iter().filter(|req| matches!(req, super::nav::NavRequest::Search(_))).count();
-    let cancel = model.nav_requests.iter().filter(|req| matches!(req, super::nav::NavRequest::CancelSearch)).count();
-    (search, cancel)
-}
-
-#[test]
-fn explorer_clear_filter_command_ends_search_drops_queued_reads_and_removes_merged_nodes() {
-    let (mut model, before, hits, provisional) = search_clear_model();
-    let expanded_before: Vec<bool> = model.nav_rows().iter().map(|row| row.expanded).collect();
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    assert_eq!(queued_searches(&model), (1, 0), "输入后排队一次服务端检索");
-    let generation = model.nav_search_generation;
-    assert!(model.apply_search_hits(generation, "ord", hits));
-    for id in &provisional {
-        assert!(model.nav_node(id).is_some(), "{id}: 搜索命中合入树");
-    }
-    assert!(model.nav_rows().iter().any(|row| row.label == "order_archive"));
-
-    // 无命中行与框内按钮共用的命令。
-    let _ = model.dispatch("explorer-clear-filter");
-    assert!(model.object_filter.is_empty());
-    assert_eq!(model.field_value(DraftField::ObjectFilter), "");
-    assert!(model.nav.query().is_empty(), "清除后 nav.query 为空");
-    assert!(!model.nav_searching());
-    assert_eq!(queued_searches(&model), (0, 1), "排队的检索被丢弃，并通知视图中止进行中的检索");
-    for id in &provisional {
-        assert!(model.nav_node(id).is_none(), "{id}: 仅由搜索合入的节点被撤除");
-    }
-    assert_eq!(model.nav.search_provisional_count(), 0);
-    assert_eq!(model.nav_rows().len(), before, "树回到搜索前");
-    let expanded_after: Vec<bool> = model.nav_rows().iter().map(|row| row.expanded).collect();
-    assert_eq!(expanded_after, expanded_before, "恢复搜索前展开");
-    assert!(model.nav_rows().iter().all(|row| row.highlight.is_none()), "不残留高亮");
-}
-
-#[test]
-fn late_search_results_after_clearing_are_discarded() {
-    let (mut model, before, hits, provisional) = search_clear_model();
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    let stale = model.nav_search_generation;
-    // 全删：输入框以空值送达，同样走清除入口。
-    model.set_field(DraftField::ObjectFilter, String::new());
-    assert!(!model.apply_search_hits(stale, "ord", hits.clone()), "清除后迟到的结果被丢弃");
-    assert_eq!(model.nav_rows().len(), before);
-    assert!(provisional.iter().all(|id| model.nav_node(id).is_none()));
-
-    // 重新输入同一个词：上一轮的迟到结果代数不符，仍然丢弃；本轮结果正常合入。
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    assert!(!model.apply_search_hits(stale, "ord", hits.clone()), "旧代数的结果不合入新一轮搜索");
-    assert!(provisional.iter().all(|id| model.nav_node(id).is_none()));
-    let current = model.nav_search_generation;
-    assert!(model.apply_search_hits(current, "ord", hits));
-    assert!(provisional.iter().all(|id| model.nav_node(id).is_some()));
-}
-
-#[test]
-fn nodes_loaded_normally_during_search_survive_clearing() {
-    use crate::catalog::hierarchy::database_node_id;
-    let (mut model, _, hits, _) = search_clear_model();
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    let generation = model.nav_search_generation;
-    assert!(model.apply_search_hits(generation, "ord", hits));
-    // 用户在搜索期间真的读了“cold”库：库节点不再是临时节点。
-    let cold = database_node_id("pg", "cold");
-    let _ = model.nav.set_database(&cold, Ok(Vec::new()));
-    let _ = model.dispatch("explorer-clear-filter");
-    assert!(model.nav_node(&cold).is_some(), "正常读取过的库在清除后保留");
-}
-
-/// R9：连接刚连上、根节点还未入树时到达的检索命中不丢：暂存，目录读回后按当前代数合入；过期的丢弃。
-#[test]
-fn search_hits_for_a_connection_not_yet_in_the_tree_merge_after_refresh() {
-    use crate::catalog::hierarchy::connection_node_id;
-    use crate::catalog::model::ObjectRow;
-    let (mut model, _, _, _) = search_clear_model();
-    model.connections.rows.push(record_for("pg2", "报表库", Engine::Postgres));
-    model.connections.status.insert("pg2".to_owned(), LinkStatus::Connected);
-    assert!(model.nav_node(&connection_node_id("pg2")).is_none(), "目录尚未读回");
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    let generation = model.nav_search_generation;
-    let report = ObjectRow::table("order_report", Some(1));
-    let report_id = nav_id("pg2", "bi", "public", &report);
-    let batch = vec![(
-        "pg2".to_owned(),
-        "报表库".to_owned(),
-        Engine::Postgres,
-        vec![("bi".to_owned(), "public".to_owned(), report.clone())],
-    )];
-    assert!(!model.apply_search_hits(generation, "ord", batch.clone()), "根节点不在树上时不合入");
-    assert!(model.pending_search_hits.contains_key("pg2"), "命中暂存而不是丢弃");
-    assert!(model.nav_node(&report_id).is_none());
-
-    // 这条连接的目录读回：暂存的命中合入。
-    let pg2 = nav_connection(Engine::Postgres, "pg2", "报表库", vec![nav_database("main", Vec::new())]);
-    model.request_nav_refresh(Some("pg2".to_owned()));
-    assert!(model.apply_navigation(std::slice::from_ref(&pg2), true));
-    assert!(model.nav_node(&report_id).is_some(), "目录刷新后命中出现在树上");
-    assert!(model.nav_rows().iter().any(|row| row.label == "order_report"));
-    assert!(model.pending_search_hits.is_empty());
-
-    // 过期代数的暂存命中在刷新时丢弃。
-    let _ = model.dispatch("explorer-clear-filter");
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    let stale = model.nav_search_generation;
-    model.pending_search_hits.insert("pg3".to_owned(), (stale, "ord".to_owned(), batch[0].clone()));
-    model.set_field(DraftField::ObjectFilter, "orde".into());
-    model.request_nav_refresh(Some("pg2".to_owned()));
-    let _ = model.apply_navigation(&[pg2], true);
-    assert!(model.pending_search_hits.is_empty(), "代数或检索词不符的暂存命中被丢弃");
-}
-
-/// R9：跳过计数只计未连接的关系型连接；已连接但目录未读完的、Redis/MongoDB 都不计；未搜索时为 0。
-/// “连接这些连接”逐条连接被跳过的连接，折叠开关只改横幅形态。
-#[test]
-fn search_skipped_count_only_counts_disconnected_relational_connections() {
-    let (mut model, _, _, _) = search_clear_model();
-    model.connections.rows.push(record_for("pg-loading", "加载中", Engine::Postgres));
-    model.connections.status.insert("pg-loading".to_owned(), LinkStatus::Connected);
-    model.connections.rows.push(record_for("off-1", "离线一", Engine::Mysql));
-    model.connections.rows.push(record_for("off-2", "离线二", Engine::Postgres));
-    model.connections.rows.push(record_for("cache", "缓存", Engine::Redis));
-    model.connections.rows.push(record_for("docs", "文档", Engine::Mongodb));
-    model.connections.status.insert("docs".to_owned(), LinkStatus::Connected);
-    assert_eq!(model.nav_search_skipped_count(), 0, "未搜索时不计数");
-    model.set_field(DraftField::ObjectFilter, "ord".into());
-    assert_eq!(model.nav_search_skipped_ids(), vec!["off-1".to_owned(), "off-2".to_owned()]);
-    assert_eq!(model.nav_search_skipped_count(), 2);
-
-    assert!(!model.nav_search_skip_collapsed);
-    let _ = model.dispatch("nav-search-skipped-toggle");
-    assert!(model.nav_search_skip_collapsed, "横幅可折叠");
-
-    let _ = model.dispatch("nav-connect-skipped");
-    assert_eq!(model.connections.row_status("off-1"), LinkStatus::Connecting, "先连第一条");
-    assert_eq!(model.connect_queue, std::collections::VecDeque::from(vec!["off-2".to_owned()]), "其余排队");
-    assert_eq!(model.nav_search_skipped_count(), 1, "正在连接的不再计为跳过");
-    model.connections.status.insert("off-1".to_owned(), LinkStatus::Connected);
-    model.advance_connect_queue();
-    assert_eq!(model.connections.row_status("off-2"), LinkStatus::Connecting);
-    model.connections.status.insert("off-2".to_owned(), LinkStatus::Connected);
-    assert_eq!(model.nav_search_skipped_count(), 0, "全部连上后不再显示横幅");
-}
-
-#[test]
-fn twenty_type_and_clear_cycles_always_restore_the_tree() {
-    let (mut model, before, hits, provisional) = search_clear_model();
-    for cycle in 0..20 {
-        while model.take_nav_request().is_some() {}
-        let word = if cycle % 2 == 0 { "ord" } else { "order" };
-        model.set_field(DraftField::ObjectFilter, "o".into());
-        model.set_field(DraftField::ObjectFilter, word.into());
-        assert_eq!(queued_searches(&model), (1, 0), "{cycle}: 只保留最后一次检索");
-        let generation = model.nav_search_generation;
-        assert!(model.apply_search_hits(generation, word, hits.clone()), "{cycle}");
-        match cycle % 3 {
-            0 => model.set_field(DraftField::ObjectFilter, String::new()),
-            1 => {
-                let _ = model.dispatch("explorer-clear-filter");
-            }
-            _ => {
-                assert!(model.clear_object_filter());
-            }
-        }
-        assert!(model.nav.query().is_empty(), "{cycle}: query 为空");
-        assert!(model.object_filter.is_empty(), "{cycle}: 筛选词为空");
-        assert_eq!(queued_searches(&model), (0, 1), "{cycle}: 无排队检索");
-        assert_eq!(model.nav.search_provisional_count(), 0, "{cycle}");
-        assert!(provisional.iter().all(|id| model.nav_node(id).is_none()), "{cycle}: 合入节点撤除");
-        assert_eq!(model.nav_rows().len(), before, "{cycle}: 树恢复");
-        assert!(!model.apply_search_hits(generation, word, hits.clone()), "{cycle}: 迟到结果丢弃");
-    }
-}
-
-/// 真实输入框：Esc 与无命中行的清除按钮都走同一个清除入口，框内文字随之清空。
-#[gpui_kit::test]
-fn escape_and_no_match_button_clear_the_object_filter_in_the_window(cx: &mut gpui_kit::TestAppContext) {
-    let (window, view, dir, ids) = object_tree_workbench(cx, 1360., false);
-    let before: Vec<bool> = ids.expanded.iter().map(|id| cx.update(|cx| view.read(cx).model.nav.is_expanded(id))).collect();
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("field-ObjectFilter", cx);
-        window.input("invoice", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "invoice");
-    cx.update_window(window, |_, window, cx| {
-        window.press("escape", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.update(|cx| {
-        let view = view.read(cx);
-        assert!(view.model.object_filter.is_empty(), "Esc 清空筛选词");
-        assert!(view.model.nav.query().is_empty(), "Esc 结束树搜索");
-        let after: Vec<bool> = ids.expanded.iter().map(|id| view.model.nav.is_expanded(id)).collect();
-        assert_eq!(after, before, "Esc 后恢复展开");
-    });
-
-    // 无命中：行内按钮清除，框内文字同步清空（再输入时从空框开始）。
-    cx.update_window(window, |_, window, cx| {
-        window.click("field-ObjectFilter", cx);
-        window.input("zzzz", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "zzzz");
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("explorer-clear-filter", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.update(|cx| {
-        let view = view.read(cx);
-        assert!(view.model.object_filter.is_empty(), "按钮清空筛选词");
-        assert!(view.model.nav.query().is_empty(), "按钮结束树搜索");
-    });
-    cx.update_window(window, |_, window, cx| {
-        window.click("field-ObjectFilter", cx);
-        window.input("ord", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-    assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "ord", "框内文字已被清空，不残留 zzzz");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 // ---------------------------------------------------------------- R5 打开文件合并
@@ -16335,7 +16092,7 @@ fn topbar_context_status_no_target_picker_and_unified_tab_dirty_dots(cx: &mut gp
 #[gpui_kit::test]
 fn object_tree_filter_focus_protection_skipped_notice_and_shift_enter_structure(cx: &mut gpui_kit::TestAppContext) {
     let (window, view, dir, ids) = object_tree_workbench(cx, 1200., false);
-    // 添加一条未连接连接，验证搜索时给出跳过提示。
+    // 添加一条未连接关系型连接：统一搜索会如实报告未搜索，不渲染旧的服务端搜索横幅。
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             view.model.connections.rows.push(record_for("offline-1", "OfflineDB", Engine::Postgres));
@@ -16343,17 +16100,17 @@ fn object_tree_filter_focus_protection_skipped_notice_and_shift_enter_structure(
         });
     });
 
-    // Mod+Shift+L (explorer-search) 打开侧栏并聚焦对象树搜索框。
+    // explorer-search 打开侧栏并聚焦统一对象搜索框。
     cx.update(|cx| view.update(cx, |view, cx| view.perform("explorer-search", cx)));
-    let filter_focused = cx
+    let search_focused = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            view.update(cx, |view, cx| view.fields.is_focused(DraftField::ObjectFilter, window, cx))
+            view.update(cx, |view, cx| view.fields.is_focused(DraftField::ObjectSearch, window, cx))
         })
         .unwrap();
-    assert!(filter_focused, "explorer-search 快捷键应聚焦对象树搜索框");
+    assert!(search_focused, "explorer-search 快捷键应聚焦统一对象搜索框");
 
-    // 聚焦搜索框时按方向键/回车不触发对象树导航或打开表。
+    // 聚焦搜索框但还没有结果时按方向键/回车不触发对象树导航或打开表。
     let before_tabs = cx.update(|cx| view.read(cx).model.tabs.len());
     let before_current = cx.update(|cx| view.read(cx).model.explorer_current.clone());
     cx.update_window(window, |_, window, cx| {
@@ -16366,39 +16123,45 @@ fn object_tree_filter_focus_protection_skipped_notice_and_shift_enter_structure(
     assert_eq!(after_tabs, before_tabs, "搜索框聚焦时按回车不应误打开表");
     assert_eq!(after_current, before_current, "搜索框聚焦时按方向键不应移动对象树行");
 
-    // 输入过滤词后提示跳过的未连接连接。
+    // 输入搜索词：结果面板替换树列表，如实列出未连接连接；旧的跳过横幅不再存在。
     cx.update(|cx| view.update(cx, |view, cx| {
-        view.model.set_field(DraftField::ObjectFilter, "zzz_no_hit".into());
+        view.model.set_field(DraftField::ObjectSearch, "zzz_no_hit".into());
         cx.notify();
     }));
-    let (skipped_count, has_skipped_banner) = cx
+    let (has_panel, has_legacy_banner, has_unsearched) = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            (view.read(cx).model.nav_search_skipped_count(), window.try_find("explorer-search-skipped").is_some())
+            (
+                window.try_find("sidebar-search-panel").is_some(),
+                window.try_find("explorer-search-skipped").is_some(),
+                window.try_find("search-unsearched-s:0").is_some(),
+            )
         })
         .unwrap();
-    assert!(skipped_count >= 1, "应统计被跳过的未连接连接");
-    assert!(has_skipped_banner, "应渲染跳过未连接连接的明确提示");
-    // 修订 6：展开时说明独占一行、可换行，按钮在下一行，关键信息不被按钮挤得截断。
-    cx.update_window(window, |_, window, _| {
-        let text = window.find("explorer-search-skipped-text").bounds();
-        let connect = window.find("explorer-connect-skipped").bounds();
-        assert!(connect.top() >= text.bottom(), "按钮在说明下面：{text:?} {connect:?}");
-        assert!(text.size.width.as_f32() > 120., "说明有整行宽度：{text:?}");
+    assert!(has_panel, "统一对象搜索面板显示在侧栏");
+    assert!(!has_legacy_banner, "旧树内服务端搜索横幅已移除");
+    assert!(has_unsearched, "未连接连接如实进入未覆盖报告");
+    // Esc 清空搜索面板并回到树焦点。
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
     })
     .unwrap();
-    // 被跳过的连接连上后计数为 0：横幅不再渲染。
-    let banner_after_connect = cx
-        .update_window(window, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.model.connections.status.insert("offline-1".to_owned(), LinkStatus::Connected);
-                cx.notify();
-            });
-            window.render_frame(cx);
-            (view.read(cx).model.nav_search_skipped_count(), window.try_find("explorer-search-skipped").is_some())
-        })
-        .unwrap();
-    assert_eq!(banner_after_connect, (0, false), "计数为 0 时不渲染横幅");
+    assert!(cx.update(|cx| view.read(cx).model.object_search.sidebar.query.is_empty()), "Esc 清空侧栏对象搜索");
+    assert!(cx.update_window(window, |_, window, _| window.try_find("sidebar-search-panel").is_none()).unwrap());
+
+    // 本地树过滤是独立入口：显式打开过滤模式后只收窄已加载节点，不发服务端搜索。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("explorer-tree-filter-toggle", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("explorer-tree-filter").is_some(), "树标题过滤入口打开本地过滤框");
+        window.click("field-ObjectFilter", cx);
+        window.input("orders", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.nav.query().to_owned()), "orders", "本地过滤只作用于已加载树");
+    assert!(cx.update(|cx| view.read(cx).model.object_search.sidebar.query.is_empty()), "本地过滤不改对象搜索词");
 
     // 清除过滤，焦点停在表节点，按 Shift+Enter 直接打开表结构。
     cx.update_window(window, |_, window, cx| {
@@ -16420,7 +16183,6 @@ fn object_tree_filter_focus_protection_skipped_notice_and_shift_enter_structure(
 
     let _ = std::fs::remove_dir_all(dir);
 }
-
 #[gpui_kit::test]
 fn palette_highlights_cycles_scopes_with_tab_and_restores_focus_to_structure_pane(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-shell-r3-{}", uuid::Uuid::new_v4()));
@@ -16988,183 +16750,6 @@ fn reveal_object_editor_routine_lazy_loads_its_group_then_reveals() {
     let id = nav_id("pg", "shop", "public", &routine);
     assert_revealed(&model, &id, "对象编辑器例程");
     assert!(model.pending_reveal.is_none());
-}
-
-// ---------------------------------------------------------------- T3 / R4 侧栏搜索：子串搜不全
-
-/// 夹具 shop_search_a 中名称含 map 的表（docker/init/mysql-ux-round3.sql）。
-const SEARCH_A_MAP: [&str; 25] = [
-    "invoices_map_00", "invoices_map_05", "invoices_map_10", "items_map_04", "items_map_09", "map_events_00", "map_events_05",
-    "map_prices_02", "map_prices_07", "map_shipments_03", "map_shipments_08", "map_vendors_04", "map_vendors_09", "reviews_map_01",
-    "reviews_map_06", "sa_audits_mapping_04", "sa_audits_mapping_09", "sa_carts_mapping_03", "sa_carts_mapping_08",
-    "sa_payments_mapping_02", "sa_payments_mapping_07", "sa_stock_mapping_01", "sa_stock_mapping_06", "tags_map_02", "tags_map_07",
-];
-
-/// 已连接的 MySQL：shop_search_a 已展开并读了第一页 100 张表；服务端检索返回该库全部 25 张含 map 的表。
-fn loaded_mysql_search_model() -> (WorkbenchModel, Vec<super::model::SearchBatch>) {
-    use crate::catalog::hierarchy::{connection_node_id, database_node_id, group_node_id};
-    use crate::catalog::model::{ObjectKind, ObjectRow};
-    let mut all: Vec<String> = SEARCH_A_MAP.iter().map(|name| (*name).to_owned()).collect();
-    all.extend((0..185).map(|i| format!("sa_filler_{i:03}")));
-    all.sort();
-    let first_page: Vec<ObjectRow> = all.iter().take(100).map(|name| ObjectRow::table(name, Some(1))).collect();
-    let mut database = nav_database("shop_search_a", first_page);
-    database.schemas[0].total = all.len();
-    let conn = nav_connection(Engine::Mysql, "demo", "demo-uat", vec![database, nav_database("shop_search_b", Vec::new())]);
-    let mut model = seeded_model(vec![record_for("demo", "demo-uat", Engine::Mysql)]);
-    model.connections.status.insert("demo".to_owned(), LinkStatus::Connected);
-    model.apply_navigation(&[conn], false);
-    expand_all(
-        &mut model,
-        &[
-            connection_node_id("demo"),
-            database_node_id("demo", "shop_search_a"),
-            group_node_id("demo", "shop_search_a", "", ObjectKind::Table),
-        ],
-    );
-    let hits = SEARCH_A_MAP.iter().map(|name| ("shop_search_a".to_owned(), String::new(), ObjectRow::table(*name, None))).collect();
-    (model, vec![("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql, hits)])
-}
-
-/// 复现：库已展开加载，搜完整表名能看到，搜子串 map 时这个库的命中一个都看不到。
-#[test]
-fn substring_search_in_a_loaded_database_shows_every_match() {
-    let (mut model, batches) = loaded_mysql_search_model();
-    model.set_field(DraftField::ObjectFilter, "map_events_05".into());
-    let generation = model.nav_search_generation;
-    let _ = model.apply_search_hits(generation, "map_events_05", vec![(batches[0].0.clone(), batches[0].1.clone(), Engine::Mysql, vec![batches[0].3[6].clone()])]);
-    assert!(model.nav_rows().iter().any(|row| row.label == "map_events_05"), "完整表名能搜到");
-
-    model.set_field(DraftField::ObjectFilter, "map".into());
-    let generation = model.nav_search_generation;
-    let _ = model.apply_search_hits(generation, "map", batches);
-    let rows = model.nav_rows();
-    let shown: Vec<&str> = rows.iter().filter(|row| row.kind == crate::catalog::hierarchy::NavKind::Object).map(|row| row.label.as_str()).collect();
-    for name in SEARCH_A_MAP {
-        assert!(shown.contains(&name), "子串搜索应显示 {name}；实际：{shown:?}");
-    }
-}
-
-/// 单个连接搜索失败时，其余连接的结果照常合入；失败的连接与原因出现在状态条，可重试；
-/// 已连接但搜索失败的连接不算进“跳过”，跳过只计未连接的连接。
-#[test]
-fn one_failed_connection_does_not_hide_other_results_and_reports_its_reason() {
-    use super::model::SearchNotice;
-    use crate::catalog::read::CatalogSearch;
-    let (mut model, batches) = loaded_mysql_search_model();
-    model.connections.rows.push(record_for("broken", "demo-dev", Engine::Mysql));
-    model.connections.status.insert("broken".to_owned(), LinkStatus::Connected);
-    model.connections.rows.push(record_for("off", "demo-off", Engine::Mysql));
-    model.set_field(DraftField::ObjectFilter, "map".into());
-    let generation = model.nav_search_generation;
-    let targets = vec![
-        ("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql),
-        ("broken".to_owned(), "demo-dev".to_owned(), Engine::Mysql),
-    ];
-    model.begin_nav_search(generation, &targets);
-    assert_eq!(model.nav_search_notices(), vec![SearchNotice::InFlight(2)], "结果到达前显示搜索中");
-
-    // 失败的连接先回来：不影响另一条连接。
-    let failed = CatalogSearch::failed("", "目录读取失败：Lock wait timeout");
-    assert!(model.apply_search_result(generation, "map", ("broken".to_owned(), "demo-dev".to_owned(), Engine::Mysql), failed));
-    assert_eq!(
-        model.nav_search_notices(),
-        vec![SearchNotice::InFlight(1), SearchNotice::Failed { target: "demo-dev".into(), reason: "目录读取失败：Lock wait timeout".into() }]
-    );
-    let ok = CatalogSearch { hits: batches[0].3.clone(), ..CatalogSearch::default() };
-    assert!(model.apply_search_result(generation, "map", ("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql), ok));
-    let shown: Vec<String> = model.nav_rows().into_iter().filter(|row| row.kind == crate::catalog::hierarchy::NavKind::Object).map(|row| row.label).collect();
-    for name in SEARCH_A_MAP {
-        assert!(shown.iter().any(|label| label == name), "{name}");
-    }
-    let notices = model.nav_search_notices();
-    assert!(!notices.iter().any(|notice| matches!(notice, SearchNotice::InFlight(_))), "全部完成");
-    assert!(notices.iter().any(|notice| matches!(notice, SearchNotice::Failed { target, .. } if target == "demo-dev")));
-    assert_eq!(model.nav_search_skipped_ids(), vec!["off".to_owned()], "只统计未连接的连接");
-
-    // 重试：新一轮搜索，旧报告作废。
-    let _ = model.dispatch("nav-search-retry");
-    assert_ne!(model.nav_search_generation, generation);
-    assert!(model.nav_search_notices().is_empty());
-    assert!(model.nav_requests.iter().any(|req| matches!(req, super::nav::NavRequest::Search(query) if query == "map")));
-    // 旧一轮迟到的结果被丢弃。
-    assert!(!model.apply_search_result(generation, "map", ("broken".to_owned(), "demo-dev".to_owned(), Engine::Mysql), CatalogSearch::default()));
-}
-
-/// 命中超过名额的库带截断标记，状态条给出“还有 N 个”；展开后按已取回的位置继续取，取完移除标记。
-#[test]
-fn truncated_database_shows_more_and_expanding_fetches_the_rest() {
-    use super::model::SearchNotice;
-    use crate::catalog::model::ObjectRow;
-    use crate::catalog::read::CatalogSearch;
-    let (mut model, _) = loaded_mysql_search_model();
-    model.set_field(DraftField::ObjectFilter, "map".into());
-    let generation = model.nav_search_generation;
-    model.begin_nav_search(generation, &[("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql)]);
-    let first: Vec<_> = (0..10).map(|i| ("shop_search_b".to_owned(), String::new(), ObjectRow::table(format!("map_b_{i:02}"), None))).collect();
-    let result = CatalogSearch { hits: first, truncated: vec![("shop_search_b".to_owned(), Some(14))], ..CatalogSearch::default() };
-    assert!(model.apply_search_result(generation, "map", ("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql), result));
-    let notices = model.nav_search_notices();
-    let SearchNotice::More { target, remaining, loading, action } = &notices[0] else { panic!("{notices:?}") };
-    assert_eq!((target.as_str(), *remaining, *loading), ("demo-uat / shop_search_b", Some(14), false));
-    let _ = model.dispatch(action);
-    let request = model.take_search_more_request().expect("展开排队一次按库检索");
-    assert_eq!((request.database.as_str(), request.offset), ("shop_search_b", 10));
-    let _ = model.dispatch(action);
-    assert!(model.take_search_more_request().is_none(), "取回中不重复请求");
-    assert!(matches!(&model.nav_search_notices()[0], SearchNotice::More { loading: true, .. }));
-
-    let rest: Vec<_> = (10..24).map(|i| ("shop_search_b".to_owned(), String::new(), ObjectRow::table(format!("map_b_{i:02}"), None))).collect();
-    assert!(model.apply_search_more(&request, CatalogSearch { hits: rest, ..CatalogSearch::default() }));
-    assert!(model.nav_search_notices().is_empty(), "取完后不再显示还有更多");
-    let open_b = crate::catalog::hierarchy::database_node_id("demo", "shop_search_b");
-    let _ = model.dispatch(&format!("nav-toggle:{open_b}"));
-    let rows = model.nav_rows();
-    assert_eq!(rows.iter().filter(|row| row.label.starts_with("map_b_")).count(), 24, "展开后取回其余结果");
-}
-
-/// 一页里有解不出而被跳过的行：展开的偏移按读到的行数前进（命中 + 跳过），下一页不与本页重叠。
-#[test]
-fn search_more_offset_counts_skipped_rows() {
-    use crate::catalog::model::ObjectRow;
-    use crate::catalog::read::CatalogSearch;
-    let (mut model, _) = loaded_mysql_search_model();
-    model.set_field(DraftField::ObjectFilter, "map".into());
-    let generation = model.nav_search_generation;
-    model.begin_nav_search(generation, &[("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql)]);
-    // 第一页读了 10 行：8 条命中，2 行解不出。
-    let first: Vec<_> = (0..8).map(|i| ("shop_search_b".to_owned(), String::new(), ObjectRow::table(format!("map_b_{i:02}"), None))).collect();
-    let result = CatalogSearch {
-        hits: first,
-        truncated: vec![("shop_search_b".to_owned(), Some(14))],
-        skipped: vec![("shop_search_b".to_owned(), 2)],
-        ..CatalogSearch::default()
-    };
-    assert!(model.apply_search_result(generation, "map", ("demo".to_owned(), "demo-uat".to_owned(), Engine::Mysql), result));
-    let notices = model.nav_search_notices();
-    let action = notices
-        .iter()
-        .find_map(|notice| match notice {
-            super::model::SearchNotice::More { action, .. } => Some(action.clone()),
-            _ => None,
-        })
-        .expect("还有更多");
-    let _ = model.dispatch(&action);
-    let request = model.take_search_more_request().expect("展开排队");
-    assert_eq!(request.offset, 10, "偏移含跳过的 2 行");
-
-    // 第二页读了 10 行：9 条命中，1 行跳过；还剩 4。
-    let second: Vec<_> = (10..19).map(|i| ("shop_search_b".to_owned(), String::new(), ObjectRow::table(format!("map_b_{i:02}"), None))).collect();
-    let page = CatalogSearch {
-        hits: second,
-        truncated: vec![("shop_search_b".to_owned(), Some(4))],
-        skipped: vec![("shop_search_b".to_owned(), 1)],
-        ..CatalogSearch::default()
-    };
-    assert!(model.apply_search_more(&request, page));
-    let _ = model.dispatch(&action);
-    let next = model.take_search_more_request().expect("再次展开");
-    assert_eq!(next.offset, 20, "第二页从 10 起读了 10 行");
 }
 
 /// R8：标签溢出列表每项带类型图标、环境徽标（生产为红色）、脏标记、关闭按钮，当前标签常亮；
@@ -21837,4 +21422,829 @@ fn offscreen_verification_capture() {
     });
     let failures = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(failures.is_empty(), "离屏核验有 {} 个场景失败：{}", failures.len(), failures.join(" | "));
+}
+
+// ---------------------------------------------------------------- R2 统一对象搜索与连接状态 UI
+
+fn stage_report(kind: crate::connections::stages::StageKind, code: Option<&str>, message: &str) -> crate::connections::stages::TestReport {
+    use crate::connections::stages::{StageStatus, StageView, TestReport, TestStatus};
+    TestReport {
+        status: TestStatus::Err,
+        fail_stage: None,
+        hint: None,
+        summary: Some(message.to_owned()),
+        fingerprint: None,
+        algorithm: None,
+        stages: vec![StageView {
+            kind,
+            label: String::new(),
+            status: StageStatus::Err,
+            message: message.to_owned(),
+            code: code.map(str::to_owned),
+        }],
+        code: code.map(str::to_owned),
+    }
+}
+
+fn seed_search_rows(model: &mut WorkbenchModel) {
+    model.connections.rows = vec![
+        record_for("pg", "Atlas", Engine::Postgres),
+        record_for("off", "Offline", Engine::Postgres),
+        record_for("cache", "Cache", Engine::Redis),
+        record_for("docs", "Docs", Engine::Mongodb),
+    ];
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    model.connections.status.insert("cache".into(), LinkStatus::Connected);
+    model.connections.status.insert("docs".into(), LinkStatus::Connected);
+}
+
+fn seed_search_hits(model: &mut WorkbenchModel, kind: super::search::SearchSlotKind) {
+    use crate::catalog::model::ObjectKind;
+    use crate::catalog::search::{CatalogHit, ConnectionSearchPart, EngineSearchResult};
+    model.begin_object_search(kind, "ord".into());
+    let dispatch = model.take_object_search_dispatch().expect("search dispatch");
+    assert_eq!(
+        dispatch.targets.iter().map(|target| target.connection_id.as_str()).collect::<Vec<_>>(),
+        vec!["pg"],
+        "只搜索已连接的关系型连接，未连接连接与 Redis/Mongo 进入未覆盖报告"
+    );
+    assert!(model.pending.is_empty(), "对象搜索不自动连接");
+    let result = EngineSearchResult {
+        hits: vec![
+            CatalogHit::Object {
+                database: "shop".into(),
+                schema: "public".into(),
+                name: "orders".into(),
+                kind: ObjectKind::Table,
+                signature: String::new(),
+                relation: String::new(),
+            },
+            CatalogHit::Column {
+                database: "shop".into(),
+                schema: "public".into(),
+                object: "orders".into(),
+                object_kind: ObjectKind::Table,
+                column: "order_id".into(),
+                data_type: "bigint".into(),
+            },
+        ],
+        databases: vec!["shop".into()],
+        kinds: vec![ObjectKind::Table],
+        ..EngineSearchResult::default()
+    };
+    assert!(model.apply_object_search_part(
+        dispatch.generation,
+        ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, result)
+    ));
+}
+
+#[test]
+fn unified_object_search_model_separates_no_match_failures_truncation_and_uncovered_scopes() {
+    use crate::catalog::search::{
+        CatalogHit, ConnectionSearchPart, EngineSearchResult, SearchFailure, SearchFailureKind, SearchStatus,
+        TruncatedScope, UnsearchedReason,
+    };
+    let mut model = WorkbenchModel::new(Shell::default());
+    seed_search_rows(&mut model);
+    // 两个输入面都通过各自字段进入同一模型：命令面板对象范围与侧栏各自触发查询，不自动连接。
+    let mut typed = WorkbenchModel::new(Shell::default());
+    seed_search_rows(&mut typed);
+    typed.shell.palette_tables_only = true;
+    typed.set_field(DraftField::PaletteQuery, "orders".into());
+    assert_eq!(typed.object_search.palette.query, "orders");
+    let palette_dispatch = typed.take_object_search_dispatch().expect("palette dispatch");
+    assert_eq!(palette_dispatch.targets.len(), 1);
+    assert!(typed.pending.is_empty());
+    typed.set_field(DraftField::ObjectSearch, "ord".into());
+    assert_eq!(typed.object_search.sidebar.query, "ord");
+    let sidebar_dispatch = typed.take_object_search_dispatch().expect("sidebar dispatch");
+    assert_eq!(sidebar_dispatch.targets.len(), 1);
+    assert!(typed.pending.is_empty());
+
+    // 初始一次只查已连接关系型连接，未连接连接、Redis、Mongo 都在报告里如实标为未覆盖。
+    model.set_object_search_query(super::search::SearchSlotKind::Sidebar, "ord".into());
+    let dispatch = model.take_object_search_dispatch().expect("dispatch");
+    assert_eq!(dispatch.targets.len(), 1);
+    assert!(model.pending.is_empty(), "不自动连接");
+    let report = model.object_search.sidebar.report().cloned().expect("report");
+    assert_eq!(report.status, SearchStatus::Incomplete, "覆盖不完整不能判无匹配");
+    assert!(!report.no_match());
+    let reasons: Vec<UnsearchedReason> = report.coverage.unsearched_connections.iter().map(|item| item.reason).collect();
+    assert!(reasons.contains(&UnsearchedReason::NotConnected));
+    assert_eq!(
+        reasons.iter().filter(|reason| **reason == UnsearchedReason::UnsupportedEngine).count(),
+        2,
+        "Redis/Mongo 明确不在对象搜索范围"
+    );
+    assert!(model.object_search_empty_key(super::search::SearchSlotKind::Sidebar).starts_with("ui.objectSearch."));
+
+    // 连接搜索失败（含权限与原始信息）与截断并存：状态为部分/未覆盖，不伪装无匹配。
+    let result = EngineSearchResult {
+        hits: vec![CatalogHit::Object {
+            database: "shop".into(),
+            schema: "public".into(),
+            name: "orders".into(),
+            kind: crate::catalog::model::ObjectKind::Table,
+            signature: String::new(),
+            relation: String::new(),
+        }],
+        truncated: vec![TruncatedScope { database: "shop".into(), fetched: 10, remaining: Some(4) }],
+        failures: vec![SearchFailure::new(
+            "shop_archive",
+            SearchFailureKind::Permission,
+            Some("SELECT command denied for table order_archive".into()),
+        )],
+        databases: vec!["shop".into()],
+        kinds: vec![crate::catalog::model::ObjectKind::Table],
+        unsearched: vec![crate::catalog::search::UnsearchedScope::cross_database("other")],
+    };
+    assert!(model.apply_object_search_part(
+        dispatch.generation,
+        ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, result)
+    ));
+    let report = model.object_search.sidebar.report().cloned().unwrap();
+    assert_eq!(report.status, SearchStatus::Partial);
+    assert!(!report.coverage.complete && !report.no_match());
+    assert_eq!(report.coverage.truncated, 1);
+    assert_eq!(report.coverage.failures, 1);
+    let raw = report.connections.iter().find(|item| item.connection_id == "pg").unwrap().failures[0].raw.clone();
+    assert_eq!(raw.as_deref(), Some("SELECT command denied for table order_archive"));
+
+    // 展开更多：按已有位置排队、标记加载中并合入后续命中；取完后移除截断标记。
+    assert!(model.request_object_search_more(super::search::SearchSlotKind::Sidebar, "pg", "shop"));
+    assert!(!model.request_object_search_more(super::search::SearchSlotKind::Sidebar, "pg", "shop"), "同一范围在途不重复请求");
+    let more = model.take_object_search_more().expect("more dispatch");
+    assert_eq!((more.database.as_str(), more.offset), ("shop", 10));
+    let rest = EngineSearchResult {
+        hits: vec![CatalogHit::Object {
+            database: "shop".into(),
+            schema: "public".into(),
+            name: "order_items".into(),
+            kind: crate::catalog::model::ObjectKind::Table,
+            signature: String::new(),
+            relation: String::new(),
+        }],
+        databases: vec!["shop".into()],
+        kinds: vec![crate::catalog::model::ObjectKind::Table],
+        ..EngineSearchResult::default()
+    };
+    assert!(model.apply_object_search_more(more.generation, "pg", "shop", rest));
+    let part = model.object_search.sidebar.parts.get("pg").unwrap();
+    let crate::catalog::search::ConnectionSearchOutcome::Searched(inner) = &part.outcome else { panic!("searched") };
+    assert_eq!(inner.hits.len(), 2);
+    assert!(inner.truncated.iter().all(|entry| entry.database != "shop"), "取完后移除截断标记");
+
+    // 覆盖完整且零命中才是 NoMatch；查询词变化后旧代次结果直接丢弃。
+    let generation = dispatch.generation;
+    model.set_object_search_query(super::search::SearchSlotKind::Sidebar, "zzz".into());
+    let next = model.take_object_search_dispatch().expect("new dispatch");
+    assert!(!model.apply_object_search_part(
+        generation,
+        ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, EngineSearchResult::default())
+    ), "旧代次迟到结果被丢弃");
+    assert!(model.apply_object_search_part(
+        next.generation,
+        ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, EngineSearchResult::default())
+    ));
+    assert_eq!(model.object_search.sidebar.status(), SearchStatus::Incomplete, "仍有未覆盖连接");
+    // 只有已连接关系型连接、覆盖完整且没有失败/截断/未覆盖时，零命中才是无匹配。
+    let mut complete_model = WorkbenchModel::new(Shell::default());
+    complete_model.connections.rows = vec![record_for("pg", "Atlas", Engine::Postgres)];
+    complete_model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    complete_model.set_object_search_query(super::search::SearchSlotKind::Palette, "zzz".into());
+    let dispatch = complete_model.take_object_search_dispatch().unwrap();
+    assert!(complete_model.apply_object_search_part(
+        dispatch.generation,
+        ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, EngineSearchResult::default())
+    ));
+    assert_eq!(complete_model.object_search.palette.status(), SearchStatus::NoMatch);
+    assert!(complete_model.object_search.palette.report().unwrap().no_match());
+    assert_eq!(complete_model.object_search_empty_key(super::search::SearchSlotKind::Palette), "ui.objectSearch.noMatch");
+    // Redis/Mongo 单独存在且已连接：无搜索目标、未覆盖报告明确，不进入 NoMatch。
+    let mut special = WorkbenchModel::new(Shell::default());
+    special.connections.rows = vec![record_for("cache", "Cache", Engine::Redis), record_for("docs", "Docs", Engine::Mongodb)];
+    special.connections.status.insert("cache".into(), LinkStatus::Connected);
+    special.connections.status.insert("docs".into(), LinkStatus::Connected);
+    special.set_object_search_query(super::search::SearchSlotKind::Sidebar, "key".into());
+    let dispatch = special.take_object_search_dispatch().unwrap();
+    assert!(dispatch.targets.is_empty());
+    assert_eq!(special.object_search.sidebar.status(), SearchStatus::Incomplete);
+    assert!(special.object_search.sidebar.report().unwrap().coverage.unsearched_connections.iter().all(|item| item.reason == UnsearchedReason::UnsupportedEngine));
+}
+
+#[test]
+fn object_search_hits_open_objects_columns_structures_definitions_and_reveal_in_tree() {
+    use crate::catalog::hierarchy::{connection_node_id, database_node_id, schema_node_id};
+    use crate::catalog::model::{ObjectKind, ObjectRow};
+    use crate::catalog::search::{CatalogHit, ConnectionSearchPart, EngineSearchResult};
+    let mut model = WorkbenchModel::new(Shell::default());
+    model.connections.rows = vec![record_for("pg", "Atlas", Engine::Postgres)];
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    let orders = ObjectRow::table("orders", Some(2));
+    let connection = nav_connection(Engine::Postgres, "pg", "Atlas", vec![nav_database("shop", vec![orders.clone()])]);
+    model.apply_navigation(&[connection], false);
+    for id in [connection_node_id("pg"), database_node_id("pg", "shop"), schema_node_id("pg", "shop", "public")] {
+        model.nav.expand(&id);
+    }
+    let orders_id = nav_id("pg", "shop", "public", &orders);
+    model.begin_object_search(super::search::SearchSlotKind::Sidebar, "ord".into());
+    let dispatch = model.take_object_search_dispatch().unwrap();
+    let result = EngineSearchResult {
+        hits: vec![
+            CatalogHit::Object {
+                database: "shop".into(),
+                schema: "public".into(),
+                name: "orders".into(),
+                kind: ObjectKind::Table,
+                signature: String::new(),
+                relation: String::new(),
+            },
+            CatalogHit::Column {
+                database: "shop".into(),
+                schema: "public".into(),
+                object: "orders".into(),
+                object_kind: ObjectKind::Table,
+                column: "order_id".into(),
+                data_type: "bigint".into(),
+            },
+            CatalogHit::Object {
+                database: "shop".into(),
+                schema: "public".into(),
+                name: "calc_total".into(),
+                kind: ObjectKind::Function,
+                signature: "integer".into(),
+                relation: String::new(),
+            },
+        ],
+        databases: vec!["shop".into()],
+        kinds: vec![ObjectKind::Table, ObjectKind::Function],
+        ..EngineSearchResult::default()
+    };
+    assert!(model.apply_object_search_part(
+        dispatch.generation,
+        ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, result)
+    ));
+    // 箭头选择（侧栏/palette 共用模型）。
+    model.move_object_search_selection(super::search::SearchSlotKind::Sidebar, 1);
+    assert_eq!(model.object_search.sidebar.selected_index(), 1);
+    model.move_object_search_selection(super::search::SearchSlotKind::Sidebar, -1);
+    assert_eq!(model.object_search.sidebar.selected_index(), 0);
+    // Enter：表打开表数据。
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Sidebar, 0, false));
+    assert_eq!(model.active_tab().map(|tab| tab.kind), Some(WorkItemKind::Table));
+    // 列 Enter：打开所属表并定位列；Shift+Enter：打开所属表结构。
+    model.pending_column_focus = None;
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Sidebar, 1, false));
+    assert_eq!(model.pending_column_focus.as_ref().map(|(_, column)| column.as_str()), Some("order_id"));
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Sidebar, 1, true));
+    assert_eq!(model.active_tab().map(|tab| tab.kind), Some(WorkItemKind::Structure));
+    // 表/视图 Shift+Enter：结构页。
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Sidebar, 0, true));
+    assert_eq!(model.active_tab().map(|tab| tab.kind), Some(WorkItemKind::Structure));
+    // 非表/例程对象：打开定义查看器（读取请求排队，列表定义）。
+    assert!(model.open_object_search_hit(super::search::SearchSlotKind::Sidebar, 2, false));
+    let ddl = model.ddl_view.clone().expect("定义查看器");
+    assert_eq!((ddl.object.name.as_str(), ddl.object.kind), ("calc_total", ObjectKind::Function));
+    assert!(ddl.loading);
+    assert!(model.nav_requests.iter().any(|req| matches!(req, super::nav::NavRequest::Definition(id) if *id == ddl.node_id)));
+    // 在树中显示：清除搜索面板并把真实树节点聚焦/标记定位，不新增临时节点。
+    model.nav.set_focus(&orders_id);
+    model.object_search.sidebar.selected = 0;
+    assert!(model.reveal_object_search_hit(super::search::SearchSlotKind::Sidebar, 0));
+    assert!(model.object_search.sidebar.query.is_empty(), "定位后关闭搜索面板");
+    assert_eq!(model.nav.focus(), Some(orders_id.as_str()));
+    assert!(model.reveal_row.is_some());
+    assert!(model.nav.node(&orders_id).is_some());
+}
+
+#[test]
+fn failed_connect_retry_replays_original_action_and_preserves_target() {
+    use super::conn_modal::{ConnectAction, ConnectIntent};
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    let spec = "pg|Atlas|app|public|orders|postgres|dev".to_owned();
+    model.queue_connect(ConnectIntent::new("pg", ConnectAction::OpenData, Some(spec.clone())));
+    assert_eq!(model.connections.row_status("pg"), LinkStatus::Connecting);
+    model.connections.status.insert("pg".into(), LinkStatus::Failed);
+    model.fail_pending_intents();
+    let retry = model.connect_retry.clone().expect("失败动作保留");
+    assert_eq!(retry.action, ConnectAction::OpenData);
+    assert_eq!(retry.spec.as_deref(), Some(spec.as_str()));
+    // 资源管理器失败行“重试”走同一条保留原动作的入口，不再降级成 Expand。
+    assert!(model.dispatch("nav-connect-retry:pg").is_some());
+    assert_eq!(model.connections.row_status("pg"), LinkStatus::Connecting);
+    assert!(
+        model.connect_intents.iter().any(|intent| intent.action == ConnectAction::OpenData && intent.spec.as_deref() == Some(spec.as_str())),
+        "重试保留原动作与对象规格：{:?}",
+        model.connect_intents
+    );
+    assert!(model.connect_intents.iter().all(|intent| intent.action != ConnectAction::Expand), "不把重试降级成单纯展开");
+}
+
+#[test]
+fn connection_ui_state_derives_password_auth_network_and_keeps_read_only_separate() {
+    use crate::app::views::connections::{connection_failure_kind, ConnectionFailureKind, ConnectionUiState};
+    use crate::connections::stages::StageKind;
+    let mut model = seeded_model(vec![record_for("pg", "Atlas", Engine::Postgres)]);
+    model.connections.rows[0].saved.read_only = true;
+    assert_eq!(model.connection_ui_state("pg"), ConnectionUiState::Disconnected);
+    model.connections.status.insert("pg".into(), LinkStatus::Connecting);
+    assert_eq!(model.connection_ui_state("pg"), ConnectionUiState::Connecting);
+    model.connections.status.insert("pg".into(), LinkStatus::Connected);
+    assert_eq!(model.connection_ui_state("pg"), ConnectionUiState::Connected);
+    assert!(model.connections.rows[0].saved.read_only, "只读是连接记录上的独立标记，不混入状态枚举");
+
+    model.connections.status.insert("pg".into(), LinkStatus::Failed);
+    model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::MissingPassword);
+    assert_eq!(model.connection_ui_state("pg"), ConnectionUiState::NeedsPassword);
+    assert_eq!(model.connection_state_label_key("pg"), "connections.status.needsPassword");
+    model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::AuthFailed);
+    assert_eq!(model.connection_ui_state("pg"), ConnectionUiState::AuthFailed);
+    assert_eq!(model.connection_state_label_key("pg"), "connections.status.authFailed");
+    model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::Network);
+    assert_eq!(model.connection_ui_state("pg"), ConnectionUiState::Failed);
+    assert_eq!(model.connection_state_label_key("pg"), "connections.status.networkFailed");
+    model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::Other);
+    assert_eq!(model.connection_state_label_key("pg"), "connections.status.error");
+
+    let missing = stage_report(StageKind::DatabaseAuthentication, Some("conn.password_required"), "need password");
+    assert_eq!(connection_failure_kind(&missing), ConnectionFailureKind::MissingPassword);
+    let auth = stage_report(StageKind::DatabaseAuthentication, Some("conn.auth_failed"), "Access denied");
+    assert_eq!(connection_failure_kind(&auth), ConnectionFailureKind::AuthFailed);
+    let network = stage_report(StageKind::Network, Some("conn.network_failed"), "connection refused");
+    assert_eq!(connection_failure_kind(&network), ConnectionFailureKind::Network);
+    let other = stage_report(StageKind::Tls, Some("conn.tls_failed"), "certificate error");
+    assert_eq!(connection_failure_kind(&other), ConnectionFailureKind::Other);
+}
+
+#[test]
+fn failed_connection_test_does_not_override_connected_session_state() {
+    use crate::app::views::connections::{draft_from_saved, draft_fingerprint, ConnectionPage};
+    use crate::application::tasks::TaskBoard;
+    use crate::connections::stages::StageKind;
+    let tasks = TaskBoard::new();
+    let token = tasks.begin("connections");
+    let row = record_for("pg", "Atlas", Engine::Postgres);
+    let mut status = std::collections::BTreeMap::new();
+    status.insert("pg".to_owned(), LinkStatus::Connected);
+    let mut page = ConnectionPage {
+        rows: vec![row],
+        status,
+        editor: Some(draft_from_saved(&record_for("pg", "Atlas", Engine::Postgres).saved)),
+        ..ConnectionPage::default()
+    };
+    let fingerprint = draft_fingerprint(&page.editor, &page.secrets);
+    let report = stage_report(StageKind::OpenFile, Some("conn.stage_failed"), "cannot open file");
+    assert!(page.note_test(&tasks, token, page.test_generation, fingerprint, Ok(report)));
+    assert_eq!(page.row_status("pg"), LinkStatus::Connected, "连接测试失败不覆盖已连接会话");
+    assert!(!page.failures.contains_key("pg"), "表单测试结论不写回连接行失败原因");
+    assert!(page.test_report.is_some(), "测试结论只留在表单里");
+}
+
+#[gpui_kit::test]
+fn unified_object_search_sidebar_panel_works_across_widths_locales_themes_and_densities(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    let _interface_locale = InterfaceLocaleGuard::new();
+    for (width, locale_cmd, theme_cmd, density_cmd) in [
+        (1360., "locale-zh", "theme-light", "density-compact"),
+        (900., "locale-en", "theme-dark", "density-standard"),
+        (760., "locale-zh", "theme-dark", "density-relaxed"),
+        (640., "locale-en", "theme-light", "density-compact"),
+    ] {
+        let tag = format!("{width}/{locale_cmd}/{theme_cmd}/{density_cmd}");
+        let dir = std::env::temp_dir().join(format!("rillsql-search-panel-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (window, view) = open_workbench_sized(cx, services_at(&dir), false, width, 800.);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.perform(theme_cmd, cx);
+                view.perform(density_cmd, cx);
+                view.perform(locale_cmd, cx);
+                view.perform("activity-workspace", cx);
+                seed_search_rows(&mut view.model);
+                view.model.shell.sidebar_open = true;
+                seed_search_hits(&mut view.model, super::search::SearchSlotKind::Sidebar);
+                cx.notify();
+            });
+        });
+        let (summary, coverage, hit_label, type_label, bounds_ok, english_clean, dark) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let sidebar = window.find("sidebar").bounds();
+                let panel = window.find("sidebar-search-panel").bounds();
+                let hit0 = window.find("search-hit-s:0").bounds();
+                let hit1 = window.find("search-hit-s:1").bounds();
+                let bounds_ok = f32::from(panel.left()) >= f32::from(sidebar.left()) - 0.5
+                    && f32::from(panel.right()) <= f32::from(sidebar.right()) + 0.5
+                    && f32::from(panel.right()) <= width + 0.5
+                    && f32::from(hit1.right()) <= f32::from(sidebar.right()) + 0.5
+                    && f32::from(hit0.top()) <= f32::from(hit1.bottom()) + 1.0;
+                let summary = window.find("sidebar-search-summary").label().unwrap_or_default().to_owned();
+                let coverage = window.find("sidebar-search-coverage").label().unwrap_or_default().to_owned();
+                let hit_label = window.find("search-hit-s:1").label().unwrap_or_default().to_owned();
+                let type_label = window.find("search-hit-kind-s:0").label().unwrap_or_default().to_owned();
+                let english_clean = if locale_cmd == "locale-en" {
+                    let placeholder = window.find("field-ObjectSearch").label().unwrap_or_default().to_owned();
+                    !crate::ddl::english::has_cjk(&summary)
+                        && !crate::ddl::english::has_cjk(&coverage)
+                        && !crate::ddl::english::has_cjk(&hit_label)
+                        && !crate::ddl::english::has_cjk(&type_label)
+                        && !crate::ddl::english::has_cjk(&placeholder)
+                } else {
+                    true
+                };
+                (summary, coverage, hit_label, type_label, bounds_ok, english_clean, cx.theme().is_dark())
+            })
+            .unwrap();
+        assert!(bounds_ok, "{tag}: 搜索面板与命中行不出侧栏/窗口");
+        assert!(!summary.is_empty() && !coverage.is_empty(), "{tag}: 摘要与覆盖说明应显示");
+        assert!(coverage.contains("2") || coverage.contains("3") || coverage.contains("4"), "{tag}: 覆盖报告含未覆盖计数：{coverage}");
+        assert!(hit_label.contains("order_id") && hit_label.contains("Atlas / shop / public / orders / order_id"), "{tag}: 列命中带类型与完整路径：{hit_label}");
+        assert_eq!(type_label, if locale_cmd == "locale-zh" { "表" } else { "Tables" }, "{tag}: 命中类型按语言呈现");
+        assert!(english_clean, "{tag}: 英文界面无程序中文");
+        assert_eq!(dark, theme_cmd == "theme-dark", "{tag}: 主题切换落到绘制主题");
+        // 本地树过滤入口仍在，打开后显示独立过滤框。
+        cx.update_window(window, |_, window, cx| {
+            window.click("explorer-filter-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("explorer-tree-filter").is_some(), "{tag}: 本地树过滤是独立入口");
+            window.click("explorer-filter-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // 键盘：方向键选命中行、Esc 清除并回树焦点。
+        cx.update_window(window, |_, window, cx| {
+            window.click("field-ObjectSearch", cx);
+            window.press("down", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| view.read(cx).model.object_search.sidebar.selected_index()), 1, "{tag}: 方向键选择命中");
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| view.read(cx).model.object_search.sidebar.query.is_empty()), "{tag}: Esc 清除搜索");
+        assert!(
+            cx.update_window(window, |_, window, cx| window.try_find("sidebar-search-panel").is_none()
+                && view.read(cx).nav_focus.is_focused(window))
+            .unwrap(),
+            "{tag}: 清除后回到对象树焦点"
+        );
+        // 重新输入并 Shift+Enter 打开结构；再次 Enter 打开表数据。
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                seed_search_hits(&mut view.model, super::search::SearchSlotKind::Sidebar);
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("field-ObjectSearch", cx);
+            window.press("shift-enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| view.read(cx).model.active_tab().map(|tab| tab.kind)), Some(WorkItemKind::Structure), "{tag}: Shift+Enter 打开结构");
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.model.tabs.clear();
+                view.model.active_tab = None;
+                seed_search_hits(&mut view.model, super::search::SearchSlotKind::Sidebar);
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("field-ObjectSearch", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| view.read(cx).model.active_tab().map(|tab| tab.kind)), Some(WorkItemKind::Table), "{tag}: Enter 打开表数据");
+        let _ = cx.update_window(window, |_, window, _| window.remove_window());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn setup_palette_object_search(view: &mut super::view::Workbench, cx: &mut gpui_kit::Context<super::view::Workbench>) {
+    view.model.tabs.clear();
+    view.model.active_tab = None;
+    seed_search_rows(&mut view.model);
+    view.perform("locale-en", cx);
+    view.perform("command-palette", cx);
+    view.perform("palette-scope:objects", cx);
+    let _cancel = view.model.take_object_search_dispatch();
+    view.model.palette_query = "ord".into();
+    seed_search_hits(&mut view.model, super::search::SearchSlotKind::Palette);
+    cx.notify();
+}
+
+#[gpui_kit::test]
+fn palette_object_scope_shares_unified_hits_and_keyboard(cx: &mut gpui_kit::TestAppContext) {
+    let _interface_locale = InterfaceLocaleGuard::new();
+    let dir = std::env::temp_dir().join(format!("rillsql-palette-object-search-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 900., 800.);
+    cx.update(|cx| view.update(cx, setup_palette_object_search));
+    let (kind0, detail0, notice_summary, no_old_entries) = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find("pal-kind-0").label().unwrap_or_default().to_owned(),
+                window.find("pal-0").label().unwrap_or_default().to_owned(),
+                window.find("palette-search-summary").label().unwrap_or_default().to_owned(),
+                window.try_find("pal-2").is_none(),
+            )
+        })
+        .unwrap();
+    assert_eq!(kind0, "Tables", "对象范围命中带类型");
+    assert_eq!(detail0, "orders", "行标签为命中对象名");
+    assert!(!notice_summary.is_empty(), "对象范围面板显示统一搜索摘要");
+    assert!(no_old_entries, "只有统一搜索的两条命中，不混入旧对象索引");
+    assert_eq!(
+        cx.update(|cx| view.read(cx).model.palette_entries().first().map(|entry| entry.detail.clone())),
+        Some("Atlas / shop / public / orders".to_owned())
+    );
+    // 方向键 / Esc：选择移动、Esc 关闭面板并回焦。
+    cx.update_window(window, |_, window, cx| {
+        window.press("down", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.palette_index), 1);
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(!cx.update(|cx| view.read(cx).model.shell.palette_open), "Esc 关闭命令面板");
+    // Shift+Enter 打开辅助结构页；Enter 打开默认数据页。
+    cx.update(|cx| view.update(cx, setup_palette_object_search));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("shift-enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.active_tab().map(|tab| tab.kind)), Some(WorkItemKind::Structure), "Shift+Enter 打开结构");
+    cx.update(|cx| view.update(cx, setup_palette_object_search));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).model.active_tab().map(|tab| tab.kind)), Some(WorkItemKind::Table), "Enter 打开数据");
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn object_search_failure_and_uncovered_reasons_are_copyable_and_localized(cx: &mut gpui_kit::TestAppContext) {
+    use crate::catalog::search::{
+        ConnectionSearchPart, EngineSearchResult, SearchFailure, SearchFailureKind, TruncatedScope,
+    };
+    let _interface_locale = InterfaceLocaleGuard::new();
+    for locale_cmd in ["locale-zh", "locale-en"] {
+        let dir = std::env::temp_dir().join(format!("rillsql-search-failure-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 900., 800.);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.perform(locale_cmd, cx);
+                seed_search_rows(&mut view.model);
+                view.model.shell.sidebar_open = true;
+                view.model.begin_object_search(super::search::SearchSlotKind::Sidebar, "ord".into());
+                let dispatch = view.model.take_object_search_dispatch().expect("dispatch");
+                let result = EngineSearchResult {
+                    truncated: vec![TruncatedScope { database: "shop".into(), fetched: 10, remaining: Some(4) }],
+                    failures: vec![SearchFailure::new(
+                        "shop_archive",
+                        SearchFailureKind::Permission,
+                        Some("SELECT command denied for table order_archive".into()),
+                    )],
+                    databases: vec!["shop".into()],
+                    ..EngineSearchResult::default()
+                };
+                assert!(view.model.apply_object_search_part(
+                    dispatch.generation,
+                    ConnectionSearchPart::searched("pg", "Atlas", Engine::Postgres, result)
+                ));
+                cx.notify();
+            });
+        });
+        let (reason, raw_id, unsearched_ids, english_clean) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let reason = window.find("search-failure-s:0").label().unwrap_or_default().to_owned();
+                let raw_id = window.try_find("search-failure-raw-s:0").is_some();
+                let unsearched_ids = (0..3).all(|index| window.try_find(format!("search-unsearched-s:{index}")).is_some());
+                let unsearched_label = window.find("search-unsearched-text-s:0").label().unwrap_or_default().to_owned();
+                let summary = window.find("sidebar-search-summary").label().unwrap_or_default().to_owned();
+                let clean = if locale_cmd == "locale-en" {
+                    !crate::ddl::english::has_cjk(&reason)
+                        && !crate::ddl::english::has_cjk(&unsearched_label)
+                        && !crate::ddl::english::has_cjk(&summary)
+                } else {
+                    true
+                };
+                (reason, raw_id, unsearched_ids, clean)
+            })
+            .unwrap();
+        assert!(raw_id, "{locale_cmd}: 失败原始信息保留可选文本");
+        assert!(unsearched_ids, "{locale_cmd}: 未连接连接与 Redis/Mongo 的未覆盖原因都显示");
+        if locale_cmd == "locale-en" {
+            assert!(reason.contains("Permission denied"), "{reason}");
+            assert!(english_clean, "英文失败/未覆盖说明无程序中文");
+        } else {
+            assert!(reason.contains("权限不足"), "{reason}");
+        }
+        // 复制失败原文：命令把服务器原文放进剪贴板输出，不在界面翻译。
+        cx.update_window(window, |_, window, cx| {
+            window.click("search-failure-copy-s:0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| view.read(cx).model.copied.clone()),
+            "SELECT command denied for table order_archive",
+            "{locale_cmd}: 复制的是服务器原文"
+        );
+        // 截断的“载入更多”动作已排队：展开请求带偏移和库名。
+        assert!(cx.update(|cx| view.update(cx, |view, _| view.model.request_object_search_more(
+            super::search::SearchSlotKind::Sidebar,
+            "pg",
+            "shop"
+        ))));
+        let dispatch = cx.update(|cx| view.update(cx, |view, _| view.model.take_object_search_more())).expect("more dispatch");
+        assert_eq!((dispatch.database.as_str(), dispatch.offset), ("shop", 10));
+        let _ = cx.update_window(window, |_, window, _| window.remove_window());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[gpui_kit::test]
+fn password_prompt_traps_focus_and_cancel_keeps_tabs_and_returns_to_tree(cx: &mut gpui_kit::TestAppContext) {
+    let _interface_locale = InterfaceLocaleGuard::new();
+    let dir = std::env::temp_dir().join(format!("rillsql-password-trap-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 900., 800.);
+    let (before_tabs, before_active) = cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.rows = vec![record_for("pg", "Atlas", Engine::Postgres)];
+            view.perform("new-query", cx);
+            if let Some(tab) = view.model.active_mut() {
+                tab.connection_id = Some("pg".into());
+                tab.connection_name = Some("Atlas".into());
+                tab.database = Some("app".into());
+                tab.engine = Some("postgres".into());
+                tab.draft = "select 42".into();
+            }
+            cx.notify();
+            (
+                view.model.tabs.iter().map(|tab| (tab.id.clone(), tab.kind, tab.draft.clone())).collect::<Vec<_>>(),
+                view.model.active_tab.clone(),
+            )
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.shell.focus = crate::app::FocusTarget::Sidebar;
+            view.model.shell.sidebar_open = true;
+            view.model.open_password_prompt("pg", false);
+            cx.notify();
+        });
+    });
+    let panel = cx.update(|cx| view.read(cx).dialog_focus.clone());
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("password-prompt").visible(), "密码框显示");
+        assert!(panel.contains_focused(window, cx), "打开后焦点落在密码框内");
+        for _ in 0..10 {
+            window.press("tab", cx);
+            assert!(panel.contains_focused(window, cx), "Tab 逃出了密码框");
+        }
+        for _ in 0..10 {
+            window.press("shift-tab", cx);
+            assert!(panel.contains_focused(window, cx), "Shift+Tab 逃出了密码框");
+        }
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("password-prompt").is_none(), "Esc 取消密码框");
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let model = &view.read(cx).model;
+        assert!(model.password_prompt.is_none());
+        assert_eq!(model.connect_intents.len(), 0, "取消不发起连接");
+        assert!(model.pending.is_empty(), "取消不排队连接任务");
+        assert_eq!(
+            model.tabs.iter().map(|tab| (tab.id.clone(), tab.kind, tab.draft.clone())).collect::<Vec<_>>(),
+            before_tabs,
+            "取消密码框不修改页签"
+        );
+        assert_eq!(model.active_tab, before_active);
+    });
+    let restored = cx
+        .update_window(window, |_, window, cx| {
+            assert!(!panel.contains_focused(window, cx), "取消后焦点离开密码框");
+            view.read(cx).nav_focus.is_focused(window)
+        })
+        .unwrap();
+    assert!(restored, "取消后焦点回到对象树");
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn connection_ui_state_reaches_explorer_and_context_bar_in_both_languages(cx: &mut gpui_kit::TestAppContext) {
+    use crate::app::views::connections::ConnectionFailureKind;
+    let _interface_locale = InterfaceLocaleGuard::new();
+    let dir = std::env::temp_dir().join(format!("rillsql-conn-state-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 900., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let mut row = record_for("pg", "Atlas", Engine::Postgres);
+            row.saved.read_only = true;
+            view.model.connections.rows = vec![row];
+            view.model.connections.status.insert("pg".into(), LinkStatus::Failed);
+            view.model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::MissingPassword);
+            view.model.shell.sidebar_open = true;
+            view.perform("new-query", cx);
+            if let Some(tab) = view.model.active_mut() {
+                tab.connection_id = Some("pg".into());
+                tab.connection_name = Some("Atlas".into());
+                tab.database = Some("app".into());
+                tab.engine = Some("postgres".into());
+            }
+            cx.notify();
+        });
+    });
+    for (locale_cmd, code, expected) in [
+        ("locale-zh", "zh", "需要密码"),
+        ("locale-en", "en", "Password required"),
+    ] {
+        cx.update(|cx| view.update(cx, |view, cx| view.perform(locale_cmd, cx)));
+        let (row_label, context_label, readonly) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.find("side-state-pg").label().unwrap_or_default().to_owned();
+                let context = window.find("context-bar-health").label().unwrap_or_default().to_owned();
+                let readonly = window.try_find("context-readonly").is_some();
+                (row, context, readonly)
+            })
+            .unwrap();
+        assert!(row_label.contains(expected), "{code}: 连接行状态应说明原因：{row_label}");
+        assert!(context_label.contains(expected), "{code}: 上下文栏使用同一状态派生：{context_label}");
+        assert!(readonly, "{code}: 只读标记与状态并存");
+        if code == "en" {
+            assert!(!crate::ddl::english::has_cjk(&row_label), "英文连接行状态残留中文：{row_label}");
+            assert!(!crate::ddl::english::has_cjk(&context_label), "英文上下文栏状态残留中文：{context_label}");
+        }
+    }
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::AuthFailed);
+            cx.notify();
+        });
+    });
+    let auth = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find("side-state-pg").label().unwrap_or_default().to_owned(),
+                window.find("context-bar-health").label().unwrap_or_default().to_owned(),
+            )
+        })
+        .unwrap();
+    assert!(auth.0.contains("Authentication failed") && auth.1.contains("Authentication failed"), "{auth:?}");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.failure_kinds.insert("pg".into(), ConnectionFailureKind::Network);
+            cx.notify();
+        });
+    });
+    let network = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("side-state-pg").label().unwrap_or_default().to_owned()
+        })
+        .unwrap();
+    assert!(network.contains("Network failed"), "网络失败与认证失败分开：{network}");
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    let _ = std::fs::remove_dir_all(dir);
 }

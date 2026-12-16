@@ -214,7 +214,8 @@ pub struct WorkspaceContext {
     pub read_only: bool,
     pub prod: bool,
     pub missing: bool,
-    pub connected: Option<LinkStatus>,
+    /// 与资源管理器共用的连接状态派生（缺密码/认证失败/网络失败/只读等由独立字段叠加）。
+    pub connected: Option<crate::app::views::connections::ConnectionHealth>,
     /// 正在等待连接的连接名；非空时目标行显示“正在连接”而不是把旧目标当作已完成。
     pub pending_connect: Option<String>,
     pub running: bool,
@@ -290,51 +291,6 @@ impl RevealTarget {
     }
 }
 
-/// 一条连接的服务端搜索命中：(连接 id, 连接名, 引擎, [(库, 模式, 对象)])。
-pub type SearchBatch = (String, String, crate::catalog::Engine, Vec<(String, String, crate::catalog::model::ObjectRow)>);
-
-/// 一个库的搜索命中超过名额：已经取回多少、还剩多少（未知为 None）、是否正在展开。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchTruncation {
-    pub database: String,
-    pub fetched: usize,
-    pub remaining: Option<usize>,
-    pub loading: bool,
-}
-
-/// 一条连接在本轮侧栏搜索里的结果：是否完成、按库的失败、截断的库与没能搜索的库。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NavSearchReport {
-    pub connection_id: String,
-    pub connection_name: String,
-    pub engine: crate::catalog::Engine,
-    pub done: bool,
-    /// (库, 原因)；库为空表示整条连接的搜索失败。
-    pub failures: Vec<(String, String)>,
-    pub truncated: Vec<SearchTruncation>,
-    pub unsearched: Vec<String>,
-}
-
-/// 侧栏搜索状态条的一行：搜索中、按连接 / 库的失败、截断的库（可展开）、没能搜索的库。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchNotice {
-    InFlight(usize),
-    Failed { target: String, reason: String },
-    More { target: String, remaining: Option<usize>, loading: bool, action: String },
-    Unsearched { target: String, count: usize },
-}
-
-/// 展开截断库的按库检索：由视图取走并执行，结果经 `apply_search_more` 回到模型。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchMoreRequest {
-    pub generation: u64,
-    pub query: String,
-    pub connection_id: String,
-    pub engine: crate::catalog::Engine,
-    pub database: String,
-    pub offset: usize,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DraftField {
     Name,
@@ -356,8 +312,10 @@ pub enum DraftField {
     Passphrase,
     Replica,
     Filter,
-    /// 资源管理器里的对象名筛选；与连接列表的 `Filter` 分开，互不覆盖。
+    /// 资源管理器里的本地树过滤（只收窄已加载节点）；与连接列表的 `Filter` 分开。
     ObjectFilter,
+    /// 侧栏统一对象与列搜索框（与服务端搜索服务/覆盖报告共用模型）。
+    ObjectSearch,
     HistorySearch,
     SaveName,
     RenameName,
@@ -412,7 +370,7 @@ impl PaletteScope {
     pub fn label_key(self) -> &'static str {
         match self {
             Self::All => "ui.palette.scopeAll",
-            Self::Objects => "shell.paletteGroup.table",
+            Self::Objects => "shell.palette.scopeObjects",
             Self::Commands => "shell.paletteGroup.command",
             Self::Connections => "shell.paletteGroup.connection",
             Self::Saved => "shell.paletteGroup.savedQueries",
@@ -832,22 +790,14 @@ pub struct WorkbenchModel {
     pub table_spec: Option<String>,
     /// 对象树当前选中的 `id|name|database|schema|table|engine|env`。
     pub object_spec: Option<String>,
-    /// 资源管理器对象区的筛选词。只匹配对象名，不动连接列表的 `Filter`。
+    /// 资源管理器本地树过滤词。只收窄已加载的树，不触发服务端搜索，也不动连接列表的 `Filter`。
     pub object_filter: String,
-    /// 对象搜索代数：每次改词或清除都递增，异步检索带着发起时的代数回来，不一致就丢弃。
-    pub nav_search_generation: u64,
-    /// 连接根节点还没入树时到达的检索命中：按连接暂存（连同发起时的代数与检索词），
-    /// 这条连接的目录读完后若代数与检索词仍是当前的就合入，否则丢弃。
-    pub pending_search_hits: std::collections::HashMap<String, (u64, String, SearchBatch)>,
-    /// 侧栏“已跳过 N 个未连接连接”横幅是否折叠成一行计数。
-    pub nav_search_skip_collapsed: bool,
-    /// 本轮搜索各连接的进度、失败与截断；只在代数与 `nav_search_report_generation` 一致时有效。
-    pub nav_search_reports: Vec<NavSearchReport>,
-    pub nav_search_report_generation: u64,
-    /// 等待视图执行的“展开更多命中”。
-    pub search_more_requests: VecDeque<SearchMoreRequest>,
-    /// “连接这些连接”排队的连接：一次连一条，上一条结束后再连下一条。
-    pub connect_queue: VecDeque<String>,
+    /// 树标题“过滤”模式显式打开时才显示本地过滤输入框。
+    pub tree_filter_open: bool,
+    /// 统一对象/列搜索模型：侧栏与命令面板对象范围共用同一套请求、报告与动作。
+    pub object_search: super::search::ObjectSearchModel,
+    /// 从列命中打开表数据后，下一次该表网格加载完成时定位到这一列。
+    pub pending_column_focus: Option<(String, String)>,
     /// 最近一次从查询页同步的对象索引；资源管理器、对象筛选和快速打开共用这一份。
     pub catalog: Vec<TreeObject>,
     /// 最近一次对象读取的错误；与空目录、筛选无命中分开呈现。
@@ -1050,13 +1000,9 @@ impl WorkbenchModel {
             table_spec: None,
             object_spec: None,
             object_filter: String::new(),
-            nav_search_generation: 0,
-            pending_search_hits: std::collections::HashMap::new(),
-            nav_search_skip_collapsed: false,
-            nav_search_reports: Vec::new(),
-            nav_search_report_generation: 0,
-            search_more_requests: VecDeque::new(),
-            connect_queue: VecDeque::new(),
+            tree_filter_open: false,
+            object_search: super::search::ObjectSearchModel::default(),
+            pending_column_focus: None,
             catalog: Vec::new(),
             catalog_error: String::new(),
             nav: NavTree::new(),
@@ -1296,6 +1242,7 @@ impl WorkbenchModel {
                 self.palette_query.clear();
                 self.palette_index = 0;
                 self.palette_scope = PaletteScope::All;
+                self.clear_object_search(super::search::SearchSlotKind::Palette);
                 self.menu = None;
                 // 保存的查询要先有清单才能被搜索；这里只重读本机历史库，不连业务库、不执行 SQL。
                 if !self.pending.iter().any(|job| matches!(job, PendingJob::RefreshHistory)) {
@@ -1441,6 +1388,9 @@ impl WorkbenchModel {
         if self.transaction_local(id) {
             return true;
         }
+        if self.object_search_command(id) {
+            return true;
+        }
         if id.starts_with("snippet-") {
             return self.snippet_command(id);
         }
@@ -1529,6 +1479,13 @@ impl WorkbenchModel {
         }
         if let Some(spec) = id.strip_prefix("open-table:") {
             self.open_item(WorkItemKind::Table, spec.to_owned());
+            return true;
+        }
+        if let Some(rest) = id.strip_prefix("palette-object:") {
+            let (spec, kind) = rest.split_once('\u{1}').unwrap_or((rest, "table"));
+            if let Some(target) = ObjectTarget::parse(spec) {
+                self.open_definition_for_target(&target, crate::catalog::model::parse_kind(kind), "", "");
+            }
             return true;
         }
         if let Some(spec) = id.strip_prefix("open-structure-for:") {
@@ -1822,6 +1779,7 @@ impl WorkbenchModel {
                 self.palette_scope = PaletteScope::All;
                 self.shell.palette_tables_only = false;
                 self.palette_index = 0;
+                self.clear_object_search(super::search::SearchSlotKind::Palette);
             }
             "conn-copy-address" => {
                 if let Some(row) = self
@@ -2799,6 +2757,23 @@ impl WorkbenchModel {
         self.connect_retry_extra = rest.iter().filter(|other| other.connection_id == intent.connection_id).cloned().collect();
     }
 
+    /// 资源管理器连接行重试/按需连接：有失败时挂起的原动作就原样重放（不降级成 Expand），
+    /// 否则按默认的展开动作发起连接。
+    pub fn retry_or_connect_row(&mut self, connection_id: &str) -> bool {
+        self.connections.selected = Some(connection_id.to_owned());
+        if self.connect_retry.as_ref().is_some_and(|intent| intent.connection_id == connection_id)
+            || self.connect_retry_extra.iter().any(|intent| intent.connection_id == connection_id)
+        {
+            return self.retry_pending_connect();
+        }
+        self.queue_connect(super::conn_modal::ConnectIntent::new(
+            connection_id.to_owned(),
+            super::conn_modal::ConnectAction::Expand,
+            None,
+        ));
+        true
+    }
+
     /// 重试上一次失败的续接动作；同一连接上其他发起项的原动作一并保留。
     pub fn retry_pending_connect(&mut self) -> bool {
         let Some(connection) = self.connect_retry.as_ref().map(|intent| intent.connection_id.clone()) else { return false };
@@ -3138,6 +3113,16 @@ impl WorkbenchModel {
             .rows
             .iter()
             .any(|row| self.connections.row_status(&row.saved.id) == LinkStatus::Connected)
+    }
+
+    /// 资源管理器连接行与上下文栏共用的连接界面状态派生。
+    pub fn connection_ui_state(&self, id: &str) -> crate::app::views::connections::ConnectionUiState {
+        self.connections.connection_ui_state(id)
+    }
+
+    /// 统一状态文案键：区分缺密码、认证失败、网络失败与只读等。
+    pub fn connection_state_label_key(&self, id: &str) -> &'static str {
+        self.connections.connection_state_label_key(id)
     }
 
     pub fn has_blocking_dialog(&self) -> bool {
@@ -3567,11 +3552,17 @@ impl WorkbenchModel {
             }
         }
         self.palette_index = 0;
+        if scope == PaletteScope::Objects {
+            self.set_object_search_query(super::search::SearchSlotKind::Palette, self.palette_query.clone());
+        }
     }
 
     pub fn palette_entries(&self) -> Vec<PaletteEntry> {
-        let mut entries = Vec::new();
         let scope = self.effective_palette_scope();
+        if scope == PaletteScope::Objects {
+            return self.object_search_palette_entries();
+        }
+        let mut entries = Vec::new();
         for command in COMMANDS.iter().filter(|_| matches!(scope, PaletteScope::All | PaletteScope::Commands)) {
             entries.push(PaletteEntry {
                 id: command.id.to_owned(),
@@ -3763,8 +3754,7 @@ impl WorkbenchModel {
             self.sync_object_spec_from_focus();
         }
         self.fill_single_database_targets();
-        let merged = self.merge_pending_search_hits();
-        changed || merged
+        changed
     }
 
     /// 查询标签只选了连接、没选库（恢复的旧会话、或建标签时还没读到库列表）：
@@ -4026,306 +4016,14 @@ impl WorkbenchModel {
             .collect()
     }
 
-    /// 对象树搜索的唯一清除入口：框内 ×、全删、Esc、无命中行的按钮都走这里。
-    /// 清空筛选词、结束树搜索并恢复搜索前展开、撤掉只由搜索合入的节点，
-    /// 丢掉排队的检索并让进行中的检索中止；迟到的结果因代数不符被丢弃。
+    /// 本地树过滤的唯一清除入口：框内 ×、全删、Esc、无命中行的按钮都走这里。
+    /// 只清空本地过滤词并恢复过滤前焦点；不触发也不保留任何服务端搜索状态。
     pub fn clear_object_filter(&mut self) -> bool {
-        let active = !self.object_filter.is_empty()
-            || !self.nav.query().is_empty()
-            || self.nav.search_provisional_count() > 0
-            || self.nav_requests.iter().any(|req| matches!(req, NavRequest::Search(_)));
+        let active = !self.object_filter.is_empty() || !self.nav.query().is_empty();
         self.object_filter.clear();
-        self.nav_search_generation = self.nav_search_generation.wrapping_add(1);
-        self.pending_search_hits.clear();
-        self.nav_requests.retain(|req| !matches!(req, NavRequest::Search(_) | NavRequest::CancelSearch));
-        if active {
-            self.nav_requests.push_back(NavRequest::CancelSearch);
-        }
         self.nav.clear_search();
         active
     }
-
-    /// 服务端检索结果回到模型：代数与筛选词都还对得上才合入树，否则说明期间改过词或清除过，丢弃。
-    pub fn apply_search_hits(
-        &mut self,
-        generation: u64,
-        query: &str,
-        batches: Vec<SearchBatch>,
-    ) -> bool {
-        if generation != self.nav_search_generation || self.object_filter.trim() != query.trim() || self.nav.query().is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for (conn_id, conn_name, engine, hits) in batches {
-            let conn_name = self.lookup_connection_name(&conn_id).unwrap_or(conn_name);
-            // 连接刚连上、目录还没读回来：根节点不在树上，先暂存，目录读完后再合入。
-            if self.nav.node(&crate::catalog::hierarchy::connection_node_id(&conn_id)).is_none() {
-                self.pending_search_hits.insert(conn_id.clone(), (generation, query.trim().to_owned(), (conn_id, conn_name, engine, hits)));
-                continue;
-            }
-            if self.nav.merge_search_hits(&conn_id, &conn_name, engine, &hits) {
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    /// 视图发起一轮搜索：登记要搜的连接，结果到达前显示为“搜索中”。
-    pub fn begin_nav_search(&mut self, generation: u64, targets: &[(String, String, crate::catalog::Engine)]) {
-        self.nav_search_report_generation = generation;
-        self.search_more_requests.clear();
-        self.nav_search_reports = targets
-            .iter()
-            .map(|(id, name, engine)| NavSearchReport {
-                connection_id: id.clone(),
-                connection_name: name.clone(),
-                engine: *engine,
-                done: false,
-                failures: Vec::new(),
-                truncated: Vec::new(),
-                unsearched: Vec::new(),
-            })
-            .collect();
-    }
-
-    /// 本轮搜索的各连接结果；没在搜索或已经换了一轮时为空。
-    pub fn nav_search_reports(&self) -> &[NavSearchReport] {
-        if !self.nav_searching() || self.nav_search_report_generation != self.nav_search_generation {
-            return &[];
-        }
-        &self.nav_search_reports
-    }
-
-    /// 状态条内容：按连接顺序列出失败、截断与未搜索的库，最前面是仍在搜索的连接数。
-    pub fn nav_search_notices(&self) -> Vec<SearchNotice> {
-        let reports = self.nav_search_reports();
-        let mut notices = Vec::new();
-        let pending = reports.iter().filter(|report| !report.done).count();
-        if pending > 0 {
-            notices.push(SearchNotice::InFlight(pending));
-        }
-        let target = |report: &NavSearchReport, database: &str| {
-            if database.is_empty() {
-                report.connection_name.clone()
-            } else {
-                format!("{} / {database}", report.connection_name)
-            }
-        };
-        for (index, report) in reports.iter().enumerate() {
-            for (database, reason) in &report.failures {
-                notices.push(SearchNotice::Failed { target: target(report, database), reason: reason.clone() });
-            }
-            for (at, entry) in report.truncated.iter().enumerate() {
-                notices.push(SearchNotice::More {
-                    target: target(report, &entry.database),
-                    remaining: entry.remaining,
-                    loading: entry.loading,
-                    action: format!("nav-search-more:{index}:{at}"),
-                });
-            }
-            if !report.unsearched.is_empty() {
-                notices.push(SearchNotice::Unsearched { target: report.connection_name.clone(), count: report.unsearched.len() });
-            }
-        }
-        notices
-    }
-
-    /// 一条连接的搜索结果回到模型：每条连接完成就合入，不等其它连接。
-    /// 失败、截断与没能搜索的库记在本轮报告里；代数或检索词不符就丢弃。
-    pub fn apply_search_result(
-        &mut self,
-        generation: u64,
-        query: &str,
-        connection: (String, String, crate::catalog::Engine),
-        result: crate::catalog::read::CatalogSearch,
-    ) -> bool {
-        if generation != self.nav_search_generation || self.object_filter.trim() != query.trim() || self.nav.query().is_empty() {
-            return false;
-        }
-        let (conn_id, conn_name, engine) = connection;
-        let conn_name = self.lookup_connection_name(&conn_id).unwrap_or(conn_name);
-        if self.nav_search_report_generation != generation {
-            self.begin_nav_search(generation, &[]);
-        }
-        // 已取回的位置按消耗的窗口算（含解不出而跳过的行），展开时从这里接着取。
-        let truncated = result
-            .truncated
-            .iter()
-            .map(|(database, remaining)| SearchTruncation {
-                database: database.clone(),
-                fetched: result.consumed(database),
-                remaining: *remaining,
-                loading: false,
-            })
-            .collect();
-        let report = NavSearchReport {
-            connection_id: conn_id.clone(),
-            connection_name: conn_name.clone(),
-            engine,
-            done: true,
-            failures: result.failures,
-            truncated,
-            unsearched: result.unsearched,
-        };
-        match self.nav_search_reports.iter_mut().find(|item| item.connection_id == conn_id) {
-            Some(item) => *item = report,
-            None => self.nav_search_reports.push(report),
-        }
-        if !result.hits.is_empty() {
-            self.apply_search_hits(generation, query, vec![(conn_id, conn_name, engine, result.hits)]);
-        }
-        true
-    }
-
-    /// “还有更多，展开”：对这个库从已取回的位置起再取一页；同一个库一次只发一个请求。
-    pub fn request_search_more(&mut self, report: usize, database: usize) -> bool {
-        if !self.nav_searching() || self.nav_search_report_generation != self.nav_search_generation {
-            return false;
-        }
-        let generation = self.nav_search_generation;
-        let query = self.object_filter.trim().to_owned();
-        let Some(item) = self.nav_search_reports.get_mut(report) else { return false };
-        let (connection_id, engine) = (item.connection_id.clone(), item.engine);
-        let Some(entry) = item.truncated.get_mut(database) else { return false };
-        if entry.loading {
-            return false;
-        }
-        entry.loading = true;
-        self.search_more_requests.push_back(SearchMoreRequest {
-            generation,
-            query,
-            connection_id,
-            engine,
-            database: entry.database.clone(),
-            offset: entry.fetched,
-        });
-        true
-    }
-
-    pub fn take_search_more_request(&mut self) -> Option<SearchMoreRequest> {
-        self.search_more_requests.pop_front()
-    }
-
-    /// 展开结果回到模型：合入命中，更新这个库的截断状态；取完就移除截断标记。
-    pub fn apply_search_more(&mut self, request: &SearchMoreRequest, result: crate::catalog::read::CatalogSearch) -> bool {
-        if request.generation != self.nav_search_generation
-            || self.nav_search_report_generation != request.generation
-            || self.object_filter.trim() != request.query.trim()
-            || self.nav.query().is_empty()
-        {
-            return false;
-        }
-        let current_name = self.lookup_connection_name(&request.connection_id);
-        let Some(report) = self.nav_search_reports.iter_mut().find(|item| item.connection_id == request.connection_id) else { return false };
-        let added = result.consumed(&request.database);
-        let remaining = result.truncated.iter().find(|(database, _)| *database == request.database).map(|(_, remaining)| *remaining);
-        for (database, message) in &result.failures {
-            if !report.failures.iter().any(|(db, text)| db == database && text == message) {
-                report.failures.push((database.clone(), message.clone()));
-            }
-        }
-        let failed = result.failures.iter().any(|(database, _)| *database == request.database || database.is_empty());
-        if let Some(at) = report.truncated.iter().position(|entry| entry.database == request.database) {
-            let entry = &mut report.truncated[at];
-            entry.loading = false;
-            entry.fetched += added;
-            match remaining {
-                Some(left) => entry.remaining = left,
-                // 没有再报截断：取完了。失败时留着入口，可以再试。
-                None if !failed => {
-                    report.truncated.remove(at);
-                }
-                None => {}
-            }
-        }
-        let name = current_name.unwrap_or_else(|| report.connection_name.clone());
-        let engine = report.engine;
-        if !result.hits.is_empty() {
-            self.apply_search_hits(request.generation, &request.query, vec![(request.connection_id.clone(), name, engine, result.hits)]);
-        }
-        true
-    }
-
-    /// 目录刷新后合入暂存的检索命中：根节点已入树、代数与检索词仍是当前的才合入；过期的直接丢弃。
-    pub fn merge_pending_search_hits(&mut self) -> bool {
-        if self.pending_search_hits.is_empty() {
-            return false;
-        }
-        let current = self.nav_search_generation;
-        let query = self.object_filter.trim().to_owned();
-        self.pending_search_hits.retain(|_, (generation, asked, _)| *generation == current && *asked == query);
-        if query.is_empty() || self.nav.query().is_empty() {
-            self.pending_search_hits.clear();
-            return false;
-        }
-        let ready: Vec<String> = self
-            .pending_search_hits
-            .keys()
-            .filter(|id| self.nav.node(&crate::catalog::hierarchy::connection_node_id(id)).is_some())
-            .cloned()
-            .collect();
-        let mut changed = false;
-        for id in ready {
-            if let Some((_, _, (conn_id, conn_name, engine, hits))) = self.pending_search_hits.remove(&id) {
-                if self.nav.merge_search_hits(&conn_id, &conn_name, engine, &hits) {
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    /// 检索期间有连接新连上：按当前词重新发起一次检索（新代数），新连接的命中也能进树。
-    pub fn rerun_nav_search(&mut self) {
-        if !self.nav_searching() {
-            return;
-        }
-        self.nav_search_generation = self.nav_search_generation.wrapping_add(1);
-        let query = self.object_filter.trim().to_owned();
-        self.nav_requests.retain(|req| !matches!(req, NavRequest::Search(_)));
-        self.nav_requests.push_back(NavRequest::Search(query));
-    }
-
-    /// 搜索时被跳过、需要先连接的关系型连接（未连接或连接失败）；Redis/MongoDB 不支持对象搜索，不计入。
-    pub fn nav_search_skipped_ids(&self) -> Vec<String> {
-        if !self.nav_searching() {
-            return Vec::new();
-        }
-        self.connections
-            .rows
-            .iter()
-            .filter(|row| row.saved.engine.is_relational())
-            .filter(|row| {
-                !matches!(self.connections.row_status(&row.saved.id), LinkStatus::Connected | LinkStatus::Connecting)
-            })
-            .map(|row| row.saved.id.clone())
-            .collect()
-    }
-
-    /// 横幅上的“连接这些连接”：逐条连接被跳过的连接，连上后检索自动覆盖它们。
-    pub fn connect_skipped(&mut self) {
-        let ids = self.nav_search_skipped_ids();
-        if ids.is_empty() {
-            return;
-        }
-        self.connect_queue = ids.into_iter().collect();
-        self.advance_connect_queue();
-    }
-
-    /// 连下一条排队的连接；已经连上（或正在连）的跳过。
-    pub fn advance_connect_queue(&mut self) {
-        while let Some(id) = self.connect_queue.pop_front() {
-            if !self.connections.rows.iter().any(|row| row.saved.id == id) {
-                continue;
-            }
-            if matches!(self.connections.row_status(&id), LinkStatus::Connected | LinkStatus::Connecting) {
-                continue;
-            }
-            self.queue_connect(super::conn_modal::ConnectIntent::new(id, super::conn_modal::ConnectAction::Expand, None));
-            return;
-        }
-    }
-
     fn sync_object_spec_from_focus(&mut self) {
         // 焦点离开对象节点（落到连接/库/模式/分组或树外）时清掉旧的对象目标：
         // 之后的结构/打开命令回落到活动工作项的目标，不再借用上一次点过的对象。
@@ -5158,12 +4856,6 @@ impl WorkbenchModel {
         items
     }
 
-    /// 过滤对象树时因未连接而被跳过的关系型连接数。已连接的连接无论目录是否读完都会发起服务端检索，
-    /// 不算跳过；Redis/MongoDB 不支持对象搜索，也不计入。
-    pub fn nav_search_skipped_count(&self) -> usize {
-        self.nav_search_skipped_ids().len()
-    }
-
     /// 一条连接在资源管理器里的行（连接行 + 可选错误行 + 树行）。
     /// 返回（行, 是否有筛选命中, 是否被筛选整条隐藏）。
     fn connection_rows(&self, id: &str) -> (Vec<ExplorerItem>, bool, bool) {
@@ -5558,7 +5250,7 @@ impl WorkbenchModel {
         self.reveal_target(&target)
     }
 
-    fn reveal_target(&mut self, target: &RevealTarget) -> bool {
+    pub(super) fn reveal_target(&mut self, target: &RevealTarget) -> bool {
         use crate::catalog::hierarchy::{connection_node_id, database_node_id, group_node_id, keyspace_node_id, schema_node_id};
         let connection_id = target.connection_id().to_owned();
         if !self.connections.rows.iter().any(|row| row.saved.id == connection_id) {
@@ -5710,29 +5402,10 @@ impl WorkbenchModel {
             self.request_nav_refresh(None);
             return true;
         }
-        if id == "nav-connect-skipped" {
-            self.connect_skipped();
-            return true;
-        }
-        if id == "nav-search-skipped-toggle" {
-            self.nav_search_skip_collapsed = !self.nav_search_skip_collapsed;
-            return true;
-        }
-        if id == "nav-search-retry" {
-            self.rerun_nav_search();
-            return true;
-        }
-        if let Some(rest) = id.strip_prefix("nav-search-more:") {
-            if let Some((report, database)) = rest.split_once(':').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) {
-                self.request_search_more(report, database);
-            }
-            return true;
-        }
-        // 资源管理器里连接失败那一行的两个出口：再连一次，或打开这条连接的编辑表单改配置。
+        // 资源管理器里连接失败那一行的两个出口：再连一次（保留失败时挂起的原动作），或打开这条连接的编辑表单。
         if let Some(connection) = id.strip_prefix("nav-connect-retry:") {
             if self.connections.rows.iter().any(|row| row.saved.id == connection) {
-                self.connections.selected = Some(connection.to_owned());
-                self.queue_connect(super::conn_modal::ConnectIntent::new(connection.to_owned(), super::conn_modal::ConnectAction::Expand, None));
+                self.retry_or_connect_row(connection);
             }
             return true;
         }
@@ -6532,7 +6205,7 @@ impl WorkbenchModel {
             // 断开、删除或连接失败的旧对象不再冒充“当前可打开”；
             // 状态未知时保留（离线读取与测试），状态为已连接时仍要求连接记录存在。
             .filter(|object| self.palette_connection_usable(&object.connection_id))
-            .filter(|object| is_table_object(object))
+            .filter(|object| relational_engine(&object.engine))
             .map(|object| {
                 let environment = self
                     .connections
@@ -6541,10 +6214,16 @@ impl WorkbenchModel {
                     .find(|row| row.saved.id == object.connection_id)
                     .map(|row| row.saved.env.clone())
                     .unwrap_or_default();
-                // 表与视图分开标注：两类的下一步不同，行内类型不能都写“表”。
-                let group = if object.kind.eq_ignore_ascii_case("view") { "view" } else { "table" };
+                // 不再只收窄到表/视图：每类对象按自己的类型标注，打开动作按类型区分。
+                let group = palette_object_group(&object.kind);
+                let spec = object_spec(object, &environment);
+                let id = if matches!(group, "table" | "view") {
+                    format!("open-table:{spec}")
+                } else {
+                    format!("palette-object:{spec}\u{1}{}", object.kind)
+                };
                 PaletteEntry {
-                    id: format!("open-table:{}", object_spec(object, &environment)),
+                    id,
                     group,
                     label_key: palette_kind_key(group),
                     label: object.name.clone(),
@@ -6604,15 +6283,12 @@ impl WorkbenchModel {
 
     /// 快速打开的空态文案；只在筛选结果为空时调用。
     pub fn palette_empty_key(&self) -> &'static str {
-        if !self.palette_error().is_empty() {
-            return "ui.palette.error";
-        }
         let scope = self.effective_palette_scope();
         if scope == PaletteScope::Objects {
-            if self.catalog_entries().is_empty() {
-                return "ui.palette.noObjects";
-            }
-            return "ui.explorer.noMatch";
+            return self.object_search_empty_key(super::search::SearchSlotKind::Palette);
+        }
+        if !self.palette_error().is_empty() {
+            return "ui.palette.error";
         }
         if scope == PaletteScope::Saved && self.palette_query.trim().is_empty() && self.saved_entries().is_empty() {
             return "ui.history.emptySaved";
@@ -6703,7 +6379,7 @@ impl WorkbenchModel {
             context.missing = true;
         }
         context.prod = super::danger::env_is_prod(&context.env, Some(&self.env_tags));
-        context.connected = self.connections.status.get(&context.connection_id).copied();
+        context.connected = (!context.connection_id.trim().is_empty()).then(|| self.connections.connection_health(&context.connection_id));
         context.pending_connect = self.pending_target_connection().and_then(|id| {
             self.connections
                 .rows
@@ -6762,7 +6438,7 @@ impl WorkbenchModel {
             context.database = database;
         }
         context.prod = super::danger::env_is_prod(&context.env, Some(&self.env_tags));
-        context.connected = self.connections.status.get(&context.connection_id).copied();
+        context.connected = (!context.connection_id.trim().is_empty()).then(|| self.connections.connection_health(&context.connection_id));
         Some(context)
     }
 
@@ -8115,19 +7791,18 @@ impl WorkbenchModel {
             }
             DraftField::Filter => self.connections.filter_text = value,
             DraftField::ObjectFilter => {
-                // 全删（含框内 × 与 Esc，它们都以空值送达）走唯一的清除入口。
+                // 本地树过滤：只收窄已加载节点；全删（含框内 × 与 Esc）走同一个清除入口。
                 if value.trim().is_empty() {
                     self.clear_object_filter();
                     self.object_filter = value;
                     return;
                 }
-                // 资源管理器搜索与对象索引是同一份：显示完整路径并高亮，同时异步向已连接数据库检索未分页/未展开的对象。
                 self.object_filter = value;
-                self.nav_search_generation = self.nav_search_generation.wrapping_add(1);
                 let query = self.object_filter.clone();
                 self.nav_search(&query);
-                self.nav_requests.retain(|req| !matches!(req, NavRequest::Search(_)));
-                self.nav_requests.push_back(NavRequest::Search(query.trim().to_owned()));
+            }
+            DraftField::ObjectSearch => {
+                self.set_object_search_query(super::search::SearchSlotKind::Sidebar, value);
             }
             DraftField::HistorySearch => self.history.filter_text = value,
             DraftField::SaveName => self.history.save_name = value,
@@ -8137,7 +7812,13 @@ impl WorkbenchModel {
                     *text = value;
                 }
             }
-            DraftField::PaletteQuery => self.palette_query = value,
+            DraftField::PaletteQuery => {
+                self.palette_query = value;
+                if self.effective_palette_scope() == PaletteScope::Objects {
+                    self.palette_index = 0;
+                    self.set_object_search_query(super::search::SearchSlotKind::Palette, self.palette_query.clone());
+                }
+            }
             DraftField::HelpQuery => self.help_query = value,
             DraftField::OverviewFilter => self.set_overview_filter(value),
             DraftField::GroupName => {
@@ -8229,6 +7910,7 @@ impl WorkbenchModel {
             DraftField::Url => self.url_buffer.clone(),
             DraftField::Filter => self.connections.filter_text.clone(),
             DraftField::ObjectFilter => self.object_filter.clone(),
+            DraftField::ObjectSearch => self.object_search.sidebar.query.clone(),
             DraftField::HistorySearch => self.history.filter_text.clone(),
             DraftField::SaveName => self.history.save_name.clone(),
             DraftField::RenameName => self.history.rename_text.clone(),
@@ -8785,6 +8467,21 @@ pub struct PaletteEntry {
     pub shortcut: Option<&'static str>,
 }
 
+fn palette_object_group(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "view" => "view",
+        "function" => "function",
+        "procedure" => "procedure",
+        "trigger" => "trigger",
+        "sequence" => "sequence",
+        "enum" => "enum",
+        "domain" => "domain",
+        "extension" => "extension",
+        "event" => "event",
+        _ => "table",
+    }
+}
+
 /// 条目类型的文案键：分组标题与行内类型标注读同一份。
 pub fn palette_kind_key(group: &str) -> &'static str {
     match group {
@@ -8792,13 +8489,25 @@ pub fn palette_kind_key(group: &str) -> &'static str {
         "database" => "shell.paletteGroup.databases",
         "table" => "shell.paletteGroup.tables",
         "view" => "shell.paletteGroup.views",
+        "column" => "catalog.kind.column",
+        "function" => "catalog.kind.function",
+        "procedure" => "catalog.kind.procedure",
+        "trigger" => "catalog.kind.trigger",
+        "sequence" => "catalog.kind.sequence",
+        "enum" => "catalog.kind.enum",
+        "domain" => "catalog.kind.domain",
+        "extension" => "catalog.kind.extension",
+        "event" => "catalog.kind.event",
         "saved" => "shell.paletteGroup.savedQueries",
         _ => "shell.paletteGroup.command",
     }
 }
 
 /// 结果分组顺序：命令最常用，其次是能定位的对象与查询。
-const PALETTE_GROUPS: [&str; 6] = ["command", "connection", "database", "table", "view", "saved"];
+const PALETTE_GROUPS: [&str; 16] = [
+    "command", "connection", "database", "table", "view", "column", "function", "procedure", "trigger", "sequence", "enum",
+    "domain", "extension", "event", "saved", "queryResult",
+];
 
 fn palette_group_rank(group: &str) -> usize {
     PALETTE_GROUPS.iter().position(|item| *item == group).unwrap_or(PALETTE_GROUPS.len())
@@ -8832,7 +8541,8 @@ pub fn relational_engine(engine: &str) -> bool {
     crate::adapters::is_relational_named(engine)
 }
 
-/// 只有真实表 / 视图才进入对象索引。
+/// 只有真实表 / 视图才进入对象索引（历史分类保留给测试辅助判断）。
+#[allow(dead_code)]
 pub fn is_table_object(object: &TreeObject) -> bool {
     relational_engine(&object.engine) && matches!(object.kind.as_str(), "table" | "view")
 }

@@ -1289,7 +1289,7 @@ dict! {
     "mongo.docJson.invalid" => "这份文档不是合法 JSON：", "This document is not valid JSON:";
     "ui.search.placeholder" => "搜索命令、连接或对象…", "Search commands, connections, or objects…";
     "ui.explorer.filter" => "筛选连接", "Filter connections";
-    "ui.explorer.filterObjects" => "搜索库、表、视图…", "Search databases, tables, views…";
+    "ui.explorer.filterObjects" => "筛选已加载对象…", "Filter loaded objects…";
     "ui.nav.loadAll" => "全部", "All";
     "ui.nav.loadAllTip" => "一次读取剩余全部对象", "Load all remaining objects";
     "ui.explorer.noObjects" => "尚未读取对象", "No objects loaded yet";
@@ -3035,6 +3035,44 @@ dict! {
     "query.error.showDetails" => "查看错误详情", "Show error details";
     "shell.shortcuts.showErrorDetails" => "显示错误详情", "Show error details";
     "shell.command.showErrorDetails" => "显示错误详情", "Show error details";
+    // ---- 统一对象搜索 / 连接状态派生（R2）
+    "shell.palette.scopeObjects" => "对象与列", "Objects & columns";
+    "catalog.kind.column" => "列", "Column";
+    "connections.status.needsPassword" => "需要密码", "Password required";
+    "connections.status.authFailed" => "认证失败", "Authentication failed";
+    "connections.status.networkFailed" => "网络失败", "Network failed";
+    "ui.explorer.treeFilter" => "过滤已加载对象", "Filter loaded objects";
+    "ui.objectSearch.title" => "搜索对象和列", "Search objects and columns";
+    "ui.objectSearch.placeholder" => "搜索对象和列…", "Search objects and columns…";
+    "ui.objectSearch.prompt" => "输入关键词搜索所有已连接的对象和列", "Type to search objects and columns across connected databases";
+    "ui.objectSearch.promptHint" => "搜索只覆盖已连接的关系型连接；未连接连接和 Redis/Mongo 会如实标为未覆盖，不会自动连接。", "Search covers connected relational connections only; disconnected connections and Redis/Mongo are reported as not covered and never auto-connect.";
+    "ui.objectSearch.searching" => "正在搜索 {n} 个连接…", "Searching {n} connections…";
+    "ui.objectSearch.loading" => "正在搜索…", "Searching…";
+    "ui.objectSearch.matches" => "{n} 个匹配", "{n} matches";
+    "ui.objectSearch.noMatch" => "没有匹配项", "No matches";
+    "ui.objectSearch.partial" => "部分结果：覆盖不完整，已显示 {n} 个匹配", "Partial results: coverage is incomplete; {n} matches shown";
+    "ui.objectSearch.incomplete" => "覆盖不完整，不能判定为无匹配", "Coverage is incomplete; this is not a no-match result";
+    "ui.objectSearch.coverage" => "已搜索 {searched} 个连接 · 未覆盖 {unsearched} 个连接/范围", "Searched {searched} connections · {unsearched} connections/scopes not covered";
+    "ui.objectSearch.reason.notConnected" => "连接尚未打开（搜索不会自动连接）", "Connection is not open (search never connects automatically)";
+    "ui.objectSearch.reason.unsupportedEngine" => "Redis/Mongo 等键值、文档引擎不在对象搜索范围内（仅支持关系型数据库）", "Redis, Mongo and other key-value/document engines are outside object search (relational databases only)";
+    "ui.objectSearch.reason.crossDatabase" => "当前会话不能跨库读取，这个库没有搜索", "The current session cannot read across databases, so this database was not searched";
+    "ui.objectSearch.reason.noAccess" => "没有读取该库元数据的权限", "No permission to read metadata in this database";
+    "ui.objectSearch.reason.systemScope" => "系统库/系统模式按设计不在对象搜索范围", "System databases/scopes are excluded from object search by design";
+    "ui.objectSearch.failure.permission" => "权限不足，无法读取这个范围的元数据", "Permission denied reading metadata for this scope";
+    "ui.objectSearch.failure.unavailable" => "会话不可用或读取超时", "Session unavailable or read timed out";
+    "ui.objectSearch.failure.undecodable" => "有些元数据行无法解析，已跳过", "Some metadata rows could not be decoded and were skipped";
+    "ui.objectSearch.failure.unrecognized" => "搜索失败（原始信息见下）", "Search failed (see raw message below)";
+    "ui.objectSearch.skippedRows" => "{n} 行无法解析已跳过", "{n} rows skipped because they could not be decoded";
+    "ui.objectSearch.copyRaw" => "复制原始信息", "Copy raw message";
+    "ui.objectSearch.more" => "{target} 还有 {n} 个匹配", "{n} more matches in {target}";
+    "ui.objectSearch.moreUnknown" => "{target} 还有更多匹配", "More matches in {target}";
+    "ui.objectSearch.moreExpand" => "载入更多", "Load more";
+    "ui.objectSearch.moreLoading" => "正在载入…", "Loading…";
+    "ui.objectSearch.retry" => "重试搜索", "Retry search";
+    "ui.objectSearch.hintMove" => "选择", "Navigate";
+    "ui.objectSearch.hintOpen" => "打开", "Open";
+    "ui.objectSearch.hintSecondary" => "结构 / 定义", "Structure / definition";
+    "ui.objectSearch.hintClear" => "清除", "Clear";
 }
 
 #[cfg(test)]

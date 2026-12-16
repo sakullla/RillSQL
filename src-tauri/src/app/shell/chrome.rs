@@ -12,7 +12,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, point, px,
 };
 
-use crate::app::views::connections::{engines, LinkStatus};
+use crate::app::views::connections::{engines, ConnectionHealth, ConnectionUiState, LinkStatus};
 use crate::app::views::history::{HistorySection, ListPhase};
 use crate::app::views::settings::{
     SaveState, SettingsSection, FONT_RANGE, OBJECT_PAGE_RANGE, PAGE_SIZE_RANGE, PREVIEW_RANGE,
@@ -758,7 +758,7 @@ impl Workbench {
             return;
         }
         // 侧栏有焦点时方向键属于对象树：上下移动、左右展开/折叠、回车打开；
-        // 搜索框获得焦点时完全放行给输入框，不拦截方向键、Home/End 或回车。
+        // 搜索框获得焦点或在结果面板里时：方向键选结果、Enter 打开、Shift+Enter 辅助动作、Esc 清除/回到树。
         if self.model.menu.is_none()
             && self.model.close_prompt.is_none()
             && !self.model.shell.palette_open
@@ -766,12 +766,12 @@ impl Workbench {
             && self.model.shell.focus == FocusTarget::Sidebar
             && self.model.shell.sidebar_open
         {
-            if self.fields.is_focused(DraftField::ObjectFilter, window, cx) {
+            if self.fields.is_focused(DraftField::ObjectSearch, window, cx) || self.fields.is_focused(DraftField::ObjectFilter, window, cx) {
                 return;
             }
             let mods = event.keystroke.modifiers;
             if key == "/" && !mods.secondary(cx) && !mods.alt && !mods.control {
-                self.fields.focus(DraftField::ObjectFilter, window, cx);
+                self.fields.focus(DraftField::ObjectSearch, window, cx);
                 cx.notify();
                 return;
             }
@@ -1227,111 +1227,126 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let width = self.model.layout().sidebar_width as f32;
-        let (filter, filter_state) =
-            self.field_input(DraftField::ObjectFilter, &self.model.text("ui.explorer.filterObjects"), false, window, cx);
-        // Esc 清空筛选框：与框内 × 一样以空值送达，走唯一的清除入口；框已空时 Esc 照常向外传递。
-        filter_state.update(cx, |state, _| state.set_clean_on_escape(true));
+        let (search, _) =
+            self.field_input(DraftField::ObjectSearch, &self.model.text("ui.objectSearch.placeholder"), false, window, cx);
         if self.focus_explorer_filter {
             self.focus_explorer_filter = false;
-            self.fields.focus(DraftField::ObjectFilter, window, cx);
+            self.fields.focus(DraftField::ObjectSearch, window, cx);
         }
-        let search_skipped = self.model.nav_search_skipped_count();
-        let group_prompt = self.group_prompt_panel(window, cx);
-        // 对象索引来自模型里的同一份快照；连接列表保持完整，连接筛选只属于连接页。
-        // 可见行先拍成扁平序列（分组标题 → 连接 → 树行），渲染只创建视口窗口里的行。
-        let mut list = div()
-            .id("explorer-list")
-            .test_support()
-            .track_focus(&self.nav_focus)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .scroll_area_y()
-            .scroll_handle(&self.explorer_scroll)
-            .px(px(6.))
-            .pb(px(8.));
-        if self.model.connections.rows.is_empty() {
-            list = list.child(kit::empty_state_with_action(
-                IconName::Database,
-                self.t("ui.explorer.empty"),
-                self.t("ui.explorer.emptyHint"),
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .child(self.launcher_action(
-                        "explorer-new",
-                        IconName::Plus,
-                        self.t("common.newConnection"),
-                        Some(&self.conn_sidebar_focus.clone()),
-                        "conn-new-sidebar",
-                        true,
-                        &p,
-                        cx,
-                    ))
-                    .child(kit::secondary_button(
-                        "explorer-open-file",
-                        Some(IconName::FolderOpen),
-                        self.t("shell.command.openFile"),
-                        act("open-file", cx),
-                    )),
-                &p,
-            ));
+        let tree_filter_input = if self.model.tree_filter_open {
+            let (filter, filter_state) =
+                self.field_input(DraftField::ObjectFilter, &self.model.text("ui.explorer.filterObjects"), false, window, cx);
+            filter_state.update(cx, |state, _| state.set_clean_on_escape(true));
+            if self.focus_tree_filter {
+                self.focus_tree_filter = false;
+                self.fields.focus(DraftField::ObjectFilter, window, cx);
+            }
+            Some(filter.prefix(kit::input_prefix(IconName::ListFilter, kit::IconSize::INLINE, p.text_faint)).cleanable(true))
         } else {
-            let items = self.model.explorer_rows();
-            let heights = self.model.explorer_heights(&items);
-            let viewport = f32::from(self.explorer_scroll.bounds().size.height);
-            // 跳转定义与键盘定位：把目标行滚进视口一次，滚过就清掉。
-            let reveal = self
-                .model
-                .reveal_row
-                .take()
-                .or_else(|| self.model.reveal_node.take().map(|id| format!("nav:{id}")));
-            if let Some(reveal) = reveal {
-                if let Some(index) = items.iter().position(|item| item.id() == reveal) {
-                    let offset = super::explorer::scroll_offset_for(&heights, index, viewport);
-                    self.explorer_scroll.set_offset(point(px(0.), px(-offset)));
+            self.focus_tree_filter = false;
+            None
+        };
+        let group_prompt = self.group_prompt_panel(window, cx);
+        let sidebar_list: AnyElement = if self.model.sidebar_search_active() {
+            self.sidebar_search_panel(&p, cx)
+        } else {
+            // 对象索引来自模型里的同一份快照；连接列表保持完整，连接筛选只属于连接页。
+            // 可见行先拍成扁平序列（分组标题 → 连接 → 树行），渲染只创建视口窗口里的行。
+            let mut list = div()
+                .id("explorer-list")
+                .test_support()
+                .track_focus(&self.nav_focus)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .scroll_area_y()
+                .scroll_handle(&self.explorer_scroll)
+                .px(px(6.))
+                .pb(px(8.));
+            if self.model.connections.rows.is_empty() {
+                list = list.child(kit::empty_state_with_action(
+                    IconName::Database,
+                    self.t("ui.explorer.empty"),
+                    self.t("ui.explorer.emptyHint"),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(self.launcher_action(
+                            "explorer-new",
+                            IconName::Plus,
+                            self.t("common.newConnection"),
+                            Some(&self.conn_sidebar_focus.clone()),
+                            "conn-new-sidebar",
+                            true,
+                            &p,
+                            cx,
+                        ))
+                        .child(kit::secondary_button(
+                            "explorer-open-file",
+                            Some(IconName::FolderOpen),
+                            self.t("shell.command.openFile"),
+                            act("open-file", cx),
+                        )),
+                    &p,
+                ));
+            } else {
+                let items = self.model.explorer_rows();
+                let heights = self.model.explorer_heights(&items);
+                let viewport = f32::from(self.explorer_scroll.bounds().size.height);
+                // 跳转定义与键盘定位：把目标行滚进视口一次，滚过就清掉。
+                let reveal = self
+                    .model
+                    .reveal_row
+                    .take()
+                    .or_else(|| self.model.reveal_node.take().map(|id| format!("nav:{id}")));
+                if let Some(reveal) = reveal {
+                    if let Some(index) = items.iter().position(|item| item.id() == reveal) {
+                        let offset = super::explorer::scroll_offset_for(&heights, index, viewport);
+                        self.explorer_scroll.set_offset(point(px(0.), px(-offset)));
+                    }
+                }
+                let scroll_top = -f32::from(self.explorer_scroll.offset().y);
+                let window = super::explorer::window_rows(&heights, scroll_top, viewport, super::explorer::OVERSCAN_ROWS);
+                if window.pad_top > 0. {
+                    list = list.child(div().id("explorer-pad-top").flex_none().h(px(window.pad_top)));
+                }
+                for item in &items[window.range.clone()] {
+                    let row = self.explorer_row(item, &p, cx);
+                    // 定位命中的行短暂描边高亮；不改行高，不挡点击。
+                    if self.model.reveal_flash_active(&item.id()) {
+                        list = list.child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .child(row)
+                                .child(
+                                    div()
+                                        .id("explorer-reveal-flash")
+                                        .test_support()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(Radius::CONTROL))
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .bg(p.accent_soft.opacity(0.5)),
+                                ),
+                        );
+                    } else {
+                        list = list.child(row);
+                    }
+                }
+                if window.pad_bottom > 0. {
+                    list = list.child(div().id("explorer-pad-bottom").flex_none().h(px(window.pad_bottom)));
                 }
             }
-            let scroll_top = -f32::from(self.explorer_scroll.offset().y);
-            let window = super::explorer::window_rows(&heights, scroll_top, viewport, super::explorer::OVERSCAN_ROWS);
-            if window.pad_top > 0. {
-                list = list.child(div().id("explorer-pad-top").flex_none().h(px(window.pad_top)));
-            }
-            for item in &items[window.range.clone()] {
-                let row = self.explorer_row(item, &p, cx);
-                // 定位命中的行短暂描边高亮；不改行高，不挡点击。
-                if self.model.reveal_flash_active(&item.id()) {
-                    list = list.child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .child(row)
-                            .child(
-                                div()
-                                    .id("explorer-reveal-flash")
-                                    .test_support()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded(px(Radius::CONTROL))
-                                    .border_1()
-                                    .border_color(p.accent)
-                                    .bg(p.accent_soft.opacity(0.5)),
-                            ),
-                    );
-                } else {
-                    list = list.child(row);
-                }
-            }
-            if window.pad_bottom > 0. {
-                list = list.child(div().id("explorer-pad-bottom").flex_none().h(px(window.pad_bottom)));
-            }
-        }
-        let dragging = self.model.sidebar_dragging;
+            list.into_any_element()
+        };        let dragging = self.model.sidebar_dragging;
         let has_connections = !self.model.connections.rows.is_empty();
+        let filter_active = self.model.tree_filter_open;
         let explorer_actions = div()
             .flex_none()
             .flex()
@@ -1356,6 +1371,17 @@ impl Workbench {
                         .disabled(!can_locate)
                         .tooltip(if can_locate { self.t("ui.explorer.locate") } else { self.t("ui.explorer.locateNone") })
                 })
+                .child(
+                    kit::icon_button(
+                        "explorer-filter-toggle",
+                        IconName::ListFilter,
+                        self.t("ui.explorer.treeFilter"),
+                        act("explorer-tree-filter-toggle", cx),
+                    )
+                    .xsmall()
+                    .selected(filter_active)
+                    .tooltip(self.t("ui.explorer.treeFilter")),
+                )
             })
             // 分组入口就在树旁边：新建组、右键组改名/删除、拖连接归组。
             .child(kit::icon_button("explorer-group-add", IconName::Folder, self.t("ui.group.new"), act("group-new", cx)).xsmall())
@@ -1364,19 +1390,25 @@ impl Workbench {
             div()
                 .flex_none()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap(px(Space::XS))
                 .px(px(Space::MD))
                 .py(px(Space::SM))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(filter.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_faint)).cleanable(true)),
+                        .flex()
+                        .items_center()
+                        .gap(px(Space::XS))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(search.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_faint)).cleanable(true)),
+                        )
+                        .child(explorer_actions),
                 )
-                .child(explorer_actions)
         } else if has_connections {
-            // 侧栏较窄（200–259px）时将筛选框独占整行，避免四个动作按钮挤压搜索输入区。
+            // 侧栏较窄（200–259px）时将搜索框独占整行，避免动作按钮挤压输入区。
             div()
                 .flex_none()
                 .flex()
@@ -1394,7 +1426,7 @@ impl Workbench {
                         .child(kit::eyebrow(self.t("shell.sidebar.explorer"), &p))
                         .child(explorer_actions),
                 )
-                .child(filter.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_faint)).cleanable(true))
+                .child(search.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_faint)).cleanable(true))
         } else {
             div()
                 .flex_none()
@@ -1433,6 +1465,53 @@ impl Workbench {
                     cx.notify();
                 }
             }))
+            // 侧栏对象搜索的键盘归属：输入框聚焦或结果面板打开时，方向键/Enter/Shift+Enter/Esc 直接操作结果，
+            // 不让输入框先吞掉 Enter 或让方向键落到对象树上。
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                if this.model.shell.palette_open || this.model.menu.is_some() || this.model.conn_modal.open || this.model.password_prompt.is_some() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let focused = this.fields.is_focused(DraftField::ObjectSearch, window, cx);
+                if !this.model.sidebar_search_active() && !focused {
+                    return;
+                }
+                let hits = this.model.object_search.sidebar.hits().len();
+                match key {
+                    "escape" => {
+                        cx.stop_propagation();
+                        if !this.model.object_search.sidebar.query.trim().is_empty() {
+                            this.perform("object-search-clear", cx);
+                        }
+                        window.focus(&this.nav_focus, cx);
+                        cx.notify();
+                    }
+                    "up" | "down" => {
+                        if hits > 0 || focused {
+                            cx.stop_propagation();
+                        }
+                        if hits > 0 {
+                            let delta = if key == "up" { -1 } else { 1 };
+                            this.model.move_object_search_selection(super::search::SearchSlotKind::Sidebar, delta);
+                        }
+                        cx.notify();
+                    }
+                    "enter" if focused || hits > 0 => {
+                        cx.stop_propagation();
+                        if hits > 0 {
+                            let index = this.model.object_search.sidebar.selected_index();
+                            let command = if event.keystroke.modifiers.shift {
+                                format!("object-search-secondary:s:{index}")
+                            } else {
+                                format!("object-search-open:s:{index}")
+                            };
+                            this.perform(&command, cx);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -1447,10 +1526,21 @@ impl Workbench {
                             .border_color(p.line_soft)
                             .child(explorer_header),
                     )
-                    .when(search_skipped > 0, |this| this.child(self.search_skipped_banner(search_skipped, &p, cx)))
-                    .when_some(self.search_status_banner(&p, cx), |this, banner| this.child(banner))
+                    .when_some(tree_filter_input, |this, input| {
+                        this.child(
+                            div()
+                                .id("explorer-tree-filter")
+                                .test_support()
+                                .flex_none()
+                                .px(px(Space::MD))
+                                .py(px(Space::XS))
+                                .border_b_1()
+                                .border_color(p.line_soft)
+                                .child(input),
+                        )
+                    })
                     .when_some(group_prompt, |this, prompt| this.child(prompt))
-                    .child(list)
+                    .child(sidebar_list)
                     .child(self.sidebar_footer_nav(width, &p, cx)),
             )
             .child({
@@ -1527,11 +1617,12 @@ impl Workbench {
         match item {
             ExplorerItem::Group { id, collapsed, members } => self.group_row(id, *collapsed, *members, p, cx),
             ExplorerItem::Connection { id } => {
-                let status = self.model.connections.status.get(id).copied().unwrap_or(LinkStatus::Disconnected);
+                let status = self.model.connections.row_status(id);
+                let state = self.model.connection_ui_state(id);
                 let expanded = self.model.nav_connection_expanded(id) && status == LinkStatus::Connected;
                 let selected = self.model.connections.selected.as_deref() == Some(id.as_str());
                 match self.model.connections.rows.iter().find(|row| row.saved.id == *id) {
-                    Some(row) => self.connection_row(row, status, expanded, selected, p, cx),
+                    Some(row) => self.connection_row(row, state, expanded, selected, p, cx),
                     // 列表刚变、这一帧找不到记录：画一个占位行，不做越界索引。
                     None => div().id(SharedString::from(format!("side-missing-{id}"))).h(px(self.metrics().row_h)).into_any_element(),
                 }
@@ -1591,12 +1682,7 @@ impl Workbench {
             ExplorerItem::NoMatch => {
                 let m = self.metrics();
                 let has_object_filter = !self.model.object_filter.trim().is_empty();
-                let skipped = self.model.nav_search_skipped_count();
-                let message: SharedString = if skipped > 0 {
-                    SharedString::from(i18n::fill(&self.model.text("ui.explorer.searchSkippedNoMatch"), &[("n", &skipped.to_string())]))
-                } else {
-                    self.t("ui.explorer.noMatch")
-                };
+                let message: SharedString = self.t("ui.explorer.noMatch");
                 div()
                     .id("explorer-search-empty")
                     .test_support()
@@ -1678,155 +1764,6 @@ impl Workbench {
                 .child(kit::icon_button("vault-alert-dismiss", IconName::X, self.t("ui.vault.dismiss"), act("vault-alert-dismiss", cx)).xsmall())
                 .into_any_element(),
         )
-    }
-
-    fn search_skipped_banner(&self, skipped: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let collapsed = self.model.nav_search_skip_collapsed;
-        let count = skipped.to_string();
-        let msg = SharedString::from(i18n::fill(
-            &self.model.text(if collapsed { "ui.explorer.searchSkippedShort" } else { "ui.explorer.searchSkipped" }),
-            &[("n", &count)],
-        ));
-        let full = SharedString::from(i18n::fill(&self.model.text("ui.explorer.searchSkipped"), &[("n", &count)]));
-        let toggle_label = self.t(if collapsed { "ui.explorer.searchSkippedExpand" } else { "ui.explorer.searchSkippedCollapse" });
-        let toggle = kit::icon_button(
-            "explorer-search-skipped-toggle",
-            if collapsed { IconName::ChevronDown } else { IconName::ChevronUp },
-            toggle_label,
-            act("nav-search-skipped-toggle", cx),
-        )
-        .xsmall();
-        let banner = div()
-            .id("explorer-search-skipped")
-            .test_support()
-            .flex_none()
-            .px(px(Space::LG))
-            .pb(px(Space::XS))
-            .text_size(px(TypeScale::XS))
-            .text_color(p.text_faint);
-        if collapsed {
-            // 收起时一行短文字（“跳过 N 个”），放不下才截断，完整说明在悬停提示里。
-            return banner
-                .flex()
-                .items_center()
-                .gap(px(Space::XS))
-                .child(kit::icon(IconName::Info, 12., p.text_faint))
-                .child(div().id("explorer-search-skipped-text").flex_1().min_w_0().truncate().tooltip_text(full).child(msg))
-                .child(toggle)
-                .into_any_element();
-        }
-        // 展开时说明独占一行并允许换行（修订 6：窄侧栏里不再截成“已跳过 2…”），按钮放到下一行。
-        banner
-            .flex()
-            .flex_col()
-            .gap(px(Space::XXS))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(Space::XS))
-                    .child(div().flex_none().child(kit::icon(IconName::Info, 12., p.text_faint)))
-                    .child(div().id("explorer-search-skipped-text").test_support().flex_1().min_w_0().whitespace_normal().child(msg)),
-            )
-            .child(
-                div()
-                    .id("explorer-search-skipped-actions")
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(Space::XS))
-                    .child(
-                        kit::tool_button("explorer-connect-skipped", Some(IconName::Plug), self.t("ui.explorer.connectSkipped"), act("nav-connect-skipped", cx))
-                            .xsmall(),
-                    )
-                    .child(toggle),
-            )
-            .into_any_element()
-    }
-
-    /// 搜索状态条：搜索中的连接数、按连接 / 库的失败（可重试）、命中超出名额的库（可展开）、没能搜索的库。
-    /// 没有内容时不渲染。
-    fn search_status_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use super::model::SearchNotice;
-        let notices = self.model.nav_search_notices();
-        if notices.is_empty() {
-            return None;
-        }
-        let mut column = div()
-            .id("explorer-search-status")
-            .test_support()
-            .flex_none()
-            .px(px(Space::LG))
-            .pb(px(Space::XS))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .text_size(px(TypeScale::XS))
-            .text_color(p.text_faint);
-        let mut retry_shown = false;
-        for (index, notice) in notices.into_iter().enumerate() {
-            let (icon, color, text, button): (IconName, _, String, Option<AnyElement>) = match notice {
-                SearchNotice::InFlight(n) => (
-                    IconName::Loader,
-                    p.text_faint,
-                    i18n::fill(&self.model.text("ui.explorer.searchInFlight"), &[("n", &n.to_string())]),
-                    None,
-                ),
-                SearchNotice::Failed { target, reason } => {
-                    let button = (!retry_shown).then(|| {
-                        kit::tool_button("explorer-search-retry", Some(IconName::RefreshCw), self.t("ui.explorer.searchRetry"), act("nav-search-retry", cx))
-                            .xsmall()
-                            .into_any_element()
-                    });
-                    retry_shown = true;
-                    (
-                        IconName::TriangleAlert,
-                        p.danger,
-                        i18n::fill(&self.model.text("ui.explorer.searchFailed"), &[("target", &target), ("reason", &reason)]),
-                        button,
-                    )
-                }
-                SearchNotice::More { target, remaining, loading, action } => {
-                    let text = match remaining {
-                        Some(n) => i18n::fill(&self.model.text("ui.explorer.searchMore"), &[("target", &target), ("n", &n.to_string())]),
-                        None => i18n::fill(&self.model.text("ui.explorer.searchMoreUnknown"), &[("target", &target)]),
-                    };
-                    let label = self.t(if loading { "ui.explorer.searchMoreLoading" } else { "ui.explorer.searchMoreExpand" });
-                    let button = kit::tool_button(SharedString::from(format!("explorer-search-more-{index}")), Some(IconName::ChevronDown), label, act(&action, cx))
-                        .xsmall()
-                        .disabled(loading)
-                        .into_any_element();
-                    (IconName::Info, p.text_faint, text, Some(button))
-                }
-                SearchNotice::Unsearched { target, count } => (
-                    IconName::Info,
-                    p.text_faint,
-                    i18n::fill(&self.model.text("ui.explorer.searchUnsearched"), &[("target", &target), ("n", &count.to_string())]),
-                    None,
-                ),
-            };
-            let text = SharedString::from(text);
-            column = column.child(
-                div()
-                    .id(SharedString::from(format!("explorer-search-status-{index}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .child(kit::icon(icon, 12., color))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("explorer-search-status-text-{index}")))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(color)
-                            .tooltip_text(text.clone())
-                            .child(text),
-                    )
-                    .when_some(button, |this, button| this.child(button)),
-            );
-        }
-        Some(column.into_any_element())
     }
 
     fn group_row(&self, id: &str, collapsed: bool, members: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1998,9 +1935,10 @@ impl Workbench {
         )
     }
 
-    fn connection_row(&self, row: &crate::connections::ConnectionRecord, status: LinkStatus, expanded: bool, selected: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn connection_row(&self, row: &crate::connections::ConnectionRecord, state: ConnectionUiState, expanded: bool, selected: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let m = self.metrics();
         let id = row.saved.id.clone();
+        let status = self.model.connections.row_status(&id);
         let name = SharedString::from(row.saved.name.clone());
         let detail = connection_detail(row);
         let full_name = if detail.is_empty() {
@@ -2008,12 +1946,8 @@ impl Workbench {
         } else {
             SharedString::from(format!("{} · {}", row.saved.name, detail))
         };
-        let (dot, state_key) = match status {
-            LinkStatus::Connected => (p.ok, "connections.status.connected"),
-            LinkStatus::Connecting => (p.warn, "ui.conn.connecting"),
-            LinkStatus::Failed => (p.danger, "connections.status.error"),
-            LinkStatus::Disconnected => (p.line_strong, "ui.conn.notConnected"),
-        };
+        let dot = connection_state_color(state, p);
+        let state_key = self.model.connection_state_label_key(&id);
         let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
         let click_id = id.clone();
         let menu_id = id.clone();
@@ -2108,12 +2042,13 @@ impl Workbench {
             })
             .child({
                 // 失败时悬停圆点也能读到原因，不只是“连接失败”四个字。
-                let state_text = match self.model.connections.failures.get(&id).filter(|_| status == LinkStatus::Failed) {
+                let state_text = match self.model.connections.failures.get(&id).filter(|_| state.is_failure()) {
                     Some(reason) => SharedString::from(format!("{}: {reason}", self.t(state_key))),
                     None => self.t(state_key),
                 };
                 div()
                     .id(SharedString::from(format!("side-state-{id}")))
+                    .test_support()
                     .aria_label(state_text.clone())
                     .tooltip_text(state_text)
                     .child(kit::status_dot(dot))
@@ -2206,7 +2141,8 @@ impl Workbench {
     /// 连接没连上：原因直接写在这条连接下面（完整原文在悬停提示里），旁边是重试和编辑连接。
     /// 不用再去状态栏里找一闪而过的提示，也不用猜是密码、地址还是证书的问题。
     fn connect_failed_row(&self, id: &str, reason: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let full = SharedString::from(format!("{}: {reason}", self.t("connections.status.error")));
+        let label_key = self.model.connection_state_label_key(id);
+        let full = SharedString::from(format!("{}: {reason}", self.t(label_key)));
         div()
             .id(SharedString::from(format!("nav-conn-failed-{id}")))
             .test_support()
@@ -2280,14 +2216,19 @@ impl Workbench {
                 cx.notify();
             }
             LinkStatus::Connecting => {}
-            LinkStatus::Disconnected | LinkStatus::Failed => {
-                // 按需连接：连上后展开这一行（Redis/MongoDB 由续接动作打开浏览器），失败保留重试。
+            LinkStatus::Disconnected => {
+                // 按需连接：连上后展开这一行（Redis/MongoDB 由续接动作打开浏览器）。
                 self.model.expand_nav_connection(id);
                 self.model.queue_connect(super::conn_modal::ConnectIntent::new(
                     id.to_owned(),
                     super::conn_modal::ConnectAction::Expand,
                     None,
                 ));
+                cx.notify();
+            }
+            LinkStatus::Failed => {
+                // 失败重试保留失败时挂起的原动作，不把打开表数据/执行查询降级成单纯展开。
+                self.model.retry_or_connect_row(id);
                 cx.notify();
             }
         }
@@ -2478,25 +2419,7 @@ impl Workbench {
             .when(leaf_column && column_marks.contains("not null") && !row.primary, |this| {
                 this.child(div().flex_none().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from("*")))
             })
-            .when(row.search_hits > 0 && !(is_group && row.expanded), |this| {
-                this.child(
-                    div()
-                        .id(SharedString::from(format!("nav-hits-{id}")))
-                        .test_support()
-                        .flex_none()
-                        .px(px(5.))
-                        .rounded(px(Radius::TAG))
-                        .bg(p.accent_soft)
-                        .text_size(px(TypeScale::XS))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent_text)
-                        .when(self.model.menu.is_none(), |this| {
-                            this.tooltip_text(SharedString::from(i18n::fill(&self.model.text("ui.nav.searchHits"), &[("n", &row.search_hits.to_string())])))
-                        })
-                        .child(SharedString::from(row.search_hits.to_string())),
-                )
-            })
-            .when(is_group && !row.unloaded && row.error.is_none() && row.search_hits == 0, |this| {
+            .when(is_group && !row.unloaded && row.error.is_none(), |this| {
                 this.child(
                     div()
                         .flex_none()
@@ -4169,8 +4092,9 @@ impl Workbench {
                 let id = row.saved.id.clone();
                 let open_id = id.clone();
                 let menu_id = id.clone();
-                let status = self.model.connections.row_status(&id);
-                let (dot, state_key) = status_parts(status, &p);
+                let state = self.model.connection_ui_state(&id);
+                let dot = connection_state_color(state, &p);
+                let state_key = self.model.connection_state_label_key(&id);
                 let env_bar = env_shown(&row.saved.env)
                     .then(|| kit::env_tint(env_tone(&row.saved.env, &self.model.env_tags), &p))
                     .flatten()
@@ -8755,9 +8679,8 @@ impl Workbench {
             .on_action(cx.listener(|this, _: &PaletteNextScope, window, cx| {
                 if this.model.shell.palette_open {
                     let next = this.model.effective_palette_scope().next();
-                    this.model.palette_scope = next;
-                    this.model.palette_index = 0;
                     this.model.shell.palette_tables_only = false;
+                    this.model.set_palette_scope(next);
                     this.fields.focus(DraftField::PaletteQuery, window, cx);
                     cx.notify();
                 }
@@ -8765,9 +8688,8 @@ impl Workbench {
             .on_action(cx.listener(|this, _: &PalettePrevScope, window, cx| {
                 if this.model.shell.palette_open {
                     let prev = this.model.effective_palette_scope().prev();
-                    this.model.palette_scope = prev;
-                    this.model.palette_index = 0;
                     this.model.shell.palette_tables_only = false;
+                    this.model.set_palette_scope(prev);
                     this.fields.focus(DraftField::PaletteQuery, window, cx);
                     cx.notify();
                 }
@@ -8791,12 +8713,25 @@ impl Workbench {
                         cx.stop_propagation();
                         let current = this.model.effective_palette_scope();
                         let next = if event.keystroke.modifiers.shift { current.prev() } else { current.next() };
-                        this.model.palette_scope = next;
-                        this.model.palette_index = 0;
-                        // 手动切分组时退出仅表模式，使分组切换立即生效。
+                        // 手动切分组时退出仅对象模式，使分组切换立即生效。
                         this.model.shell.palette_tables_only = false;
+                        this.model.set_palette_scope(next);
                         this.fields.focus(DraftField::PaletteQuery, window, cx);
                         cx.notify();
+                        return;
+                    }
+                    if key == "enter" && event.keystroke.modifiers.shift && this.model.effective_palette_scope() == PaletteScope::Objects {
+                        cx.stop_propagation();
+                        let entries = this.model.palette_entries();
+                        if let Some(entry) = entries.get(this.model.palette_index) {
+                            if let Some(index) = entry.id.strip_prefix("object-search-open:p:") {
+                                let command = format!("object-search-secondary:p:{index}");
+                                this.model.shell.close_overlay();
+                                this.perform(&command, cx);
+                                this.restore_focus(window, cx);
+                                cx.notify();
+                            }
+                        }
                         return;
                     }
                     let query_empty = this.model.palette_query.is_empty();
@@ -9064,7 +8999,7 @@ impl Workbench {
                         .p(px(8.))
                         .child(kit::error_state_with_action(self.t(empty_key), SharedString::from(error), actions, &p))
                         .into_any_element()
-                } else if filtered || empty_key == "ui.palette.noMatch" || empty_key == "ui.explorer.noMatch" {
+                } else if filtered || empty_key == "ui.palette.noMatch" || empty_key == "ui.explorer.noMatch" || empty_key.starts_with("ui.objectSearch.") {
                     let actions = div()
                         .flex()
                         .flex_wrap()
@@ -9083,9 +9018,14 @@ impl Workbench {
                             .small(),
                         )
                         .child(new_query_btn);
+                    let hint_key = if empty_key == "ui.objectSearch.prompt" || empty_key == "ui.objectSearch.loading" {
+                        "ui.objectSearch.promptHint"
+                    } else {
+                        "ui.palette.noMatchHint"
+                    };
                     div()
                         .p(px(8.))
-                        .child(kit::no_match_state_with_action(IconName::Search, self.t(empty_key), self.t("ui.palette.noMatchHint"), actions, &p))
+                        .child(kit::no_match_state_with_action(IconName::Search, self.t(empty_key), self.t(hint_key), actions, &p))
                         .into_any_element()
                 } else {
                     div()
@@ -9190,21 +9130,25 @@ impl Workbench {
                 .child(hint(">", self.t("shell.palette.hintCommands")))
                 .child(hint("Enter", self.t("shell.palette.hintRun")))
                 .child(hint("Esc", self.t("shell.palette.hintClose")));
-            panel = panel
+            let mut header = div()
+                .px(px(12.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(p.line)
                 .child(
-                    div()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .border_b_1()
-                        .border_color(p.line)
-                        .child(
-                            input
-                                .appearance(false)
-                                .prefix(kit::input_prefix(IconName::Search, 15., p.text_faint))
-                                .cleanable(true),
-                        )
-                        .child(scopes),
+                    input
+                        .appearance(false)
+                        .prefix(kit::input_prefix(IconName::Search, 15., p.text_faint))
+                        .cleanable(true),
                 )
+                .child(scopes);
+            if active_scope == PaletteScope::Objects {
+                if let Some(notices) = self.palette_object_search_notices(&p, cx) {
+                    header = header.child(notices);
+                }
+            }
+            panel = panel
+                .child(header)
                 .child(list.flex_1().min_h_0())
                 .child(footer);
             panel
@@ -10346,13 +10290,39 @@ pub(super) fn section_label(text: SharedString, p: &Palette) -> AnyElement {
 }
 
 /// 连接状态的颜色与文案键。颜色不是唯一载体：调用处同时渲染文字。
-pub(super) fn status_parts(status: LinkStatus, p: &Palette) -> (gpui_kit::Hsla, &'static str) {
-    match status {
-        LinkStatus::Connected => (p.ok, "connections.status.connected"),
-        LinkStatus::Connecting => (p.warn, "ui.conn.connecting"),
-        LinkStatus::Failed => (p.danger, "connections.status.error"),
-        LinkStatus::Disconnected => (p.line_strong, "ui.conn.notConnected"),
+/// 统一连接状态派生对应的颜色（文案由 `WorkbenchModel::connection_state_label_key` 统一给出）。
+pub(super) fn connection_state_color(state: ConnectionUiState, p: &Palette) -> gpui_kit::Hsla {
+    match state {
+        ConnectionUiState::Connected => p.ok,
+        ConnectionUiState::Connecting => p.warn,
+        ConnectionUiState::NeedsPassword | ConnectionUiState::AuthFailed | ConnectionUiState::Failed => p.danger,
+        ConnectionUiState::Disconnected => p.line_strong,
     }
+}
+
+pub(super) trait StatusParts: Copy {
+    fn status_color_key(self, p: &Palette) -> (gpui_kit::Hsla, &'static str);
+}
+
+impl StatusParts for LinkStatus {
+    fn status_color_key(self, p: &Palette) -> (gpui_kit::Hsla, &'static str) {
+        match self {
+            LinkStatus::Connected => (p.ok, "connections.status.connected"),
+            LinkStatus::Connecting => (p.warn, "ui.conn.connecting"),
+            LinkStatus::Failed => (p.danger, "connections.status.error"),
+            LinkStatus::Disconnected => (p.line_strong, "ui.conn.notConnected"),
+        }
+    }
+}
+
+impl StatusParts for ConnectionHealth {
+    fn status_color_key(self, p: &Palette) -> (gpui_kit::Hsla, &'static str) {
+        (connection_state_color(self.state, p), self.label_key)
+    }
+}
+
+pub(super) fn status_parts<S: StatusParts>(status: S, p: &Palette) -> (gpui_kit::Hsla, &'static str) {
+    status.status_color_key(p)
 }
 
 /// 凭据被服务端拒绝：结论单独占一行、落在用户名+密码这一组下方，

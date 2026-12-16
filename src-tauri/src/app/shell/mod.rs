@@ -15,6 +15,7 @@ mod menus;
 mod model;
 pub(crate) mod nav;
 mod overview;
+mod search;
 pub(crate) mod transaction;
 mod update;
 mod view;

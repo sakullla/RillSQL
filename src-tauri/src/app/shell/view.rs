@@ -79,8 +79,10 @@ pub struct Workbench {
     pub(super) overview_focus: FocusHandle,
     /// 就地重命名的输入框已拿到焦点（只在打开时聚焦一次）。
     pub(super) tab_rename_focused: bool,
-    /// 通过快捷键请求聚焦对象树搜索框；渲染对象树时消费一次。
+    /// 通过快捷键请求聚焦侧栏对象搜索框；渲染对象树时消费一次。
     pub(super) focus_explorer_filter: bool,
+    /// 通过“过滤”入口请求聚焦本地树过滤框；渲染对象树时消费一次。
+    pub(super) focus_tree_filter: bool,
     /// 重命名输入框失焦即确认（点到编辑器或别的区域时不让输入框一直挂在标签栏上）。
     pub(super) tab_rename_blur: Option<gpui_kit::Subscription>,
     /// 启动台"新建连接"按钮：模态关闭后焦点回到触发它的这个控件。
@@ -148,7 +150,7 @@ pub struct Workbench {
     nav_refresh_tasks: std::collections::HashMap<Option<String>, futures::future::AbortHandle>,
     nav_revision: std::collections::HashMap<String, u64>,
     nav_reads: std::collections::HashMap<String, (String, futures::future::AbortHandle)>,
-    nav_search_abort: Option<futures::future::AbortHandle>,
+    object_search_abort: Option<futures::future::AbortHandle>,
     nav_gate: Arc<crate::catalog::nav_read::MetadataGate>,
     /// 定义查看器的只读编辑器（SQL 高亮），按读取编号填入文本。
     pub(super) ddl_editor: Option<(u64, Entity<gpui_kit::component::input::EditorState>)>,
@@ -224,6 +226,7 @@ impl Drop for Workbench {
     fn drop(&mut self) {
         for (_, handle) in self.nav_reads.values() { handle.abort(); }
         for handle in self.nav_refresh_tasks.values() { handle.abort(); }
+        if let Some(handle) = self.object_search_abort.take() { handle.abort(); }
     }
 }
 
@@ -460,6 +463,7 @@ impl Workbench {
             overview_focus: cx.focus_handle(),
             tab_rename_focused: false,
             focus_explorer_filter: false,
+            focus_tree_filter: false,
             tab_rename_blur: None,
             conn_launcher_focus: cx.focus_handle().tab_stop(true),
             conn_sidebar_focus: cx.focus_handle().tab_stop(true),
@@ -500,7 +504,7 @@ impl Workbench {
             nav_refresh_tasks: std::collections::HashMap::new(),
             nav_revision: std::collections::HashMap::new(),
             nav_reads: std::collections::HashMap::new(),
-            nav_search_abort: None,
+            object_search_abort: None,
             nav_gate: metadata_gate,
             ddl_editor: None,
             explorer_scroll: gpui_kit::ScrollHandle::new(),
@@ -620,6 +624,9 @@ impl Workbench {
     fn perform_command(&mut self, id: &str, cx: &mut Context<Self>) {
         if id == "explorer-search" {
             self.focus_explorer_filter = true;
+        }
+        if id == "explorer-tree-filter" {
+            self.focus_tree_filter = true;
         }
         if id == "reveal-active-tab" {
             // 定位高亮到时自动淡出：到点重绘一次。
@@ -1988,20 +1995,14 @@ impl Workbench {
                 super::nav::NavRequest::Details(id) => self.spawn_nav_details(id, cx),
                 super::nav::NavRequest::More(id) => self.spawn_nav_more_with_limit(id, None, cx),
                 super::nav::NavRequest::All(id) => self.spawn_nav_more_with_limit(id, Some(5_000), cx),
-                super::nav::NavRequest::Search(query) => self.spawn_nav_search(query, cx),
-                super::nav::NavRequest::CancelSearch => {
-                    if let Some(previous) = self.nav_search_abort.take() {
-                        previous.abort();
-                    }
-                }
+                // 旧树内服务端搜索路径已移除；本地过滤不经由 NavRequest。
+                super::nav::NavRequest::Search(_) | super::nav::NavRequest::CancelSearch => {}
                 super::nav::NavRequest::Group(id) => self.spawn_nav_group(id, cx),
                 super::nav::NavRequest::Reload(id) => self.spawn_nav_reload(id, cx),
                 super::nav::NavRequest::Definition(id) => self.spawn_definition(id, cx),
             }
         }
-        while let Some(request) = self.model.take_search_more_request() {
-            self.spawn_search_more(request, cx);
-        }
+        self.pump_object_search(cx);
     }
 
     /// 库/模式“刷新此节点”：从第一页重读这个范围。加载态已由模型标好。
@@ -2517,123 +2518,177 @@ impl Workbench {
         }).detach();
     }
 
-    fn spawn_nav_search(&mut self, query: String, cx: &mut Context<Self>) {
-        if let Some(previous) = self.nav_search_abort.take() {
-            previous.abort();
-        }
-        let trimmed = query.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
-        let generation = self.model.nav_search_generation;
-        let targets: Vec<(String, String, crate::catalog::Engine)> = self
-            .model
-            .connections
-            .rows
-            .iter()
-            .filter(|row| {
-                self.model.connections.row_status(&row.saved.id) == crate::app::views::connections::LinkStatus::Connected
-                    && row.saved.engine.is_relational()
-            })
-            .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.engine))
-            .collect();
-        self.model.begin_nav_search(generation, &targets);
-        if targets.is_empty() {
-            return;
-        }
-        let (handle, abort) = futures::future::AbortHandle::new_pair();
-        self.nav_search_abort = Some(handle.clone());
-        let services = Arc::clone(&self.services);
-        let gate = Arc::clone(&self.nav_gate);
-        let view = cx.entity().downgrade();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let needle = trimmed.clone();
-        // 连接之间并发（最多 4 条），每条完成就送回界面合并；失败、超时、会话丢失都按连接报告。
-        jobs::runtime().spawn(futures::future::Abortable::new(async move {
-            use futures::StreamExt;
-            let reads = futures::stream::iter(targets).map(|(conn_id, conn_name, engine)| {
-                let services = Arc::clone(&services);
-                let gate = Arc::clone(&gate);
-                let needle = needle.clone();
-                async move {
-                    let result = match services.connections.catalog_session(&conn_id) {
-                        None => crate::catalog::read::CatalogSearch::failed("", crate::catalog::read::read_failure("连接已断开，重新连接后再搜索")),
-                        Some(session) => {
-                            let read = async move { crate::catalog::read::search_catalog_objects(&session, engine, &needle).await };
-                            crate::catalog::nav_read::limited_metadata(gate, &conn_id, read)
-                                .await
-                                .unwrap_or_else(|error| crate::catalog::read::CatalogSearch::failed("", error))
-                        }
-                    };
-                    (conn_id, conn_name, engine, result)
-                }
-            });
-            let reads = reads.buffer_unordered(4);
-            futures::pin_mut!(reads);
-            while let Some(item) = reads.next().await {
-                if tx.send(item).await.is_err() {
-                    return;
-                }
+    /// 统一对象搜索：侧栏与命令面板共用同一模型；只读取已打开会话，不自动连接、不执行写操作。
+    fn pump_object_search(&mut self, cx: &mut Context<Self>) {
+        while let Some(dispatch) = self.model.take_object_search_dispatch() {
+            if let Some(previous) = self.object_search_abort.take() {
+                previous.abort();
             }
-        }, abort));
-        cx.spawn(async move |_, cx| {
-            while let Some((conn_id, conn_name, engine, result)) = rx.recv().await {
-                let mut alive = false;
+            if dispatch.targets.is_empty() {
+                continue;
+            }
+            let (handle, abort) = futures::future::AbortHandle::new_pair();
+            self.object_search_abort = Some(handle);
+            let services = Arc::clone(&self.services);
+            let gate = Arc::clone(&self.nav_gate);
+            let view = cx.entity().downgrade();
+            let generation = dispatch.generation;
+            let query = dispatch.query;
+            let targets = dispatch.targets;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            jobs::runtime().spawn(futures::future::Abortable::new(async move {
+                use futures::StreamExt;
+                let reads = futures::stream::iter(targets).map(|target| {
+                    let services = Arc::clone(&services);
+                    let gate = Arc::clone(&gate);
+                    let query = query.clone();
+                    async move {
+                        let result = match services.connections.catalog_session(&target.connection_id) {
+                            Some(session) => {
+                                let request = crate::catalog::search::SearchRequest::new(query);
+                                let read = async move {
+                                    crate::catalog::search::search_session(&session, target.engine, &request).await
+                                };
+                                crate::catalog::nav_read::limited_metadata(gate, &target.connection_id, read)
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        crate::catalog::search::EngineSearchResult::failed(
+                                            crate::catalog::search::SearchFailure::new(
+                                                "",
+                                                crate::catalog::search::SearchFailureKind::Unavailable,
+                                                None,
+                                            ),
+                                        )
+                                    })
+                            }
+                            None => crate::catalog::search::EngineSearchResult::failed(
+                                crate::catalog::search::SearchFailure::new(
+                                    "",
+                                    crate::catalog::search::SearchFailureKind::Unavailable,
+                                    None,
+                                ),
+                            ),
+                        };
+                        crate::catalog::search::ConnectionSearchPart::searched(
+                            &target.connection_id,
+                            &target.connection_name,
+                            target.engine,
+                            result,
+                        )
+                    }
+                });
+                let reads = reads.buffer_unordered(4);
+                futures::pin_mut!(reads);
+                while let Some(part) = reads.next().await {
+                    if tx.send(part).await.is_err() {
+                        return;
+                    }
+                }
+            }, abort));
+            cx.spawn(async move |_, cx| {
+                while let Some(part) = rx.recv().await {
+                    let mut alive = false;
+                    cx.update(|cx| {
+                        let Some(view) = view.upgrade() else { return };
+                        alive = true;
+                        view.update(cx, |this, cx| {
+                            if this.model.apply_object_search_part(generation, part) {
+                                cx.notify();
+                            }
+                        });
+                    });
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        while let Some(dispatch) = self.model.take_object_search_more() {
+            let services = Arc::clone(&self.services);
+            let gate = Arc::clone(&self.nav_gate);
+            let view = cx.entity().downgrade();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            jobs::runtime().spawn(async move {
+                let result = match services.connections.catalog_session(&dispatch.connection_id) {
+                    Some(session) => {
+                        let request = crate::catalog::search::SearchRequest::new(dispatch.query.clone());
+                        let read = async {
+                            crate::catalog::search::search_session_more(
+                                &session,
+                                dispatch.engine,
+                                &request,
+                                &dispatch.database,
+                                dispatch.offset,
+                                0,
+                            )
+                            .await
+                        };
+                        crate::catalog::nav_read::limited_metadata(gate, &dispatch.connection_id, read)
+                            .await
+                            .unwrap_or_else(|_| {
+                                crate::catalog::search::EngineSearchResult::failed(
+                                    crate::catalog::search::SearchFailure::new(
+                                        &dispatch.database,
+                                        crate::catalog::search::SearchFailureKind::Unavailable,
+                                        None,
+                                    ),
+                                )
+                            })
+                    }
+                    None => crate::catalog::search::EngineSearchResult::failed(
+                        crate::catalog::search::SearchFailure::new(
+                            &dispatch.database,
+                            crate::catalog::search::SearchFailureKind::Unavailable,
+                            None,
+                        ),
+                    ),
+                };
+                let _ = tx.send((dispatch.generation, dispatch.connection_id, dispatch.database, result));
+            });
+            cx.spawn(async move |_, cx| {
+                let Ok((generation, connection_id, database, result)) = rx.await else { return };
                 cx.update(|cx| {
                     let Some(view) = view.upgrade() else { return };
-                    alive = true;
                     view.update(cx, |this, cx| {
-                        if handle.is_aborted() {
-                            return;
-                        }
-                        if this.model.apply_search_result(generation, &trimmed, (conn_id, conn_name, engine), result) {
-                            this.sync_navigation_index(cx);
+                        if this.model.apply_object_search_more(generation, &connection_id, &database, result) {
                             cx.notify();
                         }
                     });
                 });
-                if !alive {
-                    break;
-                }
+            })
+            .detach();
+        }
+    }
+
+    /// 列表命中打开表数据并定位到列：等该表网格首次加载完成后选中这一列。
+    fn apply_pending_column_focus(&mut self, cx: &mut Context<Self>) {
+        let Some((spec, column)) = self.model.pending_column_focus.clone() else { return };
+        let Some(tab_id) = self
+            .model
+            .active_tab()
+            .filter(|tab| tab.kind == WorkItemKind::Table && tab.spec.as_deref() == Some(spec.as_str()))
+            .map(|tab| tab.id.clone())
+        else {
+            return;
+        };
+        let Some(pane) = self.table_panes.get(&tab_id).cloned() else { return };
+        let mut applied = false;
+        pane.update(cx, |pane, cx| {
+            if pane.loaded_len() == 0 {
+                return;
             }
-        })
-        .detach();
-    }
-
-    /// “还有更多，展开”：对一个截断的库按库再取一页命中。
-    fn spawn_search_more(&mut self, request: super::model::SearchMoreRequest, cx: &mut Context<Self>) {
-        let services = Arc::clone(&self.services);
-        let gate = Arc::clone(&self.nav_gate);
-        let view = cx.entity().downgrade();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let ask = request.clone();
-        jobs::runtime().spawn(async move {
-            let result = match services.connections.catalog_session(&ask.connection_id) {
-                None => crate::catalog::read::CatalogSearch::failed(&ask.database, crate::catalog::read::read_failure("连接已断开，重新连接后再搜索")),
-                Some(session) => {
-                    let read = async { crate::catalog::read::search_catalog_database(&session, ask.engine, &ask.query, &ask.database, ask.offset).await };
-                    crate::catalog::nav_read::limited_metadata(gate, &ask.connection_id, read)
-                        .await
-                        .unwrap_or_else(|error| crate::catalog::read::CatalogSearch::failed(&ask.database, error))
-                }
-            };
-            let _ = tx.send(result);
+            let names = pane.with_session(|session| session.column_names());
+            if let Some(index) = names.iter().position(|name| name.eq_ignore_ascii_case(&column)) {
+                pane.with_session(|session| session.select(0, index, false));
+                cx.notify();
+            }
+            applied = true;
         });
-        cx.spawn(async move |_, cx| {
-            let Ok(result) = rx.await else { return };
-            cx.update(|cx| {
-                let Some(view) = view.upgrade() else { return };
-                view.update(cx, |this, cx| {
-                    if this.model.apply_search_more(&request, result) {
-                        this.sync_navigation_index(cx);
-                        cx.notify();
-                    }
-                });
-            });
-        })
-        .detach();
+        if applied {
+            self.model.pending_column_focus = None;
+        }
     }
-
     /// 连接成功的续接动作执行一次；连接失败的留在重试入口里，不丢用户想打开的对象。
     /// 动作只回发起它的工作项：发起项已关闭（或标签 id 被新工作项回收）就丢弃，
     /// 不落回当时活动的其他页签；需要重放的执行先切回原查询工作项。
@@ -4294,6 +4349,7 @@ impl Render for Workbench {
         self.settle_deferred = false;
         // 新打开/切换到的表页签在渲染时按需建立独立网格（实体创建需要真实 Window）。
         self.ensure_visible_table_pane(window, cx);
+        self.apply_pending_column_focus(cx);
         // 唯一的例外：对比页的交接（放入查询页、返回、运行标记）在这里也收一次。只有两次 take 和一次
         // 布尔读取，不遍历、不分配；对比页的按钮直接改它自己的实体，嵌套更新里观察回调还没轮到时，
         // 下一帧仍能拿到交接，关闭窗口的判断也不会读到旧的运行标记。
@@ -4414,6 +4470,7 @@ impl Workbench {
             self.sync_navigation_index(cx);
         }
         self.sync_catalog(cx);
+        self.apply_pending_column_focus(cx);
         let locale = self.model.locale();
         if self.applied_locale != Some(locale) {
             self.applied_locale = Some(locale);

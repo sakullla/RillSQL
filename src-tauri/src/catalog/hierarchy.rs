@@ -295,8 +295,6 @@ pub struct NavRow {
     pub detail: String,
     /// 列是否属于主键。
     pub primary: bool,
-    /// 搜索时这个容器下面命中的对象数（含自身）。不在搜索里为 0。
-    pub search_hits: usize,
     /// Ctrl/⌘ 多选里选中了这一行（只有关系型表可以多选）。
     pub selected: bool,
 }
@@ -308,20 +306,10 @@ pub struct NavTree {
     expanded: BTreeSet<String>,
     focus: Option<String>,
     query: String,
-    saved_expansion: Option<BTreeSet<String>>,
     saved_focus: Option<String>,
-    /// 搜索期间用户手动展开 / 折叠过的容器。搜索词一变就清空，清除搜索后不影响原来的展开现场。
-    search_opened: BTreeSet<String>,
-    search_closed: BTreeSet<String>,
-    /// 只由服务端搜索命中合入、还没被正常读取确认过的节点。清除搜索时撤掉，树回到搜索前的样子。
-    search_provisional: BTreeSet<String>,
     /// Ctrl/⌘ 点击多选的表节点，按选中先后排列（第一张是基准，第二张是对照）。
     selection: Vec<String>,
 }
-
-/// 搜索时容器默认展开的命中上限：命中少就直接摊开，命中多的库先收起并标出命中数，
-/// 避免一个常见词把几百张表一股脑铺满侧栏。
-pub const SEARCH_AUTO_OPEN: usize = 15;
 
 /// 键盘移动后要执行的动作。树自己处理展开状态，其余交给外壳。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,11 +345,7 @@ impl NavTree {
             expanded: BTreeSet::new(),
             focus: None,
             query: String::new(),
-            saved_expansion: None,
             saved_focus: None,
-            search_opened: BTreeSet::new(),
-            search_closed: BTreeSet::new(),
-            search_provisional: BTreeSet::new(),
             selection: Vec::new(),
         }
     }
@@ -427,65 +411,9 @@ impl NavTree {
         &self.query
     }
 
-    /// 是否展开。搜索期间，搜索框架里的容器按搜索自己的展开状态回答。
+    /// 是否展开。
     pub fn is_expanded(&self, id: &str) -> bool {
-        if self.in_search_frame(id) {
-            return self.search_open(id);
-        }
         self.expanded.contains(id)
-    }
-
-    fn searching(&self) -> bool {
-        !self.query.trim().is_empty()
-    }
-
-    fn needle(&self) -> String {
-        self.query.trim().to_lowercase()
-    }
-
-    /// 搜索期间，这个节点是否由筛选逻辑绘制（自己和祖先都没有按名字命中）。
-    /// 命中的对象 / 库下面的子树按普通展开状态绘制，不算在搜索框架里。
-    fn in_search_frame(&self, id: &str) -> bool {
-        if !self.searching() {
-            return false;
-        }
-        let needle = self.needle();
-        let mut current = Some(id.to_owned());
-        while let Some(at) = current {
-            let Some(node) = self.nodes.get(&at) else { return false };
-            if Self::name_hits(node, &needle) {
-                return false;
-            }
-            current = node.parent.clone();
-        }
-        true
-    }
-
-    /// 搜索框架里容器的展开状态：用户的选择优先；默认连接展开，命中不多的容器展开。
-    fn search_open(&self, id: &str) -> bool {
-        if self.search_closed.contains(id) {
-            return false;
-        }
-        if self.search_opened.contains(id) {
-            return true;
-        }
-        let Some(node) = self.nodes.get(id) else { return false };
-        // 只在库这一层按命中数决定收不收：库展开后，模式与“表 / 视图”分组跟着展开，不用再点一层。
-        // 用户搜索前已经展开的库（正在用的库）不收起：否则子串命中一多，这个库的命中反而一个都看不到（R4）。
-        match node.kind {
-            NavKind::Database => self.expanded.contains(id) || self.subtree_hit_count(id, &self.needle()) <= SEARCH_AUTO_OPEN,
-            _ => true,
-        }
-    }
-
-    fn set_search_open(&mut self, id: &str, open: bool) {
-        if open {
-            self.search_closed.remove(id);
-            self.search_opened.insert(id.to_owned());
-        } else {
-            self.search_opened.remove(id);
-            self.search_closed.insert(id.to_owned());
-        }
     }
 
     pub fn focus_node(&self) -> Option<&NavNode> {
@@ -523,10 +451,6 @@ impl NavTree {
             }
         }
         self.expanded.retain(|id| self.nodes.contains_key(id));
-        // 重建过的连接里，节点要么已经不在，要么来自真实读取：都不再算搜索临时节点。
-        let nodes = &self.nodes;
-        self.search_provisional
-            .retain(|id| nodes.get(id).is_some_and(|node| !changed.contains(&node.connection_id)));
         if self.focus.as_deref().is_some_and(|id| !self.nodes.contains_key(id)) {
             self.focus = self
                 .visible()
@@ -854,11 +778,6 @@ impl NavTree {
         if !node.expandable {
             return false;
         }
-        if self.in_search_frame(id) {
-            let open = self.search_open(id);
-            self.set_search_open(id, !open);
-            return true;
-        }
         if self.expanded.remove(id) {
             return true;
         }
@@ -885,11 +804,6 @@ impl NavTree {
     }
 
     pub fn collapse(&mut self, id: &str) -> bool {
-        if self.in_search_frame(id) {
-            let was = self.search_open(id);
-            self.set_search_open(id, false);
-            return was;
-        }
         self.expanded.remove(id)
     }
 
@@ -898,15 +812,6 @@ impl NavTree {
     }
 
     pub fn collapse_all(&mut self) -> bool {
-        if self.searching() {
-            // 搜索中「全部折叠」只收起搜索结果的层级，清除搜索后原来的展开现场照旧恢复。
-            let frame: Vec<String> = self.nodes.keys().filter(|id| self.in_search_frame(id)).cloned().collect();
-            self.search_opened.clear();
-            for id in frame {
-                self.search_closed.insert(id);
-            }
-            return true;
-        }
         if self.expanded.is_empty() {
             return false;
         }
@@ -1497,11 +1402,6 @@ impl NavTree {
 
     /// 记录展开意图：节点还没读进树时也保留，下一次 apply 有这条连接就会展开。
     pub fn expand_reserved(&mut self, id: &str) -> bool {
-        if self.in_search_frame(id) {
-            let was = self.search_open(id);
-            self.set_search_open(id, true);
-            return !was;
-        }
         self.expanded.insert(id.to_owned())
     }
 
@@ -1537,15 +1437,16 @@ impl NavTree {
     pub fn visible_under(&self, root_id: &str) -> Vec<NavRow> {
         let mut rows = Vec::new();
         let needle = self.query.trim().to_lowercase();
-        let expanded = if needle.is_empty() { self.expanded.contains(root_id) } else { self.search_open(root_id) };
-        if expanded {
-            if let Some(root) = self.nodes.get(root_id) {
+        if let Some(root) = self.nodes.get(root_id) {
+            if !needle.is_empty() {
                 for child in &root.children {
-                    if needle.is_empty() {
-                        self.walk(child, 0, &mut rows);
-                    } else {
-                        self.walk_filtered(child, 0, &needle, &mut rows);
-                    }
+                    self.walk_filtered(child, 0, &needle, &mut rows);
+                }
+                return rows;
+            }
+            if self.expanded.contains(root_id) {
+                for child in &root.children {
+                    self.walk(child, 0, &mut rows);
                 }
             }
         }
@@ -1576,19 +1477,17 @@ impl NavTree {
             && node.name.to_lowercase().contains(needle)
     }
 
-    /// 子树里按名字命中的节点数（命中的节点自己算一个，不再往下数）。
-    fn subtree_hit_count(&self, id: &str, needle: &str) -> usize {
-        let Some(node) = self.nodes.get(id) else { return 0 };
+    fn subtree_has_hit(&self, id: &str, needle: &str) -> bool {
+        let Some(node) = self.nodes.get(id) else { return false };
         if Self::name_hits(node, needle) {
-            return 1;
+            return true;
         }
-        node.children.iter().map(|child| self.subtree_hit_count(child, needle)).sum()
+        node.children.iter().any(|child| self.subtree_has_hit(child, needle))
     }
 
     fn walk_filtered(&self, id: &str, depth: usize, needle: &str, rows: &mut Vec<NavRow>) {
         let Some(node) = self.nodes.get(id) else { return };
         if Self::name_hits(node, needle) {
-            // 命中的对象、库、模式本身照常显示，按普通展开状态浏览：展开对象看列，展开库看全部内容。
             let at = rows.len();
             self.walk(id, depth, rows);
             if let Some(row) = rows.get_mut(at) {
@@ -1596,17 +1495,13 @@ impl NavTree {
             }
             return;
         }
-        let hits = self.subtree_hit_count(id, needle);
-        if hits == 0 {
+        if !self.subtree_has_hit(id, needle) {
             return;
         }
-        let open = self.search_open(id);
-        let mut row = self.row_of(node, depth, open);
-        row.search_hits = hits;
+        // 本地过滤只收窄已加载的树：命中的节点连同祖先出现，祖先在过滤结果里展开；
+        // 不改动真实的展开状态，清除过滤后原样恢复。
+        let row = self.row_of(node, depth, true);
         rows.push(row);
-        if !open {
-            return;
-        }
         for child in &node.children {
             self.walk_filtered(child, depth + 1, needle, rows);
         }
@@ -1641,7 +1536,6 @@ impl NavTree {
             loaded: node.loaded,
             detail: if matches!(node.kind, NavKind::Column | NavKind::Index) { node.cursor.clone().unwrap_or_default() } else { String::new() },
             primary: node.primary,
-            search_hits: 0,
             selected: self.is_selected(&node.id),
         }
     }
@@ -1703,11 +1597,6 @@ impl NavTree {
         let Some(node) = self.nodes.get(id).cloned() else { return NavAction::None };
         match node.kind {
             NavKind::Connection | NavKind::Database | NavKind::Schema | NavKind::Group => {
-                if self.in_search_frame(&node.id) {
-                    // 搜索结果只包含已读到的节点：展开即可，不发按需读取。
-                    self.set_search_open(&node.id, true);
-                    return NavAction::None;
-                }
                 if self.expanded.insert(node.id.clone()) {
                     NavAction::Load(node.id.clone())
                 } else {
@@ -1752,11 +1641,6 @@ impl NavTree {
             kind,
             NavKind::Connection | NavKind::Database | NavKind::Schema | NavKind::Group | NavKind::ColumnGroup | NavKind::IndexGroup
         );
-        if containers && expandable && self.in_search_frame(id) {
-            let open = self.search_open(id);
-            self.set_search_open(id, !open);
-            return NavAction::None;
-        }
         if containers && expandable {
             if self.expanded.remove(id) {
                 return NavAction::None;
@@ -1773,12 +1657,7 @@ impl NavTree {
     /// 左方向键：已展开就折叠，否则回到父节点。
     pub fn retreat(&mut self, id: &str) -> NavAction {
         let Some(node) = self.nodes.get(id).cloned() else { return NavAction::None };
-        if node.expandable && self.in_search_frame(&node.id) {
-            if self.search_open(&node.id) {
-                self.set_search_open(&node.id, false);
-                return NavAction::None;
-            }
-        } else if node.expandable && self.expanded.remove(&node.id) {
+        if node.expandable && self.expanded.remove(&node.id) {
             return NavAction::None;
         }
         match node.parent {
@@ -1790,165 +1669,33 @@ impl NavTree {
         }
     }
 
-    /// 将服务端按关键字检索到的对象合入目录树：不覆盖已有分页游标与 `has_more`，
-    /// 让未展开库或第 100+ 页以外的表立即可见、可点击打开。
-    pub fn merge_search_hits(
-        &mut self,
-        connection_id: &str,
-        connection_name: &str,
-        engine: Engine,
-        hits: &[(String, String, ObjectRow)],
-    ) -> bool {
-        if hits.is_empty() {
-            return false;
-        }
-        let root_id = connection_node_id(connection_id);
-        if !self.nodes.contains_key(&root_id) {
-            return false;
-        }
-        let connection = NavConnection::new(connection_id.to_owned(), connection_name.to_owned(), engine, ConnStatus::Connected);
-        let mut added = false;
-        for (database, schema, object) in hits {
-            let scope_id = if !engine.shows_databases() {
-                root_id.clone()
-            } else {
-                let db_id = database_node_id(connection_id, database);
-                if !self.nodes.contains_key(&db_id) {
-                    let mut db_node = NavNode::new(NavKind::Database, db_id.clone(), database.clone());
-                    db_node.path = format!("{connection_name} / {database}");
-                    db_node.connection_id = connection_id.to_owned();
-                    db_node.connection_name = connection_name.to_owned();
-                    db_node.engine = engine;
-                    db_node.database = database.clone();
-                    db_node.name = database.clone();
-                    db_node.expandable = true;
-                    db_node.unloaded = engine.shows_schemas();
-                    self.attach(&root_id, db_node);
-                    self.search_provisional.insert(db_id.clone());
-                }
-                if engine.shows_schemas() && !schema.is_empty() {
-                    let sc_id = schema_node_id(connection_id, database, schema);
-                    if !self.nodes.contains_key(&sc_id) {
-                        let mut sc_node = NavNode::new(NavKind::Schema, sc_id.clone(), schema.clone());
-                        sc_node.path = format!("{connection_name} / {database} / {schema}");
-                        sc_node.connection_id = connection_id.to_owned();
-                        sc_node.connection_name = connection_name.to_owned();
-                        sc_node.engine = engine;
-                        sc_node.database = database.clone();
-                        sc_node.schema = schema.clone();
-                        sc_node.name = schema.clone();
-                        sc_node.expandable = true;
-                        self.attach(&db_id, sc_node);
-                        self.search_provisional.insert(sc_id.clone());
-                    }
-                    sc_id
-                } else {
-                    db_id
-                }
-            };
-            let group_id = group_node_id(connection_id, database, schema, object.kind);
-            if !self.nodes.contains_key(&group_id) {
-                let mut group = NavNode::new(NavKind::Group, group_id.clone(), String::new());
-                group.label_key = Some(kind_label_key(object.kind));
-                group.path = schema_path(connection_name, database, schema, object.kind);
-                group.connection_id = connection_id.to_owned();
-                group.connection_name = connection_name.to_owned();
-                group.engine = engine;
-                group.database = database.clone();
-                group.schema = schema.clone();
-                group.name = kind_name(object.kind).to_owned();
-                group.object_kind = Some(object.kind);
-                group.expandable = true;
-                group.unloaded = true;
-                group.paged = true;
-                self.attach(&scope_id, group);
-                self.search_provisional.insert(group_id.clone());
-            }
-            let object_id = object_node_id(connection_id, database, schema, object);
-            if self.nodes.contains_key(&object_id) {
-                continue;
-            }
-            let node = self.object_node(&connection, database, schema, object, &object_id);
-            self.attach(&group_id, node);
-            self.search_provisional.insert(object_id);
-            added = true;
-        }
-        if added && !self.query.is_empty() && self.focus.is_none() {
-            self.focus = self.visible().first().map(|row| row.id.clone());
-        }
-        added
-    }
-
-    /// 搜索：先记住展开与焦点，清除后原样恢复。
+    /// 本地树过滤：只按名称收窄已加载的节点，不改动真实展开状态，也不发服务端搜索。
     pub fn search(&mut self, query: &str) -> bool {
         let trimmed = query.trim().to_owned();
         if trimmed == self.query {
             return false;
         }
         if self.query.is_empty() && !trimmed.is_empty() {
-            self.saved_expansion = Some(self.expanded.clone());
             self.saved_focus = self.focus.clone();
         }
         self.query = trimmed;
-        self.search_opened.clear();
-        self.search_closed.clear();
         if !self.query.is_empty() {
             self.focus = self.visible().first().map(|row| row.id.clone());
-        } else {
-            self.restore_view();
-        }
-        true
-    }
-
-    /// 清除搜索：恢复搜索前的展开与焦点，并撤掉只由搜索命中合入的节点。
-    pub fn clear_search(&mut self) -> bool {
-        let cleared = self.search("");
-        let pruned = self.prune_search_provisional();
-        cleared || pruned
-    }
-
-    /// 仍未被正常读取确认的搜索合入节点数量。
-    pub fn search_provisional_count(&self) -> usize {
-        self.search_provisional.iter().filter(|id| self.nodes.contains_key(*id)).count()
-    }
-
-    /// 节点被正常读取（展开、分页、读详情）确认：它和它的祖先都不再是搜索临时节点。
-    fn confirm_loaded(&mut self, id: &str) {
-        if self.search_provisional.is_empty() {
-            return;
-        }
-        let mut current = Some(id.to_owned());
-        while let Some(node_id) = current {
-            self.search_provisional.remove(&node_id);
-            current = self.nodes.get(&node_id).and_then(|node| node.parent.clone());
-        }
-    }
-
-    fn prune_search_provisional(&mut self) -> bool {
-        let ids = std::mem::take(&mut self.search_provisional);
-        let mut removed = false;
-        for id in ids {
-            if self.nodes.contains_key(&id) {
-                self.remove_subtree(&id);
-                removed = true;
-            }
-        }
-        if removed && self.focus.as_deref().is_some_and(|id| !self.nodes.contains_key(id)) {
-            self.focus = self.roots.first().cloned();
-        }
-        removed
-    }
-
-    fn restore_view(&mut self) {
-        if let Some(expansion) = self.saved_expansion.take() {
-            self.expanded = expansion;
-        }
-        if let Some(focus) = self.saved_focus.take() {
+        } else if let Some(focus) = self.saved_focus.take() {
             if focus.is_empty() || self.nodes.contains_key(&focus) {
                 self.focus = Some(focus);
             }
         }
+        true
     }
+
+    /// 清除本地过滤：恢复过滤前的焦点；树结构与展开状态从未被过滤改动。
+    pub fn clear_search(&mut self) -> bool {
+        self.search("")
+    }
+
+    /// 正常读取确认（旧服务端搜索临时节点已移除，保留为空以不动读取路径）。
+    fn confirm_loaded(&mut self, _id: &str) {}
 
     /// 当前焦点节点的对象身份；搜索命中或树里选中的行都可以用。
     pub fn focused_object(&self) -> Option<ObjectKey> {
@@ -2632,36 +2379,4 @@ mod tests {
         assert_eq!(tree.visible().len(), 1);
     }
 
-    #[test]
-    fn server_search_hits_merge_objects_beyond_initial_page_without_losing_pagination() {
-        let mut group = schema("", (0..100).map(|ix| table(&format!("alpha_table_{ix:03}"))).collect());
-        group.total = 250;
-        group.kind_reports = vec![KindReport {
-            kind: ObjectKind::Table,
-            total: 250,
-            error: None,
-        }];
-        let mut conn = NavConnection::new("uat", "demo-uat", Engine::Mysql, ConnStatus::Connected);
-        conn.databases = vec![database("sales_business", vec![group])];
-
-        let mut tree = NavTree::new();
-        tree.apply(&[conn]);
-        tree.expand(&connection_node_id("uat"));
-        tree.expand(&database_node_id("uat", "sales_business"));
-
-        // 第 140 张表尚未分页加载时，合并服务端搜索命中能够立即定位到它，且保留原有的 has_more 标记。
-        let hits = vec![(
-            "sales_business".to_owned(),
-            String::new(),
-            table("workshop_driver_ranking"),
-        )];
-        assert!(tree.merge_search_hits("uat", "demo-uat", Engine::Mysql, &hits));
-
-        let db_id = database_node_id("uat", "sales_business");
-        let db_node = tree.node(&db_id).expect("库节点");
-        assert!(db_node.has_more, "合并搜索命中不能破坏未读完分页的 has_more 标记");
-        let group_id = group_node_id("uat", "sales_business", "", ObjectKind::Table);
-        tree.expand(&group_id);
-        assert!(tree.visible().iter().any(|row| row.label == "workshop_driver_ranking"));
-    }
 }

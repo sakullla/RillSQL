@@ -42,6 +42,74 @@ pub enum LinkStatus {
     Failed,
 }
 
+/// 连接最近一次失败的类别：缺密码、认证失败、网络失败与其它失败分开；
+/// 界面据此从现有四态派生 ConnectionUiState。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionFailureKind {
+    MissingPassword,
+    AuthFailed,
+    Network,
+    Other,
+}
+
+/// 资源管理器、上下文栏等共用的连接状态派生。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionUiState {
+    Disconnected,
+    Connecting,
+    Connected,
+    NeedsPassword,
+    AuthFailed,
+    Failed,
+}
+
+/// 传给外壳上下文栏的连接状态视图：与资源管理器同一派生，带当前失败类别的文案键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionHealth {
+    pub state: ConnectionUiState,
+    pub label_key: &'static str,
+}
+
+impl PartialEq<LinkStatus> for ConnectionHealth {
+    fn eq(&self, other: &LinkStatus) -> bool {
+        match other {
+            LinkStatus::Connected => self.state == ConnectionUiState::Connected,
+            LinkStatus::Connecting => self.state == ConnectionUiState::Connecting,
+            LinkStatus::Disconnected => self.state == ConnectionUiState::Disconnected,
+            LinkStatus::Failed => self.state.is_failure(),
+        }
+    }
+}
+
+impl ConnectionUiState {
+    pub fn label_key(self) -> &'static str {
+        match self {
+            ConnectionUiState::Disconnected => "ui.conn.notConnected",
+            ConnectionUiState::Connecting => "ui.conn.connecting",
+            ConnectionUiState::Connected => "connections.status.connected",
+            ConnectionUiState::NeedsPassword => "connections.status.needsPassword",
+            ConnectionUiState::AuthFailed => "connections.status.authFailed",
+            ConnectionUiState::Failed => "connections.status.error",
+        }
+    }
+
+    pub fn is_failure(self) -> bool {
+        matches!(self, ConnectionUiState::NeedsPassword | ConnectionUiState::AuthFailed | ConnectionUiState::Failed)
+    }
+}
+
+/// 从测试报告派生失败类别：以失败阶段为准，不在驱动错误码上猜。
+pub fn connection_failure_kind(report: &TestReport) -> ConnectionFailureKind {
+    if let Some(rejected) = credential_failure(report) {
+        return if rejected { ConnectionFailureKind::AuthFailed } else { ConnectionFailureKind::MissingPassword };
+    }
+    match report.stages.iter().find(|stage| matches!(stage.status, StageStatus::Err | StageStatus::Wait)).map(|stage| stage.kind) {
+        Some(StageKind::DatabaseAuthentication) => ConnectionFailureKind::AuthFailed,
+        Some(StageKind::Network | StageKind::ServerVersion) => ConnectionFailureKind::Network,
+        _ => ConnectionFailureKind::Other,
+    }
+}
+
 /// 字段级问题：field 是草稿里的字段名（host / port / ssh_host …），key 是通用文案，
 /// detail 是具体原文（测试失败消息、服务端字段消息），空表示只有通用文案。
 #[derive(Clone, Debug)]
@@ -88,6 +156,8 @@ pub struct ConnectionPage {
     /// 每条连接最近一次连接失败的原因。状态栏的提示会被下一条消息覆盖，
     /// 这里按连接留住，资源管理器在失败的连接下面直接写出原因。连上后清掉。
     pub failures: BTreeMap<String, String>,
+    /// 每条连接最近一次失败的类别（缺密码/认证/网络/其它），用于统一状态派生。
+    pub failure_kinds: BTreeMap<String, ConnectionFailureKind>,
     /// 最近一次打开失败是因为缺密码（false）或密码被拒绝（true）：外壳据此弹出密码输入框，
     /// 取走后清空。
     pub credential_prompt: Option<(String, bool)>,
@@ -395,6 +465,44 @@ impl ConnectionPage {
         self.status.get(id).copied().unwrap_or(LinkStatus::Disconnected)
     }
 
+    /// 统一的连接界面状态：四态 + 失败类别 + 凭据提示派生；
+    /// 只读/环境标记由连接记录单独叠加，不混进状态枚举。
+    pub fn connection_ui_state(&self, id: &str) -> ConnectionUiState {
+        match self.row_status(id) {
+            LinkStatus::Connected => ConnectionUiState::Connected,
+            LinkStatus::Connecting => ConnectionUiState::Connecting,
+            LinkStatus::Disconnected => ConnectionUiState::Disconnected,
+            LinkStatus::Failed => match self.failure_kinds.get(id).copied().unwrap_or(ConnectionFailureKind::Other) {
+                ConnectionFailureKind::MissingPassword => ConnectionUiState::NeedsPassword,
+                ConnectionFailureKind::AuthFailed => ConnectionUiState::AuthFailed,
+                ConnectionFailureKind::Network | ConnectionFailureKind::Other => ConnectionUiState::Failed,
+            },
+        }
+    }
+
+    /// 上下文栏/资源管理器共用的连接状态视图（状态 + 当前失败类别文案键）。
+    pub fn connection_health(&self, id: &str) -> ConnectionHealth {
+        ConnectionHealth {
+            state: self.connection_ui_state(id),
+            label_key: self.connection_state_label_key(id),
+        }
+    }
+
+    /// 统一状态对应的文案键；Failed 再按失败类别区分网络失败与其它。
+    pub fn connection_state_label_key(&self, id: &str) -> &'static str {
+        match self.connection_ui_state(id) {
+            ConnectionUiState::Connected => "connections.status.connected",
+            ConnectionUiState::Connecting => "ui.conn.connecting",
+            ConnectionUiState::Disconnected => "ui.conn.notConnected",
+            ConnectionUiState::NeedsPassword => "connections.status.needsPassword",
+            ConnectionUiState::AuthFailed => "connections.status.authFailed",
+            ConnectionUiState::Failed => match self.failure_kinds.get(id).copied() {
+                Some(ConnectionFailureKind::Network) => "connections.status.networkFailed",
+                _ => "connections.status.error",
+            },
+        }
+    }
+
     /// 测试失败落到具体字段。只给一条：第一个失败/等待阶段决定用户下一步该改哪个字段。
     fn failure_issues(report: &TestReport, draft: Option<&ConnectionDraft>) -> Vec<FieldIssue> {
         let Some(draft) = draft else { return Vec::new() };
@@ -440,8 +548,6 @@ impl ConnectionPage {
         if running_is_mine {
             self.test_running_generation = None;
         }
-        // 状态按屏幕上的草稿归属，不按列表选中行：新建草稿的测试不该标记到别的连接上。
-        let row_id = self.editor.as_ref().and_then(|draft| draft.id.clone());
         match report {
             Ok(report) => {
                 self.message_detail = report.summary.clone().unwrap_or_default();
@@ -452,14 +558,10 @@ impl ConnectionPage {
                 });
                 self.test_report = Some(report.clone());
                 match report.status {
-                    // 测试成功只说明这份配置能连上，不等于已经建立会话：不写 Connected。
+                    // 测试结论只属于表单：成功不等于建立会话，失败也不覆盖已连接会话或资源管理器状态。
                     TestStatus::Ok | TestStatus::Wait => self.issues.clear(),
                     TestStatus::Err => {
                         self.issues = Self::failure_issues(&report, self.editor.as_ref());
-                        if let Some(id) = row_id {
-                            self.status.insert(id.clone(), LinkStatus::Failed);
-                            self.failures.insert(id, failure_reason(&report));
-                        }
                     }
                 }
             }
@@ -468,10 +570,6 @@ impl ConnectionPage {
                 self.message_key = Some("connections.status.error");
                 self.issues.clear();
                 self.test_report = None;
-                if let Some(id) = row_id {
-                    self.status.insert(id.clone(), LinkStatus::Failed);
-                    self.failures.insert(id, self.message_detail.clone());
-                }
             }
         }
         self.executed_sql = false;
@@ -489,18 +587,25 @@ impl ConnectionPage {
                 // 成功提示说连上了哪条连接；最后一个检查阶段的内部说明（如 foreign_keys ON）不放进状态栏。
                 let name = self.rows.iter().find(|row| row.saved.id == id).map(|row| row.saved.name.clone()).unwrap_or_default();
                 self.failures.remove(&id);
+                self.failure_kinds.remove(&id);
+                if self.credential_prompt.as_ref().is_some_and(|(prompt_id, _)| prompt_id == &id) {
+                    self.credential_prompt = None;
+                }
                 self.status.insert(id, LinkStatus::Connected);
                 self.message_key = Some("connections.status.connected");
                 self.message_detail = if name.is_empty() { String::new() } else { format!("· {name}") };
             }
             Ok(outcome) => {
-                self.credential_prompt = credential_failure(&outcome.report).map(|rejected| (id.clone(), rejected));
+                let credential = credential_failure(&outcome.report);
+                self.credential_prompt = credential.map(|rejected| (id.clone(), rejected));
+                self.failure_kinds.insert(id.clone(), connection_failure_kind(&outcome.report));
                 self.failures.insert(id.clone(), failure_reason(&outcome.report));
                 self.status.insert(id, LinkStatus::Failed);
                 self.message_key = Some("connections.status.error");
                 self.message_detail = outcome.report.summary.or(outcome.report.hint).unwrap_or_default();
             }
             Err(detail) => {
+                self.failure_kinds.insert(id.clone(), ConnectionFailureKind::Other);
                 self.failures.insert(id.clone(), detail.clone());
                 self.status.insert(id, LinkStatus::Failed);
                 self.message_key = Some("connections.status.error");
