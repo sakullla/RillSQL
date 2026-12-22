@@ -1344,7 +1344,7 @@ fn long_copy_is_truncated_but_fully_available_and_never_holds_neighbours(cx: &mu
         assert!(f32::from(target.origin.x + target.size.width) <= width + 0.5);
         let sidebar = window.find("sidebar").bounds();
         assert!(f32::from(sidebar.origin.x + sidebar.size.width) <= width + 0.5);
-        assert!(f32::from(sidebar.size.width) <= 234.);
+        assert!(f32::from(sidebar.size.width) <= super::layout::SIDEBAR_DEFAULT + 0.5);
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1790,7 +1790,7 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
             if width > 640. {
                 assert!(content_width < viewport - 1., "{note}: 停靠侧栏时内容宽应小于窗口视口宽 {viewport}");
             } else {
-                assert!((content_width - viewport).abs() < 0.5, "{note}: 零活动栏覆盖侧栏时内容宽等于视口宽 {viewport}");
+                assert!((content_width + super::layout::RAIL_WIDTH as f32 - viewport).abs() < 0.5, "{note}: 覆盖侧栏不占内容宽，只扣导航栏（视口 {viewport}）");
             }
             let row_right = f32::from(row.origin.x + row.size.width);
             let body_right = f32::from(body.origin.x + body.size.width);
@@ -4863,7 +4863,7 @@ fn update_offer_routes_to_the_card_and_respects_the_install_gate() {
 /// 历史页的四种非正常状态必须彼此可区分：读取中给骨架，失败给原因与重试，
 /// 无数据与无命中用不同的标题和不同的主操作；主操作沿用 kit 的 38px 缩进。
 /// 两页的分栏阈值都按内容宽度判断，而不是窗口宽度：同一个 900 宽窗口，
-/// 侧栏收起时内容 848（并排），侧栏停靠时内容 618（堆叠）。这样侧栏开合的
+/// 侧栏收起时内容 856（并排），侧栏停靠时内容 608（堆叠）。这样侧栏开合的
 /// 结果与"页面还剩多少可写宽度"一致，不会按窗口宽度给出错误的并排。
 #[gpui_kit::test]
 fn settings_and_history_breakpoints_follow_content_width(cx: &mut gpui_kit::TestAppContext) {
@@ -4871,10 +4871,10 @@ fn settings_and_history_breakpoints_follow_content_width(cx: &mut gpui_kit::Test
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for (width, content, side_by_side, stacks) in [
-        (1360f32, 1126, true, false),
-        (900f32, 900, true, false),
-        (760f32, 760, false, true),
-        (640f32, 640, false, true),
+        (1360f32, 1068, true, false),
+        (900f32, 856, true, false),
+        (760f32, 716, false, true),
+        (640f32, 596, false, true),
     ] {
         let (window, view) = open_workbench_sized(cx, services_at(&dir), false, width, 800.);
         cx.update_window(window, |_, window, cx| {
@@ -6406,16 +6406,14 @@ fn narrow_window_keeps_the_four_entry_rail_and_low_frequency_commands(cx: &mut g
             view.model.set_width(640);
             assert_eq!(
                 view.model.painted().activity_width,
-                0,
-                "零活动栏模式：不再占用左侧固定宽度"
+                super::layout::RAIL_WIDTH,
+                "左侧只占导航栏宽度"
             );
-            assert_eq!(super::layout::RAIL_WIDTH, 0);
             assert!(view.model.painted().occupied_width() <= 640);
         });
     });
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("activity").is_none(), "常驻左侧活动栏已移除");
-        assert!(window.try_find("topbar-nav-compact").is_some(), "侧栏收起时紧凑全局导航在融合顶栏可达");
+        assert!(window.find("activity-rail").visible(), "窄窗口也保留左侧导航栏");
         let expected: Vec<String> = crate::app::model::RAIL_TOP
             .iter()
             .chain(crate::app::model::RAIL_BOTTOM.iter())
@@ -7641,9 +7639,7 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
                 assert!(bottom <= height + 0.5, "{width}: {label} 下方越界 {bottom}");
             };
 
-            assert!(window.try_find("activity").is_none(), "{width}: 常驻活动栏已移除");
-            let nav_id = if view.read(cx).model.shell.sidebar_open { "sidebar-footer-nav" } else { "topbar-nav-compact" };
-            for id in ["toolbar", nav_id, "tabs", "tab-new", "context-bar", "workbench-content", "status"] {
+            for id in ["toolbar", "activity-rail", "tabs", "tab-new", "context-bar", "workbench-content", "status"] {
                 inside(id, rect(id));
             }
             let toolbar = rect("toolbar");
@@ -7651,9 +7647,9 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
             let context = rect("context-bar");
             let content = rect("workbench-content");
             let status = rect("status");
-            // 应用栏 → 独立页签栏 → 工作项上下文栏 → 正文 → 状态栏，各层按顺序不重叠。
-            assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "{width}: 页签栏位于应用栏下方");
-            assert!(f32::from(context.origin.y) >= f32::from(tabs.origin.y + tabs.size.height) - 0.5, "{width}: 上下文栏位于页签栏下方");
+            // 标题栏（内嵌页签）→ 工作项上下文栏 → 正文 → 状态栏，各层按顺序不重叠。
+            assert!(inside_bounds(tabs, toolbar), "{width}: 页签在标题栏内");
+            assert!(f32::from(context.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "{width}: 上下文栏位于标题栏下方");
             assert!(f32::from(toolbar.origin.y + toolbar.size.height) <= f32::from(content.origin.y) + 0.5, "{width}");
             assert!(f32::from(context.origin.y + context.size.height) <= f32::from(status.origin.y) + 0.5, "{width}");
             assert!(f32::from(content.origin.x + content.size.width) <= width + 0.5, "{width}");
@@ -9533,9 +9529,9 @@ fn connections_empty_state_wraps_inside_its_panel_at_every_width(cx: &mut gpui_k
                 window.render_frame(cx);
                 let details: Vec<_> = window.find_all("empty-state-detail").into_iter().filter(|detail| detail.visible()).collect();
                 assert_eq!(details.len(), 1, "{width}: 启动台应只有一个空态说明");
-                // 零活动栏启动台：空态整块落在页面主体里，左缘对齐工作区内容起点（0px）。
+                // 空态整块落在页面主体里，内容从导航栏右侧开始。
                 let content = window.find("workbench-content").bounds();
-                assert!(f32::from(content.origin.x) <= 0.5, "{width}: 零活动栏下内容区从 0px 起算");
+                assert!((f32::from(content.origin.x) - super::layout::RAIL_WIDTH as f32).abs() <= 0.5, "{width}: 内容区从导航栏右侧起算");
                 (details[0].bounds(), f32::from(content.origin.x), f32::from(window.find("workbench").bounds().size.width))
             })
             .unwrap();
@@ -12632,7 +12628,7 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
             });
         });
         let note = format!("{width} {theme} {density} {locale}");
-        let tabs_h = cx.update(|cx| view.read(cx).metrics().tabs_h);
+        let topbar_h = cx.update(|cx| view.read(cx).metrics().topbar_h);
         let (ids, active, titles) = cx.update(|cx| {
             let model = &view.read(cx).model;
             (
@@ -12642,11 +12638,10 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
             )
         });
         assert_eq!(ids.len(), 3, "{note}: 三个工作项");
-        let (toolbar, content, strip, chips, news) = cx
+        let (toolbar, strip, chips, news) = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 let toolbar = window.find("toolbar").bounds();
-                let content = window.find("workbench-content").bounds();
                 let strip = window.find("tabs").bounds();
                 let chips = ids
                     .iter()
@@ -12659,25 +12654,15 @@ fn work_item_tabs_share_one_geometry_and_keep_their_interactions(cx: &mut gpui_k
                         )
                     })
                     .collect::<Vec<_>>();
-                (toolbar, content, strip, chips, window.find("tab-new").bounds())
+                (toolbar, strip, chips, window.find("tab-new").bounds())
             })
             .unwrap();
-        assert!((f32::from(strip.size.height) - tabs_h).abs() < 1.5, "{note}: 独立页签栏高度跟随密度");
-        assert!(f32::from(strip.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "{note}: 页签栏位于应用栏下方");
-        assert!(
-            f32::from(strip.origin.x) >= f32::from(content.origin.x) - 0.5
-                && f32::from(strip.origin.x + strip.size.width) <= f32::from(content.origin.x + content.size.width) + 0.5,
-            "{note}: 页签栏落在工作区内容列内（strip {}..{} content {}..{}）",
-            f32::from(strip.origin.x),
-            f32::from(strip.origin.x + strip.size.width),
-            f32::from(content.origin.x),
-            f32::from(content.origin.x + content.size.width)
-        );
+        assert!(inside_bounds(strip, toolbar), "{note}: 页签在标题栏内 {strip:?} / {toolbar:?}");
+        assert!((f32::from(toolbar.size.height) - topbar_h).abs() < 1.5, "{note}: 标题栏高度跟随密度");
         assert!(f32::from(strip.origin.x + strip.size.width) <= width + 0.5, "{note}: 页签栏不越出视口");
-        let expected_chip_h = f32::from(strip.size.height);
         for (index, (chip, icon, title, close)) in chips.iter().enumerate() {
             let chip_bounds = chip.bounds();
-            assert!((f32::from(chip_bounds.size.height) - expected_chip_h).abs() < 1.5, "{note}: 融合页签高度贴合顶栏内边距");
+            assert!(inside_bounds(chip_bounds, strip) && f32::from(chip_bounds.size.height) >= crate::ui::kit::HitArea::CONTROL - 0.5, "{note}: 页签在标题栏内且够点 {chip_bounds:?}");
             assert!(f32::from(chip_bounds.size.width) <= crate::ui::tabs::TAB_MAX_W + 0.5, "{note}: 长标题不撑破页签");
             let middle = center(chip_bounds);
             for (name, bounds) in [("类型图标", *icon), ("标题", *title), ("关闭", *close)] {
@@ -13292,20 +13277,20 @@ fn opening_a_connected_connection_returns_to_the_workspace_and_reveals_it() {
 }
 
 #[gpui_kit::test]
-fn tab_strip_double_click_url_enter_collapse_all_and_back_navigation_work_cleanly(cx: &mut gpui_kit::TestAppContext) {
+fn tab_strip_new_tab_url_enter_collapse_all_and_back_navigation_work_cleanly(cx: &mut gpui_kit::TestAppContext) {
     cx.executor().allow_parking();
     let dir = std::env::temp_dir().join(format!("rillsql-ux-flows-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1200., 800.);
 
-    // 1) 新建首个查询后，双击标签栏右侧空白区新建第二个查询标签。
+    // 1) 新建首个查询后，点页签右侧的“+”新建第二个查询标签；标题栏空白处留给拖动与最大化窗口。
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| view.perform("new-query", cx));
         window.render_frame(cx);
         assert_eq!(view.read(cx).model.tabs.len(), 1);
-        window.double_click("tabs-empty", cx);
+        window.click("tab-new", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).model.tabs.len(), 2, "双击标签条空白区应新建查询标签");
+        assert_eq!(view.read(cx).model.tabs.len(), 2, "“+”应新建查询标签");
     })
     .unwrap();
 
@@ -16098,21 +16083,21 @@ fn topbar_context_status_no_target_picker_and_unified_tab_dirty_dots(cx: &mut gp
     })
     .unwrap();
 
-    // 应用栏 aria_label 修正且标签计数在独立页签栏可见。
-    let (toolbar_label, picker_count, tabs_outside_bar) = cx
+    // 应用栏 aria_label 修正且标签计数可见。
+    let (toolbar_label, picker_count, tabs_in_bar) = cx
         .update_window(window, |_, window, _| {
             let toolbar = window.find("toolbar").bounds();
             let tabs = window.find("tabs").bounds();
             (
                 window.find("toolbar").label().map(str::to_owned),
                 window.try_find("tab-picker-count").is_some(),
-                f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5,
+                inside_bounds(tabs, toolbar),
             )
         })
         .unwrap();
     assert_ne!(toolbar_label.as_deref(), Some("新建查询"), "应用栏 aria_label 不再误写为新建查询");
     assert!(picker_count, "多标签时标签列表按钮显示计数");
-    assert!(tabs_outside_bar, "工作区页签已移入应用栏下方的独立页签栏");
+    assert!(tabs_in_bar, "工作区页签内嵌在标题栏");
     assert!(cx.update_window(window, |_, window, _| window.try_find("status-target").is_none()).unwrap(), "状态栏不再重复目标或目标选择动作");
 
     // 点击“无目标”上下文栏目标应打开查询目标选择器。
@@ -16559,8 +16544,8 @@ fn manual_default_starts_a_transaction_and_restarts_after_commit(cx: &mut gpui_k
 }
 
 #[gpui_kit::test]
-fn zero_rail_overlay_sidebar_and_integrated_topbar_tabs(cx: &mut gpui_kit::TestAppContext) {
-    let dir = std::env::temp_dir().join(format!("rillsql-zero-rail-{}", uuid::Uuid::new_v4()));
+fn one_rail_and_titlebar_tabs_leave_a_single_toolbar_row_above_the_editor(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-rail-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
     cx.update(|cx| {
@@ -16569,28 +16554,26 @@ fn zero_rail_overlay_sidebar_and_integrated_topbar_tabs(cx: &mut gpui_kit::TestA
             view.perform("new-query", cx);
         });
     });
+    let rail_w = super::layout::RAIL_WIDTH as f32;
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("activity").is_none(), "常驻活动栏已移除");
-        let scrim = window.find("sidebar-scrim").bounds();
-        let overlay = window.find("sidebar-overlay").bounds();
-        assert!(f32::from(scrim.origin.x).abs() <= 0.5, "窄窗遮罩左缘应从 0px 起算，实际 {}", f32::from(scrim.origin.x));
-        assert!(f32::from(overlay.origin.x).abs() <= 0.5, "窄窗覆盖侧栏左缘应从 0px 起算，实际 {}", f32::from(overlay.origin.x));
+        let rail = window.find("activity-rail").bounds();
+        assert!((f32::from(rail.size.width) - rail_w).abs() <= 0.5, "导航栏宽度与布局一致");
+        for id in ["sidebar-scrim", "sidebar-overlay"] {
+            let left = f32::from(window.find(id).bounds().origin.x);
+            assert!((left - rail_w).abs() <= 0.5, "{id} 不盖住导航栏，实际左缘 {left}");
+        }
         let toolbar = window.find("toolbar").bounds();
-        let tabs = window.find("tabs").bounds();
         let context = window.find("context-bar").bounds();
-        let tabs_empty = window.find("tabs-empty").bounds();
-        assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "页签栏在应用栏下方独立成层");
-        assert!(f32::from(context.origin.y) >= f32::from(tabs.origin.y + tabs.size.height) - 0.5, "上下文栏位于页签栏下方");
-        assert!(f32::from(tabs_empty.size.width) >= 24., "独立页签栏右侧留白（tabs-empty）保持可拖拽宽度，实际 {}", f32::from(tabs_empty.size.width));
-        assert!(window.try_find("top-open-file").is_none(), "减负顶栏不再重复放置打开文件按钮");
-        assert!(window.find("sidebar-footer-nav").visible(), "展开的覆盖式侧栏底部提供固定全局导航");
-        for id in ["top-sidebar", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings", "top-search", "top-theme"] {
-            assert!(window.find(id).visible(), "融合顶栏与侧栏底部导航控件 {id} 在 640px 下仍可见");
+        assert!(inside_bounds(window.find("tabs").bounds(), toolbar), "页签在标题栏里，不另占一行");
+        let gap = f32::from(context.origin.y - toolbar.origin.y - toolbar.size.height);
+        assert!((-0.5..=2.).contains(&gap), "上下文栏紧跟标题栏，中间没有别的横条：{gap}");
+        for id in ["top-sidebar", "cmd-activity-workspace", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings", "top-search", "top-theme", "tab-new"] {
+            assert!(window.find(id).visible(), "{id} 在 640px 下仍可见");
         }
     })
     .unwrap();
-    // 轻导航入口可切换连接、历史、设置并回到工作区。
+    // 导航栏在每个页面都可用，可切换连接、历史、设置并回到工作区。
     for (cmd, expected_page) in [
         ("cmd-activity-connections", crate::app::AppPage::Connections),
         ("cmd-activity-history", crate::app::AppPage::History),
@@ -16640,8 +16623,8 @@ fn query_toolbar_compacts_for_docked_sidebar_at_900px(cx: &mut gpui_kit::TestApp
         window.render_frame(cx);
         let layout = view.read(cx).model.layout();
         let content_width = layout.content_width;
-        assert_eq!(content_width, 666, "900px 视口扣除 234px 停靠侧栏后内容宽应为 666px");
-        assert!(super::layout::context_two_line(content_width), "666px 内容列宽下上下文栏应切两行");
+        assert_eq!(content_width, 900 - super::layout::RAIL_WIDTH - super::layout::SIDEBAR_DEFAULT as i32, "内容宽扣除导航栏与停靠侧栏");
+        assert!(super::layout::context_compact(content_width), "窄内容列的次要动作收成图标");
         // 查询页只保留编辑辅助与侧栏开关：运行/停止、目标选择与事务控件唯一归外壳上下文栏。
         for id in [
             "query-act-execute-query",
@@ -16657,7 +16640,7 @@ fn query_toolbar_compacts_for_docked_sidebar_at_900px(cx: &mut gpui_kit::TestApp
         let content = window.find("workbench-content").bounds();
         let content_left = f32::from(content.origin.x);
         let content_right = f32::from(content.origin.x + content.size.width);
-        assert!((content_right - content_left - 666.).abs() <= 1.5, "实际内容列宽应约为 666px");
+        assert!((content_right - content_left - content_width as f32).abs() <= 1.5, "实际内容列宽与布局一致");
         let context = window.find("context-bar").bounds();
         assert!((f32::from(context.size.height) - layout.context_height as f32).abs() <= 1.0, "上下文栏实际高度与布局高度一致");
         for id in [
@@ -17250,7 +17233,7 @@ async fn importing_a_file_restores_groups_and_order_through_import_rows() {
 // ---------------------------------------------------------------- T3 全局外壳、欢迎页、连接、设置与概览重塑
 
 #[gpui_kit::test]
-fn t3_decluttered_topbar_explorer_footer_nav_and_compare_active_state(cx: &mut gpui_kit::TestAppContext) {
+fn t3_decluttered_topbar_and_rail_keeps_compare_active_state(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-t3-topbar-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1280., 800.);
@@ -17260,41 +17243,34 @@ fn t3_decluttered_topbar_explorer_footer_nav_and_compare_active_state(cx: &mut g
             view.perform("new-query", cx);
         });
     });
-    // 1. 停靠侧栏展开时：顶栏去重（无 #topbar-nav-compact / #top-open-file / #top-new-query），
-    //    全局导航固定在侧栏底部 #sidebar-footer-nav，且贴在 #explorer-list 下方不重叠。
+    // 1. 顶栏不堆叠打开文件/新建查询；全局导航只在左侧导航栏，不与对象树重叠，侧栏多宽都一样。
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("topbar-nav-compact").is_none(), "侧栏展开时顶栏不重复显示导航集群");
         assert!(window.try_find("top-open-file").is_none(), "顶栏不再堆叠打开文件按钮");
         assert!(window.try_find("top-new-query").is_none(), "工作区态顶栏不重复放置新建查询按钮");
         let list_b = window.find("explorer-list").bounds();
-        let footer_b = window.find("sidebar-footer-nav").bounds();
-        assert!(
-            f32::from(footer_b.origin.y) >= f32::from(list_b.origin.y + list_b.size.height) - 0.5,
-            "底部固定导航应贴在对象树列表下方，不压住列表项"
-        );
+        let rail_b = window.find("activity-rail").bounds();
+        assert!(f32::from(rail_b.right()) <= f32::from(list_b.left()) + 0.5, "导航栏在对象树左侧，不压住列表项");
         for id in ["cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
-            assert!(window.find(id).visible(), "侧栏底部导航应展示 {id}");
+            assert!(window.find(id).visible(), "导航栏应展示 {id}");
         }
-        // 侧栏拉窄到 < 220px 时自动切纯图标模式，仍可见且不越界。
         view.update(cx, |view, cx| {
             view.model.set_sidebar_width(200.);
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.find("sidebar-footer-nav").visible(), "窄侧栏下底部导航仍可见");
+        assert!(window.find("activity-rail").visible(), "窄侧栏下导航栏仍可见");
         for id in ["cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
-            assert!(window.find(id).visible(), "窄侧栏底部导航图标 {id} 仍可点击");
+            assert!(window.find(id).visible(), "窄侧栏下 {id} 仍可点击");
         }
     })
     .unwrap();
 
-    // 2. 收起侧栏后：顶栏自动出现紧凑导航 #topbar-nav-compact，切到 AppPage::Compare 时工作台导航项保持激活。
+    // 2. 收起侧栏后导航栏位置不变；切到 AppPage::Compare 时工作台导航项保持激活。
     cx.update_window(window, |_, window, cx| {
         window.click("top-sidebar", cx);
         window.render_frame(cx);
-        assert!(window.try_find("sidebar-footer-nav").is_none());
-        assert!(window.find("topbar-nav-compact").visible(), "侧栏收起时顶栏呈现紧凑导航");
+        assert!(window.find("activity-rail").visible(), "侧栏收起后导航栏仍在");
         view.update(cx, |view, cx| {
             view.model.shell.page = AppPage::Compare;
             cx.notify();
@@ -17305,11 +17281,10 @@ fn t3_decluttered_topbar_explorer_footer_nav_and_compare_active_state(cx: &mut g
             Some(true),
             "AppPage::Compare 下工作台导航项必须保持选中态"
         );
-        // 切到连接管理页时，顶栏展示面包屑与返回工作台按钮。
+        // 切到连接管理页后，从同一条导航栏一键回到工作台。
         window.click("cmd-activity-connections", cx);
         window.render_frame(cx);
-        assert!(window.find("topbar-back-workspace").visible(), "非工作区页顶栏应提供返回工作台轻按钮");
-        window.click("topbar-back-workspace", cx);
+        window.click("cmd-activity-workspace", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -17807,7 +17782,7 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
     })
     .unwrap();
 
-    // 页签与状态栏的只读标识保持带文字的小块：那里有位置，不占用连接名的宽度。
+    // 页签上用小锁图标标出只读；状态栏不再重复同一件事。
     // 直接走模型派发：不经过按需连接，工作项当场建出来。
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
@@ -17821,18 +17796,8 @@ fn read_only_connections_show_a_marker_in_the_explorer_and_status_bar(cx: &mut g
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let tab_marker = window.find(format!("tab-{tab_id}-readonly"));
-        let status_marker = window.find("status-readonly");
-        // 带文字的小块比 14px 的图标徽标宽得多；图标徽标本身有单独一条测试盯着。
-        assert!(
-            f32::from(tab_marker.bounds().size.width) > 20.,
-            "页签标识仍是带文字的小块：{}",
-            f32::from(tab_marker.bounds().size.width)
-        );
-        assert!(
-            f32::from(status_marker.bounds().size.width) > 20.,
-            "状态栏标识仍是带文字的小块：{}",
-            f32::from(status_marker.bounds().size.width)
-        );
+        assert!(tab_marker.visible(), "只读连接的页签要有只读标识");
+        assert!(window.try_find("status-readonly").is_none(), "状态栏不重复只读标识");
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(dir);
@@ -19116,8 +19081,8 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
         let tabs = window.find("tabs").bounds();
         let context = window.find("context-bar").bounds();
         let status = window.find("status").bounds();
-        assert!(f32::from(tabs.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "页签栏独立位于应用栏下方");
-        assert!(f32::from(context.origin.y) >= f32::from(tabs.origin.y + tabs.size.height) - 0.5, "上下文栏位于页签栏下方");
+        assert!(inside_bounds(tabs, toolbar), "页签在标题栏内");
+        assert!(f32::from(context.origin.y) >= f32::from(toolbar.origin.y + toolbar.size.height) - 0.5, "上下文栏位于标题栏下方");
         assert!(f32::from(context.origin.y + context.size.height) <= f32::from(status.origin.y) + 0.5, "上下文栏在正文上方，不压状态栏");
         assert!(window.try_find("top-target").is_none(), "应用栏不再重复目标文本");
         assert!(window.try_find("status-target").is_none(), "状态栏不再重复目标或目标选择动作");
@@ -19174,18 +19139,17 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
         window.render_frame(cx);
         window.render_frame(cx);
         let context = window.find("context-bar").bounds();
+        let strip = window.find("transaction-bar").bounds();
         let status = window.find("status").bounds();
+        assert!(f32::from(strip.origin.y) >= f32::from(context.bottom()) - 0.5, "活动事务单独一条，紧跟上下文栏：{strip:?} / {context:?}");
         for id in ["tx-commit", "tx-rollback"] {
             let el = window.find(id);
             assert!(el.visible(), "活动事务提供 {id}");
-            assert!(inside_bounds(el.bounds(), context), "{id} 归上下文栏");
+            assert!(inside_bounds(el.bounds(), strip), "{id} 归事务条");
             assert!(!inside_bounds(el.bounds(), status), "{id} 不在状态栏重复");
         }
         for id in ["query-tx-controls", "query-tx-commit", "query-tx-rollback"] {
-            assert!(window.try_find(id).is_none(), "活动事务唯一归上下文栏，查询页不再重复 {id}");
-        }
-        if window.try_find("transaction-bar").is_some() {
-            assert!(inside_bounds(window.find("transaction-bar").bounds(), context), "事务条位于上下文栏内");
+            assert!(window.try_find(id).is_none(), "活动事务唯一归事务条，查询页不再重复 {id}");
         }
     })
     .unwrap();
@@ -19227,7 +19191,7 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
 }
 
 #[gpui_kit::test]
-fn context_bar_fits_two_lines_across_widths_locales_and_safety_markers(cx: &mut gpui_kit::TestAppContext) {
+fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &mut gpui_kit::TestAppContext) {
     let _interface_locale = InterfaceLocaleGuard::new();
     let dir = std::env::temp_dir().join(format!("rillsql-shell-context-widths-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -19279,16 +19243,9 @@ fn context_bar_fits_two_lines_across_widths_locales_and_safety_markers(cx: &mut 
                 assert!(inside_bounds(target_bounds, bar_bounds), "{note}: 目标在上下文栏内");
                 assert!(inside_bounds(actions_bounds, bar_bounds), "{note}: 操作在上下文栏内");
                 assert!(!bounds_overlap(target_bounds, actions_bounds), "{note}: 目标与操作不重叠");
-                if super::layout::context_two_line(width as i32) {
-                    assert!(
-                        f32::from(target_bounds.origin.y + target_bounds.size.height) <= f32::from(actions_bounds.origin.y) + 0.5,
-                        "{note}: 窄宽上下文栏自动双行（目标行在上、操作行在下）"
-                    );
-                } else {
-                    let target_center = f32::from(target_bounds.origin.y) + f32::from(target_bounds.size.height) / 2.;
-                    let action_center = f32::from(actions_bounds.origin.y) + f32::from(actions_bounds.size.height) / 2.;
-                    assert!((target_center - action_center).abs() < 2., "{note}: 宽屏目标与操作同处一行");
-                }
+                let target_center = f32::from(target_bounds.origin.y) + f32::from(target_bounds.size.height) / 2.;
+                let action_center = f32::from(actions_bounds.origin.y) + f32::from(actions_bounds.size.height) / 2.;
+                assert!((target_center - action_center).abs() < 2., "{note}: 目标与操作始终同处一行");
 
                 let run = window.find("context-act-run");
                 assert!(run.visible(), "{note}: 主操作可见");
@@ -19299,8 +19256,8 @@ fn context_bar_fits_two_lines_across_widths_locales_and_safety_markers(cx: &mut 
                 assert!(run_all.label().is_some_and(|label| !label.is_empty()), "{note}: context-act-run-script 有可访问名称");
                 assert!(inside_bounds(run_all.bounds(), bar_bounds), "{note}: context-act-run-script 留在上下文栏内");
 
-                for id in ["context-env", "context-readonly", "status-readonly", "status-prod"] {
-                    assert!(window.find(id).visible(), "{note}: 安全状态 {id} 与操作区一致");
+                for id in ["context-env", "context-readonly"] {
+                    assert!(window.find(id).visible(), "{note}: 安全状态 {id} 与操作同在一行");
                 }
             })
             .unwrap();
@@ -19531,11 +19488,11 @@ fn special_work_items_and_global_pages_keep_their_entries_under_new_chrome(cx: &
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("tabs").is_none(), "{command} 全局页不显示工作区页签栏");
+            assert!(window.find("tabs").visible(), "{command} 全局页保留页签，点一下就回到工作项");
             assert!(window.try_find("context-bar").is_none(), "{command} 全局页不显示工作项上下文栏");
             assert!(window.find(entry).visible(), "{command} 保留专属入口 {entry}");
             assert!(window.find(secondary).visible(), "{command} 保留专属入口/内容 {secondary}");
-            assert!(window.find("topbar-back-workspace").visible(), "{command} 保留返回工作台入口");
+            assert!(window.find("cmd-activity-workspace").visible(), "{command} 导航栏可返回工作台");
         })
         .unwrap();
     }
@@ -19559,9 +19516,10 @@ fn assert_context_bar_geometry(cx: &mut gpui_kit::TestAppContext, window: gpui_k
         assert!(bar.visible(), "{note}: 上下文栏可见");
         let bar_bounds = bar.bounds();
         let bar_h = f32::from(bar_bounds.size.height);
-        let two_line_h = super::layout::context_bar_height(metrics, true) as f32;
+        let single_h = super::layout::context_bar_height(metrics) as f32;
+        let strip_bounds = window.try_find("transaction-bar").filter(|el| el.visible()).map(|el| el.bounds());
         assert!((bar_h - layout.context_height as f32).abs() <= 1.0, "{note}: 实际高度 {bar_h} 应与布局高度 {} 一致", layout.context_height);
-        assert!(bar_h <= two_line_h + 1.0, "{note}: 上下文栏高度 {bar_h} 不应超过两行 {two_line_h}");
+        assert!(bar_h <= single_h + 1.0, "{note}: 上下文栏高度 {bar_h} 始终单行 {single_h}");
         let viewport = window.viewport_size();
         assert!(f32::from(bar_bounds.origin.x) >= -0.5 && f32::from(bar_bounds.origin.x + bar_bounds.size.width) <= f32::from(viewport.width) + 0.5, "{note}: 上下文栏不越出视口");
 
@@ -19593,7 +19551,10 @@ fn assert_context_bar_geometry(cx: &mut gpui_kit::TestAppContext, window: gpui_k
                     continue;
                 }
                 let b = el.bounds();
-                assert!(inside_bounds(b, bar_bounds), "{note}: {id} 在上下文栏内 {b:?} / {bar_bounds:?}");
+                assert!(
+                    inside_bounds(b, bar_bounds) || strip_bounds.is_some_and(|strip| inside_bounds(b, strip)),
+                    "{note}: {id} 在上下文栏或事务条内 {b:?} / {bar_bounds:?} / {strip_bounds:?}"
+                );
                 assert!(!bounds_overlap(b, target_bounds), "{note}: {id} 不与目标重叠");
                 for (other, ob) in &leaves {
                     assert!(!bounds_overlap(b, *ob), "{note}: {id} 与 {other} 不重叠 {b:?} / {ob:?}");
@@ -20605,11 +20566,14 @@ async fn t9_scenario(
                     view.model.connections.rows = fixture.rows.clone();
                     view.model.connections.loaded = true;
                     view.model.shell.sidebar_open = true;
-                    let _ = view.model.dispatch("open-table:ro|demo-uat|main||customers|sqlite|dev");
+                    view.perform("open-table:ro|demo-uat|main||customers|sqlite|dev", cx);
+                    view.settle(cx);
                     cx.notify();
                 })
             });
+            // 离屏窗口不会自己出帧：表格面板在绘制时才建，轮询里要主动画。
             let loaded = t9_poll(cx, 20000, |cx| {
+                let _ = window.update(cx, |_, window, cx| window.render_frame(cx));
                 cx.update(|cx| !view.read(cx).table_cell(0, 0, cx).is_empty())
             })
             .await;
@@ -20821,11 +20785,16 @@ async fn t9_scenario(
                     view.model.connections.rows = fixture.rows.clone();
                     view.model.connections.loaded = true;
                     view.model.shell.sidebar_open = true;
-                    let _ = view.model.dispatch("open-table:rw|shop-main|main||orders|sqlite|dev");
+                    view.perform("open-table:rw|shop-main|main||orders|sqlite|dev", cx);
+                    view.settle(cx);
                     cx.notify();
                 })
             });
-            let loaded = t9_poll(cx, 20000, |cx| cx.update(|cx| !view.read(cx).table_cell(0, 0, cx).is_empty())).await;
+            let loaded = t9_poll(cx, 20000, |cx| {
+                let _ = window.update(cx, |_, window, cx| window.render_frame(cx));
+                cx.update(|cx| !view.read(cx).table_cell(0, 0, cx).is_empty())
+            })
+            .await;
             println!("T9 import source loaded={loaded}");
             if !loaded {
                 return Err("导入来源表 20 秒内没有读到行".to_owned());

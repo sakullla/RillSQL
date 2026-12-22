@@ -534,13 +534,19 @@ fn join_pill(node: &PlanNode, style: &CardStyle, locale: Locale, p: &Palette) ->
         .items_center()
         .gap(px(style.gap))
         .child(kit::icon(IconName::Merge, 14. * style.zoom, p.info))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(text_sm)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(SharedString::from(node.title())))
-        .when_some(rows, |this, rows| {
-            this.child(div().flex_none().text_size(px(text_xs)).font_features(kit::tabular_figures()).text_color(p.text_muted).child(SharedString::from(rows)))
-        })
-        .when_some(loops, |this, loops| {
-            this.child(div().flex_none().text_size(px(text_xs)).font_features(kit::tabular_figures()).text_color(p.text_faint).child(SharedString::from(loops)))
-        })
+        // 名称独占一行，行数与循环次数在下一行：指标再长也不会把操作名挤没。
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().truncate().text_size(px(text_sm)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(SharedString::from(node.title())))
+                .when(rows.is_some() || loops.is_some(), |this| {
+                    let metrics = [rows, loops].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    this.child(div().truncate().text_size(px(text_xs)).font_features(kit::tabular_figures()).text_color(p.text_muted).child(SharedString::from(metrics)))
+                }),
+        )
         .into_any_element()
 }
 
@@ -591,7 +597,7 @@ pub(super) fn loops_badge(node: &PlanNode, locale: Locale) -> Option<String> {
     node.loops.map(|loops| i18n::fill(&i18n::text(locale, "query.plan.loopsBadge"), &[("loops", &count_text(loops as f64))]))
 }
 
-/// 表、操作与子查询卡片：顶部热度条；左上相对代价、右上行数；标题（表名加别名）与访问类型标签；
+/// 表、操作与子查询卡片：顶部热度条；标题（表名加别名）与访问类型标签；代价或耗时、行数一行；
 /// 索引或条件一行；底部风险标签。
 #[allow(clippy::too_many_arguments)]
 fn node_card(node: &PlanNode, kind: NodeKind, share: Option<f32>, time_share: bool, style: &CardStyle, locale: Locale, p: &Palette) -> AnyElement {
@@ -671,8 +677,8 @@ fn node_card(node: &PlanNode, kind: NodeKind, share: Option<f32>, time_share: bo
         .flex()
         .flex_col()
         .gap(px(gap))
-        .child(badges)
-        .child(title);
+        .child(title)
+        .child(badges);
     if !style.compact {
         // 索引（粗体，与 Workbench 一致）或条件；非表节点的对象也在这一行。
         let line = node
@@ -1010,8 +1016,6 @@ impl CanvasView<'_> {
                     .flex()
                     .justify_end()
                     .bg(p.chrome)
-                    .border_b_1()
-                    .border_color(p.line_soft)
                     .child(tools),
             )
             .child(viewport)

@@ -1002,6 +1002,9 @@ impl IconSize {
     pub const RAIL: f32 = 18.;
 }
 
+/// 分隔线粗细（`border_1` 等）。
+pub const HAIRLINE: f32 = 1.;
+
 /// 纯图标动作的方形点击区域三档。点击区域与图标尺寸分开取值：
 /// 图标可以画小，命中范围不能跟着缩到点不中。
 pub struct HitArea;
@@ -1133,7 +1136,7 @@ impl Metrics {
             tree_row_h: 23.,
             menu_row_h: 24.,
             control_h: 26.,
-            topbar_h: 40.,
+            topbar_h: 38.,
             tabs_h: 32.,
             status_h: 24.,
             pad: 4.,
@@ -1147,10 +1150,10 @@ impl Metrics {
     pub fn standard() -> Self {
         Self {
             row_h: 32.,
-            tree_row_h: 30.,
+            tree_row_h: 28.,
             menu_row_h: 28.,
             control_h: 30.,
-            topbar_h: 44.,
+            topbar_h: 42.,
             tabs_h: 36.,
             status_h: 26.,
             pad: 8.,
@@ -1201,8 +1204,8 @@ impl Metrics {
             row_h: 40.,
             tree_row_h: 36.,
             menu_row_h: 34.,
-            control_h: 32.,
-            topbar_h: 48.,
+            control_h: 34.,
+            topbar_h: 46.,
             tabs_h: 40.,
             status_h: 28.,
             pad: 12.,
@@ -1240,6 +1243,11 @@ impl Metrics {
     /// 类型徽标高度：紧凑 16 / 标准 18 / 宽松 20。总比所在行矮一截，不顶边。
     pub fn badge_h(&self) -> f32 {
         self.by_density(16., 18., 20.)
+    }
+
+    /// 数据网格的行高与表头高：紧凑 24 / 标准 28 / 宽松 36。
+    pub fn grid_row_h(&self) -> f32 {
+        self.by_density(24., 28., 36.)
     }
 
     /// 只读表格与键列表的行高：与列表行同档。
@@ -3243,8 +3251,8 @@ mod palette_tests {
         assert_eq!(standard.for_viewport(400.).page_pad_y, standard.page_pad_y, "钳制不动垂直边距");
         assert_eq!(compact.for_viewport(320.).page_pad, compact.page_pad);
         assert_eq!((compact.row_h, compact.tree_row_h, compact.control_h), (26., 23., 26.), "紧凑密度按规范 S2.2 / S9");
-        assert_eq!((standard.row_h, standard.tree_row_h, standard.control_h), (32., 30., 30.), "标准密度按规范 S9");
-        assert_eq!((relaxed.row_h, relaxed.tree_row_h, relaxed.control_h), (40., 36., 32.), "宽松密度不小于标准");
+        assert_eq!((standard.row_h, standard.tree_row_h, standard.control_h), (32., 28., 30.), "标准密度：树行 28");
+        assert_eq!((relaxed.row_h, relaxed.tree_row_h, relaxed.control_h), (40., 36., 34.), "宽松密度不小于标准");
         assert_eq!(crate::app::Shell::default().density, crate::app::Density::Compact, "默认密度为紧凑（规范 S9）");
     }
 
@@ -3997,11 +4005,11 @@ mod metric_tests {
         let (compact, standard, relaxed) = (Metrics::compact(), Metrics::standard(), Metrics::relaxed());
         assert_eq!(
             (compact.toolbar_h(), compact.bar_h(), compact.tools_h(), compact.strip_h()),
-            (38., 30., 36., 20.),
+            (36., 30., 34., 20.),
             "紧凑派生高度（规范 S12.2：bar_h 紧凑 30）"
         );
-        assert_eq!((standard.toolbar_h(), standard.bar_h(), standard.tools_h(), standard.strip_h()), (42., 34., 40., 22.));
-        assert_eq!((relaxed.toolbar_h(), relaxed.bar_h(), relaxed.tools_h(), relaxed.strip_h()), (46., 38., 44., 24.));
+        assert_eq!((standard.toolbar_h(), standard.bar_h(), standard.tools_h(), standard.strip_h()), (40., 34., 38., 22.));
+        assert_eq!((relaxed.toolbar_h(), relaxed.bar_h(), relaxed.tools_h(), relaxed.strip_h()), (44., 38., 42., 24.));
         for (left, right) in [(&compact, &standard), (&standard, &relaxed)] {
             assert!(left.toolbar_h() < right.toolbar_h());
             assert!(left.bar_h() < right.bar_h());

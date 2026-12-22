@@ -1816,7 +1816,7 @@ dict! {
     "grid.action.deleteShort" => "删除行", "Delete rows";
     "grid.range.hint" => "当前读取的行范围 / 总行数", "Rows shown / total rows";
     "grid.count.action" => "统计总数", "Count all";
-    "grid.changes.total" => "{count} 处未提交修改", "{count} uncommitted changes";
+    "grid.changes.total" => "{count} 处未提交修改", "Uncommitted changes: {count}";
     "grid.changes.locate" => "定位", "Locate";
     "grid.changes.discard" => "全部放弃", "Discard all";
     "grid.changes.review" => "预览并提交", "Review and commit";

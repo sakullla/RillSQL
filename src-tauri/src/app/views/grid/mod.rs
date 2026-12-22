@@ -550,6 +550,10 @@ pub struct GridPane {
     loading_more: bool,
     /// 左键按下的格子；拖拽期间用它作为起点，松开、失焦、调整列宽或滚动时结束。
     press: Option<(usize, usize)>,
+    /// 正按着行号拖选整行时的按下方式。
+    row_press: Option<PressMode>,
+    /// 上次按下的行号：Shift 单击行号从它连选。
+    row_anchor: Option<usize>,
     /// 按下时的意图：普通替换、Shift 扩展、Ctrl/Cmd 增减非连续区域。拖拽按它分派。
     press_mode: PressMode,
     /// 我们写回表格焦点时发出的 SelectCell 回声（显示列号含行号列）。
@@ -664,6 +668,8 @@ pub struct GridPane {
     /// 表格自己改了选择（单击别的格子）而正在编辑：绘制前先把编辑写进暂存。
     pending_settle: bool,
     /// 正在编辑的格子在窗口里的位置（上、下边缘）与窗口高度：编辑面板据此下挂或上翻。
+    /// 上一帧量到的工具条宽度。
+    tools_width: Rc<std::cell::Cell<Option<f32>>>,
     edit_geometry: Rc<std::cell::Cell<EditGeometry>>,
     _subscription: gpui_kit::Subscription,
     _edit_subscription: gpui_kit::Subscription,
@@ -827,11 +833,13 @@ impl GridPane {
         let table = cx.new(|cx| {
             TableState::new(SheetDelegate::default(), window, cx)
                 .cell_selectable(true)
-                .row_selectable(true)
+                // 整行选择由行号格自己处理（支持 Shift 连选与拖选），不用组件库那条没有任何说明的空白行头；
+                // 组件库的行选择必须关掉，否则没有行头时再点一次已选中的格子会被升级成整行。
+                .row_selectable(false)
                 // 列头也能选：整列同样是一个 anchor/focus 矩形，高亮与复制、统计同源。
                 .col_selectable(true)
                 .col_resizable(true)
-                .row_header(true)
+                .row_header(false)
         });
         // 表格事件与我们的会话状态互相回声，apply_table_event 只接受真正改变了目标的事件。
         let subscription = cx.subscribe(&table, |this, _, event: &TableEvent, cx| {
@@ -912,6 +920,8 @@ impl GridPane {
             refocus: false,
             loading_more: false,
             press: None,
+            row_press: None,
+            row_anchor: None,
             press_mode: PressMode::Plain,
             echo_cells: Vec::new(),
             visible_start: 0,
@@ -975,6 +985,7 @@ impl GridPane {
             expand: None,
             pending_settle: false,
             edit_geometry,
+            tools_width: Rc::default(),
             _subscription: subscription,
             _edit_subscription: edit_subscription,
         }
@@ -3215,9 +3226,56 @@ impl GridPane {
         cx.notify();
     }
 
+    /// 左键按下行号格：选中整行。Shift 从上次按下的行连选到这一行，Ctrl/Cmd 加选或减选整行。
+    pub(crate) fn row_press(&mut self, row: usize, mode: PressMode, cx: &mut Context<Self>) {
+        if self.edit_target.is_some() && !self.settle_edit(cx) {
+            cx.notify();
+            return;
+        }
+        let Some(last) = self.session.column_names().len().checked_sub(1) else { return };
+        self.record_row_changed();
+        let anchor = match mode {
+            PressMode::Extend => self.row_anchor.unwrap_or(row),
+            _ => row,
+        };
+        match mode {
+            PressMode::Toggle => {
+                self.session.toggle_press(row, 0);
+                self.session.toggle_drag(row, last);
+            }
+            _ => {
+                self.session.select(anchor, 0, false);
+                self.session.select(row, last, true);
+            }
+        }
+        self.row_anchor = Some(anchor);
+        self.row_press = Some(mode);
+        self.clear_notice();
+        self.sync_table(cx);
+        cx.notify();
+    }
+
+    /// 按住行号拖过别的行：从按下的行连选到当前行。
+    pub(crate) fn row_drag(&mut self, row: usize, cx: &mut Context<Self>) {
+        let (Some(mode), Some(anchor)) = (self.row_press, self.row_anchor) else { return };
+        if self.session.focus_cell().is_some_and(|(focus, _)| focus == row) {
+            return;
+        }
+        let Some(last) = self.session.column_names().len().checked_sub(1) else { return };
+        if mode == PressMode::Toggle {
+            self.session.toggle_drag(row, last);
+        } else {
+            self.session.select(anchor, 0, false);
+            self.session.select(row, last, true);
+        }
+        self.sync_table(cx);
+        cx.notify();
+    }
+
     /// 松开左键：结束拖拽并把 Ctrl/Cmd 区域落定。下一个鼠标移动不会继续改选择。
     pub(crate) fn cell_release(&mut self) {
         self.press = None;
+        self.row_press = None;
         self.session.finish_region();
     }
 
@@ -3225,7 +3283,8 @@ impl GridPane {
     /// 返回刚才是否真的在拖选，界面据此只重绘真正变了的状态。
     pub(crate) fn cancel_drag(&mut self) -> bool {
         self.session.finish_region();
-        self.press.take().is_some()
+        let rows = self.row_press.take().is_some();
+        self.press.take().is_some() || rows
     }
 
     #[cfg(test)]
@@ -3874,6 +3933,22 @@ impl GridPane {
         });
     }
 
+    /// 表格自己拿着键盘、但没有停在某一格时（刚打开、清空选区或选过整列），↑/↓ 先落到首行：
+    /// 表格的行选择已关，这时它自己不会移动。返回是否已处理。
+    fn enter_first_row(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.session.loaded_len() == 0 || matches!(self.table.read(cx).selection(), TableSelection::Cell(..)) {
+            return false;
+        }
+        let column = self.session.focus_cell().map_or(0, |(_, column)| column);
+        self.record_row_changed();
+        self.session.select(0, column, false);
+        self.sync_table(cx);
+        self.resync_table_selection(cx);
+        self.scroll_focus_into_view(cx);
+        cx.notify();
+        true
+    }
+
     /// 会话焦点在表格里的位置（含行号列）；焦点列被隐藏时没有位置。
     fn table_focus(&self) -> Option<(usize, usize)> {
         let (row, column) = self.session.focus_cell()?;
@@ -3925,9 +4000,10 @@ impl GridPane {
                 }
             }
             TableEvent::DoubleClickedCell(row, col) => {
-                // 双击行号列不会打开第一列数据的编辑器；它与单击一样只复位表格状态。
+                // 双击行号列打开这一行焦点格的完整值，不会落到第一列数据的编辑器上。
                 let Some(column) = self.logical_of(*col) else {
                     self.schedule_table_resync();
+                    self.pending_viewer = true;
                     return;
                 };
                 // 双击与 F2 都进入同一条编辑路径（光标在文本末尾，便于接着输入）；只读时退化为查看值并说明原因。
@@ -4577,10 +4653,13 @@ impl GridPane {
     }
 }
 
-/// 网格行高与表头高：都取当前密度的行高（规范 S7.2 紧凑 26 / 标准 32 / 宽松 40）。
-/// 正文行、表头行和骨架占位行共用这一份值，换密度时三处一起变。
+/// 工具条窄于它时，新增行与表结构只留图标。
+const TOOLS_COMPACT_BELOW: f32 = 660.;
+
+/// 网格行高与表头高：紧凑 24 / 标准 28 / 宽松 36，比列表行更密，一屏多看几行数据。
+/// 正文行与表头行共用这一份值，换密度时一起变。
 fn row_height(m: kit::Metrics) -> Pixels {
-    px(m.row_h)
+    px(m.grid_row_h())
 }
 
 /// 单元格左右内边距：按密度取分栏内边距的一半（紧凑 5 / 标准 6 / 宽松 8），
@@ -5310,6 +5389,7 @@ impl GridPane {
 
         let tools = div()
             .id("grid-tools")
+            .relative()
             .flex_none()
             .min_h(px(if table_mode { m.tools_h() } else { m.bar_h() }))
             .py(px(if table_mode { Space::XS } else { Space::XXS }))
@@ -5318,12 +5398,13 @@ impl GridPane {
             .flex_wrap()
             .items_center()
             .gap(px(Space::SM))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
             .child(left)
             .child(self.render_tools_status(loading, p, entity))
-            .child(self.render_tools_actions(table_mode, p, entity));
+            .child(self.render_tools_actions(table_mode, p, entity))
+            .child(self.tools_width_probe(entity));
         tools.into_any_element()
     }
 
@@ -5574,6 +5655,32 @@ impl GridPane {
         status.into_any_element()
     }
 
+    /// 工具条窄到放不下全部文字：次要动作收成图标，整条仍是一行。
+    fn tools_compact(&self) -> bool {
+        self.tools_width.get().is_some_and(|width| width < TOOLS_COMPACT_BELOW)
+    }
+
+    /// 量工具条宽度；结论（宽/窄）变了才多画一帧。
+    fn tools_width_probe(&self, entity: &Entity<GridPane>) -> impl IntoElement {
+        let cell = self.tools_width.clone();
+        let entity = entity.downgrade();
+        gpui_kit::canvas(
+            move |area, window, _| {
+                let width = f32::from(area.size.width);
+                let compact = |width: Option<f32>| width.is_some_and(|width| width < TOOLS_COMPACT_BELOW);
+                let before = cell.replace(Some(width));
+                if compact(before) != compact(Some(width)) {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = entity.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     /// 工具栏多格式复制下拉菜单（TSV 含表头 / CSV / JSON / SQL INSERT / Markdown），直接复用既有 CopyFormat 实现。
     #[inline(never)]
     fn render_copy_menu(&self, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
@@ -5613,6 +5720,7 @@ impl GridPane {
     /// 右侧：行范围与翻页（表数据）、新增/删除行、刷新、记录视图。每个按钮都带文字或说得清的图标。
     #[inline(never)]
     fn render_tools_actions(&self, table_mode: bool, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        let compact = self.tools_compact();
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let writable = self.session.writable();
@@ -5645,11 +5753,6 @@ impl GridPane {
                         .flex()
                         .items_center()
                         .gap(px(Space::XXS))
-                        .px(px(Space::XXS))
-                        .rounded(px(Radius::CONTROL))
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.line_soft)
                         .child(prev_btn)
                         .child(
                             div()
@@ -5673,21 +5776,25 @@ impl GridPane {
                         )
                         .child(next_btn),
                 );
-            actions = actions.child(kit::vline(p));
             if writable {
-                actions = actions.child(kit::tool_button("grid-insert", Some(IconName::Plus), t("grid.action.insertShort"), pane_click(entity, "grid-insert")));
+                actions = actions.child(kit::vline(p));
+                actions = actions.child(if compact {
+                    grid_icon("grid-insert", IconName::Plus, t("grid.action.insertShort"), entity.clone()).into_any_element()
+                } else {
+                    kit::tool_button("grid-insert", Some(IconName::Plus), t("grid.action.insertShort"), pane_click(entity, "grid-insert")).into_any_element()
+                });
                 if self.session.has_selection() {
                     actions = actions.child(kit::tool_button("mark-delete", Some(IconName::Trash), t("grid.action.deleteShort"), pane_click(entity, "mark-delete")));
                 }
             }
             actions = actions.child(kit::vline(p)).child(self.render_copy_menu(entity));
             if let Some(sink) = self.structure_sink.clone() {
-                actions = actions.child(kit::tool_button(
-                    "grid-open-structure",
-                    Some(IconName::Columns3),
-                    t("ui.table.switchStructure"),
-                    move |_, _, cx| sink(cx),
-                ));
+                let label = t("ui.table.switchStructure");
+                actions = actions.child(if compact {
+                    kit::icon_button("grid-open-structure", IconName::TableProperties, label.clone(), move |_, _, cx| sink(cx)).tooltip(label).into_any_element()
+                } else {
+                    kit::tool_button("grid-open-structure", Some(IconName::TableProperties), label, move |_, _, cx| sink(cx)).into_any_element()
+                });
             }
         } else {
             actions = actions.child(self.render_copy_menu(entity));
@@ -6128,6 +6235,8 @@ impl GridPane {
                 .with_size(gpui_kit::component::Size::Size(row_height(m)))
                 .header_row_height(row_height(m))
                 .stripe(false)
+                // 网格贴着工具条与面板边缘铺满，不再套一层圆角框。
+                .bordered(false)
                 // 横向滚动条不叠在表格上：放到表格下面单独的一条里（见 grid_hscroll_band），
                 // 滚到最底时最后一行不被它压住（ADR-8）。纵向条仍浮在右侧，末列后的留白给它让位。
                 .scrollbar_visible(true, false)
@@ -6207,6 +6316,16 @@ impl GridPane {
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .overflow_hidden()
+                .capture_action(cx.listener(|this, _: &gpui_kit::base::actions::SelectDown, _, cx| {
+                    if this.enter_first_row(cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &gpui_kit::base::actions::SelectUp, _, cx| {
+                    if this.enter_first_row(cx) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, window, cx| {
                     // 点中格子时把键盘交给网格本身，之后的方向键、Enter 和 F2 才有效。
                     window.focus(&this.grid_focus, cx);
@@ -7444,6 +7563,32 @@ fn grid_hscroll_band(table: &Entity<TableState<SheetDelegate>>, cx: &App) -> gpu
         .map(|(ix, column)| state.col_width(ix).unwrap_or(px(column.1)))
         .fold(px(0.), |sum, width| sum + width);
     let handle = state.horizontal_scroll_handle.clone();
+    // 列都放得下时不留这条空白。是否溢出要等画完才量得出来：探针发现结论变了就再画一帧；
+    // 条带只改变高度，不影响横向是否溢出，所以不会来回跳。
+    let overflows = |handle: &gpui_kit::ScrollHandle| f32::from(handle.max_offset().x) > 1.;
+    let overflowing = overflows(&handle);
+    let probe = {
+        let handle = handle.clone();
+        let table = table.downgrade();
+        gpui_kit::canvas(
+            move |_, _, cx| {
+                if overflows(&handle) != overflowing {
+                    let table = table.clone();
+                    cx.defer(move |cx| {
+                        let owner = table.upgrade().and_then(|table| table.read(cx).delegate().owner.clone());
+                        if let Some(pane) = owner.and_then(|owner| owner.upgrade()) {
+                            pane.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_0()
+    };
+    if !overflowing {
+        return probe.into_any_element();
+    }
     div()
         .id("grid-hscroll")
         .debug_selector(|| "grid-hscroll".to_owned())
@@ -7452,6 +7597,7 @@ fn grid_hscroll_band(table: &Entity<TableState<SheetDelegate>>, cx: &App) -> gpu
         .h(Scrollbar::width())
         .w_full()
         .child(div().absolute().top_0().bottom_0().right_0().left(frozen).child(Scrollbar::horizontal(&handle).id("grid-hscroll-bar").viewport_from_layout()))
+        .child(probe)
         .into_any_element()
 }
 
@@ -7470,7 +7616,8 @@ impl TableDelegate for SheetDelegate {
         // 列宽来自会话记下的宽度；内边距来自当前密度，表格不再用自己的默认 8/4 一组常量。
         let mut column = Column::new(format!("c{col_ix}"), name)
             .width(px(width))
-            .paddings(self.cell_pad)
+            // 内边距画在格子里面：选中、暂存、查找的底色和描边铺满整格，不留一圈空白。
+            .paddings(gpui_kit::Edges::default())
             .resizable(col_ix != 0)
             .max_width(px(640.));
         // 第 0 列是行号列，不是数据列：整列选择在数据列之外没有意义。声明成不可选，
@@ -7734,6 +7881,11 @@ impl TableDelegate for SheetDelegate {
             // 测试按住真实坐标点击/拖拽时用它找到格子；只在测试/debug+test-support 记录。
             .debug_selector(move || format!("grid-cell-{row_ix}-{col_ix}"))
             .size_full()
+            .pl(self.cell_pad.left)
+            .pr(self.cell_pad.right)
+            // 列之间一条极淡的竖线：宽表里视线不串列。
+            .border_r_1()
+            .border_color(p.line_soft)
             // 文字在行内垂直居中：标准/宽松密度下行更高，顶对齐时文字贴着上沿，
             // 双击进入原位编辑（输入框居中）时还会往下跳一截。
             .flex()
@@ -7743,12 +7895,13 @@ impl TableDelegate for SheetDelegate {
                 this.justify_end()
                     .text_right()
                     .font_features(kit::tabular_figures())
-                    .when(!row_number, |this| this.pr(px(Space::XS)))
             })
-            .when(row_number, |this| this.text_color(p.text_faint))
+            .when(row_number, |this| this.text_color(if selected { p.accent_text } else { p.text_faint }).cursor_pointer())
             .when(empty, |this| this.text_color(p.text_faint).opacity(0.6).text_size(px(TypeScale::XS)))
             .when(mark == 3, |this| this.line_through())
-            .when_some(tone_line, |this, color| this.border_l_2().border_color(color))
+            .when_some(tone_line, |this, color| {
+                this.child(div().absolute().left_0().top_0().bottom_0().w(px(Space::XXS)).bg(color))
+            })
             .when(issue.is_some(), |this| this.border_1().border_color(p.danger))
             .when_some(tooltip, |this, tip| this.tooltip_text(tip))
             // 键盘焦点环：只有键盘刚动过、焦点还在网格里时才画（和 kit 的 focus-visible 同一条判据），
@@ -7789,6 +7942,45 @@ impl TableDelegate for SheetDelegate {
                     })
                     .child(SharedString::from(text)),
             )
+            // 行号格就是行头：单击选整行，Shift 连选，按住拖过多行也行。
+            .when_some(self.owner.clone().filter(|_| row_number), |this, owner| {
+                let drag = owner.clone();
+                let release = owner.clone();
+                let release_out = owner.clone();
+                this.on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        return;
+                    }
+                    let mode = if event.modifiers.secondary(cx) {
+                        PressMode::Toggle
+                    } else if event.modifiers.shift {
+                        PressMode::Extend
+                    } else {
+                        PressMode::Plain
+                    };
+                    if let Some(pane) = owner.upgrade() {
+                        pane.update(cx, |pane, cx| pane.row_press(row_ix, mode, cx));
+                    }
+                })
+                .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    if let Some(pane) = drag.upgrade() {
+                        pane.update(cx, |pane, cx| pane.row_drag(row_ix, cx));
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    if let Some(pane) = release.upgrade() {
+                        pane.update(cx, |pane, _| pane.cell_release());
+                    }
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    if let Some(pane) = release_out.upgrade() {
+                        pane.update(cx, |pane, _| pane.cell_release());
+                    }
+                })
+            })
             .when_some(owner, move |this, owner| {
                 let drag = owner.clone();
                 let release = owner.clone();
@@ -7870,10 +8062,13 @@ impl TableDelegate for SheetDelegate {
                 .debug_selector(move || format!("grid-th-{col_ix}"))
                 .relative()
                 .size_full()
+                .pr(self.cell_pad.right)
                 .flex()
                 .items_center()
                 .justify_end()
                 .overflow_hidden()
+                .border_r_1()
+                .border_color(p.line_soft)
                 .text_color(p.text_faint)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .child(div().min_w(px(0.)).truncate().child(SharedString::from(name)))
@@ -7888,10 +8083,14 @@ impl TableDelegate for SheetDelegate {
             .debug_selector(move || format!("grid-th-{col_ix}"))
             .relative()
             .size_full()
+            .pl(self.cell_pad.left)
+            .pr(self.cell_pad.right)
             .flex()
             .items_center()
             .gap(px(Space::XS))
             .overflow_hidden()
+            .border_r_1()
+            .border_color(p.line_soft)
             // 列窄时先让出类型缩写（收缩权重大），列名最后才省略。
             .child(
                 div()
@@ -7923,13 +8122,9 @@ impl TableDelegate for SheetDelegate {
                     .flex_shrink(1000.)
                     .whitespace_nowrap()
                     .truncate()
-                    .px(px(Space::XS))
-                    .py(px(Space::XXS))
-                    .rounded(px(Radius::TAG))
-                    .bg(p.badge.opacity(0.65))
                     .text_size(px(TypeScale::XS))
                     .text_color(p.text_faint)
-                    .child(SharedString::from(abbr)),
+                    .child(SharedString::from(abbr.to_lowercase())),
             );
         }
         if frozen {
@@ -8026,7 +8221,7 @@ impl TableDelegate for SheetDelegate {
     }
 
     /// 自适应列宽：用表格正文的字体量已加载行里这一列的文字和列名，取最宽的。
-    /// 表格再加上格子内边距，并夹在列的最大宽度里。
+    /// 这里加上格子内边距，表格再把结果夹在列的最大宽度里。
     fn fit_column(&mut self, col_ix: usize, window: &mut Window, cx: &mut Context<TableState<Self>>) -> Option<Pixels> {
         let logical = self.logical(col_ix)?;
         let font = gpui_kit::Font { family: cx.theme().font_family.clone(), ..Default::default() };
@@ -8047,7 +8242,7 @@ impl TableDelegate for SheetDelegate {
             })
             .fold(px(0.), Pixels::max);
         // 表头还要放排序箭头。
-        Some(widest + px(16.))
+        Some(widest + px(16.) + self.cell_pad.left + self.cell_pad.right)
     }
 
     fn has_more(&self, _: &App) -> bool {
@@ -10972,8 +11167,8 @@ mod pane_tests {
                 "点过 # 列头之后方向键不能还在列模式：{:?}",
                 pane.table.read(cx).selection()
             );
-            assert_eq!(pane.session.selection_bounds(), Some((0, 0, 0, 1)), "方向键应选中第一整行");
-            assert_eq!(pane.session.tsv(), "1\t甲");
+            assert_eq!(pane.session.selection_bounds(), Some((0, 0, 0, 0)), "方向键落到第一格");
+            assert_eq!(pane.session.tsv(), "1");
         });
 
         // 已经有单元格选择时点 # 列头：会话选择原样保留，表格回到会话焦点那一格，
@@ -11014,10 +11209,10 @@ mod pane_tests {
         assert_paint_matches_selection(cx, window, &pane);
     }
 
-    /// 行号格（表格第 0 列）不是数据格：点它、右击它都只复位表格状态，不会把第一列数据选中。
-    /// 行选择仍可从 12px 行头和行号列的整行高亮到达，所以这里按"忽略"处理。
+    /// 行号格就是行头：单击选整行，Shift 单击从上次的行连选，按住拖过多行也一样；
+    /// 它从不只选中第一列数据，右击也不改选区。
     #[gpui_kit::test]
-    fn row_number_cell_clicks_never_select_the_first_data_column(cx: &mut TestAppContext) {
+    fn row_number_cell_selects_whole_rows_and_never_only_the_first_column(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
         cx.update_window(window, |_, window, cx| {
             plant(&pane, cx);
@@ -11032,16 +11227,36 @@ mod pane_tests {
             "第一列数据应在行号列右侧：{number_cell:?} / {first_data_cell:?}"
         );
 
-        // 点行号格：不加选择，也不落到第一列数据上。
+        // 点行号格：选中整行，而不是第一列那一格。
         visual.simulate_click(number_cell.center(), Modifiers::default());
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
         cx.update(|cx| {
             let pane = pane.read(cx);
-            assert_eq!(pane.session.selection_bounds(), None, "点行号格不该选中第一列数据");
-            assert_eq!(pane.session.tsv(), "");
+            assert_eq!(pane.session.selection_bounds(), Some((0, 0, 0, 1)), "点行号格选中整行");
+            assert_eq!(pane.session.tsv(), "1\t甲");
             assert_ne!(pane.table.read(cx).selection(), TableSelection::Cell(0, 1), "表格不能把行号格当成第一列数据");
         });
         assert_paint_matches_selection(cx, window, &pane);
+
+        // Shift 单击另一行的行号：从上次按下的行连选过去；再普通单击收回到那一行。
+        let second_number = VisualTestContext::from_window(window, cx).debug_bounds("grid-cell-1-0").expect("第二行行号格");
+        for (modifiers, expected) in [(Modifiers::shift(), (0, 0, 1, 1)), (Modifiers::default(), (1, 0, 1, 1))] {
+            VisualTestContext::from_window(window, cx).simulate_click(second_number.center(), modifiers);
+            cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+            assert_eq!(cx.update(|cx| pane.read(cx).session.selection_bounds()), Some(expected), "{modifiers:?}");
+            assert_paint_matches_selection(cx, window, &pane);
+        }
+
+        // 按住行号拖到另一行：两行都选中，松开后移动鼠标不再改选区。
+        {
+            let mut visual = VisualTestContext::from_window(window, cx);
+            visual.simulate_mouse_down(number_cell.center(), MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_move(second_number.center(), MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_up(second_number.center(), MouseButton::Left, Modifiers::default());
+        }
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        assert_eq!(cx.update(|cx| pane.read(cx).session.selection_bounds()), Some((0, 0, 1, 1)), "拖过行号连选整行");
+        assert!(cx.update(|cx| pane.read(cx).row_press.is_none()), "松开后结束拖选");
 
         // 右击行号格走同一条表格事件：同样不该把第一列数据选中。
         cx.update(|cx| {
@@ -11050,7 +11265,7 @@ mod pane_tests {
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
         cx.update(|cx| {
             let pane = pane.read(cx);
-            assert_eq!(pane.session.selection_bounds(), None, "右击行号格不该选中第一列数据");
+            assert_eq!(pane.session.selection_bounds(), Some((0, 0, 1, 1)), "右击行号格不改选区");
             assert_ne!(pane.table.read(cx).selection(), TableSelection::Cell(0, 1));
         });
 
@@ -12515,8 +12730,8 @@ mod workbench_tests {
     /// 三档宽度（1360/900/640）下即使列宽总和远大于窗口，网格正文也不会撑出窗口。
     #[gpui_kit::test]
     fn grid_geometry_comes_from_tokens_and_stays_inside_three_widths(cx: &mut TestAppContext) {
-        // token：紧凑 26 / 标准 32 / 宽松 40（规范 S7.2 / S9），内边距是分栏内边距的一半。
-        for (metrics, expected) in [(kit::Metrics::compact(), 26.), (kit::Metrics::standard(), 32.), (kit::Metrics::relaxed(), 40.)] {
+        // token：紧凑 24 / 标准 28 / 宽松 36，内边距是分栏内边距的一半。
+        for (metrics, expected) in [(kit::Metrics::compact(), 24.), (kit::Metrics::standard(), 28.), (kit::Metrics::relaxed(), 36.)] {
             assert_eq!(row_height(metrics), px(expected), "行高跟密度走");
             let pad = cell_padding(metrics);
             assert_eq!((pad.top, pad.bottom), (px(0.), px(0.)), "上下由行高与居中决定");
@@ -14341,7 +14556,7 @@ mod edit_flow_tests {
 
     #[gpui_kit::test]
     fn editing_the_bottom_row_opens_the_panel_above_the_cell(cx: &mut TestAppContext) {
-        let (window, pane) = open(cx, 175.);
+        let (window, pane) = open(cx, 160.);
         // 只有选择器（日期、布尔、枚举）或就地报错才浮出面板：用布尔列测面板方向。
         cx.update(|cx| {
             pane.update(cx, |pane, cx| {

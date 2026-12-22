@@ -3,29 +3,27 @@
 
 use crate::ui::kit::{Metrics, Space};
 
-/// 零活动栏极简外壳：常驻左侧活动栏已移除，全局导航轻入口并入应用栏。
-pub const RAIL_WIDTH: i32 = 0;
+/// 左侧导航栏宽度。所有页面共用同一条，全局入口的位置不随页面变化。
+pub const RAIL_WIDTH: i32 = 44;
 
-/// 工作项上下文栏在内容列宽窄于该宽度时自动换成两行（目标行 + 操作行）。
-pub const CONTEXT_TWO_LINE_BELOW: i32 = 761;
+/// 视口不宽于它时侧栏改为覆盖在内容上，免得把编辑器和表格挤到不可用。
+pub const SIDEBAR_OVERLAY_MAX: i32 = 720;
 
-/// `width` 是内容列宽（已扣除停靠侧栏），不是视口宽度：900px 停靠侧栏后内容只有 666px，同样要换两行。
-pub fn context_two_line(width: i32) -> bool {
-    width < CONTEXT_TWO_LINE_BELOW
+/// 内容列窄于它时，上下文栏的次要动作收成纯图标，整条栏始终只有一行。
+pub const CONTEXT_COMPACT_BELOW: i32 = 940;
+
+/// `width` 是内容列宽（已扣除导航栏与停靠侧栏），不是视口宽度。
+pub fn context_compact(width: i32) -> bool {
+    width < CONTEXT_COMPACT_BELOW
 }
 
-/// 上下文栏高度：单行取控件高加内边距；窄宽两行（目标行 + 操作行）再加行距。
-pub fn context_bar_height(metrics: Metrics, two_line: bool) -> i32 {
-    let base = metrics.control_h + Space::XS * 2.;
-    if two_line {
-        (metrics.control_h * 2. + Space::SM + Space::XS * 2.).round() as i32
-    } else {
-        base.round() as i32
-    }
+/// 上下文栏高度：始终单行，取控件高加内边距。活动事务的控件在它下面单独一条，不挤占这里。
+pub fn context_bar_height(metrics: Metrics) -> i32 {
+    (metrics.control_h + Space::MD + Space::XXS).round() as i32
 }
 
 /// 对象树侧栏宽度。双击拖拽条回到默认值。
-pub const SIDEBAR_DEFAULT: f32 = 234.;
+pub const SIDEBAR_DEFAULT: f32 = 248.;
 pub const SIDEBAR_MIN: f32 = 200.;
 pub const SIDEBAR_MAX: f32 = 480.;
 
@@ -65,20 +63,19 @@ pub struct ChromeLayout {
     pub sidebar_mode: SidebarMode,
     pub content_width: i32,
     pub menu_height: i32,
-    /// 应用栏高度（全局导航/命令，不再内嵌工作区页签）。
+    /// 标题栏高度：窗口拖动区、工作区页签与命令入口同在这一行。
     pub toolbar_height: i32,
-    /// 独立页签栏高度。
-    pub tab_height: i32,
-    /// 工作项上下文栏高度：由内容列宽决定单行或两行；绘制时按该高度约束内容，不因长目标或事务行额外增高。
+    /// 工作项上下文栏高度（单行）；绘制时按该高度约束内容，不因长目标额外增高。
     pub context_height: i32,
     pub status_height: i32,
     pub overflow: i32,
 }
 
 impl ChromeLayout {
-    /// 工作区纵向分层高度合计（应用栏 + 页签栏 + 上下文栏 + 状态栏）。
+    /// 工作区纵向分层高度合计（标题栏 + 上下文栏 + 状态栏）。
+    #[cfg(test)]
     pub fn workspace_layers_height(&self) -> i32 {
-        self.toolbar_height + self.tab_height + self.context_height + self.status_height
+        self.toolbar_height + self.context_height + self.status_height
     }
 }
 
@@ -88,10 +85,9 @@ pub fn layout_with_sidebar(width: i32, sidebar_open: bool, sidebar_width: i32) -
 
 /// 与 `layout_with_sidebar` 相同，但按当前密度指标计算上下文栏高度，保证绘制高度与遮罩偏移一致。
 pub fn layout_with_sidebar_metrics(width: i32, sidebar_open: bool, sidebar_width: i32, metrics: Metrics) -> ChromeLayout {
-    // 零活动栏模式：不再占用左侧固定宽度，内容区从 0px 起算。
     let activity_width = RAIL_WIDTH;
     let sidebar_width = clamp_sidebar(sidebar_width as f32) as i32;
-    let (sidebar_width, sidebar_mode) = if width <= 640 {
+    let (sidebar_width, sidebar_mode) = if width <= SIDEBAR_OVERLAY_MAX {
         if sidebar_open { (sidebar_width, SidebarMode::Overlay) } else { (0, SidebarMode::Hidden) }
     } else if sidebar_open {
         (sidebar_width, SidebarMode::Docked)
@@ -123,8 +119,7 @@ pub fn layout_with_sidebar_metrics(width: i32, sidebar_open: bool, sidebar_width
         content_width: content_width.max(0),
         menu_height: 26,
         toolbar_height: metrics.topbar_h as i32,
-        tab_height: metrics.tabs_h as i32,
-        context_height: context_bar_height(metrics, context_two_line(content_width)),
+        context_height: context_bar_height(metrics),
         status_height: metrics.status_h as i32,
         overflow,
     }
@@ -238,42 +233,28 @@ mod tests {
     }
 
     #[test]
-    fn workspace_chrome_layers_keep_header_heights_and_two_line_breakpoint() {
-        let metrics = Metrics::standard();
-        for width in [640, 760, 900, 1360] {
-            let layout = layout_with_sidebar(width, false, SIDEBAR_DEFAULT as i32);
-            assert_eq!(layout.toolbar_height, metrics.topbar_h as i32);
-            assert_eq!(layout.tab_height, metrics.tabs_h as i32);
-            assert_eq!(layout.context_height, context_bar_height(metrics, context_two_line(width)));
-            assert_eq!(layout.status_height, metrics.status_h as i32);
-            if context_two_line(width) {
-                assert!(layout.context_height > context_bar_height(metrics, false), "{width}: 窄宽上下文栏换成两行");
-            } else {
-                assert_eq!(layout.context_height, context_bar_height(metrics, false), "{width}: 宽屏单行");
+    fn workspace_chrome_is_two_rows_above_the_content_at_every_width() {
+        for metrics in [Metrics::compact(), Metrics::standard(), Metrics::relaxed()] {
+            for width in [640, 760, 900, 1360] {
+                for open in [true, false] {
+                    let layout = layout_with_sidebar_metrics(width, open, SIDEBAR_DEFAULT as i32, metrics);
+                    assert_eq!(layout.toolbar_height, metrics.topbar_h as i32);
+                    assert_eq!(layout.context_height, context_bar_height(metrics), "{width}: 上下文栏始终单行");
+                    assert_eq!(layout.status_height, metrics.status_h as i32);
+                    assert!(layout.workspace_layers_height() <= 122, "{width}: 外壳不能挤占正文 {}", layout.workspace_layers_height());
+                }
             }
-            assert_eq!(
-                layout.workspace_layers_height(),
-                layout.toolbar_height + layout.tab_height + layout.context_height + layout.status_height
-            );
-            assert!(layout.workspace_layers_height() <= 190, "{width}: 分层不应把正文压到不可用");
         }
-        assert!(context_two_line(640));
-        assert!(context_two_line(760));
-        assert!(!context_two_line(900));
-        assert!(!context_two_line(1360));
-        // 断点跟内容列宽走：900px 视口停靠侧栏后只剩 666px，上下文栏改用两行高度。
+        // 断点跟内容列宽走：900px 视口停靠侧栏后次要动作收成图标，1360 仍带文字。
         let docked = layout_with_sidebar(900, true, SIDEBAR_DEFAULT as i32);
-        assert_eq!(docked.content_width, 666);
-        assert!(context_two_line(docked.content_width));
-        assert_eq!(docked.context_height, context_bar_height(metrics, true));
-        let wide = layout_with_sidebar(1360, false, SIDEBAR_DEFAULT as i32);
-        assert_eq!(wide.context_height, context_bar_height(metrics, false));
+        assert_eq!(docked.content_width, 900 - RAIL_WIDTH - SIDEBAR_DEFAULT as i32);
+        assert!(context_compact(docked.content_width));
+        assert!(!context_compact(layout_with_sidebar(1360, true, SIDEBAR_DEFAULT as i32).content_width));
     }
 
     #[test]
     fn rail_width_is_reserved_once_so_the_workspace_is_not_squeezed() {
-        // 零活动栏模式：RAIL_WIDTH 与 activity_width 均为 0，内容宽等于扣除停靠侧栏后的全部宽度。
-        assert_eq!(RAIL_WIDTH, 0);
+        // 导航栏只在布局里扣一次：内容宽等于扣除导航栏与停靠侧栏后的全部宽度。
         for width in [1360, 900, 640] {
             for open in [true, false] {
                 for density in [crate::app::Density::Compact, crate::app::Density::Standard, crate::app::Density::Relaxed] {
@@ -284,8 +265,9 @@ mod tests {
                     assert_eq!(frame.sidebar_overlay, open && width <= 640);
                     assert!(!frame.toolbar_wrap);
                     assert_eq!(frame.toolbar_height, Metrics::standard().topbar_h as i32);
-                    assert_eq!(frame.activity_width, 0, "{width} open={open}");
+                    assert_eq!(frame.activity_width, RAIL_WIDTH, "{width} open={open}");
                     let expected = frame.body_width
+                        - RAIL_WIDTH
                         - if frame.sidebar_in_flex { frame.sidebar_width } else { 0 };
                     assert_eq!(frame.content_width, expected.max(0), "{width} {density:?}");
                     // 行宽加两侧 padding 正好等于视口，没有留白也没有被裁掉的列。

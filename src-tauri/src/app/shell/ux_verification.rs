@@ -582,8 +582,8 @@ async fn render_workspace_surface(
             let target_label = target.label().unwrap_or_default().to_string();
             let target_text = window.find("context-bar-target-text").label().unwrap_or_default().to_string();
             let actions = window.find("context-bar-actions").bounds();
-            let layers_ok = f32::from(tabs.top()) >= f32::from(toolbar.bottom()) - 0.5
-                && f32::from(context.top()) >= f32::from(tabs.bottom()) - 0.5
+            let layers_ok = inside_bounds(tabs, toolbar)
+                && f32::from(context.top()) >= f32::from(toolbar.bottom()) - 0.5
                 && f32::from(context.bottom()) <= f32::from(status.top()) + 0.5
                 && f32::from(context.left()) >= -0.5
                 && f32::from(context.right()) <= f32::from(viewport.width) + 0.5
@@ -601,7 +601,7 @@ async fn render_workspace_surface(
         .map_err(|error| error.to_string())?;
     ensure!(facts.0.contains("shop-main") && facts.0.contains("main"), "{stem}: 上下文目标不完整：{}", facts.0);
     ensure!(facts.1 == "shop-main / main", "{stem}: 上下文目标文本不对：{}", facts.1);
-    ensure!(facts.2, "{stem}: 应用栏/页签栏/上下文栏/状态栏分层或几何不成立");
+    ensure!(facts.2, "{stem}: 标题栏（含页签）/上下文栏/状态栏分层或几何不成立");
     ensure!(facts.3, "{stem}: 多页签或动作唯一归属断言失败");
     ensure!(facts.4, "{stem}: 英文界面残留中文");
     ux_shot(window, cx, out, stem, cell).await
@@ -634,16 +634,16 @@ async fn render_query_surface(
     let facts = window
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            let source = window.find("query-context-source").label().unwrap_or_default().to_string();
-            let identity = window.try_find("query-context-identity").and_then(|el| el.label().map(str::to_owned));
+            let quiet = window.try_find("query-context-source").is_none() && window.try_find("query-context-draft-changed").is_none();
+            let statements = window.try_find("query-act-statement-0").is_some() && window.try_find("query-act-statement-1").is_some();
             let grid = window.find("query-grid").visible();
             let cell_value = view.read(cx).query_cell(0, 1, cx);
-            check_english_labels(window, cell, &["query-context-source", "query-context-state", "query-act-pin"], stem)?;
-            Ok::<_, String>((source, identity, grid, cell_value))
+            check_english_labels(window, cell, &["query-act-pin"], stem)?;
+            Ok::<_, String>((quiet, statements, grid, cell_value))
         })
         .map_err(|error| error.to_string())??;
-    ensure!(facts.0.contains("shop-main") && facts.0.contains("main"), "{stem}: 结果来源未显示完整目标：{}", facts.0);
-    ensure!(facts.1.is_some(), "{stem}: 多语句没有显示语句身份");
+    ensure!(facts.0, "{stem}: 结果与编辑器一致时不应出现提醒");
+    ensure!(facts.1, "{stem}: 多语句没有各自的结果页签");
     ensure!(facts.2, "{stem}: 查询结果网格不可见");
     ensure!(facts.3 == "ada", "{stem}: 查询结果单元格内容不对：{}", facts.3);
     ux_shot(window, cx, out, stem, cell).await
@@ -675,12 +675,9 @@ async fn query_results_messages(
     window
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            let source = window.find("query-context-source").label().unwrap_or_default().to_string();
-            ensure!(source.contains("shop-main") && source.contains("main"), "{stem}: 结果来源不完整：{source}");
-            ensure!(window.try_find("query-context-identity").is_some(), "{stem}: 多语句身份缺失");
             ensure!(window.find("query-grid").visible(), "{stem}: 结果网格不可见");
             ensure!(view.read(cx).query_cell(0, 1, cx) == "ada", "{stem}: 第一个结果集内容不对");
-            check_english_labels(window, cell, &["query-context-source", "query-context-identity", "query-context-state"], stem)?;
+            check_english_labels(window, cell, &["query-act-pin"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -911,11 +908,7 @@ async fn query_cancel_summary(
             let label = summary.label().unwrap_or_default().to_string();
             ensure!(!label.is_empty(), "{stem}: 取消摘要为空");
             ensure!(label == expected_cancelled, "{stem}: 取消摘要不是已取消：{label}");
-            let context = window.try_find("query-context-cancel").and_then(|el| el.label().map(str::to_owned));
-            ensure!(context.as_deref() == Some(label.as_str()), "{stem}: 上下文栏与结果头取消摘要不一致：{context:?} / {label:?}");
-            let state = window.find("query-context-state").label().unwrap_or_default().to_string();
-            ensure!(state.contains(&expected_cancelled), "{stem}: 上下文状态未显示已取消：{state}");
-            check_english_labels(window, cell, &["query-cancel-summary", "query-context-cancel", "query-context-state"], stem)?;
+            check_english_labels(window, cell, &["query-cancel-summary"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -1210,7 +1203,7 @@ async fn result_source_draft_change(
             ensure!(window.try_find("query-load-more").is_none(), "{stem}: 换库后仍可在新目标上加载更多");
             let reason = window.find("query-load-more-reason").label().unwrap_or_default().to_string();
             ensure!(!reason.is_empty(), "{stem}: 换库后加载更多缺少不可用原因");
-            check_english_labels(window, cell, &["query-context-source", "query-context-state", "query-load-more-reason"], stem)?;
+            check_english_labels(window, cell, &["query-context-source", "query-load-more-reason"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -1264,9 +1257,7 @@ async fn result_source_draft_change(
             ensure!(hint.visible(), "{stem}: 草稿变化提示不可见");
             let label = hint.label().unwrap_or_default().to_string();
             ensure!(label == expected_hint, "{stem}: 草稿变化提示文案不对：{label}");
-            let source = window.find("query-context-source").label().unwrap_or_default().to_string();
-            ensure!(source.contains("shop-main") && source.contains("main"), "{stem}: 草稿变化后结果来源丢失：{source}");
-            check_english_labels(window, cell, &["query-context-source", "query-context-draft-changed", "query-context-state"], stem)?;
+            check_english_labels(window, cell, &["query-context-draft-changed"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;

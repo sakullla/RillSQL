@@ -33,10 +33,10 @@ const TAB_MARK_H: f32 = 2.;
 /// 页签呈现形态：区分顶部融合工作区页签与面板内子页签，均去除厚重竖向分隔线。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabStyle {
-    /// 面板内结果子页签（查询结果、固定结果、消息日志）：平滑底线指示条，贴合内容区。
+    /// 面板内结果子页签（查询结果、固定结果、消息日志）：底线指示条，贴合内容区。
     #[default]
     Panel,
-    /// 融合顶栏工作区页签：轻抬升药丸卡片，透明底色自然融入标题栏。
+    /// 标题栏里的工作区页签：选中项抬升成一块圆角底，左缘细色条标明连接环境。
     Workspace,
 }
 
@@ -52,9 +52,9 @@ pub struct TabSpec {
     pub dirty: bool,
     /// 是否关联生产环境连接：指示条与图标改用危险色，防止跨环境误操作。
     pub prod: bool,
-    /// 所属连接开了只读：标题后画一个只读小块（R1）。
+    /// 所属连接开了只读：标题后画一枚小锁（R1）。
     pub read_only: bool,
-    /// 连接环境语义标识（如 `prod` / `test` / `dev` / `info`）：工作区页签顶部呈现 2px 安全细色带。
+    /// 连接环境语义标识（如 `prod` / `test` / `dev` / `info`）：工作区页签左缘呈现 2px 细色条。
     pub env: Option<SharedString>,
     /// 连接/库上下文说明（例如 `Atlas / orders · PROD`）：进入 tooltip，不占页签宽度。
     pub context: Option<SharedString>,
@@ -134,13 +134,13 @@ impl TabSpec {
         self
     }
 
-    /// 页签所属连接开了只读：标题后画一个只读小块，状态写进 tooltip（R1）。
+    /// 页签所属连接开了只读：标题后画一枚小锁，状态写进 tooltip（R1）。
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
 
-    /// 绑定连接环境语义标识（`prod`/`test`/`dev`/`info`），工作区页签据此绘制顶部安全细色带。
+    /// 绑定连接环境语义标识（`prod`/`test`/`dev`/`info`），工作区页签据此绘制左缘细色条。
     pub fn env(mut self, env: Option<SharedString>) -> Self {
         self.env = env;
         self
@@ -234,13 +234,13 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         slot(kit::icon(spec.icon, IconSize::CONTROL, icon_tone).into_any_element())
     };
     let workspace = spec.style == TabStyle::Workspace;
-    let active_bg = p.surface;
-    let active_border = if let Some(color) = env_color { color.opacity(0.32) } else { p.line };
-    let show_mark = spec.active || env_color.is_some();
-    let mark_color = match env_color {
-        Some(color) => if spec.active { color } else { color.opacity(0.55) },
-        None => p.accent,
+    // 面板页签用底线表示选中；工作区页签用抬升底色表示选中，色条只表示连接环境，两种含义不混用。
+    let mark_color = if workspace {
+        env_color.map(|color| if spec.active { color } else { color.opacity(0.6) })
+    } else {
+        spec.active.then_some(p.accent)
     };
+    let danger_tab = workspace && is_prod;
     kit::interactive_states(div().id(ElementId::Name(spec.id.clone())), p, false)
         .test_support()
         .role(gpui_kit::Role::Tab)
@@ -258,31 +258,32 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .flex()
         .items_center()
         .gap(px(TAB_GAP))
-        .when(workspace, |this| this.rounded_t(px(Radius::CONTROL)))
-        .when(!workspace, |this| this.rounded(px(Radius::CONTROL)))
+        .rounded(px(Radius::CONTROL))
+        // 未选中的页签也占 1px 透明边，选中与否内容位置不变。
+        .when(workspace, |this| this.border_1().border_color(p.line.opacity(0.)))
         .when(workspace && spec.active, |this| {
-            // 现代原生工作区页签：对称 1px 描边保持图标与标题严格垂直居中，顶部 2px 强调/环境安全色带。
-            this.bg(active_bg)
-                .border_1()
-                .border_color(active_border)
+            this.bg(if p.dark { p.raised } else { p.surface })
+                .border_color(if danger_tab { p.danger.opacity(0.45) } else { p.line })
                 .text_color(p.text)
+                .when(!p.dark, |this| this.shadow_xs())
         })
-        .when(!workspace && spec.active, |this| this.bg(active_bg).text_color(p.text))
+        .when(!workspace && spec.active, |this| this.text_color(p.text))
         .when(!spec.active, |this| {
             this.text_color(p.text_muted)
-                .hover(|style| style.bg(p.hover.opacity(0.65)).text_color(p.text))
+                .hover(|style| style.bg(p.hover).text_color(p.text))
         })
-        .when(show_mark, |this| {
+        .when_some(mark_color, |this, color| {
             let mark = div()
                 .id(ElementId::Name(SharedString::from(format!("{}-mark", spec.id))))
                 .test_support()
                 .absolute()
-                .left(px(if workspace { Space::SM } else { Space::MD }))
-                .right(px(if workspace { Space::SM } else { Space::MD }))
-                .h(px(TAB_MARK_H))
                 .rounded(px(Radius::TAG))
-                .bg(mark_color);
-            this.child(if workspace { mark.top_0() } else { mark.bottom_0() })
+                .bg(color);
+            this.child(if workspace {
+                mark.left(px(Space::XXS)).top(px(Space::SM)).bottom(px(Space::SM)).w(px(TAB_MARK_H))
+            } else {
+                mark.left(px(Space::MD)).right(px(Space::MD)).bottom_0().h(px(TAB_MARK_H))
+            })
         })
         .child(leading)
         .child(
@@ -294,13 +295,15 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
                 .when(spec.preview, |this| this.italic())
                 .test_support(),
         )
+        // 只读用一枚小锁表示，文字说明在提示与上下文栏里，页签不再重复整块标签。
         .when(spec.read_only, |this| {
             this.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("{}-readonly", spec.id))))
                     .test_support()
+                    .aria_label(SharedString::from(crate::i18n::text(crate::i18n::interface_locale(), "ui.readonly.tag")))
                     .flex_none()
-                    .child(kit::pill(crate::i18n::text(crate::i18n::interface_locale(), "ui.readonly.tag"), p.warn, p.warn_soft)),
+                    .child(kit::icon(IconName::Lock, IconSize::INLINE, p.warn)),
             )
         })
         .when(spec.pinned.is_some(), |this| {
@@ -447,7 +450,7 @@ pub fn tab_strip(
     layout: &Metrics,
     p: &Palette,
 ) -> AnyElement {
-    tab_strip_with_double_click(id, aria_label, list_id, tabs, actions, scroll, reveal, layout, p, None)
+    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, Some(layout.tabs_h), p)
 }
 
 /// 页签列表当前是否向左侧或右侧溢出，用于展示溢出提示。
@@ -462,26 +465,9 @@ pub fn tab_overflow(scroll: &gpui_kit::ScrollHandle) -> (bool, bool) {
     (left, right)
 }
 
-/// 页签条（支持双击右侧空白区域新建查询）。
+/// 标题栏里的工作区页签条：透明底色、无底边线。右侧空白不挂任何交互，
+/// 留给标题栏拖动窗口与双击最大化。
 #[allow(clippy::too_many_arguments)]
-pub fn tab_strip_with_double_click(
-    id: impl Into<SharedString>,
-    aria_label: impl Into<SharedString>,
-    list_id: impl Into<SharedString>,
-    tabs: Vec<AnyElement>,
-    actions: Vec<AnyElement>,
-    scroll: &gpui_kit::ScrollHandle,
-    reveal: Option<usize>,
-    layout: &Metrics,
-    p: &Palette,
-    on_empty_double_click: Option<kit::Click>,
-) -> AnyElement {
-    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, Some(layout.tabs_h), p, on_empty_double_click, false)
-}
-
-/// 融合顶栏工作区页签条：透明底色、无底边硬线，自适应嵌入标题栏中央区域，
-/// 保持横向滚动、溢出提示、尾部动作与双击空白新建。
-#[allow(clippy::too_many_arguments, dead_code)] // 由 T2 融合顶栏工作区标签条接入。
 pub fn tab_strip_integrated(
     id: impl Into<SharedString>,
     aria_label: impl Into<SharedString>,
@@ -491,11 +477,11 @@ pub fn tab_strip_integrated(
     scroll: &gpui_kit::ScrollHandle,
     reveal: Option<usize>,
     p: &Palette,
-    on_empty_double_click: Option<kit::Click>,
 ) -> AnyElement {
-    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, None, p, on_empty_double_click, true)
+    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, None, p)
 }
 
+/// `panel_height` 为空时是标题栏内嵌形态，否则是带底边线的面板页签条。
 #[allow(clippy::too_many_arguments)]
 fn tab_strip_inner(
     id: impl Into<SharedString>,
@@ -505,10 +491,8 @@ fn tab_strip_inner(
     actions: Vec<AnyElement>,
     scroll: &gpui_kit::ScrollHandle,
     reveal: Option<usize>,
-    fixed_height: Option<f32>,
+    panel_height: Option<f32>,
     p: &Palette,
-    on_empty_double_click: Option<kit::Click>,
-    integrated: bool,
 ) -> AnyElement {
     let mut list = div()
         .id(ElementId::Name(list_id.into()))
@@ -574,20 +558,6 @@ fn tab_strip_inner(
         trailing = trailing.child(action);
     }
     let strip_id: SharedString = id.into();
-    let filler: AnyElement = match on_empty_double_click {
-        Some(on_double) => div()
-            .id(ElementId::Name(SharedString::from(format!("{strip_id}-empty"))))
-            .test_support()
-            .flex_1()
-            .h_full()
-            .on_click(move |event, window, cx| {
-                if event.click_count() >= 2 {
-                    on_double(event, window, cx);
-                }
-            })
-            .into_any_element(),
-        None => div().flex_1().h_full().into_any_element(),
-    };
     div()
         .id(ElementId::Name(strip_id))
         .test_support()
@@ -596,19 +566,18 @@ fn tab_strip_inner(
         .min_w(px(0.))
         .flex()
         .items_center()
-        .when(integrated, |this| this.flex_1().h_full().py(px(Space::XS)))
-        .when(!integrated, |this| {
+        .when(panel_height.is_none(), |this| this.flex_1().h_full().py(px(Space::XS)))
+        .when_some(panel_height, |this, height| {
             this.flex_none()
                 .w_full()
                 .pl(px(Space::SM))
-                .when_some(fixed_height, |el, h| el.h(px(h)))
-                .bg(p.chrome)
+                .h(px(height))
                 .border_b_1()
                 .border_color(p.line_soft)
         })
         .child(list_wrap)
         .child(trailing)
-        .child(filler)
+        .child(div().flex_1().h_full())
         .into_any_element()
 }
 #[cfg(test)]
@@ -1196,7 +1165,6 @@ mod tab_tests {
                     &scroll,
                     None,
                     &p,
-                    None,
                 ))
         }
     }
@@ -1241,13 +1209,9 @@ mod tab_tests {
                 })
                 .unwrap();
             assert!(pinned_exists, "固定图钉标记保留");
-            assert!(
-                (f32::from(mark.origin.y) - f32::from(chip.origin.y)).abs() <= 1.5,
-                "dark={dark}: 工作区页签指示细线位于页签顶部（mark.y={} vs chip.y={}）",
-                f32::from(mark.origin.y),
-                f32::from(chip.origin.y)
-            );
             let center = center_y(chip);
+            assert!(mark.origin.x >= chip.origin.x && mark.origin.x + mark.size.width <= icon.origin.x, "dark={dark}: 环境色条在页签左缘、图标之前");
+            assert!((center_y(mark) - center).abs() < 0.5, "dark={dark}: 环境色条与页签垂直居中");
             for (name, b) in [("图标", icon), ("标题", title_idle), ("关闭", close), ("新建", new_btn)] {
                 assert!((center_y(b) - center).abs() < 0.5, "dark={dark}: {name} 与工作区页签垂直居中");
             }

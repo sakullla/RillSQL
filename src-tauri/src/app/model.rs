@@ -201,11 +201,8 @@ impl ObjectTarget {
 
 /// 融合顶栏保留的轻量全局导航入口；低频能力走命令面板与上下文菜单。
 pub const RAIL_TOP: [&str; 3] = ["activity-workspace", "activity-connections", "activity-history"];
-/// 全局设置入口（同样收敛在顶栏导航区）。
+/// 左侧导航栏底部的全局设置入口。
 pub const RAIL_BOTTOM: [&str; 1] = ["activity-settings"];
-/// 资源管理器底部固定全局导航入口（连接管理 / 历史与已保存 / 设置）。
-#[allow(dead_code)]
-pub const SIDEBAR_FOOTER_NAV: [&str; 3] = ["activity-connections", "activity-history", "activity-settings"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePrompt {

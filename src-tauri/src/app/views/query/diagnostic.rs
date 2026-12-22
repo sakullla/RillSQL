@@ -691,21 +691,6 @@ fn diagnostic_target_text(locale: Locale, target: &Target) -> String {
     i18n::fill(&i18n::text(locale, "query.local.target"), &[("target", &target_text(Some(target)))])
 }
 
-/// 当前结果视图在结果头里的短状态（和上下文栏共用同一批枚举）。
-pub fn batch_status_key(state: BatchState, running: bool) -> &'static str {
-    match state {
-        BatchState::Starting | BatchState::Running if running => "query.diagnostic.state.running",
-        BatchState::CancelRequested if running => "query.diagnostic.state.cancelling",
-        BatchState::AwaitingDecision => "query.diagnostic.state.paused",
-        BatchState::Done => "query.diagnostic.state.done",
-        BatchState::Error => "query.diagnostic.state.failed",
-        BatchState::Cancelled => "query.diagnostic.state.cancelled",
-        BatchState::Unknown | BatchState::Unrecognized => "query.diagnostic.state.unknown",
-        BatchState::Starting | BatchState::Running => "query.diagnostic.state.running",
-        BatchState::CancelRequested => "query.diagnostic.state.cancelling",
-    }
-}
-
 /// 结果动作不可用的原因（结果头/上下文栏/按钮提示共用，不静默隐藏）。
 pub fn action_reason_key(reason: ActionBlocked) -> &'static str {
     match reason {
@@ -716,8 +701,6 @@ pub fn action_reason_key(reason: ActionBlocked) -> &'static str {
         ActionBlocked::MultipleStatements => "query.action.reason.multipleStatements",
         ActionBlocked::NotPageable => "query.action.reason.notPageable",
         ActionBlocked::TargetChanged => "query.action.reason.targetChanged",
-        ActionBlocked::DraftChanged => "query.action.reason.draftChanged",
-        ActionBlocked::NoPosition => "query.action.reason.noPosition",
     }
 }
 
@@ -730,8 +713,6 @@ pub enum ActionBlocked {
     MultipleStatements,
     NotPageable,
     TargetChanged,
-    DraftChanged,
-    NoPosition,
 }
 
 pub fn reason_text(locale: Locale, reason: ActionBlocked) -> String {

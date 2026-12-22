@@ -1,7 +1,8 @@
-//! 工作项上下文栏：应用栏与页签栏之下的当前目标/安全状态与操作区。
+//! 工作项上下文栏：标题栏之下唯一的一行工具条。
 //!
-//! 目标、运行与事务动作都从同一份 `WorkspaceContext` 派生；窄宽度时自动换成
-//! 「目标行 + 操作行」两行，不用截断关键目标来换单行高度。
+//! 左边是“在哪儿”（连接 / 库 / 对象与安全标记），右边是“能做什么”；主操作固定在最右端。
+//! 目标与动作都从同一份 `WorkspaceContext` 派生。始终单行：窄内容列把次要动作收成图标，
+//! 目标只省略连接名，库、模式与对象保持可读。
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,7 +14,7 @@ use crate::i18n;
 use crate::ui::kit::{self, IconSize, Palette, Radius, Space, Tip as _, TypeScale};
 
 use super::chrome::{act, env_tone, item_icon, status_parts};
-use super::layout::context_two_line;
+use super::layout::context_compact;
 use super::model::WorkItemKind;
 use super::view::Workbench;
 use crate::app::views::connections::LinkStatus;
@@ -25,12 +26,8 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let layout = self.model.layout();
-        let two_line = context_two_line(layout.content_width);
-        let wide = !two_line;
-        // 宽屏单行，窄内容列两行；高度与布局使用同一份内容列宽与行数，长目标/事务行不再把栏撑高。
+        let compact = context_compact(layout.content_width);
         let bar_height = layout.context_height as f32;
-        // 格式化与执行计划已唯一归属编辑器子工具条，这里只需容纳目标胶囊 + 运行/运行全部 + 事务控件。
-        let compact_tx = two_line || layout.content_width < 1180;
         let locale = self.model.locale();
         let target_path = context.target_path();
         let target_path_empty = target_path.is_empty();
@@ -83,32 +80,22 @@ impl Workbench {
             .h(px(m.control_h))
             .px(px(Space::MD))
             .rounded(px(Radius::CONTROL))
+            // 目标读起来像一段路径而不是又一个输入框：平时无框，生产与目标缺失才描边示警。
             .border_1()
             .border_color(if context.missing {
                 p.warn.opacity(0.55)
             } else if context.prod {
                 p.danger.opacity(0.45)
             } else {
-                p.line
+                p.line.opacity(0.)
             })
-            .bg(if context.prod {
-                p.danger_soft.opacity(0.75)
-            } else if p.dark {
-                p.chrome
-            } else {
-                p.raised
-            })
+            .when(context.prod, |this| this.bg(p.danger_soft))
             .when(context.missing, |this| this.text_color(p.warn))
             .when(!context.missing && context.prod, |this| this.text_color(p.danger))
             .hover(|style| {
-                style.bg(if context.prod { p.danger_soft } else { p.hover }).border_color(if context.prod {
-                    p.danger.opacity(0.65)
-                } else {
-                    p.line_strong
-                })
+                if context.prod { style.border_color(p.danger.opacity(0.65)) } else { style.bg(p.hover) }
             })
-            .when(wide, |this| this.flex_shrink(1.))
-            .when(!wide, |this| this.w_full())
+            .flex_shrink(1.)
             .when(!context.engine.trim().is_empty(), |this| {
                 this.child(kit::engine_badge(&context.engine, kit::IconSize::CONTROL + Space::XS))
             })
@@ -121,8 +108,7 @@ impl Workbench {
                     .test_support()
                     .aria_label(SharedString::from(target_text.clone()))
                     .min_w(px(Space::ZERO))
-                    .when(wide, |this| this.flex_initial())
-                    .when(!wide, |this| this.flex_1())
+                    .flex_initial()
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
@@ -202,27 +188,34 @@ impl Workbench {
             .items_center()
             .h(px(m.control_h))
             .gap(px(Space::SM))
-            .min_w(px(Space::ZERO))
-            .when(wide, |this| this.flex_none())
-            .when(!wide, |this| this.w_full());
+            .flex_none();
+        if context.has_item() && context.kind == WorkItemKind::Query {
+            // 编辑辅助与运行同在一行，正文上方不再多一条查询工具条。
+            actions = actions.child(self.query.read(cx).render_assist(compact, &self.query)).child(kit::vline(&p));
+        }
+        // 次要动作在前、主操作在后：主操作始终是这一行最右边的按钮，位置不随窗口和目标长短变化。
+        if let Some(transaction) = self.transaction_quick(compact, cx) {
+            actions = actions.child(transaction);
+        }
         if context.has_item() {
             match context.kind {
                 WorkItemKind::Query => {
                     let running = context.running || self.query.read(cx).busy();
+                    let run_all_chord = crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter");
+                    let run_all_tip = SharedString::from(format!("{} · {}", i18n::text(locale, "query.run.allTip"), kit::shortcut(run_all_chord)));
+                    let run_all: AnyElement = if compact {
+                        kit::icon_button("context-act-run-script", gpui_kit::assets::IconName::ListOrdered, self.t("query.run.all"), act("run-script", cx))
+                            .disabled(running)
+                            .tooltip(run_all_tip)
+                            .into_any_element()
+                    } else {
+                        kit::tool_button("context-act-run-script", Some(gpui_kit::assets::IconName::ListOrdered), self.t("query.run.all"), act("run-script", cx))
+                            .disabled(running)
+                            .tooltip(run_all_tip)
+                            .into_any_element()
+                    };
+                    actions = actions.child(run_all);
                     if running {
-                        actions = actions.child(
-                            kit::danger_button(
-                                "context-act-stop",
-                                Some(gpui_kit::assets::IconName::Square),
-                                self.t("ui.query.stop"),
-                                act("request-cancel", cx),
-                            )
-                            .tooltip(SharedString::from(format!(
-                                "{} · {}",
-                                i18n::text(locale, "ui.query.stop"),
-                                kit::shortcut(crate::app::keymap::command_chord("request-cancel").unwrap_or("Mod+."))
-                            ))),
-                        );
                         actions = actions.child(
                             div()
                                 .id("context-run-state")
@@ -236,6 +229,19 @@ impl Workbench {
                                 .text_color(p.accent_text)
                                 .child(kit::status_dot(p.accent))
                                 .child(self.t("query.status.running")),
+                        );
+                        actions = actions.child(
+                            kit::danger_button(
+                                "context-act-stop",
+                                Some(gpui_kit::assets::IconName::Square),
+                                self.t("ui.query.stop"),
+                                act("request-cancel", cx),
+                            )
+                            .tooltip(SharedString::from(format!(
+                                "{} · {}",
+                                i18n::text(locale, "ui.query.stop"),
+                                kit::shortcut(crate::app::keymap::command_chord("request-cancel").unwrap_or("Mod+."))
+                            ))),
                         );
                     } else if self.query.read(cx).awaiting_risk_confirmation() {
                         actions = actions.child(
@@ -268,21 +274,6 @@ impl Workbench {
                             ))),
                         );
                     }
-                    let run_all_chord = crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter");
-                    actions = actions.child(
-                        kit::secondary_button(
-                            "context-act-run-script",
-                            Some(gpui_kit::assets::IconName::ListOrdered),
-                            self.t("query.run.all"),
-                            act("run-script", cx),
-                        )
-                        .disabled(running)
-                        .tooltip(SharedString::from(format!(
-                            "{} · {}",
-                            i18n::text(locale, "query.run.allTip"),
-                            kit::shortcut(run_all_chord)
-                        ))),
-                    );
                 }
                 WorkItemKind::Table => {
                     if let Some(pane) = self.active_table_pane(cx) {
@@ -290,6 +281,17 @@ impl Workbench {
                             let pane = pane.read(cx);
                             (pane.committing(), pane.uncommitted(), pane.fetching(), pane.writable())
                         };
+                        let refresh_label = self.t("grid.menu.refresh");
+                        let refresh: AnyElement = if compact || uncommitted {
+                            kit::icon_button("context-act-refresh", gpui_kit::assets::IconName::RefreshCw, refresh_label, act("grid-refresh", cx))
+                                .disabled(fetching)
+                                .into_any_element()
+                        } else {
+                            kit::tool_button("context-act-refresh", Some(gpui_kit::assets::IconName::RefreshCw), refresh_label, act("grid-refresh", cx))
+                                .disabled(fetching)
+                                .into_any_element()
+                        };
+                        actions = actions.child(refresh);
                         if uncommitted {
                             let in_transaction = self
                                 .services
@@ -301,43 +303,26 @@ impl Workbench {
                             } else {
                                 self.t(crate::app::views::grid::review_label_key(in_transaction))
                             };
+                            actions = actions.child(
+                                kit::tool_button("context-act-discard", None, self.t("grid.changes.discard"), act("grid-discard", cx))
+                                    .disabled(committing || !writable),
+                            );
                             let preview = kit::primary_button(
                                 "context-act-preview",
-                                Some(gpui_kit::assets::IconName::Eye),
+                                Some(gpui_kit::assets::IconName::Check),
                                 label,
                                 act("grid-preview", cx),
                             )
                             .disabled(committing);
                             actions = actions.child(if in_transaction { preview.tooltip(self.t("grid.changes.applyHint")) } else { preview });
-                            actions = actions.child(
-                                kit::tool_button(
-                                    "context-act-discard",
-                                    Some(gpui_kit::assets::IconName::X),
-                                    self.t("grid.changes.discard"),
-                                    act("grid-discard", cx),
-                                )
-                                .disabled(committing || !writable),
-                            );
                         }
-                        actions = actions.child(
-                            kit::tool_button(
-                                "context-act-refresh",
-                                Some(gpui_kit::assets::IconName::RefreshCw),
-                                self.t("grid.menu.refresh"),
-                                act("grid-refresh", cx),
-                            )
-                            .disabled(fetching),
-                        );
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(transaction) = self.transaction_bar(compact_tx, cx) {
-            actions = actions.child(transaction);
-        }
 
-        let mut bar = div()
+        let bar = div()
             .id("context-bar")
             .test_support()
             .role(Role::Toolbar)
@@ -346,22 +331,18 @@ impl Workbench {
             .w_full()
             .h(px(bar_height))
             .min_w(px(Space::ZERO))
-            .px(px(Space::LG))
-            .py(px(Space::XS))
+            .pl(px(Space::SM))
+            .pr(px(Space::MD))
             .flex()
-            .when(wide, |this| this.flex_nowrap())
-            .when(!wide, |this| this.flex_wrap())
+            .flex_nowrap()
             .items_center()
-            .gap(px(Space::SM))
+            .gap(px(Space::MD))
             .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
             .child(target)
-            .when(wide, |this| this.child(div().flex_1().min_w(px(Space::ZERO))))
+            .child(div().flex_1().min_w(px(Space::ZERO)))
             .child(actions);
-        if !wide {
-            bar = bar.items_start();
-        }
         Some(bar.into_any_element())
     }
 }
