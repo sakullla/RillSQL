@@ -1236,7 +1236,7 @@ impl SharedGrid {
             self.schema = Some(schema);
             return false;
         }
-        for (column, name) in self.columns.iter_mut().zip(names.iter()) {
+        for (index, (column, name)) in self.columns.iter_mut().zip(names.iter()).enumerate() {
             if let Some(origin) = schema.columns.iter().find(|item| item.name == *name) {
                 column.type_name = origin.type_name.clone();
                 column.nullable = origin.nullable;
@@ -1246,6 +1246,10 @@ impl SharedGrid {
                 column.default = origin.default.clone();
                 column.generated = origin.generated;
                 column.choices = origin.choices.clone();
+                if !self.user_widths.contains(&column.name) {
+                    let estimated = estimate_width(column, self.source.iter().map(|row| row.values.get(index).and_then(|value| value.as_deref())));
+                    column.width = column.width.max(estimated);
+                }
             }
             column.editable = editable.iter().any(|item| item == name);
         }
@@ -6874,19 +6878,20 @@ pub(crate) fn text_width_estimate(text: &str, half: f32) -> f32 {
 }
 
 pub(crate) fn estimate_width<'a>(column: &GridColumn, values: impl Iterator<Item = Option<&'a str>>) -> f32 {
-    // 表头：列名 + 类型小字 + 主键图标 + 排序箭头的位置。
-    let mut header = text_width_estimate(&column.name, 7.8) + 20.0;
-    if !column.type_name.is_empty() {
-        header += text_width_estimate(&column.type_name.to_ascii_uppercase(), 6.4) + 6.0;
+    // 表头按实际渲染的缩写（type_abbr）计算：单元格内边距 + 列名 + 类型徽标 + 主键图标，既不虚宽也不裁切类型字形。
+    let mut header = text_width_estimate(&column.name, 8.0) + 28.0;
+    let abbr = type_abbr(&column.type_name);
+    if !abbr.is_empty() {
+        header += text_width_estimate(&abbr, 6.8) + 16.0;
     }
     if column.primary {
-        header += 14.0;
+        header += 16.0;
     }
     let body = values
         .take(COLUMN_SAMPLE_ROWS)
-        .map(|value| text_width_estimate(value.unwrap_or("NULL"), 7.8))
+        .map(|value| text_width_estimate(value.unwrap_or("NULL"), 8.0))
         .fold(0.0_f32, f32::max)
-        + 20.0;
+        + 26.0;
     header.max(body).clamp(64.0, COLUMN_AUTO_MAX_WIDTH).round()
 }
 

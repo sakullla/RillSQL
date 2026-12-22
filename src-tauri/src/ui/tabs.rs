@@ -235,7 +235,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     };
     let workspace = spec.style == TabStyle::Workspace;
     let active_bg = p.surface;
-    let active_border = if let Some(color) = env_color { color.opacity(0.28) } else { p.line_soft };
+    let active_border = if let Some(color) = env_color { color.opacity(0.32) } else { p.line };
     let show_mark = spec.active || env_color.is_some();
     let mark_color = match env_color {
         Some(color) => if spec.active { color } else { color.opacity(0.55) },
@@ -258,9 +258,10 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .flex()
         .items_center()
         .gap(px(TAB_GAP))
-        .rounded(px(Radius::CONTROL))
+        .when(workspace, |this| this.rounded_t(px(Radius::CONTROL)))
+        .when(!workspace, |this| this.rounded(px(Radius::CONTROL)))
         .when(workspace && spec.active, |this| {
-            // 极简通透工作室工作区页签：去掉厚重阴影盒感，使用通透工作区底色 + 细线描边 + 顶部 2px 强调/环境色带。
+            // 现代原生工作区页签：对称 1px 描边保持图标与标题严格垂直居中，顶部 2px 强调/环境安全色带。
             this.bg(active_bg)
                 .border_1()
                 .border_color(active_border)
@@ -269,15 +270,15 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .when(!workspace && spec.active, |this| this.bg(active_bg).text_color(p.text))
         .when(!spec.active, |this| {
             this.text_color(p.text_muted)
-                .hover(|style| style.bg(p.hover.opacity(0.75)).text_color(p.text))
+                .hover(|style| style.bg(p.hover.opacity(0.65)).text_color(p.text))
         })
         .when(show_mark, |this| {
             let mark = div()
                 .id(ElementId::Name(SharedString::from(format!("{}-mark", spec.id))))
                 .test_support()
                 .absolute()
-                .left(px(Space::MD))
-                .right(px(Space::MD))
+                .left(px(if workspace { Space::SM } else { Space::MD }))
+                .right(px(if workspace { Space::SM } else { Space::MD }))
                 .h(px(TAB_MARK_H))
                 .rounded(px(Radius::TAG))
                 .bg(mark_color);
@@ -599,6 +600,7 @@ fn tab_strip_inner(
         .when(!integrated, |this| {
             this.flex_none()
                 .w_full()
+                .pl(px(Space::SM))
                 .when_some(fixed_height, |el, h| el.h(px(h)))
                 .bg(p.chrome)
                 .border_b_1()

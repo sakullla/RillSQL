@@ -4434,8 +4434,8 @@ impl Render for QueryPane {
 
         // 各区域在各自不内联的函数里搭建：未优化构建不复用栈槽，整页写在一个函数里时单帧近 800 KB，
         // 叠上外壳与布局递归会撑爆 Windows 主线程默认 1 MB 栈（调试版启动即崩）。
-        let toolbar = self.render_toolbar(&p, metrics, &entity);
         let context_bar = self.render_context_bar(running, &p, metrics, &entity, cx);
+        let toolbar = self.render_toolbar(context_bar, &p, metrics, &entity);
         let target_popover = self.render_target_popover(&p, metrics, &entity, cx);
         let layout = self.result_layout();
         // 三种结果布局按标签各自保存：全屏时不画编辑器，收起时只画编辑器和底部细栏。
@@ -4487,7 +4487,6 @@ impl Render for QueryPane {
                 }
             }))
             .child(toolbar)
-            .child(context_bar)
             .child(div().id("query-body").flex_1().min_h_0().child(body))
             .children(target_popover)
             .children(risks)
@@ -4498,7 +4497,6 @@ impl QueryPane {
     /// 视口窄于它时次要工具收成纯图标（保留完整快捷键提示），避免 900px 中窄屏顶栏溢出。
     const COMPACT_TOOLS_WIDTH: f32 = 980.;
     const ERROR_SUMMARY_MAX_W: f32 = 360.;
-    const CONTEXT_REASON_MAX_W: f32 = 280.;
 
     /// 查询上下文栏：目标、结果来源、语句/结果集身份、运行/取消状态、草稿变化与结果动作不可用的原因。
     /// 外层 `query-context-bar` 同批事实与结果头/语句卡/消息页共用，窄宽度自动换行不重叠。
@@ -4587,62 +4585,99 @@ impl QueryPane {
             }
         }
         let reasons_text = reasons.join(" · ");
-        let item = |id: &'static str, text: String, color: gpui_kit::Hsla| {
+        let item = |id: &'static str, text: String, color: gpui_kit::Hsla, bg: Option<gpui_kit::Hsla>| {
             div()
                 .id(id)
                 .test_support()
                 .aria_label(SharedString::from(text.clone()))
                 .min_w_0()
                 .truncate()
+                .when_some(bg, |this, fill| {
+                    this.px(px(Space::SM))
+                        .py(px(Space::XXS))
+                        .rounded(px(Radius::TAG))
+                        .bg(fill)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                })
                 .text_size(px(TypeScale::XS))
                 .text_color(color)
                 .tooltip_text(SharedString::from(text.clone()))
                 .child(SharedString::from(text))
                 .into_any_element()
         };
+        let state_bg = if status_empty {
+            None
+        } else if state.is_unknown() || state == BatchState::Error {
+            Some(p.danger_soft)
+        } else if running {
+            Some(p.accent_soft)
+        } else {
+            None
+        };
         let mut bar = div()
             .id("query-context-bar")
             .test_support()
             .role(gpui_kit::Role::Complementary)
             .aria_label(SharedString::from(i18n::text(locale, "query.context.title")))
-            .flex_none()
+            .flex_1()
             .min_w_0()
-            .px(px(Space::LG))
-            .py(px(Space::XXS))
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(px(Space::SM))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line_soft);
+            .overflow_hidden();
+        bar = bar.child(item("query-context-state", state_text, state_color, state_bg));
         if !source_text.is_empty() {
-            bar = bar.child(item("query-context-source", source_text, if source_changed { p.warn } else { p.text_muted }));
+            bar = bar.child(item(
+                "query-context-source",
+                source_text,
+                if source_changed { p.warn } else { p.text_muted },
+                source_changed.then_some(p.warn_soft),
+            ));
         }
-        bar = bar.child(item("query-context-state", state_text, state_color));
         if let Some((label, failed)) = cancel {
-            bar = bar.child(item("query-context-cancel", label, if failed { p.danger } else { p.warn }));
+            bar = bar.child(item(
+                "query-context-cancel",
+                label,
+                if failed { p.danger } else { p.warn },
+                Some(if failed { p.danger_soft } else { p.warn_soft }),
+            ));
         }
         if !identity_text.is_empty() {
-            bar = bar.child(item("query-context-identity", identity_text, p.text_muted));
+            bar = bar.child(item("query-context-identity", identity_text, p.text_muted, Some(p.badge)));
         }
         if draft_changed {
             bar = bar.child(item(
                 "query-context-draft-changed",
                 i18n::text(locale, "query.context.draftChanged"),
                 p.warn,
+                Some(p.warn_soft),
             ));
         }
         if !reasons_text.is_empty() {
-            bar = bar.child(item("query-action-reasons", reasons_text, p.text_faint));
+            // 被动禁用原因不以大段灰字堆砌在编辑器上方，收敛为轻量提示图标（保留完整 tooltip 与 aria-label）。
+            bar = bar.child(
+                div()
+                    .id("query-action-reasons")
+                    .test_support()
+                    .aria_label(SharedString::from(reasons_text.clone()))
+                    .tooltip_text(SharedString::from(reasons_text))
+                    .flex_none()
+                    .size(px(kit::HitArea::INLINE))
+                    .rounded(px(Radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(p.hover))
+                    .child(kit::icon(IconName::Info, kit::IconSize::INLINE, p.text_faint)),
+            );
         }
         bar.into_any_element()
     }
 
-    /// 查询页工具条只保留编辑辅助（格式化、执行计划、打开文件、更多折叠菜单）与右侧面板开关；
-    /// 目标选择、运行/停止与事务动作唯一归外壳工作项上下文栏。
+    /// 合并后的查询编辑器子工具条：左侧承载简洁的运行/来源/草稿状态胶囊，右侧归口编辑辅助
+    /// （格式化、执行计划下拉菜单、打开 SQL、更多折叠菜单与右侧大纲/对象面板开关），消除双层冗余横条。
     #[inline(never)]
-    fn render_toolbar(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
+    fn render_toolbar(&self, context_bar: AnyElement, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let compact_tools = self.narrow || (self.viewport_width > 0. && self.viewport_width < Self::COMPACT_TOOLS_WIDTH);
@@ -4680,7 +4715,7 @@ impl QueryPane {
             .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
-            .child(div().flex_1().min_w(px(Space::XS)))
+            .child(context_bar)
             .child(
                 div()
                     .id("query-toolbar-assist")
@@ -5519,6 +5554,7 @@ impl QueryPane {
         if let Some(more) = self.render_load_more(running, p, metrics, entity) {
             items.push(more);
         } else if let Some(blocked) = self.load_more_blocked() {
+            // 不把长句截断贴在结果头里，收敛为安静提示图标，悬停与无障碍名称仍完整可读。
             let reason = diagnostic::reason_text(locale, blocked);
             items.push(
                 div()
@@ -5526,13 +5562,14 @@ impl QueryPane {
                     .test_support()
                     .aria_label(SharedString::from(reason.clone()))
                     .flex_none()
-                    .max_w(px(Self::CONTEXT_REASON_MAX_W))
-                    .truncate()
-                    .px(px(Space::SM))
-                    .text_size(px(TypeScale::XS))
-                    .text_color(p.text_faint)
+                    .size(px(kit::HitArea::INLINE))
+                    .rounded(px(Radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(p.hover))
                     .tooltip_text(SharedString::from(format!("{}: {reason}", i18n::text(locale, "query.results.loadMore"))))
-                    .child(SharedString::from(reason))
+                    .child(kit::icon(IconName::Info, kit::IconSize::INLINE, p.text_faint))
                     .into_any_element(),
             );
         }
@@ -5765,7 +5802,7 @@ impl QueryPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(Space::XL))
+                    .gap(px(Space::XXL))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_muted)
                     .child(SharedString::from(i18n::text(locale, key)))
@@ -5778,17 +5815,55 @@ impl QueryPane {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(px(Space::XL))
                 .child(
-                    kit::empty_state(IconName::Table, t("ui.query.results"), t("ui.query.noResults"), p).child(
-                        div()
-                            .mt(px(Space::XS))
-                            .flex()
-                            .flex_col()
-                            .gap(px(Space::SM))
-                            .child(hint("query.empty.run", crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter")))
-                            .child(hint("query.empty.runCurrent", crate::app::keymap::command_chord("run-current").unwrap_or("Mod+Shift+Enter")))
-                            .child(hint("query.empty.runAll", crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter"))),
-                    ),
+                    div()
+                        .rounded(px(Radius::PANEL))
+                        .border_1()
+                        .border_color(p.line_soft)
+                        .bg(if p.dark { p.chrome.opacity(0.55) } else { p.raised })
+                        .px(px(Space::XXL))
+                        .py(px(Space::XL))
+                        .flex()
+                        .flex_col()
+                        .gap(px(Space::MD))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(Space::MD))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(kit::HitArea::CONTROL + Space::SM))
+                                        .rounded(px(Radius::CONTROL))
+                                        .bg(p.accent_soft)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(kit::icon(IconName::Table, kit::IconSize::CONTROL, p.accent_text)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(Space::XXS))
+                                        .child(kit::title(t("ui.query.results"), TypeScale::MD, p))
+                                        .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(t("ui.query.noResults"))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt(px(Space::MD))
+                                .border_t_1()
+                                .border_color(p.line_soft)
+                                .flex()
+                                .flex_col()
+                                .gap(px(Space::SM))
+                                .child(hint("query.empty.run", crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter")))
+                                .child(hint("query.empty.runCurrent", crate::app::keymap::command_chord("run-current").unwrap_or("Mod+Shift+Enter")))
+                                .child(hint("query.empty.runAll", crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter"))),
+                        ),
                 )
                 .into_any_element();
         };
@@ -6253,8 +6328,8 @@ fn statement_diagnostic_card(
         .p(px(Space::LG))
         .rounded(px(Radius::PANEL))
         .border_1()
-        .border_color(if failed { p.danger } else { p.line_soft })
-        .bg(p.surface)
+        .border_color(if failed { p.danger.opacity(0.38) } else { p.line_soft })
+        .bg(p.raised)
         .min_w_0();
     let identity = (logical_total > 1 || result.result_set.is_some_and(|(_, total)| total > 1))
         .then(|| diagnostic::statement_identity(locale, statement, result.result_set));

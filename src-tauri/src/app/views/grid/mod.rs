@@ -6123,10 +6123,11 @@ impl GridPane {
         if !self.session.column_names().is_empty() && self.session.loaded_len() > 0 {
             let table = self.table.clone();
             // 行高、表头高与格子内边距只由当前密度决定，网格不再自带一套尺寸常量。
+            // 关闭空白区域交替斑马纹，仅以清爽发丝线分隔真实数据行，避免短结果集下方出现整片空条纹。
             let data_table = DataTable::new(&table)
                 .with_size(gpui_kit::component::Size::Size(row_height(m)))
                 .header_row_height(row_height(m))
-                .stripe(true)
+                .stripe(false)
                 // 横向滚动条不叠在表格上：放到表格下面单独的一条里（见 grid_hscroll_band），
                 // 滚到最底时最后一行不被它压住（ADR-8）。纵向条仍浮在右侧，末列后的留白给它让位。
                 .scrollbar_visible(true, false)
@@ -7918,10 +7919,14 @@ impl TableDelegate for SheetDelegate {
                 div()
                     .id(("grid-th-type", col_ix))
                     .debug_selector(move || format!("grid-th-type-{col_ix}"))
-                    .min_w(px(0.))
+                    .min_w(px(Space::ZERO))
                     .flex_shrink(1000.)
-                    .overflow_hidden()
-                    .px(px(Space::XXS))
+                    .whitespace_nowrap()
+                    .truncate()
+                    .px(px(Space::XS))
+                    .py(px(Space::XXS))
+                    .rounded(px(Radius::TAG))
+                    .bg(p.badge.opacity(0.65))
                     .text_size(px(TypeScale::XS))
                     .text_color(p.text_faint)
                     .child(SharedString::from(abbr)),

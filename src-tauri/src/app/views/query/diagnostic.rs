@@ -340,7 +340,7 @@ fn render_action_list(
                         None => pane.perform_diagnostic_action(RecoveryAction::Locate, statement, None, cx),
                     });
                 })
-                .xsmall();
+                .small();
                 row = row.child(if let Some(reason) = reason {
                     button.disabled(true).tooltip(SharedString::from(reason)).into_any_element()
                 } else {
@@ -358,7 +358,7 @@ fn render_action_list(
                             cx.notify();
                         });
                     })
-                    .xsmall(),
+                    .small(),
                 );
             }
             RecoveryAction::ShowExecutedSql => {
@@ -372,25 +372,25 @@ fn render_action_list(
                 );
             }
             _ => {
-                let id = match action {
-                    RecoveryAction::Retry => format!("{id_prefix}-retry"),
-                    RecoveryAction::Reconnect => format!("{id_prefix}-reconnect"),
-                    RecoveryAction::EditTarget => format!("{id_prefix}-target"),
-                    RecoveryAction::EditConnection => format!("{id_prefix}-connection"),
-                    RecoveryAction::ShowTransaction => format!("{id_prefix}-transaction"),
-                    _ => format!("{id_prefix}-action"),
+                let (id, icon) = match action {
+                    RecoveryAction::Retry => (format!("{id_prefix}-retry"), Some(IconName::RefreshCw)),
+                    RecoveryAction::Reconnect => (format!("{id_prefix}-reconnect"), Some(IconName::Plug)),
+                    RecoveryAction::EditTarget => (format!("{id_prefix}-target"), Some(IconName::Database)),
+                    RecoveryAction::EditConnection => (format!("{id_prefix}-connection"), Some(IconName::Settings)),
+                    RecoveryAction::ShowTransaction => (format!("{id_prefix}-transaction"), Some(IconName::Layers)),
+                    _ => (format!("{id_prefix}-action"), None),
                 };
                 let target = entity.clone();
                 let disabled = action == RecoveryAction::Retry && (!draft_matches || !has_target);
                 let tooltip = if disabled { SharedString::from(draft_changed.clone()) } else { SharedString::from(label.clone()) };
                 row = row.child(
-                    kit::tool_button(SharedString::from(id), None, label, move |_, _, cx| {
+                    kit::secondary_button(SharedString::from(id), icon, label, move |_, _, cx| {
                         target.update(cx, |pane, cx| match pinned {
                             Some(pin) => pane.perform_pinned_diagnostic_action(pin, action, None, cx),
                             None => pane.perform_diagnostic_action(action, statement, None, cx),
                         });
                     })
-                    .xsmall()
+                    .small()
                     .disabled(disabled)
                     .tooltip(tooltip),
                 );
@@ -432,28 +432,50 @@ pub fn render_body(
     div()
         .flex()
         .flex_col()
-        .gap(px(Space::SM))
+        .gap(px(Space::MD))
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(Space::SM))
-                .text_size(px(TypeScale::SM))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.danger)
-                .child(kit::icon(IconName::CircleAlert, 14., p.danger))
-                .child(SharedString::from(header))
-                .when_some(info.code.clone().filter(|code| !code.trim().is_empty()), |this, code| {
-                    this.child(kit::pill(SharedString::from(format!("{} {code}", i18n::text(locale, "query.diagnostic.codeLabel"))), p.text_muted, p.badge))
-                })
-                .when_some(info.result_set.filter(|(_, total)| *total > 1), |this, (at, total)| {
-                    this.child(kit::pill(
-                        SharedString::from(i18n::fill(&i18n::text(locale, "query.diagnostic.resultSetShort"), &[("at", &(at + 1).to_string()), ("total", &total.to_string())])),
-                        p.text_muted,
-                        p.badge,
-                    ))
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(Space::SM))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(kit::HitArea::INLINE + Space::XS))
+                                .rounded(px(Radius::CONTROL))
+                                .bg(p.danger_soft)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(kit::icon(IconName::CircleAlert, kit::IconSize::CONTROL, p.danger)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TypeScale::MD))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(SharedString::from(header)),
+                        )
+                        .when_some(info.code.clone().filter(|code| !code.trim().is_empty()), |this, code| {
+                            this.child(kit::pill(SharedString::from(format!("{} {code}", i18n::text(locale, "query.diagnostic.codeLabel"))), p.danger, p.danger_soft))
+                        })
+                        .when_some(info.result_set.filter(|(_, total)| *total > 1), |this, (at, total)| {
+                            this.child(kit::pill(
+                                SharedString::from(i18n::fill(&i18n::text(locale, "query.diagnostic.resultSetShort"), &[("at", &(at + 1).to_string()), ("total", &total.to_string())])),
+                                p.text_muted,
+                                p.badge,
+                            ))
+                        }),
+                )
+                .child(actions),
         )
         .child(
             div()
@@ -462,7 +484,7 @@ pub fn render_body(
                 .aria_label(SharedString::from(meta.clone()))
                 .min_w_0()
                 .text_size(px(TypeScale::XS))
-                .text_color(p.text_muted)
+                .text_color(p.text_faint)
                 .child(SharedString::from(meta)),
         )
         .child(
@@ -471,17 +493,21 @@ pub fn render_body(
                 .test_support()
                 .aria_label(SharedString::from(raw.clone()))
                 .flex()
-                .items_start()
-                .gap(px(Space::SM))
+                .items_stretch()
+                .rounded(px(Radius::CONTROL))
+                .bg(p.sunken)
+                .border_1()
+                .border_color(p.line_soft)
+                .overflow_hidden()
+                .child(div().flex_none().w(px(Space::XXS)).bg(p.danger))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .rounded(px(Radius::CONTROL))
-                        .bg(p.sunken)
-                        .px(px(Space::MD))
-                        .py(px(Space::SM))
+                        .px(px(Space::LG))
+                        .py(px(Space::MD))
                         .text_size(px(TypeScale::SM))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
                         .when(!info.raw_message.trim().is_empty(), |this| {
                             this.child(kit::selectable_text(SharedString::from(format!("{raw_id}-text")), SharedString::from(info.raw_message.clone())))
@@ -501,13 +527,12 @@ pub fn render_body(
                     .flex()
                     .items_start()
                     .gap(px(Space::SM))
-                    .rounded(px(Radius::CONTROL))
-                    .bg(p.sunken)
                     .px(px(Space::MD))
-                    .py(px(Space::SM))
+                    .py(px(Space::XS))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_muted)
-                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(p.text_faint).child(SharedString::from(i18n::text(locale, "query.diagnostic.detailLabel"))))
+                    .child(kit::icon(IconName::Info, kit::IconSize::INLINE, p.text_faint))
+                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(p.text_faint).child(SharedString::from(i18n::text(locale, "query.diagnostic.detailLabel"))))
                     .child(kit::selectable_text(SharedString::from(format!("{id_prefix}-detail-text")), SharedString::from(detail))),
             )
         })
@@ -522,16 +547,16 @@ pub fn render_body(
                     .items_start()
                     .gap(px(Space::SM))
                     .rounded(px(Radius::CONTROL))
-                    .bg(p.sunken)
+                    .bg(p.accent_soft.opacity(0.55))
                     .px(px(Space::MD))
                     .py(px(Space::SM))
                     .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(p.text_faint).child(SharedString::from(i18n::text(locale, "query.diagnostic.hintLabel"))))
+                    .text_color(p.text)
+                    .child(kit::icon(IconName::Sparkles, kit::IconSize::INLINE, p.accent_text))
+                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(p.accent_text).child(SharedString::from(i18n::text(locale, "query.diagnostic.hintLabel"))))
                     .child(kit::selectable_text(SharedString::from(format!("{id_prefix}-hint-text")), SharedString::from(hint))),
             )
         })
-        .child(actions)
         .when(info.inferred, |this| {
             this.child(
                 div()

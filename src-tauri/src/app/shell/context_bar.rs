@@ -29,9 +29,8 @@ impl Workbench {
         let wide = !two_line;
         // 宽屏单行，窄内容列两行；高度与布局使用同一份内容列宽与行数，长目标/事务行不再把栏撑高。
         let bar_height = layout.context_height as f32;
-        // 事务控件带完整文案时（运行+运行全部+编辑辅助+事务设置/保存点/提交/回滚）约需 1470px 内容宽；
-        // 不够就收敛成图标+提示，保住单行，不把操作行挤换到第三行。
-        let compact_tx = two_line || layout.content_width < 1500;
+        // 格式化与执行计划已唯一归属编辑器子工具条，这里只需容纳目标胶囊 + 运行/运行全部 + 事务控件。
+        let compact_tx = two_line || layout.content_width < 1180;
         let locale = self.model.locale();
         let target_path = context.target_path();
         let target_path_empty = target_path.is_empty();
@@ -82,7 +81,7 @@ impl Workbench {
             .gap(px(Space::SM))
             .min_w(px(Space::ZERO))
             .h(px(m.control_h))
-            .px(px(Space::SM))
+            .px(px(Space::MD))
             .rounded(px(Radius::CONTROL))
             .border_1()
             .border_color(if context.missing {
@@ -90,22 +89,28 @@ impl Workbench {
             } else if context.prod {
                 p.danger.opacity(0.45)
             } else {
-                p.line_soft
+                p.line
             })
-            .bg(if context.prod { p.danger_soft.opacity(0.65) } else { p.surface })
+            .bg(if context.prod {
+                p.danger_soft.opacity(0.75)
+            } else if p.dark {
+                p.chrome
+            } else {
+                p.raised
+            })
             .when(context.missing, |this| this.text_color(p.warn))
             .when(!context.missing && context.prod, |this| this.text_color(p.danger))
             .hover(|style| {
                 style.bg(if context.prod { p.danger_soft } else { p.hover }).border_color(if context.prod {
-                    p.danger.opacity(0.60)
+                    p.danger.opacity(0.65)
                 } else {
-                    p.line
+                    p.line_strong
                 })
             })
-            .when(wide, |this| this.flex_1())
+            .when(wide, |this| this.flex_shrink(1.))
             .when(!wide, |this| this.w_full())
             .when(!context.engine.trim().is_empty(), |this| {
-                this.child(kit::engine_badge(&context.engine, kit::IconSize::CONTROL))
+                this.child(kit::engine_badge(&context.engine, kit::IconSize::CONTROL + Space::XS))
             })
             .when(context.engine.trim().is_empty(), |this| {
                 this.child(kit::icon(target_icon, IconSize::CONTROL, p.text_muted))
@@ -116,7 +121,8 @@ impl Workbench {
                     .test_support()
                     .aria_label(SharedString::from(target_text.clone()))
                     .min_w(px(Space::ZERO))
-                    .flex_1()
+                    .when(wide, |this| this.flex_initial())
+                    .when(!wide, |this| this.flex_1())
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
@@ -128,7 +134,7 @@ impl Workbench {
                             .test_support()
                             .aria_label(SharedString::from(target_prefix.clone()))
                             .min_w(px(Space::ZERO))
-                            .flex_1()
+                            .flex_shrink(1.)
                             .whitespace_nowrap()
                             .truncate()
                             .child(SharedString::from(target_prefix)),
@@ -144,6 +150,8 @@ impl Workbench {
                                 .min_w(px(Space::ZERO))
                                 .whitespace_nowrap()
                                 .truncate()
+                                .text_color(if context.prod { p.danger } else { p.text_muted })
+                                .font_weight(FontWeight::NORMAL)
                                 .child(SharedString::from(tail)),
                         )
                     }),
@@ -177,6 +185,7 @@ impl Workbench {
                         .child(kit::status_dot(color)),
                 )
             })
+            .child(kit::icon(gpui_kit::assets::IconName::ChevronDown, IconSize::INLINE, p.text_faint))
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.perform("status-target", cx);
                 this.restore_focus(window, cx);
@@ -274,53 +283,6 @@ impl Workbench {
                             kit::shortcut(run_all_chord)
                         ))),
                     );
-                    if wide {
-                        actions = actions.child(
-                            kit::tool_button(
-                                "context-act-format",
-                                Some(gpui_kit::assets::IconName::WandSparkles),
-                                self.t("query.editor.menu.format"),
-                                act("format", cx),
-                            )
-                            .tooltip(SharedString::from(format!(
-                                "{} · {}",
-                                i18n::text(locale, "query.editor.menu.format"),
-                                kit::shortcut(crate::app::keymap::command_chord("format").unwrap_or("Mod+Shift+F"))
-                            ))),
-                        );
-                        actions = actions.child(
-                            kit::tool_button(
-                                "context-act-explain",
-                                Some(gpui_kit::assets::IconName::ChartNetwork),
-                                self.t("query.editor.menu.plan"),
-                                act("explain", cx),
-                            )
-                            .tooltip(SharedString::from(format!(
-                                "{} · {}",
-                                i18n::text(locale, "query.editor.menu.plan"),
-                                kit::shortcut(crate::app::keymap::command_chord("explain").unwrap_or("Mod+Shift+E"))
-                            ))),
-                        );
-                    } else {
-                        actions = actions.child(
-                            kit::icon_button(
-                                "context-act-format",
-                                gpui_kit::assets::IconName::WandSparkles,
-                                self.t("query.editor.menu.format"),
-                                act("format", cx),
-                            )
-                            .tooltip(self.t("query.editor.menu.format")),
-                        );
-                        actions = actions.child(
-                            kit::icon_button(
-                                "context-act-explain",
-                                gpui_kit::assets::IconName::ChartNetwork,
-                                self.t("query.editor.menu.plan"),
-                                act("explain", cx),
-                            )
-                            .tooltip(self.t("query.editor.menu.plan")),
-                        );
-                    }
                 }
                 WorkItemKind::Table => {
                     if let Some(pane) = self.active_table_pane(cx) {
@@ -387,13 +349,15 @@ impl Workbench {
             .px(px(Space::LG))
             .py(px(Space::XS))
             .flex()
-            .flex_wrap()
+            .when(wide, |this| this.flex_nowrap())
+            .when(!wide, |this| this.flex_wrap())
             .items_center()
             .gap(px(Space::SM))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
             .child(target)
+            .when(wide, |this| this.child(div().flex_1().min_w(px(Space::ZERO))))
             .child(actions);
         if !wide {
             bar = bar.items_start();

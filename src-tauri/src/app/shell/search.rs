@@ -772,49 +772,78 @@ impl Workbench {
                 let label = SharedString::from(hit.name().to_owned());
                 let path = SharedString::from(hit.path());
                 let reveal_cmd = format!("object-search-reveal:{}:{}", kind.code(), index);
+                let hit_icon = match hit {
+                    SearchHit::Column { .. } => gpui_kit::assets::IconName::Columns3,
+                    SearchHit::Object { kind: ObjectKind::View, .. } => gpui_kit::assets::IconName::Eye,
+                    SearchHit::Object { kind: ObjectKind::Function | ObjectKind::Procedure, .. } => gpui_kit::assets::IconName::SquareCode,
+                    _ => gpui_kit::assets::IconName::Table,
+                };
                 let row = kit::row_states(div().id(hit_id), p)
                     .test_support()
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(format!("{} · {} · {}", label, type_label, path)))
                     .aria_selected(selected)
+                    .relative()
                     .flex_none()
                     .px(px(Space::SM))
-                    .py(px(Space::XS))
+                    .py(px(Space::SM))
                     .flex()
                     .items_center()
                     .gap(px(Space::SM))
                     .rounded(px(Radius::CONTROL))
-                    .when(selected, |this| this.bg(p.selection))
+                    .when(selected, |this| {
+                        this.bg(p.selection).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(Space::XS))
+                                .bottom(px(Space::XS))
+                                .w(px(Space::XXS))
+                                .rounded(px(Radius::TAG))
+                                .bg(p.accent),
+                        )
+                    })
                     .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("search-hit-kind-{}:{}", kind.code(), index)))
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label(type_label.clone())
-                            .flex_none()
-                            .max_w(px(Space::XXL * 4.))
-                            .truncate()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(if selected { p.accent_text } else { p.text_muted })
-                            .child(type_label),
-                    )
+                    .child(kit::icon(hit_icon, kit::IconSize::CONTROL, if selected { p.accent_text } else { p.text_muted }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(Space::XXS / 2.))
+                            .gap(px(Space::XXS))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("search-hit-name-{}:{}", kind.code(), index)))
-                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(Space::XS))
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(TypeScale::SM))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label),
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("search-hit-name-{}:{}", kind.code(), index)))
+                                            .test_support()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(TypeScale::SM))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("search-hit-kind-{}:{}", kind.code(), index)))
+                                            .test_support()
+                                            .role(Role::Status)
+                                            .aria_label(type_label.clone())
+                                            .flex_none()
+                                            .px(px(Space::XS))
+                                            .rounded(px(Radius::TAG))
+                                            .bg(if selected { p.accent_soft } else { p.badge })
+                                            .text_size(px(TypeScale::XS))
+                                            .text_color(if selected { p.accent_text } else { p.text_muted })
+                                            .child(type_label),
+                                    ),
                             )
                             .child(
                                 div()
@@ -854,15 +883,20 @@ impl Workbench {
         let mut notices = div()
             .id(SharedString::from(format!("search-notices-{}", kind.code())))
             .test_support()
+            .mt(px(Space::XS))
+            .pt(px(Space::SM))
+            .border_t_1()
+            .border_color(p.line_soft)
             .flex()
             .flex_col()
-            .gap(px(Space::XXS))
-            .px(px(Space::SM))
-            .py(px(Space::XS))
+            .gap(px(Space::SM))
+            .px(px(Space::XS))
+            .pb(px(Space::XS))
             .text_size(px(TypeScale::XS));
         let mut failure_rows = 0usize;
         let mut more_rows = 0usize;
         let mut unsearched_rows = 0usize;
+        let mut unsearched_items: Vec<AnyElement> = Vec::new();
         for connection in &report.connections {
             let label = if connection.connection.trim().is_empty() { connection.connection_id.as_str() } else { connection.connection.as_str() };
             for failure in &connection.failures {
@@ -884,17 +918,22 @@ impl Workbench {
                     .test_support()
                     .role(Role::Status)
                     .aria_label(SharedString::from(format!("{target} · {detail}")))
+                    .rounded(px(Radius::CONTROL))
+                    .bg(p.danger_soft.opacity(0.65))
+                    .border_1()
+                    .border_color(p.danger.opacity(0.24))
+                    .px(px(Space::SM))
+                    .py(px(Space::SM))
                     .flex()
                     .flex_col()
-                    .gap(px(Space::XXS))
-                    .py(px(Space::XXS))
+                    .gap(px(Space::XS))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap(px(Space::XS))
                             .text_color(p.danger)
-                            .child(kit::icon(gpui_kit::assets::IconName::TriangleAlert, 12., p.danger))
+                            .child(kit::icon(gpui_kit::assets::IconName::TriangleAlert, kit::IconSize::INLINE, p.danger))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("search-failure-reason-{}:{}", kind.code(), failure_rows)))
@@ -903,6 +942,7 @@ impl Workbench {
                                     .flex_1()
                                     .min_w_0()
                                     .whitespace_normal()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .aria_label(SharedString::from(format!("{target} · {detail}")))
                                     .child(kit::selectable_text(
                                         SharedString::from(format!("search-failure-reason-text-{}:{}", kind.code(), failure_rows)),
@@ -921,7 +961,7 @@ impl Workbench {
                     row.child(
                         div()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap(px(Space::XS))
                             .child(
                                 div()
@@ -929,6 +969,8 @@ impl Workbench {
                                     .test_support()
                                     .flex_1()
                                     .min_w_0()
+                                    .truncate()
+                                    .tooltip_text(SharedString::from(raw.to_owned()))
                                     .text_size(px(TypeScale::XS))
                                     .text_color(p.text_muted)
                                     .child(kit::selectable_text(
@@ -977,12 +1019,15 @@ impl Workbench {
                     div()
                         .id(SharedString::from(format!("search-more-{}:{}", kind.code(), more_rows)))
                         .test_support()
+                        .rounded(px(Radius::CONTROL))
+                        .bg(p.accent_soft.opacity(0.45))
+                        .px(px(Space::SM))
+                        .py(px(Space::XS))
                         .flex()
                         .items_center()
                         .gap(px(Space::XS))
-                        .py(px(Space::XXS))
-                        .child(kit::icon(gpui_kit::assets::IconName::Info, 12., p.text_faint))
-                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(p.text_muted).child(SharedString::from(text)))
+                        .tooltip_text(SharedString::from(text.clone()))
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.text_muted).child(SharedString::from(text)))
                         .child(
                             kit::tool_button(
                                 SharedString::from(format!("search-more-btn-{}:{}", kind.code(), more_rows)),
@@ -1004,16 +1049,19 @@ impl Workbench {
                     (true, false, true) => format!("{label} / {}", scope.database),
                     (true, false, false) => format!("{label} / {} / {}", scope.database, scope.scope),
                 };
-                let color = if scope.reason.blocks_no_match() { p.warn } else { p.text_faint };
-                notices = notices.child(
+                let full_text = format!("{target} · {reason}");
+                let dot_color = if scope.reason.blocks_no_match() { p.warn } else { p.text_faint };
+                // 未覆盖范围收敛为单行紧凑清单，悬停与无障碍保留完整说明，不再以大段橙字淹没搜索命中。
+                unsearched_items.push(
                     div()
                         .id(SharedString::from(format!("search-unsearched-{}:{}", kind.code(), unsearched_rows)))
                         .test_support()
+                        .tooltip_text(SharedString::from(full_text.clone()))
                         .flex()
-                        .items_start()
-                        .gap(px(Space::XS))
+                        .items_center()
+                        .gap(px(Space::SM))
                         .py(px(Space::XXS))
-                        .child(kit::icon(gpui_kit::assets::IconName::Info, 12., color))
+                        .child(kit::status_dot(dot_color))
                         .child(
                             div()
                                 .id(SharedString::from(format!("search-unsearched-text-{}:{}", kind.code(), unsearched_rows)))
@@ -1021,28 +1069,49 @@ impl Workbench {
                                 .role(Role::Status)
                                 .flex_1()
                                 .min_w_0()
-                                .whitespace_normal()
-                                .text_color(color)
-                                .aria_label(SharedString::from(format!("{target} · {reason}")))
+                                .truncate()
+                                .text_color(p.text_muted)
+                                .aria_label(SharedString::from(full_text.clone()))
                                 .child(kit::selectable_text(
                                     SharedString::from(format!("search-unsearched-selectable-{}:{}", kind.code(), unsearched_rows)),
-                                    SharedString::from(format!("{target} · {reason}")),
+                                    SharedString::from(full_text),
                                 )),
-                        ),
+                        )
+                        .into_any_element(),
                 );
                 unsearched_rows += 1;
             }
         }
+        if !unsearched_items.is_empty() {
+            notices = notices.child(
+                div()
+                    .rounded(px(Radius::CONTROL))
+                    .bg(p.sunken.opacity(0.7))
+                    .border_1()
+                    .border_color(p.line_soft)
+                    .px(px(Space::SM))
+                    .py(px(Space::XS))
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .children(unsearched_items),
+            );
+        }
         if failure_rows + more_rows + unsearched_rows > 0 || report.coverage.failures > 0 || report.coverage.truncated > 0 {
             if failure_rows > 0 {
                 notices = notices.child(
-                    kit::secondary_button(
-                        SharedString::from(format!("search-retry-{}", kind.code())),
-                        Some(gpui_kit::assets::IconName::RefreshCw),
-                        self.t("ui.objectSearch.retry"),
-                        act(format!("object-search-retry:{}", kind.code()), cx),
-                    )
-                    .xsmall(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            kit::secondary_button(
+                                SharedString::from(format!("search-retry-{}", kind.code())),
+                                Some(gpui_kit::assets::IconName::RefreshCw),
+                                self.t("ui.objectSearch.retry"),
+                                act(format!("object-search-retry:{}", kind.code()), cx),
+                            )
+                            .xsmall(),
+                        ),
                 );
             }
             out.push(notices.into_any_element());

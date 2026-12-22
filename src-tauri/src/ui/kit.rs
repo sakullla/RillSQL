@@ -87,8 +87,8 @@ impl ThemePreset {
     /// 对应 preset 在浅/深模式下的 `(surface, text)` hex 值，确保编辑器画布与工作区浑然一体。
     pub fn surface_and_text_hex(self, dark: bool) -> (u32, u32) {
         match (self, dark) {
-            (Self::Studio, false) => (0xfcfcfd, 0x16171a),
-            (Self::Studio, true) => (0x111216, 0xf1f2f6),
+            (Self::Studio, false) => (0xfdfdfe, 0x14171f),
+            (Self::Studio, true) => (0x101218, 0xf2f4f8),
             (Self::Linen, false) => (0xfbf9f5, 0x1c1a17),
             (Self::Linen, true) => (0x12110f, 0xf3f0ea),
             (Self::Mist, false) => (0xf9fbfd, 0x121b22),
@@ -171,72 +171,72 @@ impl Palette {
     pub fn for_preset(preset: ThemePreset, dark: bool) -> Self {
         match (preset, dark) {
             (ThemePreset::Studio, false) => Self {
-                // 极简工作室浅色：中性微灰瓷白四级阶梯 sunken < chrome < surface < raised + 现代靛蓝主色。
-                surface: hex(0xfcfcfd),
-                chrome: hex(0xf3f4f6),
-                rail: hex(0xedeff2),
+                // 极简工作室浅色：通透画廊白画布 + 轻石板外壳四级阶梯 sunken < chrome < surface < raised + 现代钴靛蓝主色。
+                surface: hex(0xfdfdfe),
+                chrome: hex(0xf3f5f9),
+                rail: hex(0xedeff4),
                 raised: hex(0xffffff),
-                sunken: hex(0xeaecef),
-                hover: hex(0xe6e8ee),
-                active: hex(0xdce0e8),
-                line: hex(0xdce0e7),
-                line_soft: hex(0xeaebef),
-                line_strong: hex(0xc3c8d4),
-                text: hex(0x16171a),
-                text_muted: hex(0x4c515c),
-                text_faint: hex(0x565c68),
-                accent: hex(0x4651c8),
-                accent_hover: hex(0x3b45b8),
-                accent_active: hex(0x313aa2),
-                accent_soft: hex(0xededfb),
-                accent_text: hex(0x3943b5),
+                sunken: hex(0xe9ecf2),
+                hover: hex(0xe6eaf1),
+                active: hex(0xdbe0ea),
+                line: hex(0xdde1ea),
+                line_soft: hex(0xebedf3),
+                line_strong: hex(0xc2c8d6),
+                text: hex(0x14171f),
+                text_muted: hex(0x474e5e),
+                text_faint: hex(0x535b6d),
+                accent: hex(0x4353d8),
+                accent_hover: hex(0x3746c4),
+                accent_active: hex(0x2c39ab),
+                accent_soft: hex(0xeeeffe),
+                accent_text: hex(0x3442b8),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x4651c8, 0.11),
-                zebra: hex(0xf7f8fa),
-                ok: hex(0x137347),
-                warn: hex(0x965106),
-                danger: hex(0xc42b38),
-                info: hex(0x2856b8),
-                ok_soft: hex(0xe7f6ee),
-                warn_soft: hex(0xfef3e2),
-                danger_soft: hex(0xfdecef),
-                badge: hex(0xeaecef),
-                scrim: alpha(0x0b0d14, 0.36),
-                scrim_soft: alpha(0x0b0d14, 0.22),
+                selection: alpha(0x4353d8, 0.10),
+                zebra: hex(0xf8f9fc),
+                ok: hex(0x0f764a),
+                warn: hex(0x9a5204),
+                danger: hex(0xc62839),
+                info: hex(0x2558c4),
+                ok_soft: hex(0xe6f7ef),
+                warn_soft: hex(0xfef4e4),
+                danger_soft: hex(0xfdecee),
+                badge: hex(0xebedf3),
+                scrim: alpha(0x090c14, 0.38),
+                scrim_soft: alpha(0x090c14, 0.22),
                 dark: false,
             },
             (ThemePreset::Studio, true) => Self {
-                // 极简工作室深色：午夜炭墨四级阶梯 sunken < surface < chrome < raised + 亮靛蓝主色。
-                surface: hex(0x111216),
-                chrome: hex(0x17191f),
-                rail: hex(0x0e0f13),
-                raised: hex(0x1f222a),
-                sunken: hex(0x0b0c0f),
-                hover: hex(0x262a35),
-                active: hex(0x303543),
-                line: hex(0x2c303c),
-                line_soft: hex(0x1f222b),
-                line_strong: hex(0x454b5c),
-                text: hex(0xf1f2f6),
-                text_muted: hex(0xb5bac7),
-                text_faint: hex(0xa4aab8),
-                accent: hex(0x5d69dc),
-                accent_hover: hex(0x4f5bce),
-                accent_active: hex(0x424ebd),
-                accent_soft: hex(0x1c203b),
-                accent_text: hex(0xa8b2ff),
+                // 极简工作室深色：深邃曜石炭墨四级阶梯 sunken < surface < chrome < raised + 现代电光靛蓝主色。
+                surface: hex(0x101218),
+                chrome: hex(0x161922),
+                rail: hex(0x0d0f14),
+                raised: hex(0x1e222e),
+                sunken: hex(0x0a0c10),
+                hover: hex(0x242937),
+                active: hex(0x2f3547),
+                line: hex(0x2b3142),
+                line_soft: hex(0x1e2330),
+                line_strong: hex(0x444c63),
+                text: hex(0xf2f4f8),
+                text_muted: hex(0xb5bdd0),
+                text_faint: hex(0xa3acc2),
+                accent: hex(0x5b68e6),
+                accent_hover: hex(0x4d5ad9),
+                accent_active: hex(0x404cc6),
+                accent_soft: hex(0x1a1f3d),
+                accent_text: hex(0xa8b4ff),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x6d79ec, 0.22),
-                zebra: hex(0x15171d),
+                selection: alpha(0x6370f1, 0.20),
+                zebra: hex(0x141720),
                 ok: hex(0x34d399),
                 warn: hex(0xf5b841),
-                danger: hex(0xf4717a),
-                info: hex(0x89abff),
-                ok_soft: hex(0x132b24),
-                warn_soft: hex(0x312614),
-                danger_soft: hex(0x361b22),
-                badge: hex(0x21242e),
-                scrim: alpha(0x000000, 0.56),
+                danger: hex(0xf6727e),
+                info: hex(0x82abff),
+                ok_soft: hex(0x102a22),
+                warn_soft: hex(0x2e2311),
+                danger_soft: hex(0x341921),
+                badge: hex(0x202534),
+                scrim: alpha(0x000000, 0.58),
                 scrim_soft: alpha(0x000000, 0.38),
                 dark: true,
             },
@@ -1309,8 +1309,8 @@ pub fn engine_label(engine: &str) -> &'static str {
 pub fn engine_badge(engine: &str, size: f32) -> AnyElement {
     let (abbr, color) = engine_mark(engine);
     let solid = hex(color);
-    let soft = alpha(color, 0.16);
-    let border = alpha(color, 0.34);
+    let soft = alpha(color, 0.14);
+    let border = alpha(color, 0.28);
     div()
         .flex_none()
         .size(px(size))
@@ -1370,11 +1370,11 @@ pub fn pill(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> AnyElement {
     div()
         .flex_none()
         .px(px(6.))
-        .h(px(18.))
+        .h(px(19.))
         .rounded(px(Radius::TAG))
         .bg(bg)
         .border_1()
-        .border_color(fg.opacity(0.18))
+        .border_color(fg.opacity(0.14))
         .text_color(fg)
         .text_size(px(TypeScale::XS))
         .font_weight(FontWeight::MEDIUM)
@@ -1422,7 +1422,7 @@ pub fn card(p: &Palette) -> gpui_kit::Div {
     div()
         .bg(p.raised)
         .border_1()
-        .border_color(if p.dark { p.line_soft } else { p.line })
+        .border_color(p.line)
         .rounded(px(Radius::PANEL))
         .when(!p.dark, |this| this.shadow_xs())
 }
@@ -1763,13 +1763,14 @@ pub fn kbd(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
 pub fn kbd_element(content: impl IntoElement, p: &Palette) -> AnyElement {
     div()
         .flex_none()
-        .px(px(5.))
-        .h(px(18.))
+        .px(px(6.))
+        .h(px(20.))
         .rounded(px(Radius::TAG))
         .border_1()
         .border_color(p.line)
         .bg(if p.dark { p.sunken } else { p.raised })
         .when(!p.dark, |this| this.shadow_xs())
+        .font_features(tabular_figures())
         .text_size(px(TypeScale::XS))
         .text_color(p.text_muted)
         .flex()
@@ -2098,7 +2099,7 @@ impl RenderOnce for ActionButton {
         let inert = self.disabled || self.loading;
         let (height, pad_x, icon_sz, gap) = match self.size {
             ActionSize::Control => (m.control_h, 11., IconSize::CONTROL, 6.),
-            ActionSize::Inline => (18., 7., IconSize::INLINE, 4.),
+            ActionSize::Inline => (18., 8., IconSize::INLINE, 5.),
         };
         let effective_variant = if self.selected && self.variant == ActionVariant::Ghost {
             ActionVariant::Subtle

@@ -16664,8 +16664,6 @@ fn query_toolbar_compacts_for_docked_sidebar_at_900px(cx: &mut gpui_kit::TestApp
             "context-bar-target",
             "context-act-run",
             "context-act-run-script",
-            "context-act-format",
-            "context-act-explain",
             "tx-rollback",
             "tx-commit",
             "query-act-format",
@@ -19296,12 +19294,10 @@ fn context_bar_fits_two_lines_across_widths_locales_and_safety_markers(cx: &mut 
                 assert!(run.visible(), "{note}: 主操作可见");
                 assert!(run.label().is_some_and(|label| !label.is_empty()), "{note}: 主操作有文字或可访问名称");
                 assert!(run.label().is_some_and(|label| label.contains(run_label) || label.contains(stop_label)), "{note}: 主操作文案随语言与状态");
-                for id in ["context-act-run-script", "context-act-format", "context-act-explain"] {
-                    let el = window.find(id);
-                    assert!(el.visible(), "{note}: {id} 可见");
-                    assert!(el.label().is_some_and(|label| !label.is_empty()), "{note}: {id} 有可访问名称");
-                    assert!(inside_bounds(el.bounds(), bar_bounds), "{note}: {id} 留在上下文栏内");
-                }
+                let run_all = window.find("context-act-run-script");
+                assert!(run_all.visible(), "{note}: context-act-run-script 可见");
+                assert!(run_all.label().is_some_and(|label| !label.is_empty()), "{note}: context-act-run-script 有可访问名称");
+                assert!(inside_bounds(run_all.bounds(), bar_bounds), "{note}: context-act-run-script 留在上下文栏内");
 
                 for id in ["context-env", "context-readonly", "status-readonly", "status-prod"] {
                     assert!(window.find(id).visible(), "{note}: 安全状态 {id} 与操作区一致");
@@ -19580,8 +19576,6 @@ fn assert_context_bar_geometry(cx: &mut gpui_kit::TestAppContext, window: gpui_k
             "context-act-run",
             "context-act-stop",
             "context-act-run-script",
-            "context-act-format",
-            "context-act-explain",
             "context-act-preview",
             "context-act-discard",
             "context-act-refresh",
