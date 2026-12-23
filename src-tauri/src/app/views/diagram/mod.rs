@@ -1192,14 +1192,18 @@ mod tests {
         assert!(pane.card_key("missing", "enter", false));
         assert!(pane.take_open().is_none(), "不存在的表不能变成打开请求");
         assert!(!pane.take_back(), "键盘操作不触发返回");
-        // 四态取值来自底座：可点卡片 hover/active 有底色、焦点环 2px 强调色、非禁用时可聚焦。
-        let p = Palette::light();
-        let style = kit::interaction_style(&p, false);
-        assert_eq!(style.hover_bg, Some(p.hover));
-        assert_eq!(style.active_bg, Some(p.active));
-        assert_eq!(style.ring, Some(p.accent));
-        assert_eq!(style.ring_width, kit::FOCUS_RING_W);
-        assert!(style.focusable);
+        // 卡片在各预设下沿用共享控件的高对比度焦点环。
+        for preset in kit::ThemePreset::ALL {
+            for dark in [false, true] {
+                let p = Palette::for_preset(preset, dark);
+                let style = kit::interaction_style(&p, false);
+                assert_eq!(style.hover_bg, Some(p.hover));
+                assert_eq!(style.active_bg, Some(p.active));
+                assert_eq!(style.ring, Some(p.accent_text));
+                assert_eq!(style.ring_width, kit::FOCUS_RING_W);
+                assert!(style.focusable);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

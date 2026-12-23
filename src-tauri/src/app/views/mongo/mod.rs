@@ -2199,15 +2199,18 @@ mod tests {
     /// 单元格不进 Tab 顺序，整张文档表是一个停靠点（见 docs_body）。
     #[test]
     fn document_cells_take_their_states_from_the_kit() {
-        for p in [Palette::light(), Palette::dark()] {
-            let style = kit::interaction_style(&p, false);
-            assert_eq!(style.hover_bg, Some(p.hover));
-            assert_eq!(style.active_bg, Some(p.active));
-            assert_eq!(style.ring, Some(p.accent), "焦点环用强调色");
-            assert_eq!(style.ring_width, kit::FOCUS_RING_W, "焦点环 2px");
-            assert!(style.focusable);
-            let disabled = kit::interaction_style(&p, true);
-            assert!(disabled.hover_bg.is_none() && disabled.active_bg.is_none() && disabled.ring.is_none() && !disabled.focusable);
+        for preset in kit::ThemePreset::ALL {
+            for dark in [false, true] {
+                let p = Palette::for_preset(preset, dark);
+                let style = kit::interaction_style(&p, false);
+                assert_eq!(style.hover_bg, Some(p.hover));
+                assert_eq!(style.active_bg, Some(p.active));
+                assert_eq!(style.ring, Some(p.accent_text), "焦点环用高对比度强调色");
+                assert_eq!(style.ring_width, kit::FOCUS_RING_W, "焦点环 2px");
+                assert!(style.focusable);
+                let disabled = kit::interaction_style(&p, true);
+                assert!(disabled.hover_bg.is_none() && disabled.active_bg.is_none() && disabled.ring.is_none() && !disabled.focusable);
+            }
         }
         assert_eq!(DOC_COL_MAX, 7, "表格最多七列，其余字段在整篇文档里看");
     }
