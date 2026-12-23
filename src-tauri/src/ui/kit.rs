@@ -965,7 +965,13 @@ pub fn interactive_states<E>(element: E, p: &Palette, disabled: bool) -> E
 where
     E: gpui_kit::StatefulInteractiveElement + gpui_kit::Styled,
 {
-    let style = interaction_style(p, disabled);
+    apply_interaction_style(element, interaction_style(p, disabled))
+}
+
+fn apply_interaction_style<E>(element: E, style: InteractionStyle) -> E
+where
+    E: gpui_kit::StatefulInteractiveElement + gpui_kit::Styled,
+{
     let mut element = element.opacity(style.opacity);
     if !style.focusable {
         return element.cursor_not_allowed();
@@ -1922,10 +1928,23 @@ pub enum ActionVariant {
     Subtle,
     /// 工具条/行内动作：默认透明，悬停浮现浅底。
     Ghost,
-    /// 危险确认动作：危险实心底，白字。
+    /// 危险确认动作：危险实心底，文字随明暗模式切换。
     Danger,
     /// 温和危险动作：危险浅底 + 危险文字，不抢主操作视线。
     DangerSoft,
+}
+
+impl ActionVariant {
+    fn interaction(self, p: &Palette, inert: bool) -> InteractionStyle {
+        let mut style = interaction_style(p, inert);
+        // 焦点环画在按钮内部，实心底需要与文字相同的对比色。
+        style.ring = style.ring.map(|ring| match self {
+            Self::Primary => p.on_accent,
+            Self::Danger => p.on_danger(),
+            _ => ring,
+        });
+        style
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2110,7 +2129,7 @@ impl RenderOnce for ActionButton {
             ActionVariant::Ghost => (p.text, p.text_muted),
         };
         let aria = self.aria_label.unwrap_or_else(|| self.label.clone());
-        let mut el = interactive_states(div().id(self.id), &p, inert)
+        let mut el = apply_interaction_style(div().id(self.id), effective_variant.interaction(&p, inert))
             .role(gpui_kit::Role::Button)
             .aria_label(aria)
             .when(self.selected, |this| this.aria_selected(true))
@@ -3276,6 +3295,24 @@ mod palette_tests {
             let off = interaction_style(&p, true);
             assert_eq!((off.hover_bg, off.active_bg, off.ring, off.focusable), (None, None, None, false), "禁用去掉反馈且不可聚焦");
             assert!(off.opacity < 1.);
+        }
+    }
+
+    #[test]
+    fn solid_action_focus_rings_contrast_with_the_button_fill() {
+        for (preset, p) in all_palettes() {
+            for (variant, fill, expected) in [
+                (ActionVariant::Primary, p.accent, p.on_accent),
+                (ActionVariant::Danger, p.danger, p.on_danger()),
+            ] {
+                let ring = variant.interaction(&p, false).ring.unwrap();
+                assert_eq!(ring, expected);
+                assert!(contrast(ring, fill) >= 3., "{preset:?} {variant:?} dark={}", p.dark);
+                assert!(variant.interaction(&p, true).ring.is_none());
+            }
+            for variant in [ActionVariant::Ghost, ActionVariant::Secondary, ActionVariant::Subtle, ActionVariant::DangerSoft] {
+                assert_eq!(variant.interaction(&p, false).ring, interaction_style(&p, false).ring);
+            }
         }
     }
 
