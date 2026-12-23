@@ -26,7 +26,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
-use crate::ui::kit::{self, Metrics, Palette, Space, Tip as _, Radius, TypeScale};
+use crate::ui::kit::{self, Metrics, Palette, Radius, ScrollAreaExt as _, Space, Tip as _, TypeScale};
 use crate::ui::tabs::{self, Reveal, TabSpec};
 
 use crate::app::views::grid::{GridPane, GridTarget, QuerySheet, SelectionStats};
@@ -375,10 +375,10 @@ struct PinRename {
     _blur: gpui_kit::Subscription,
 }
 
-/// 失败语句在草稿里要标的范围。偏移标到那个词（至少一个字符，不跨行）；行号标整行；
+/// 失败语句在草稿里要标的范围。偏移标到那个词（至少一个字符，不跨行）；行号只标该行与失败语句相交的部分；
 /// 驱动没给位置时标整条语句。范围对不上草稿的结果不标。
 /// 偏移落在输入末尾或换行上（如 PG “at end of input”）时没有可标的字符，空范围会被编辑器丢掉：
-/// 改标它前面最近的非空白字符；前面全是空白时标偏移所在的整行。
+/// 改标该语句内前面最近的非空白字符；前面全是空白时也只标该语句内的当前行。
 pub fn error_ranges(draft: &str, results: &[desk::StatementView]) -> Vec<Range<usize>> {
     error_marks(draft, results).into_iter().map(|(range, _)| range).collect()
 }
@@ -387,35 +387,40 @@ pub fn error_ranges(draft: &str, results: &[desk::StatementView]) -> Vec<Range<u
 pub fn error_marks(draft: &str, results: &[desk::StatementView]) -> Vec<(Range<usize>, String)> {
     let mut marks = Vec::new();
     for view in results {
-        let Some(mark) = view.error_mark else { continue };
+        let (Some(mark), Some((start, end))) = (view.error_mark, view.range) else { continue };
+        let Some(statement) = draft.get(start..end).filter(|text| !text.is_empty()) else { continue };
+        // 定位后选区可以直接被执行。同行的其他 SQL 和用户选区以外的文本绝不能进入标记。
         let range = match mark {
-            ErrorMark::Statement => view.range.map(|(start, end)| start..end),
+            ErrorMark::Statement => Some(start..end),
             ErrorMark::Offset(offset) => {
-                let offset = offset.min(draft.len());
-                draft.is_char_boundary(offset).then(|| {
-                    let rest = &draft[offset..];
+                ((start..=end).contains(&offset) && draft.is_char_boundary(offset)).then(|| {
+                    let rest = &draft[offset..end];
                     let word = rest.chars().take_while(|ch| ch.is_alphanumeric() || *ch == '_').map(char::len_utf8).sum::<usize>();
                     let single = rest.chars().next().filter(|ch| *ch != '\n' && *ch != '\r').map(char::len_utf8).unwrap_or(0);
                     let len = word.max(single);
                     if len > 0 {
                         return offset..offset + len;
                     }
-                    let before = &draft[..offset];
+                    let before = &draft[start..offset];
                     match before.char_indices().rev().find(|(_, ch)| !ch.is_whitespace()) {
-                        Some((at, ch)) => at..at + ch.len_utf8(),
-                        None => line_at(draft, offset),
+                        Some((at, ch)) => start + at..start + at + ch.len_utf8(),
+                        None => {
+                            let line = line_at(statement, offset - start);
+                            start + line.start..start + line.end
+                        }
                     }
                 })
             }
             ErrorMark::Line(line) => {
-                let mut start = 0;
+                let mut line_start = 0;
                 let mut found = None;
                 for (index, text) in draft.split('\n').enumerate() {
                     if index == line {
-                        found = Some(start..start + text.trim_end_matches('\r').len());
+                        let line_end = line_start + text.trim_end_matches('\r').len();
+                        found = Some(start.max(line_start)..end.min(line_end));
                         break;
                     }
-                    start += text.len() + 1;
+                    line_start += text.len() + 1;
                 }
                 found
             }
@@ -7918,6 +7923,59 @@ mod tests {
         assert!(landed, "分批读取没有走完：{note}");
         assert!(cx.update(|cx| pane.read(cx).executed()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_ranges_never_cross_statement_or_selection_boundaries() {
+        let draft = "UPDATE orders SET total=1 WHERE id=1; SELECT 错列_suffix; DELETE FROM orders;";
+        let start = draft.find("SELECT").unwrap();
+        let word = draft.find("错列").unwrap();
+        let end = word + "错列".len();
+        let selected = |mark, range| {
+            let failed = desk::StatementView { range, error_mark: Some(mark), ..sheet("x", false, "error") };
+            error_ranges(draft, &[failed]).into_iter().map(|range| &draft[range]).collect::<Vec<_>>()
+        };
+        let partial = Some((start, end));
+        assert_eq!(selected(ErrorMark::Line(0), partial), ["SELECT 错列"]);
+        assert_eq!(selected(ErrorMark::Offset(word), partial), ["错列"]);
+        assert_eq!(selected(ErrorMark::Offset(end), partial), ["列"]);
+        assert_eq!(selected(ErrorMark::Offset(start), Some((start - 1, start))), [" "]);
+        assert!(selected(ErrorMark::Line(1), partial).is_empty());
+        assert!(selected(ErrorMark::Line(0), None).is_empty());
+        assert!(selected(ErrorMark::Offset(start - 1), partial).is_empty());
+        assert!(selected(ErrorMark::Offset(end + 1), partial).is_empty());
+        assert!(selected(ErrorMark::Offset(word + 1), partial).is_empty());
+        assert!(selected(ErrorMark::Line(0), Some((start, word + 1))).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn locating_a_line_error_selects_only_the_failed_query_after_a_write(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let write = "UPDATE orders SET total=1 WHERE id=1;";
+        let read = "SELECT bad;";
+        let draft = format!("{write} {read}");
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", &draft)), Some("q"), Locale::ZhCn, window, cx);
+                let mut failed = result(read, "error", &[], &[], None, "Unknown column");
+                let range = (write.len() + 1, draft.len());
+                failed.range = Some(range);
+                failed.error_at = Some(crate::query::exec::ErrorAt::Line(1));
+                failed.error_mark = Some(desk::error_mark(&draft, range, failed.error_at));
+                pane.desk.plant_run(vec![result(write, "ok", &[], &[], Some(1), ""), failed]);
+                pane.desk.set_statement(1);
+                pane.desk.remember_executed_draft();
+            });
+            window.render_frame(cx);
+            window.click("query-error-jump-panel", cx);
+            window.render_frame(cx);
+            let editor = pane.read(cx).editors.get("q").unwrap().read(cx);
+            assert_eq!(editor.selected_text(cx), read);
+            let selection = editor.selected_range(cx);
+            let pick = crate::query::assist::sql_to_run(&draft, selection.start, selection.end, editor.selection_head(cx), RunScope::Auto, "mysql");
+            assert_eq!(pick.sql, read);
+        })
+        .unwrap();
     }
 
     #[test]
