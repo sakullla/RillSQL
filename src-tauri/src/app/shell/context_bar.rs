@@ -27,6 +27,7 @@ impl Workbench {
         let m = self.metrics();
         let layout = self.model.layout();
         let compact = context_compact(layout.content_width);
+        let tight = layout.content_width < 560;
         let bar_height = layout.context_height as f32;
         let locale = self.model.locale();
         let target_path = context.target_path();
@@ -59,6 +60,20 @@ impl Workbench {
         let target_icon = icon_for_kind(context.kind);
         let env_badge_tone = env_tone(&context.env, &self.model.env_tags).to_owned();
         let env_badge_label = self.env_text(&context.env);
+        let environment = if pending.is_some() {
+            None
+        } else if tight && super::chrome::env_shown(&context.env) {
+            Some(kit::env_tag(&env_badge_tone, crate::ui::tabs::middle_ellipsis(&env_badge_label, 6), &p))
+        } else {
+            self.env_pill(&context.env, &p)
+        };
+        let readonly = if pending.is_some() {
+            None
+        } else if tight {
+            self.read_only_row_marker("context-readonly", context.read_only, &p)
+        } else {
+            self.read_only_pill("context-readonly", context.read_only, &p)
+        };
         let connected = context.connected;
         let health = connected
             .filter(|status| pending.is_none() && *status != LinkStatus::Connected)
@@ -97,10 +112,10 @@ impl Workbench {
                 if context.prod { style.border_color(p.danger.opacity(0.65)) } else { style.bg(p.hover) }
             })
             .flex_shrink(1.)
-            .when(!context.engine.trim().is_empty(), |this| {
+            .when(!tight && !context.engine.trim().is_empty(), |this| {
                 this.child(kit::engine_badge(&context.engine, kit::IconSize::CONTROL + Space::XS))
             })
-            .when(context.engine.trim().is_empty(), |this| {
+            .when(!tight && context.engine.trim().is_empty(), |this| {
                 this.child(kit::icon(target_icon, IconSize::CONTROL, p.text_muted))
             })
             .child(
@@ -143,19 +158,18 @@ impl Workbench {
                         )
                     }),
             )
-            .when_some(if pending.is_none() { self.env_pill(&context.env, &p) } else { None }, |this, pill| {
+            .when_some(environment, |this, pill| {
                 this.child(
                     div()
                         .id("context-env")
                         .test_support()
                         .aria_label(SharedString::from(format!("{env_badge_tone}:{env_badge_label}")))
+                        .tooltip_text(env_badge_label)
                         .flex_none()
                         .child(pill),
                 )
             })
-            .when_some(if pending.is_none() { self.read_only_pill("context-readonly", context.read_only, &p) } else { None }, |this, pill| {
-                this.child(pill)
-            })
+            .children(readonly)
             .when(context.missing, |this| this.child(kit::icon(gpui_kit::assets::IconName::TriangleAlert, IconSize::CONTROL, p.warn)))
             .when(pending.is_some(), |this| {
                 this.child(kit::status_dot(p.accent))

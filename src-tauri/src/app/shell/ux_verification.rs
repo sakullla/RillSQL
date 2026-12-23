@@ -2085,8 +2085,10 @@ fn workspace_core_ux_offscreen_matrix() {
             }
 
             let files = UX_FILES.load(Ordering::Relaxed);
-            let expected_scenarios = 72 + 32 + 24 + 26;
-            let expected_shots = 120 + 32 + 24 + 30;
+            let base_count = base_scenario_list().len();
+            let base_shots: u32 = base_scenario_list().iter().map(|(_, _, count)| count).sum();
+            let expected_scenarios = (base_cells().len() * base_count) as u32 + 32 + 24 + 26;
+            let expected_shots = base_cells().len() as u32 * base_shots + 32 + 24 + 30;
             if only_for_run.is_none() {
                 if scenarios != expected_scenarios {
                     failures.push(format!("场景运行次数不对：{scenarios}，期望 {expected_scenarios}"));
@@ -2118,7 +2120,7 @@ fn workspace_core_ux_offscreen_matrix() {
             report.push_str("# Native UX verification matrix report\n\n");
             report.push_str("Evidence kind: real Windows GPUI renderer, hidden window (`show: false`, `focus: false`), synthetic in-window events, offscreen `render_to_image` pixels written as PNG and read back for parity. No desktop focus, system keyboard/mouse, or real screen capture.\n\n");
             report.push_str("Fixture: isolated SQLite files + synthetic data with generic names only (`shop-main`, `demo-uat`, `pg-demo`, `customers`, `orders`, `order-1`...).\n\n");
-            report.push_str("Matrix: base 4 widths (640/760/900/1360) x 2 locales (zh/en) = 8 cells x 8 scenarios; 4 themes x 4 representative cells (1360/760 zh/en, light/dark) x 5 representative surfaces; 3 densities x 4 representative cells x 5 representative surfaces; focus/keyboard matrix in 4 cells (zh/en, compact/standard).\n\n");
+            report.push_str(&format!("Matrix: base 4 widths (640/760/900/1360) x 2 locales (zh/en) = 8 cells x {base_count} scenarios; 4 themes x 4 representative cells (1360/760 zh/en, light/dark) x 5 representative surfaces; 3 densities x 4 representative cells x 5 representative surfaces; focus/keyboard matrix in 4 cells (zh/en, compact/standard).\n\n"));
             report.push_str(&format!(
                 "Counts: scenarios={scenarios} passed={passed} shots={shots} files={files} failures={}\n\n",
                 failures.len()

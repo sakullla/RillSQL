@@ -19247,7 +19247,7 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let services = services_at(&dir);
-    for width in [640., 760., 900., 1360.] {
+    for width in [640., 721., 760., 900., 1360.] {
         for (locale_cmd, run_label, stop_label) in [("locale-zh", "运行", "停止"), ("locale-en", "Run", "Stop")] {
             let (window, view) = open_workbench_sized(cx, Arc::clone(&services), false, width, 900.);
             cx.update(|cx| {
@@ -19262,6 +19262,10 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
                         tone: "prod".into(),
                         position: 9,
                     });
+                    if matches!(width as i32, 721 | 760) {
+                        view.model.shell.sidebar_open = true;
+                        view.model.set_sidebar_width(super::layout::SIDEBAR_MAX);
+                    }
                     view.perform(locale_cmd, cx);
                     view.perform("new-query", cx);
                     let tab = view.model.active_tab.clone().expect("query item");
@@ -19275,6 +19279,19 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
                     cx.notify();
                 });
             });
+            let narrow_dock = matches!(width as i32, 721 | 760);
+            if narrow_dock {
+                cx.update(crate::app::bind_keys);
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    window.input("SELECT '订单'\nFROM orders;", cx);
+                    window.render_frame(cx);
+                    window.press("secondary-a", cx);
+                    window.render_frame(cx);
+                }).unwrap();
+                cx.run_until_parked();
+            }
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 window.render_frame(cx);
@@ -19308,6 +19325,18 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
 
                 for id in ["context-env", "context-readonly"] {
                     assert!(window.find(id).visible(), "{note}: 安全状态 {id} 与操作同在一行");
+                    assert!(inside_bounds(window.find(id).bounds(), target_bounds), "{note}: {id} 留在目标内");
+                }
+                if narrow_dock {
+                    assert!(view.read(cx).query.read(cx).active_caret(cx).is_some_and(|caret| caret.lines == 2), "{note}: 确实选中了多行 SQL");
+                    assert!(window.find("status-sql-selection").visible(), "{note}: 选区统计可见");
+                    assert!(f32::from(target_text.bounds().size.width) >= 48., "{note}: 目标要有可读宽度");
+                    assert!(inside_bounds(target_text.bounds(), target_bounds));
+                    assert!(!bounds_overlap(run.bounds(), target_bounds));
+                    for id in ["query-act-format", "query-act-explain", "query-side-toggle", "query-more"] {
+                        let tool = window.find(id);
+                        assert!(tool.visible() && inside_bounds(tool.bounds(), bar_bounds), "{note}: {id} 可达");
+                    }
                 }
             })
             .unwrap();

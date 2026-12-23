@@ -26,6 +26,8 @@ pub fn context_bar_height(metrics: Metrics) -> i32 {
 pub const SIDEBAR_DEFAULT: f32 = 248.;
 pub const SIDEBAR_MIN: f32 = 200.;
 pub const SIDEBAR_MAX: f32 = 480.;
+/// 刚超过覆盖式侧栏的断点时，也要能同时放下最窄侧栏、运行选区、目标和辅助按钮。
+const MIN_DOCKED_CONTENT: i32 = SIDEBAR_OVERLAY_MAX + 1 - RAIL_WIDTH - SIDEBAR_MIN as i32;
 
 /// 历史页并排预览宽度。左侧列表至少留 240；内容区窄于 820 时改为上下堆叠。
 pub const HISTORY_PREVIEW_DEFAULT: f32 = 360.;
@@ -90,7 +92,9 @@ pub fn layout_with_sidebar_metrics(width: i32, sidebar_open: bool, sidebar_width
     let (sidebar_width, sidebar_mode) = if width <= SIDEBAR_OVERLAY_MAX {
         if sidebar_open { (sidebar_width, SidebarMode::Overlay) } else { (0, SidebarMode::Hidden) }
     } else if sidebar_open {
-        (sidebar_width, SidebarMode::Docked)
+        // 只限制本帧实际占用的宽度，不覆盖用户保存的拖拽值。
+        let available = width - activity_width - MIN_DOCKED_CONTENT;
+        (sidebar_width.min(available), SidebarMode::Docked)
     } else {
         (0, SidebarMode::Hidden)
     };
@@ -227,9 +231,27 @@ mod tests {
         // 内容区 500 时并排会把列表挤没，钳制仍把记住的宽度留在上限内。
         assert_eq!(clamp_history_preview(400., 500.), 400.);
         let side = layout_with_sidebar(900, true, 480);
-        assert_eq!(side.sidebar_width, 480);
-        assert!(side.content_width >= 160, "{}", side.content_width);
+        assert_eq!(side.sidebar_width, 900 - RAIL_WIDTH - MIN_DOCKED_CONTENT);
+        assert_eq!(side.content_width, MIN_DOCKED_CONTENT);
         assert_eq!(side.overflow, 0);
+    }
+
+    #[test]
+    fn docked_width_only_limits_the_current_frame() {
+        let mut model = crate::app::shell::model::WorkbenchModel::new(crate::app::Shell::default());
+        model.shell.sidebar_open = true;
+        model.set_sidebar_width(SIDEBAR_MAX);
+        for width in [1360, 760, 721, 720, 900, 1360] {
+            model.viewport_width = width;
+            let layout = model.layout();
+            assert_eq!(model.sidebar_width, SIDEBAR_MAX);
+            assert_eq!(model.painted().sidebar_width, layout.sidebar_width);
+            assert!(layout.content_width >= MIN_DOCKED_CONTENT);
+            assert!(layout.sidebar_width >= SIDEBAR_MIN as i32);
+            if width == 1360 || width == 720 {
+                assert_eq!(layout.sidebar_width, SIDEBAR_MAX as i32);
+            }
+        }
     }
 
     #[test]
