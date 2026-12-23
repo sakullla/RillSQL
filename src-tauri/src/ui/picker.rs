@@ -1,6 +1,6 @@
 //! 可搜索选择器：顶部搜索框 + 虚拟列表，单选或多选。
 //!
-//! 输入时按子串实时过滤（大小写不敏感，匹配标题与说明），方向键移动高亮，
+//! 输入时按名称精确、前缀、子串、说明的顺序过滤，同组保持原序，方向键移动高亮，
 //! 回车选中（多选时切换勾选），Esc 关闭。弹层按窗口剩余空间限高，内部滚动，
 //! 最后一项也能滚到；没有匹配项时显示空态。
 //! 过滤与键盘逻辑在 [`PickerModel`] 里，是纯数据，单元测试直接驱动它。
@@ -167,17 +167,30 @@ impl PickerModel {
 
     fn refilter(&mut self) {
         let needle = self.query.trim().to_lowercase();
-        self.matches = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                needle.is_empty()
-                    || item.label.to_lowercase().contains(&needle)
-                    || item.detail.as_ref().is_some_and(|detail| detail.to_lowercase().contains(&needle))
-            })
-            .map(|(ix, _)| ix)
-            .collect();
+        self.matches.clear();
+        if needle.is_empty() {
+            self.matches.extend(0..self.items.len());
+        } else {
+            // 回车会立即选中首项。优先精确名称，避免先出现的说明文本抢走目标。
+            let mut prefix = Vec::new();
+            let mut partial = Vec::new();
+            let mut detail = Vec::new();
+            for (ix, item) in self.items.iter().enumerate() {
+                let label = item.label.to_lowercase();
+                if label == needle {
+                    self.matches.push(ix);
+                } else if label.starts_with(&needle) {
+                    prefix.push(ix);
+                } else if label.contains(&needle) {
+                    partial.push(ix);
+                } else if item.detail.as_ref().is_some_and(|text| text.to_lowercase().contains(&needle)) {
+                    detail.push(ix);
+                }
+            }
+            self.matches.extend(prefix);
+            self.matches.extend(partial);
+            self.matches.extend(detail);
+        }
         self.highlight = self.highlight.min(self.matches.len().saturating_sub(1));
     }
 
@@ -435,7 +448,7 @@ impl Picker {
             .cursor_pointer()
             .text_size(px(TypeScale::SM))
             .text_color(p.text)
-            .when(highlighted, |this| this.bg(p.selection))
+            .when(highlighted, |this| this.bg(p.selection).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
             .when(!highlighted && current, |this| this.bg(p.accent_soft))
             .when(!highlighted && !current, |this| this.hover(|s| s.bg(p.hover)))
             // 当前项：左侧强调条常亮。
@@ -600,7 +613,29 @@ impl Render for Picker {
                 }
             }))
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(kit::text_input("picker-search", &self.input, i18n::text(self.locale, "picker.search")).prefix(kit::input_prefix(IconName::Search, IconSize::INLINE, p.text_faint)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .px(px(Space::MD))
+                    .h(px(m.input_h() + Space::XS))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(kit::icon(IconName::Search, IconSize::CONTROL, p.text_muted))
+                    .child(div().flex_1().min_w_0().child(kit::borderless_input("picker-search", &self.input, i18n::text(self.locale, "picker.search"))))
+                    .when(!self.model.query().trim().is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_color(p.text_muted)
+                                .text_size(px(TypeScale::XS))
+                                .font_features(kit::tabular_figures())
+                                .child(format!("{count} / {}", self.model.items.len())),
+                        )
+                    }),
+            )
             .child(body)
     }
 }
@@ -645,6 +680,23 @@ mod tests {
         assert_eq!(model.matches().len(), 150, "说明也参与搜索");
         model.set_query("  col_7  ");
         assert_eq!(ids(&model)[0], "col_7", "首尾空白不影响");
+    }
+
+    #[test]
+    fn exact_name_wins_over_earlier_detail_and_prefix_matches() {
+        let items = vec![
+            PickerItem::new("a", "logs").detail("orders"),
+            PickerItem::new("b", "past_orders"),
+            PickerItem::new("c", "orders_archive"),
+            PickerItem::new("d", "orders"),
+            PickerItem::new("e", "orders_today"),
+        ];
+        let mut model = PickerModel::new(items, PickerMode::Single, Vec::new());
+        model.set_query(" ORDERS ");
+        assert_eq!(ids(&model), ["d", "c", "e", "b", "a"]);
+        assert_eq!(model.key("enter", 5), Some(Some(PickerOutcome::Chosen("d".into()))));
+        model.set_query("");
+        assert_eq!(ids(&model), ["a", "b", "c", "d", "e"]);
     }
 
     #[test]

@@ -87,8 +87,8 @@ impl ThemePreset {
     /// 对应 preset 在浅/深模式下的 `(surface, text)` hex 值，确保编辑器画布与工作区浑然一体。
     pub fn surface_and_text_hex(self, dark: bool) -> (u32, u32) {
         match (self, dark) {
-            (Self::Studio, false) => (0xfdfdfe, 0x14171f),
-            (Self::Studio, true) => (0x101218, 0xf2f4f8),
+            (Self::Studio, false) => (0xfcfdff, 0x182337),
+            (Self::Studio, true) => (0x101825, 0xe2ebf7),
             (Self::Linen, false) => (0xfbf9f5, 0x1c1a17),
             (Self::Linen, true) => (0x12110f, 0xf3f0ea),
             (Self::Mist, false) => (0xf9fbfd, 0x121b22),
@@ -128,7 +128,10 @@ pub struct Palette {
     pub accent_text: Hsla,
     /// 实心强调底上的前景（主按钮文字与图标）。
     pub on_accent: Hsla,
+    /// 列表与表格使用透明底，以保留行分隔和状态。
     pub selection: Hsla,
+    /// 文本选择使用实色，跨行选择时不叠加当前行底色。
+    pub text_selection: Hsla,
     pub zebra: Hsla,
     pub ok: Hsla,
     pub warn: Hsla,
@@ -168,74 +171,81 @@ impl Palette {
         Self::for_preset(ThemePreset::Studio, true)
     }
 
+    /// 暗色下的危险色是亮珊瑚色，此时实心按钮需要深色字。
+    fn on_danger(&self) -> Hsla {
+        if self.dark { self.sunken } else { self.on_accent }
+    }
+
     pub fn for_preset(preset: ThemePreset, dark: bool) -> Self {
         match (preset, dark) {
             (ThemePreset::Studio, false) => Self {
-                // 极简工作室浅色：通透画廊白画布 + 轻石板外壳四级阶梯 sunken < chrome < surface < raised + 现代钴靛蓝主色。
-                surface: hex(0xfdfdfe),
-                chrome: hex(0xf3f5f9),
-                rail: hex(0xedeff4),
+                // Studio 浅色以雾灰蓝衬托纸面，蓝色用于可交互状态。
+                surface: hex(0xfcfdff),
+                chrome: hex(0xeff3f9),
+                rail: hex(0xe5ebf5),
                 raised: hex(0xffffff),
-                sunken: hex(0xe9ecf2),
-                hover: hex(0xe6eaf1),
-                active: hex(0xdbe0ea),
-                line: hex(0xdde1ea),
-                line_soft: hex(0xebedf3),
-                line_strong: hex(0xc2c8d6),
-                text: hex(0x14171f),
-                text_muted: hex(0x474e5e),
-                text_faint: hex(0x535b6d),
-                accent: hex(0x4353d8),
-                accent_hover: hex(0x3746c4),
-                accent_active: hex(0x2c39ab),
-                accent_soft: hex(0xeeeffe),
-                accent_text: hex(0x3442b8),
+                sunken: hex(0xe3eaf4),
+                hover: hex(0xe1e9f6),
+                active: hex(0xd3e1f6),
+                line: hex(0xd4deed),
+                line_soft: hex(0xe6ecf5),
+                line_strong: hex(0xafbfd7),
+                text: hex(0x182337),
+                text_muted: hex(0x40516b),
+                text_faint: hex(0x526079),
+                accent: hex(0x175cd3),
+                accent_hover: hex(0x124fb9),
+                accent_active: hex(0x103e95),
+                accent_soft: hex(0xe3eeff),
+                accent_text: hex(0x124da9),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x4353d8, 0.10),
-                zebra: hex(0xf8f9fc),
-                ok: hex(0x0f764a),
-                warn: hex(0x9a5204),
-                danger: hex(0xc62839),
-                info: hex(0x2558c4),
-                ok_soft: hex(0xe6f7ef),
-                warn_soft: hex(0xfef4e4),
-                danger_soft: hex(0xfdecee),
-                badge: hex(0xebedf3),
+                selection: alpha(0x2674e8, 0.15),
+                text_selection: hex(0xb4d6ff),
+                zebra: hex(0xf5f8fc),
+                ok: hex(0x087054),
+                warn: hex(0x924707),
+                danger: hex(0xbd273f),
+                info: hex(0x1656ad),
+                ok_soft: hex(0xe0f6ec),
+                warn_soft: hex(0xfff1d9),
+                danger_soft: hex(0xffe9ed),
+                badge: hex(0xe6ecf6),
                 scrim: alpha(0x090c14, 0.38),
                 scrim_soft: alpha(0x090c14, 0.22),
                 dark: false,
             },
             (ThemePreset::Studio, true) => Self {
-                // 极简工作室深色：深邃曜石炭墨四级阶梯 sunken < surface < chrome < raised + 现代电光靛蓝主色。
-                surface: hex(0x101218),
-                chrome: hex(0x161922),
-                rail: hex(0x0d0f14),
-                raised: hex(0x1e222e),
-                sunken: hex(0x0a0c10),
-                hover: hex(0x242937),
-                active: hex(0x2f3547),
-                line: hex(0x2b3142),
-                line_soft: hex(0x1e2330),
-                line_strong: hex(0x444c63),
-                text: hex(0xf2f4f8),
-                text_muted: hex(0xb5bdd0),
-                text_faint: hex(0xa3acc2),
-                accent: hex(0x5b68e6),
-                accent_hover: hex(0x4d5ad9),
-                accent_active: hex(0x404cc6),
-                accent_soft: hex(0x1a1f3d),
-                accent_text: hex(0xa8b4ff),
+                // Studio 深色以深墨蓝区分画布和工具区。
+                surface: hex(0x101825),
+                chrome: hex(0x182234),
+                rail: hex(0x0c1422),
+                raised: hex(0x202e43),
+                sunken: hex(0x0b1220),
+                hover: hex(0x223552),
+                active: hex(0x2b405e),
+                line: hex(0x30435f),
+                line_soft: hex(0x213046),
+                line_strong: hex(0x4c6383),
+                text: hex(0xe2ebf7),
+                text_muted: hex(0xb2c3dc),
+                text_faint: hex(0xa1b4cf),
+                accent: hex(0x306ad7),
+                accent_hover: hex(0x245ac2),
+                accent_active: hex(0x1d4da6),
+                accent_soft: hex(0x1a3257),
+                accent_text: hex(0x95c4ff),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x6370f1, 0.20),
-                zebra: hex(0x141720),
-                ok: hex(0x34d399),
-                warn: hex(0xf5b841),
-                danger: hex(0xf6727e),
-                info: hex(0x82abff),
-                ok_soft: hex(0x102a22),
-                warn_soft: hex(0x2e2311),
-                danger_soft: hex(0x341921),
-                badge: hex(0x202534),
+                selection: alpha(0x508eff, 0.27),
+                text_selection: hex(0x234575),
+                zebra: hex(0x141e2d),
+                ok: hex(0x51d9ab),
+                warn: hex(0xffbe63),
+                danger: hex(0xff899a),
+                info: hex(0x88c0ff),
+                ok_soft: hex(0x0e332f),
+                warn_soft: hex(0x392914),
+                danger_soft: hex(0x401f32),
+                badge: hex(0x263448),
                 scrim: alpha(0x000000, 0.58),
                 scrim_soft: alpha(0x000000, 0.38),
                 dark: true,
@@ -261,7 +271,8 @@ impl Palette {
                 accent_soft: hex(0xe4f2ef),
                 accent_text: hex(0x165c52),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x1d6f63, 0.12),
+                selection: alpha(0x1d6f63, 0.15),
+                text_selection: hex(0xa4e1d6),
                 zebra: hex(0xf5f2ec),
                 ok: hex(0x157046),
                 warn: hex(0x965106),
@@ -296,7 +307,8 @@ impl Palette {
                 accent_soft: hex(0x142c29),
                 accent_text: hex(0x78d9cb),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x2ba091, 0.23),
+                selection: alpha(0x2ba091, 0.27),
+                text_selection: hex(0x134c48),
                 zebra: hex(0x161512),
                 ok: hex(0x3dd69a),
                 warn: hex(0xf3b948),
@@ -331,7 +343,8 @@ impl Palette {
                 accent_soft: hex(0xe4f3f7),
                 accent_text: hex(0x0b5a6c),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x0f6d82, 0.12),
+                selection: alpha(0x0f6d82, 0.15),
+                text_selection: hex(0xa7dff5),
                 zebra: hex(0xf3f7fa),
                 ok: hex(0x127147),
                 warn: hex(0x945005),
@@ -366,7 +379,8 @@ impl Palette {
                 accent_soft: hex(0x122b36),
                 accent_text: hex(0x74d6ec),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x289db8, 0.23),
+                selection: alpha(0x289db8, 0.27),
+                text_selection: hex(0x114963),
                 zebra: hex(0x121920),
                 ok: hex(0x34d399),
                 warn: hex(0xf5b841),
@@ -401,7 +415,8 @@ impl Palette {
                 accent_soft: hex(0xe5f5ec),
                 accent_text: hex(0x13603e),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x18744b, 0.12),
+                selection: alpha(0x18744b, 0.15),
+                text_selection: hex(0xaae4c6),
                 zebra: hex(0xf3f7f4),
                 ok: hex(0x147147),
                 warn: hex(0x955005),
@@ -436,7 +451,8 @@ impl Palette {
                 accent_soft: hex(0x122c20),
                 accent_text: hex(0x74e3b0),
                 on_accent: hex(0xffffff),
-                selection: alpha(0x2aa36e, 0.23),
+                selection: alpha(0x2aa36e, 0.27),
+                text_selection: hex(0x184c37),
                 zebra: hex(0x121a15),
                 ok: hex(0x3ee09c),
                 warn: hex(0xf5b841),
@@ -541,7 +557,7 @@ fn apply_highlight_theme(theme: &mut Theme, preset: ThemePreset, p: &Palette) {
     let (bg_hex, fg_hex) = preset.surface_and_text_hex(p.dark);
     let background = hex(bg_hex);
     let foreground = hex(fg_hex);
-    let active_line = p.accent.opacity(if p.dark { 0.08 } else { 0.06 });
+    let active_line = p.accent.opacity(if p.dark { 0.10 } else { 0.045 });
     let theme_name = sql_theme_name(preset, p.dark);
     let mut highlight = (*theme.highlight_theme).clone();
     highlight.name = theme_name;
@@ -550,7 +566,7 @@ fn apply_highlight_theme(theme: &mut Theme, preset: ThemePreset, p: &Palette) {
     highlight.style.editor_foreground = Some(foreground);
     highlight.style.editor_active_line = Some(active_line);
     highlight.style.editor_line_number = Some(p.text_faint);
-    highlight.style.editor_active_line_number = Some(p.text);
+    highlight.style.editor_active_line_number = Some(p.accent_text);
     apply_sql_syntax(&mut highlight.style.syntax, preset, p.dark);
     theme.highlight_theme = Arc::new(highlight);
 }
@@ -572,67 +588,67 @@ pub struct SqlTokenColor {
 }
 
 const SQL_TOKENS_STUDIO: &[SqlTokenColor] = &[
-    SqlTokenColor { scope: "keyword", light: 0x3943b5, dark: 0x8c98ff, bold: true, italic: false },
-    SqlTokenColor { scope: "function", light: 0x6d28d9, dark: 0xd2a8ff, bold: false, italic: false },
+    SqlTokenColor { scope: "keyword", light: 0x134eb3, dark: 0x83c9ff, bold: true, italic: false },
+    SqlTokenColor { scope: "function", light: 0x6b28bc, dark: 0xd2a8ff, bold: false, italic: false },
     SqlTokenColor { scope: "type", light: 0x9a3412, dark: 0xffb86c, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x0f6b3a, dark: 0x6ee7b7, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb91c1c, dark: 0xff8a7a, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb91c1c, dark: 0xff8a7a, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x565c68, dark: 0x9aa1b2, bold: false, italic: true },
+    SqlTokenColor { scope: "string", light: 0x07654c, dark: 0x6ee7b7, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xaa2347, dark: 0xff9b88, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb1181a, dark: 0xff9880, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x545a68, dark: 0xaab5ba, bold: false, italic: true },
     SqlTokenColor { scope: "operator", light: 0x2e3440, dark: 0xc8cdd8, bold: false, italic: false },
     SqlTokenColor { scope: "punctuation", light: 0x454c59, dark: 0xb0b7c6, bold: false, italic: false },
-    SqlTokenColor { scope: "variable", light: 0x16171a, dark: 0xf1f2f6, bold: false, italic: false },
-    SqlTokenColor { scope: "property", light: 0x16171a, dark: 0xf1f2f6, bold: false, italic: false },
+    SqlTokenColor { scope: "variable", light: 0x182337, dark: 0xe2ebf7, bold: false, italic: false },
+    SqlTokenColor { scope: "property", light: 0x182337, dark: 0xe2ebf7, bold: false, italic: false },
     SqlTokenColor { scope: "attribute", light: 0x9a3412, dark: 0xffb86c, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0xa21caf, dark: 0xf48fb1, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9816ab, dark: 0xfa95b5, bold: false, italic: false },
 ];
 
 const SQL_TOKENS_LINEN: &[SqlTokenColor] = &[
     SqlTokenColor { scope: "keyword", light: 0x165c52, dark: 0x63d6c5, bold: true, italic: false },
-    SqlTokenColor { scope: "function", light: 0x7c3aed, dark: 0xd6a4ff, bold: false, italic: false },
-    SqlTokenColor { scope: "type", light: 0x9a4a12, dark: 0xf4b668, bold: false, italic: false },
+    SqlTokenColor { scope: "function", light: 0x6e2ce1, dark: 0xd6a4ff, bold: false, italic: false },
+    SqlTokenColor { scope: "type", light: 0x944410, dark: 0xf4b668, bold: false, italic: false },
     SqlTokenColor { scope: "string", light: 0x3f6212, dark: 0xa9db74, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb42318, dark: 0xff8e72, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb42318, dark: 0xff8e72, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x5e584f, dark: 0xa69f93, bold: false, italic: true },
+    SqlTokenColor { scope: "number", light: 0xb02118, dark: 0xff9876, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb02118, dark: 0xff9876, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x5e584f, dark: 0xb4b3a3, bold: false, italic: true },
     SqlTokenColor { scope: "operator", light: 0x3b352d, dark: 0xd4cdc1, bold: false, italic: false },
     SqlTokenColor { scope: "punctuation", light: 0x524b41, dark: 0xbbb3a6, bold: false, italic: false },
     SqlTokenColor { scope: "variable", light: 0x1c1a17, dark: 0xf3f0ea, bold: false, italic: false },
     SqlTokenColor { scope: "property", light: 0x1c1a17, dark: 0xf3f0ea, bold: false, italic: false },
-    SqlTokenColor { scope: "attribute", light: 0x9a4a12, dark: 0xf4b668, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9d174d, dark: 0xf591b8, bold: false, italic: false },
+    SqlTokenColor { scope: "attribute", light: 0x944410, dark: 0xf4b668, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9d174d, dark: 0xf795ba, bold: false, italic: false },
 ];
 
 const SQL_TOKENS_MIST: &[SqlTokenColor] = &[
     SqlTokenColor { scope: "keyword", light: 0x0b5a6c, dark: 0x62d1eb, bold: true, italic: false },
     SqlTokenColor { scope: "function", light: 0x5b3fd6, dark: 0xc4a7ff, bold: false, italic: false },
     SqlTokenColor { scope: "type", light: 0x9a3d12, dark: 0xfab770, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x226e1f, dark: 0x72e0a8, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb91c3a, dark: 0xff8a8a, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb91c3a, dark: 0xff8a8a, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x4e5f6d, dark: 0x93a8b8, bold: false, italic: true },
+    SqlTokenColor { scope: "string", light: 0x206a1d, dark: 0x72e0a8, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xb51838, dark: 0xff9690, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb51838, dark: 0xff9690, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x4e5d6d, dark: 0x9fb6c0, bold: false, italic: true },
     SqlTokenColor { scope: "operator", light: 0x243644, dark: 0xc1d2df, bold: false, italic: false },
     SqlTokenColor { scope: "punctuation", light: 0x3b4e5e, dark: 0xa6bac9, bold: false, italic: false },
     SqlTokenColor { scope: "variable", light: 0x121b22, dark: 0xedf3f7, bold: false, italic: false },
     SqlTokenColor { scope: "property", light: 0x121b22, dark: 0xedf3f7, bold: false, italic: false },
     SqlTokenColor { scope: "attribute", light: 0x9a3d12, dark: 0xfab770, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9d1b8a, dark: 0xf28cd0, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9d1b8a, dark: 0xf890d4, bold: false, italic: false },
 ];
 
 const SQL_TOKENS_PINE: &[SqlTokenColor] = &[
     SqlTokenColor { scope: "keyword", light: 0x13603e, dark: 0x6ae0a9, bold: true, italic: false },
     SqlTokenColor { scope: "function", light: 0x6938c7, dark: 0xd2a8ff, bold: false, italic: false },
     SqlTokenColor { scope: "type", light: 0x99420e, dark: 0xf6b96d, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x0f5f7a, dark: 0x74c7f5, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb81d2c, dark: 0xff8a7a, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb81d2c, dark: 0xff8a7a, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x506156, dark: 0x97ad9f, bold: false, italic: true },
+    SqlTokenColor { scope: "string", light: 0x0f5f7c, dark: 0x74c7f5, bold: false, italic: false },
+    SqlTokenColor { scope: "number", light: 0xb41b2c, dark: 0xff947e, bold: false, italic: false },
+    SqlTokenColor { scope: "boolean", light: 0xb41b2c, dark: 0xff947e, bold: false, italic: false },
+    SqlTokenColor { scope: "comment", light: 0x4e6156, dark: 0x9fb7a5, bold: false, italic: true },
     SqlTokenColor { scope: "operator", light: 0x28382d, dark: 0xc5d7cb, bold: false, italic: false },
     SqlTokenColor { scope: "punctuation", light: 0x3e5044, dark: 0xa9beb0, bold: false, italic: false },
     SqlTokenColor { scope: "variable", light: 0x141d17, dark: 0xedf5f0, bold: false, italic: false },
     SqlTokenColor { scope: "property", light: 0x141d17, dark: 0xedf5f0, bold: false, italic: false },
     SqlTokenColor { scope: "attribute", light: 0x99420e, dark: 0xf6b96d, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9c1b7b, dark: 0xf48fb8, bold: false, italic: false },
+    SqlTokenColor { scope: "variable.special", light: 0x9c1b7b, dark: 0xf693ba, bold: false, italic: false },
 ];
 
 /// 默认（Studio）SQL 语法色板；各预设的联动色板见 [`sql_token_colors`]。
@@ -774,11 +790,11 @@ fn brand(theme: &mut Theme, p: &Palette, _white: Hsla, clear: Hsla) {
     c.button_foreground = p.text;
     c.accent = p.hover;
     c.accent_foreground = p.text;
-    // 输入框与按钮、卡片共用同一条柔和边界线，聚焦时才提亮为强调色，避免未聚焦时黑框抢眼。
-    c.input = p.line;
-    c.ring = p.accent;
-    c.caret = p.accent;
-    c.selection = p.selection;
+    // 可编辑边界比容器分隔线更清晰，焦点和光标在暗色画布上仍可见。
+    c.input = p.line_strong;
+    c.ring = p.accent_text;
+    c.caret = p.accent_text;
+    c.selection = p.text_selection;
     c.danger = p.danger;
     c.success = p.ok;
     c.warning = p.warn;
@@ -925,7 +941,7 @@ pub fn interaction_style(p: &Palette, disabled: bool) -> InteractionStyle {
     if disabled {
         InteractionStyle { hover_bg: None, active_bg: None, ring: None, ring_width: 0., opacity: 0.55, focusable: false }
     } else {
-        InteractionStyle { hover_bg: Some(p.hover), active_bg: Some(p.active), ring: Some(p.accent), ring_width: FOCUS_RING_W, opacity: 1., focusable: true }
+        InteractionStyle { hover_bg: Some(p.hover), active_bg: Some(p.active), ring: Some(p.accent_text), ring_width: FOCUS_RING_W, opacity: 1., focusable: true }
     }
 }
 
@@ -1425,14 +1441,13 @@ pub fn muted(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
     div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(text.into()).into_any_element()
 }
 
-/// 抬升圆角卡片：以表面层级区分背景，配柔和发丝线边框与浅色轻阴影。
+/// 普通分组保持平面，阴影只留给悬浮在内容上方的控件。
 pub fn card(p: &Palette) -> gpui_kit::Div {
     div()
         .bg(p.raised)
         .border_1()
         .border_color(p.line)
         .rounded(px(Radius::PANEL))
-        .when(!p.dark, |this| this.shadow_xs())
 }
 
 /// 凹陷表面：圆角面板，底色比工作区、外壳和浮层都收进去一档。
@@ -1453,40 +1468,6 @@ pub fn metric_value(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
 
 pub fn tabular_figures() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
-}
-
-/// 页头上的一个数字指标。标签在上，数字按表格数字对齐。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetricCell {
-    pub label: SharedString,
-    pub value: SharedString,
-}
-
-/// 次级页面的统一页头。高度取 `header_h`，数字列由 [`metric_value`] 对齐。
-/// 返回的是可继续追加操作按钮的容器。
-pub fn page_header(title_text: impl Into<SharedString>, metrics: &[MetricCell], layout: &Metrics, p: &Palette) -> gpui_kit::Div {
-    let mut row = div()
-        .h(px(layout.header_h()))
-        .px(px(layout.page_pad))
-        .flex()
-        .items_center()
-        .gap(px(layout.section_gap()))
-        .border_b_1()
-        .border_color(p.line_soft)
-        .bg(p.chrome)
-        .child(title(title_text, TypeScale::LG, p));
-    for cell in metrics {
-        row = row.child(
-            div()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(1.))
-                .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(cell.label.clone()))
-                .child(metric_value(cell.value.clone(), p)),
-        );
-    }
-    row
 }
 
 /// 拖拽条携带的值。父容器用 `on_drag_move::<ResizeDrag>` 跟随宽度。
@@ -1590,7 +1571,7 @@ impl StateKind {
 
 /// 图标块的边长：规范 S8.5 的 16px 图标放在方形浅底里。
 const STATE_ICON_BOX: f32 = 30.;
-/// 主操作相对说明文字的左缩进。图标块在标题上方（同一列），所以主操作与标题、说明同列贴齐。
+/// 主操作与说明同列贴齐。
 pub const STATE_ACTION_INSET: f32 = 0.;
 /// 说明文字的最大宽度：窄面板里按面板宽换行，宽页面里不拉成一整行。
 pub const STATE_DETAIL_MAX_W: f32 = 360.;
@@ -1604,26 +1585,32 @@ fn state_block(kind: StateKind, icon_name: IconName, heading: impl Into<SharedSt
         .flex()
         .flex_col()
         .items_start()
-        .gap(px(8.))
-        .px(px(12.))
-        .py(px(14.))
+        .gap(px(Space::MD))
+        .px(px(Space::LG))
+        .py(px(Space::LG))
         // 窄面板里也要能收窄：GPUI 文本的最小内容宽是整行宽，不写 min_w(0) 就会撑出面板。
         .min_w(px(0.))
         .max_w_full()
         .child(
             div()
-                .flex_none()
-                .size(px(STATE_ICON_BOX))
-                .rounded(px(Radius::CONTROL))
-                .bg(bg)
-                .border_1()
-                .border_color(fg.opacity(0.2))
+                .min_w_0()
+                .max_w_full()
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(icon(icon_name, 16., fg)),
+                .gap(px(Space::MD))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(STATE_ICON_BOX))
+                        .rounded(px(Radius::CONTROL))
+                        .bg(bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(icon_name, IconSize::CONTROL, fg)),
+                )
+                .child(div().min_w_0().child(title(heading, TypeScale::MD, p))),
         )
-        .child(title(heading, TypeScale::MD, p))
         .child(
             div()
                 .id(kind.detail_id())
@@ -2116,7 +2103,7 @@ impl RenderOnce for ActionButton {
         };
         let (fg, icon_fg) = match effective_variant {
             ActionVariant::Primary => (p.on_accent, p.on_accent),
-            ActionVariant::Danger => (p.on_accent, p.on_accent),
+            ActionVariant::Danger => (p.on_danger(), p.on_danger()),
             ActionVariant::Subtle => (p.accent_text, p.accent_text),
             ActionVariant::DangerSoft => (p.danger, p.danger),
             ActionVariant::Secondary => (p.text, p.text_muted),
@@ -2157,8 +2144,7 @@ impl RenderOnce for ActionButton {
             ActionVariant::Secondary => el
                 .bg(p.raised)
                 .border_1()
-                .border_color(p.line)
-                .when(!p.dark, |this| this.shadow_xs())
+                .border_color(p.line_strong)
                 .when(!inert, |this| {
                     this.hover(|s| s.bg(p.hover).border_color(p.line_strong))
                         .active(|s| s.bg(p.active))
@@ -2200,7 +2186,7 @@ impl RenderOnce for ActionButton {
             self.label,
             TypeScale::SM,
             if matches!(effective_variant, ActionVariant::Primary | ActionVariant::Danger | ActionVariant::Subtle) {
-                FontWeight::MEDIUM
+                FontWeight::SEMIBOLD
             } else {
                 FontWeight::NORMAL
             },
@@ -2295,12 +2281,11 @@ pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p:
                 .when(selected, |this| {
                     this.bg(p.raised)
                         .border_1()
-                        .border_color(if p.dark { p.line } else { p.line_soft })
-                        .text_color(p.text)
-                        .font_weight(FontWeight::MEDIUM)
-                        .shadow_xs()
+                        .border_color(p.line_strong)
+                        .text_color(p.accent_text)
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
-                .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.text_color(p.text)))
+                .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
                 .child(label)
                 .on_click(move |event, window, cx| on_click(event, window, cx)),
         );
@@ -2443,14 +2428,14 @@ pub fn underline_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, a
         .aria_selected(active)
         .flex_none()
         .h(px(layout.bar_h() - Space::XS))
-        .px(px(Space::MD))
+        .px(px(Space::MD + Space::XXS))
         .flex()
         .items_center()
         .gap(px(Space::XS))
         .text_size(px(TypeScale::SM))
         .border_b_2()
-        .when(active, |this| this.border_color(p.accent).text_color(p.text).font_weight(FontWeight::MEDIUM))
-        .when(!active, |this| this.border_color(gpui_kit::transparent_black()).text_color(p.text_muted).hover(|s| s.text_color(p.text)))
+        .when(active, |this| this.border_color(p.accent).text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD))
+        .when(!active, |this| this.border_color(gpui_kit::transparent_black()).text_color(p.text_muted).hover(|s| s.bg(p.hover).text_color(p.text)))
         .child(label)
 }
 
@@ -2622,7 +2607,7 @@ pub fn row_style(state: RowState, p: &Palette) -> RowStyle {
         RowState::Idle => RowStyle { bg: None, ring: None, divider },
         RowState::Hover => RowStyle { bg: Some(p.hover), ring: None, divider },
         RowState::Selected => RowStyle { bg: Some(p.selection), ring: None, divider },
-        RowState::Focused => RowStyle { bg: Some(p.selection), ring: Some(p.accent), divider },
+        RowState::Focused => RowStyle { bg: Some(p.selection), ring: Some(p.accent_text), divider },
     }
 }
 
@@ -2672,7 +2657,7 @@ impl BannerTone {
     }
 }
 
-/// 统一提示条（柔和底色 + 细描边 + 图标 + 文案 + 可选右侧动作）。
+/// 统一提示条，左侧标示严重程度，多行消息的图标与首行对齐。
 pub fn banner(tone: BannerTone, icon_name: IconName, text: impl Into<SharedString>, action: Option<AnyElement>, p: &Palette) -> gpui_kit::Div {
     banner_with(tone, icon_name, text.into().into_any_element(), action, p)
 }
@@ -2683,21 +2668,22 @@ pub fn banner_selectable(tone: BannerTone, icon_name: IconName, id: impl Into<El
 }
 
 fn banner_with(tone: BannerTone, icon_name: IconName, text: AnyElement, action: Option<AnyElement>, p: &Palette) -> gpui_kit::Div {
-    let (fg, bg, border) = tone.colors(p);
+    let (fg, bg, _) = tone.colors(p);
     let mut row = div()
-        .px(px(12.))
-        .py(px(8.))
-        .rounded(px(Radius::PANEL))
+        .min_w_0()
+        .px(px(Space::LG))
+        .py(px(Space::MD))
+        .rounded(px(Radius::CONTROL))
         .bg(bg)
-        .border_1()
-        .border_color(border)
+        .border_l_2()
+        .border_color(fg)
         .flex()
-        .items_center()
-        .gap(px(8.))
+        .items_start()
+        .gap(px(Space::MD))
         .text_size(px(TypeScale::SM))
-        .text_color(fg)
-        .child(div().flex_none().child(icon(icon_name, IconSize::CONTROL, fg)))
-        .child(div().flex_1().min_w(px(0.)).child(text));
+        .text_color(p.text)
+        .child(div().flex_none().pt(px(Space::XXS)).child(icon(icon_name, IconSize::CONTROL, fg)))
+        .child(div().flex_1().min_w_0().child(text));
     if let Some(action) = action {
         row = row.child(div().flex_none().child(action));
     }
@@ -3012,9 +2998,9 @@ pub fn form_row(label: impl Into<SharedString>, control: impl IntoElement, p: &P
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .min_w(px(0.))
-        .child(div().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(label.into()))
+        .gap(px(Space::SM))
+        .min_w_0()
+        .child(div().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(label.into()))
         .child(control)
         .into_any_element()
 }
@@ -3050,6 +3036,22 @@ mod palette_tests {
             out.push((preset, Palette::for_preset(preset, true)));
         }
         out
+    }
+
+    #[test]
+    fn code_selection_is_distinct_from_rows_and_preserves_syntax_contrast() {
+        for (preset, p) in all_palettes() {
+            assert_eq!(p.text_selection.a, 1.);
+            assert_ne!(p.text_selection, blend_opaque(p.surface, p.selection));
+            assert!(contrast(p.surface, p.text_selection) >= 1.3, "{preset:?} text selection too faint");
+            assert!(contrast(p.text, p.text_selection) >= 4.5);
+            assert!(contrast(p.on_danger(), p.danger) >= 4.5);
+            for token in sql_token_colors(preset) {
+                let fg = hex(if p.dark { token.dark } else { token.light });
+                let ratio = contrast(fg, p.text_selection);
+                assert!(ratio >= 4.5, "{preset:?} {} on selection dark={}: {ratio:.2}", token.scope, p.dark);
+            }
+        }
     }
 
     /// 正文、提示与状态文字在选中/悬停底上也达到 WCAG AA 的 4.5:1（覆盖全部 4 套预设 × 浅/深）。
@@ -4268,6 +4270,10 @@ mod control_tests {
                 apply_theme(dark, cx);
                 for preset in ThemePreset::ALL {
                     set_theme_preset(preset, cx);
+                    let p = Palette::for_preset(preset, dark);
+                    assert_eq!(cx.theme().selection, p.text_selection);
+                    assert_eq!(cx.theme().list_active, p.selection);
+                    assert_eq!(cx.theme().table_active, p.selection);
                     for scope in ["keyword", "string", "comment", "variable", "function", "number"] {
                         assert_eq!(syntax_color(cx, scope), sql_token_color_for(preset, scope, dark).map(hex), "{preset:?} {scope} dark={dark}");
                     }
