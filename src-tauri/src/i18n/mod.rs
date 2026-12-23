@@ -1372,6 +1372,7 @@ dict! {
     "ui.conn.sshPassword" => "SSH 密码", "SSH password";
     "ui.conn.passphrase" => "私钥口令", "Key passphrase";
     "ui.conn.connecting" => "正在连接", "Connecting";
+    "ui.conn.runChanged" => "等待连接时 SQL、选区或目标已变化，未执行。请核对后重新运行。", "SQL, selection or target changed while connecting. Nothing ran. Check the query and run it again.";
     "ui.conn.notConnected" => "未连接", "Not connected";
     "ui.history.search" => "搜索 SQL 或连接", "Search SQL or connection";
     "ui.history.saveAs" => "名称", "Name";

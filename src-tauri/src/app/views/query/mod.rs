@@ -53,6 +53,20 @@ pub struct Caret {
     pub lines: usize,
 }
 
+/// 仅在等待连接时保留。复制重试动作共享同一份 SQL，调试输出不包含草稿正文。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RunInput {
+    draft: Arc<str>,
+    selection: Range<usize>,
+    head: usize,
+}
+
+impl std::fmt::Debug for RunInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunInput").field("selection", &self.selection).field("head", &self.head).finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct TabSnap {
     pub id: String,
@@ -894,6 +908,23 @@ impl QueryPane {
     /// 最近一次 capture 记下的活动标签选区（字节偏移）。
     pub fn captured_selection(&self) -> Option<(String, usize, usize)> {
         self.captured.clone()
+    }
+
+    /// 等待连接前后按发起标签核对输入。编辑器未挂载或草稿尚未同步时，不能安全重放。
+    pub(crate) fn run_input(&self, id: &str, draft: &str, cx: &App) -> Option<RunInput> {
+        let editor = self.editors.get(id)?.read(cx);
+        let text = editor.value(cx);
+        (text == draft).then(|| RunInput {
+            draft: Arc::from(text),
+            selection: editor.selected_range(cx),
+            head: editor.selection_head(cx),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_sql(&self, range: Range<usize>, cx: &mut App) {
+        let editor = &self.editors[self.desk.active_id().expect("active query")];
+        editor.update(cx, |editor, cx| editor.select_range(range, cx));
     }
 
     pub fn catalog_revision(&self) -> u64 { self.desk.catalog_revision() }
@@ -10919,7 +10950,13 @@ mod tests {
             // 1. 嵌入式编辑器隐藏 22px 独立状态栏，但 active_caret 实时上报。
             assert!(window.try_find("sql-editor-caret").is_none(), "嵌入式编辑器不渲染独立光标栏");
             let editor = pane.read(cx).editors.get("q").cloned().expect("活动编辑器");
+            let before = pane.read(cx).run_input("q", &tab.draft, cx).expect("同步后可记录执行范围");
+            assert!(!format!("{before:?}").contains("SELECT"));
+            assert!(pane.read(cx).run_input("q", "SELECT changed", cx).is_none());
             editor.update(cx, |editor, cx| editor.select_range(18..29, cx));
+            let selected = pane.read(cx).run_input("q", &tab.draft, cx).expect("实时选区");
+            assert_eq!(selected.selection, 18..29);
+            assert_ne!(selected, before);
             window.render_frame(cx);
             let caret = pane.read(cx).active_caret(cx).expect("实时光标");
             assert_eq!(caret.line, 2);
