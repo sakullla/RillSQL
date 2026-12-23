@@ -7055,7 +7055,7 @@ impl Workbench {
             for (index, (label, hint, control)) in rows.into_iter().enumerate() {
                 card = card.child(
                     div()
-                        .py(px(m.row_pad_y + Space::MD))
+                        .py(px(m.row_pad_y + 5.))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -7081,7 +7081,7 @@ impl Workbench {
                 .aria_label(title.clone())
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(Space::SM))
                 .child(kit::title(title, TypeScale::MD, p))
                 .child(card)
         };
