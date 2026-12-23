@@ -3816,6 +3816,47 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
 }
 
 #[gpui_kit::test]
+fn multiline_selection_updates_the_primary_action_and_status_without_changing_the_draft(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-selection-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
+    cx.update(crate::app::bind_keys);
+    let sql = "SELECT '订单'\nFROM orders;";
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.shell.sidebar_open = false;
+            view.perform("new-query", cx);
+        });
+        window.render_frame(cx);
+        window.input(sql, cx);
+        window.render_frame(cx);
+        window.press("secondary-a", cx);
+        window.render_frame(cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let selection = window.find("status-sql-selection");
+        assert!(inside_bounds(selection.bounds(), window.find("status").bounds()));
+        let count = sql.chars().count().to_string();
+        assert!(selection.label().is_some_and(|text| text.contains(count.as_str()) && text.contains("2 行")));
+        let run = window.find("context-act-run");
+        assert_eq!(run.label(), Some("运行选中"));
+        assert!(run.bounds().right() <= window.find("context-bar-target").bounds().left());
+        window.press("left", cx);
+        window.render_frame(cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("status-sql-selection").is_none());
+        assert_eq!(window.find("context-act-run").label(), Some("运行"));
+        assert_eq!(view.read(cx).query_editor_text(cx), sql);
+    }).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
 fn editor_keeps_undo_and_select_all_shortcuts_inside_the_workbench(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-shell-undo-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -5379,13 +5420,16 @@ fn failed_settings_write_is_visible_then_retry_persists(cx: &mut gpui_kit::TestA
     std::fs::remove_dir_all(&state_path).unwrap();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        // 重试行贴着表单末尾：编辑器分组变长后先滚到底，再点它。
+        // 重试入口固定在表单外，滚动切换内容时保持原位置。
+        let before = window.find("settings-retry-save").bounds();
+        assert!(inside_bounds(before, window.find("settings-page").bounds()));
         window.scroll(
             "settings-form",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::Point::new(gpui_kit::px(0.), gpui_kit::px(-2000.))),
             cx,
         );
         window.render_frame(cx);
+        assert_eq!(window.find("settings-retry-save").bounds(), before);
         window.click("settings-retry-save", cx);
     })
     .unwrap();
@@ -19109,7 +19153,13 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
 
         let run = window.find("context-act-run");
         assert!(run.visible(), "上下文栏提供唯一主运行操作");
-        assert_eq!(run.label(), Some("运行"), "主运行操作有文字标签");
+        let expected = if super::layout::context_compact(view.read(cx).model.layout().content_width) {
+            "运行"
+        } else {
+            "运行当前语句"
+        };
+        assert_eq!(run.label(), Some(expected), "主运行操作标明执行范围");
+        assert!(run.bounds().right() <= target.bounds().left(), "运行入口与目标相邻且互不遮挡");
         assert!(inside_bounds(run.bounds(), context), "主操作在上下文栏内");
 
         let begin = window.find("tx-begin");

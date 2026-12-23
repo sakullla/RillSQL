@@ -36,7 +36,7 @@ pub enum TabStyle {
     /// 面板内结果子页签（查询结果、固定结果、消息日志）：底线指示条，贴合内容区。
     #[default]
     Panel,
-    /// 标题栏里的工作区页签：选中项抬升成一块圆角底，左缘细色条标明连接环境。
+    /// 标题栏里的工作区页签：激活项衔接工作面，左缘细色条标明连接环境。
     Workspace,
 }
 
@@ -204,7 +204,11 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     let resolved_env = spec.resolve_env_tint(p);
     let env_color = resolved_env.map(|(fg, _)| fg);
     let is_prod = resolved_env.is_some_and(|(_, prod)| prod);
-    let tone = if spec.active { p.text } else { p.text_muted };
+    let tone = match (spec.active, spec.style) {
+        (true, TabStyle::Panel) => p.accent_text,
+        (true, TabStyle::Workspace) => p.text,
+        (false, _) => p.text_muted,
+    };
     let icon_tone = if spec.active {
         env_color.unwrap_or(p.accent_text)
     } else if is_prod {
@@ -212,7 +216,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     } else {
         p.text_muted
     };
-    let weight = if spec.active { FontWeight::MEDIUM } else { FontWeight::NORMAL };
+    let weight = if spec.active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
     // 图标与转圈占同一个方形槽位，页签在运行/空闲之间切换时标题不左右跳。
     let slot = |child: AnyElement| {
         div()
@@ -234,7 +238,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         slot(kit::icon(spec.icon, IconSize::CONTROL, icon_tone).into_any_element())
     };
     let workspace = spec.style == TabStyle::Workspace;
-    // 面板页签用底线表示选中；工作区页签用抬升底色表示选中，色条只表示连接环境，两种含义不混用。
+    // 面板页签用底线表示选中，工作区的激活线在上方，左侧色条仅表示环境。
     let mark_color = if workspace {
         env_color.map(|color| if spec.active { color } else { color.opacity(0.6) })
     } else {
@@ -258,16 +262,26 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .flex()
         .items_center()
         .gap(px(TAB_GAP))
-        .rounded(px(Radius::CONTROL))
-        // 未选中的页签也占 1px 透明边，选中与否内容位置不变。
-        .when(workspace, |this| this.border_1().border_color(p.line.opacity(0.)))
         .when(workspace && spec.active, |this| {
-            this.bg(if p.dark { p.raised } else { p.surface })
-                .border_color(if danger_tab { p.danger.opacity(0.45) } else { p.line })
+            this.bg(p.surface)
                 .text_color(p.text)
-                .when(!p.dark, |this| this.shadow_xs())
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top_0()
+                        .h(px(TAB_MARK_H))
+                        .bg(if danger_tab { p.danger } else { p.accent }),
+                )
         })
-        .when(!workspace && spec.active, |this| this.text_color(p.text))
+        .when(workspace && !spec.active, |this| {
+            this.child(
+                div().absolute().right_0().top(px(Space::LG)).bottom(px(Space::LG))
+                    .w(px(1.)).bg(p.line),
+            )
+        })
+        .when(!workspace && spec.active, |this| this.bg(p.accent_soft).text_color(p.accent_text))
         .when(!spec.active, |this| {
             this.text_color(p.text_muted)
                 .hover(|style| style.bg(p.hover).text_color(p.text))
@@ -566,7 +580,7 @@ fn tab_strip_inner(
         .min_w(px(0.))
         .flex()
         .items_center()
-        .when(panel_height.is_none(), |this| this.flex_1().h_full().py(px(Space::XS)))
+        .when(panel_height.is_none(), |this| this.flex_1().h_full())
         .when_some(panel_height, |this, height| {
             this.flex_none()
                 .w_full()

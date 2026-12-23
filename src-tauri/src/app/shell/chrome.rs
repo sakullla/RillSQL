@@ -41,7 +41,7 @@ use crate::ui::kit::stack_frame;
 /// 资源管理器连接行里只读小徽标的边长（像素）。定宽，与语言和文字长度无关。
 const READ_ONLY_MARKER_SIZE: f32 = 14.;
 /// 标题栏左上角品牌图形的边长。
-const BRAND_MARK_SIZE: f32 = 20.;
+const BRAND_MARK_SIZE: f32 = 22.;
 /// 导航栏条目的点击区域：比栏宽窄一圈，悬停与选中底色不贴边。
 const RAIL_ITEM_SIZE: f32 = 34.;
 /// macOS 标题栏左侧留给交通灯的宽度，与组件库 `TitleBar` 的左内边距一致。
@@ -1097,7 +1097,7 @@ impl Workbench {
             lead = lead.w(px((rail_w + layout.sidebar_width as f32 - if mac { MAC_TRAFFIC_LIGHTS_W } else { 0. }).max(rail_w)));
         }
         if !mac {
-            lead = lead.child(div().flex_none().w(px(rail_w)).flex().justify_center().child(brand_mark(BRAND_MARK_SIZE, &p)));
+            lead = lead.child(div().flex_none().w(px(rail_w)).h_full().bg(p.rail).flex().items_center().justify_center().child(brand_mark(BRAND_MARK_SIZE, &p)));
         }
         lead = lead
             .when(docked, |this| {
@@ -1143,11 +1143,9 @@ impl Workbench {
                 .items_center()
                 .gap(px(Space::MD))
                 .rounded(px(Radius::CONTROL))
-                .border_1()
-                .border_color(p.line)
-                .bg(p.surface)
-                .hover(|style| style.border_color(p.line_strong))
-                .child(kit::icon(IconName::Search, kit::IconSize::INLINE, p.text_faint))
+                .bg(p.sunken)
+                .hover(|style| style.bg(p.hover))
+                .child(kit::icon(IconName::Search, kit::IconSize::INLINE, p.text_muted))
                 .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("shell.palette.title")))
                 .child(kit::kbd(palette_chord, &p))
                 .on_click(act("command-palette", cx))
@@ -1202,7 +1200,7 @@ impl Workbench {
         let dark = matches!(self.model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark);
         let entry = |id: &'static str, cx: &mut Context<Self>| {
             rail_entry(id, page).map(|(icon, key, active)| {
-                kit::icon_action(
+                let button = kit::icon_action(
                     SharedString::from(format!("cmd-{id}")),
                     icon,
                     self.t(key),
@@ -1212,8 +1210,21 @@ impl Workbench {
                     false,
                     active,
                     act(id, cx),
-                )
-                .into_any_element()
+                );
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(button)
+                    .when(active, |this| {
+                        this.child(
+                            div().absolute().left_0().top(px(Space::SM)).bottom(px(Space::SM))
+                                .w(px(Space::XXS)).rounded(px(Radius::TAG)).bg(p.accent),
+                        )
+                    })
+                    .into_any_element()
             })
         };
         let mut rail = div()
@@ -1228,8 +1239,8 @@ impl Workbench {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(Space::XS))
-            .bg(p.chrome);
+            .gap(px(Space::SM))
+            .bg(p.rail);
         for &id in crate::app::model::RAIL_TOP.iter() {
             rail = rail.children(entry(id, cx));
         }
@@ -1379,70 +1390,87 @@ impl Workbench {
         let dragging = self.model.sidebar_dragging;
         let has_connections = !self.model.connections.rows.is_empty();
         let filter_active = self.model.tree_filter_open;
-        let explorer_actions = div()
+        // 连接管理放在标题行，对象筛选紧靠搜索，树的操作固定在底部。
+        // 收窄到最小宽度时先收起按钮文字，避免再把六个图标塞在标题旁边。
+        let explorer_header = div()
+            .id("explorer-heading")
+            .test_support()
             .flex_none()
+            .h(px(self.model.layout().context_height as f32))
+            .pl(px(Space::LG))
+            .pr(px(Space::SM))
             .flex()
             .items_center()
-            .gap(px(Space::XXS))
-            .when(has_connections, |this| {
-                this.child(
-                    kit::icon_button("explorer-collapse", IconName::ChevronsUp, self.t("ui.explorer.collapseAll"), act("collapse-tree", cx))
-                        .xsmall()
-                        .disabled(!self.model.nav.has_expanded()),
-                )
-                .child(
-                    kit::icon_button("explorer-refresh", IconName::RefreshCw, self.t("query.tree.refresh"), act("refresh-tree", cx))
-                        .xsmall()
-                        .disabled(!self.model.has_connected()),
-                )
-                .child({
-                    // 定位活动标签；没有可定位的对象时禁用并说明原因。
-                    let can_locate = self.model.can_reveal_active_tab();
-                    kit::icon_button("explorer-locate", IconName::LocateFixed, self.t("ui.explorer.locate"), act("reveal-active-tab", cx))
-                        .xsmall()
-                        .disabled(!can_locate)
-                        .tooltip(if can_locate { self.t("ui.explorer.locate") } else { self.t("ui.explorer.locateNone") })
-                })
-                .child(
-                    kit::icon_button(
-                        "explorer-filter-toggle",
-                        IconName::ListFilter,
-                        self.t("ui.explorer.treeFilter"),
-                        act("explorer-tree-filter-toggle", cx),
-                    )
-                    .xsmall()
-                    .selected(filter_active)
-                    .tooltip(self.t("ui.explorer.treeFilter")),
-                )
-            })
-            // 分组入口就在树旁边：新建组、右键组改名/删除、拖连接归组。
+            .gap(px(Space::XS))
+            .child(
+                div().flex_1().min_w_0().truncate().text_size(px(TypeScale::MD))
+                    .font_weight(FontWeight::SEMIBOLD).child(self.t("shell.sidebar.explorer")),
+            )
             .child(kit::icon_button("explorer-group-add", IconName::Folder, self.t("ui.group.new"), act("group-new", cx)).xsmall())
-            .child(kit::icon_button("explorer-add", IconName::Plus, self.t("common.newConnection"), act("conn-new-sidebar", cx)).xsmall());
-        // 搜索框与上下文栏同高，两侧的分隔线连成一条；树的标题与动作在它下面一行。
+            .when(has_connections, |this| {
+                if width >= 232. {
+                    this.child(
+                        kit::secondary_button("explorer-add", Some(IconName::Plus), self.t("ui.explorer.newShort"), act("conn-new-sidebar", cx))
+                            .xsmall()
+                            .tooltip(self.t("common.newConnection")),
+                    )
+                } else {
+                    this.child(kit::icon_button("explorer-add", IconName::Plus, self.t("common.newConnection"), act("conn-new-sidebar", cx)).xsmall())
+                }
+            });
         let search_row = has_connections.then(|| {
             div()
                 .flex_none()
-                .h(px(self.model.layout().context_height as f32))
                 .px(px(Space::MD))
+                .pb(px(Space::SM))
                 .flex()
                 .items_center()
+                .gap(px(Space::XS))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .child(search.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_faint)).cleanable(true)),
                 )
+                .child(
+                    kit::icon_button("explorer-filter-toggle", IconName::ListFilter, self.t("ui.explorer.treeFilter"), act("explorer-tree-filter-toggle", cx))
+                        .selected(filter_active)
+                        .tooltip(self.t("ui.explorer.treeFilter")),
+                )
         });
-        let explorer_header = div()
-            .flex_none()
-            .h(px(m.tree_row_h + Space::XS))
-            .pl(px(Space::LG))
-            .pr(px(Space::SM))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(kit::eyebrow(self.t("shell.sidebar.explorer"), &p))
-            .child(explorer_actions);
+        let tree_actions = has_connections.then(|| {
+            let can_locate = self.model.can_reveal_active_tab();
+            let tip = if can_locate { self.t("ui.explorer.locate") } else { self.t("ui.explorer.locateNone") };
+            div()
+                .id("explorer-actions")
+                .test_support()
+                .role(gpui_kit::Role::Toolbar)
+                .aria_label(self.t("shell.sidebar.explorer"))
+                .flex_none()
+                .h(px(m.control_h + Space::MD))
+                .px(px(Space::SM))
+                .flex()
+                .items_center()
+                .border_t_1()
+                .border_color(p.line)
+                .child(
+                    kit::tool_button("explorer-locate", Some(IconName::LocateFixed), self.t("ui.explorer.locateShort"), act("reveal-active-tab", cx))
+                        .xsmall()
+                        .disabled(!can_locate)
+                        .tooltip(tip),
+                )
+                .child(div().flex_1())
+                .child(
+                    kit::icon_button("explorer-refresh", IconName::RefreshCw, self.t("query.tree.refresh"), act("refresh-tree", cx))
+                        .xsmall()
+                        .disabled(!self.model.has_connected()),
+                )
+                .child(
+                    kit::icon_button("explorer-collapse", IconName::ChevronsUp, self.t("ui.explorer.collapseAll"), act("collapse-tree", cx))
+                        .xsmall()
+                        .disabled(!self.model.nav.has_expanded()),
+                )
+        });
         div()
             .id("sidebar")
             .test_support()
@@ -1523,8 +1551,8 @@ impl Workbench {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .children(search_row)
                     .child(explorer_header)
+                    .children(search_row)
                     .when_some(tree_filter_input, |this, input| {
                         this.child(
                             div()
@@ -1537,7 +1565,8 @@ impl Workbench {
                         )
                     })
                     .when_some(group_prompt, |this, prompt| this.child(prompt))
-                    .child(sidebar_list),
+                    .child(sidebar_list)
+                    .children(tree_actions),
             )
             .child({
                 let entity = cx.entity().downgrade();
@@ -1900,6 +1929,7 @@ impl Workbench {
         let drop_target = id.clone();
         let drop_line = p.accent;
         let searching = self.model.nav_searching();
+        let current_target = self.model.active_tab().and_then(|tab| tab.connection_id.as_deref()) == Some(id.as_str());
         let conn_hover_key = format!("conn:{id}");
         let conn_drop_key = conn_hover_key.clone();
         let conn_after = self.drop_after.as_deref() == Some(conn_hover_key.as_str());
@@ -1921,6 +1951,7 @@ impl Workbench {
             .gap(px(6.))
             .rounded(px(Radius::CONTROL))
             .when(selected, |this| this.bg(p.selection))
+            .when(!selected && current_target, |this| this.bg(p.accent_soft))
             .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
             .child(
                 div()
@@ -1957,7 +1988,8 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(if current_target || expanded { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .when(current_target, |this| this.text_color(p.accent_text))
                     .child(name),
             )
             .children(self.read_only_row_marker(&format!("side-readonly-{id}"), row.saved.read_only, p))
@@ -1993,7 +2025,8 @@ impl Workbench {
                     .test_support()
                     .aria_label(state_text.clone())
                     .tooltip_text(state_text)
-                    .child(kit::status_dot(dot))
+                    .when(state.is_failure(), |this| this.child(kit::icon(IconName::CircleAlert, kit::IconSize::INLINE, p.danger)))
+                    .when(!state.is_failure(), |this| this.child(kit::status_dot(dot)))
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 this.menu_at = event.position;
@@ -3410,7 +3443,7 @@ impl Workbench {
             "tab-list",
             items,
             // 一个页签都没有时不摆空的列表入口。
-            if self.model.tabs.is_empty() { vec![new_action] } else { vec![list_action, new_action] },
+            if self.model.tabs.is_empty() { vec![new_action] } else { vec![new_action, list_action] },
             &self.tab_scroll,
             reveal,
             &p,
@@ -3690,24 +3723,40 @@ impl Workbench {
             .map(|caret| {
                 let line = caret.line.to_string();
                 let col = caret.col.to_string();
-                let text = if caret.chars > 0 {
-                    i18n::fill(
-                        &self.model.text("shell.status.caretSelected"),
-                        &[("line", &line), ("col", &col), ("chars", &caret.chars.to_string())],
-                    )
-                } else {
-                    i18n::fill(&self.model.text("shell.status.caret"), &[("line", &line), ("col", &col)])
-                };
+                let position = i18n::fill(&self.model.text("shell.status.caret"), &[("line", &line), ("col", &col)]);
+                let selection = (caret.chars > 0).then(|| {
+                    let key = if caret.lines > 1 { "query.editor.selectionLines" } else { "query.editor.selection" };
+                    i18n::fill(&self.model.text(key), &[("chars", &caret.chars.to_string()), ("lines", &caret.lines.to_string())])
+                });
+                let label = selection.as_ref().map(|count| format!("{position} · {count}")).unwrap_or_else(|| position.clone());
                 div()
                     .id("status-caret")
                     .test_support()
-                    .aria_label(SharedString::from(text.clone()))
-                    .flex_none()
-                    .px(px(Space::XS))
+                    .aria_label(SharedString::from(label.clone()))
+                    .tooltip_text(SharedString::from(label))
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .min_w_0()
                     .font_features(kit::tabular_figures())
                     .text_size(px(TypeScale::XS))
                     .text_color(p.text_muted)
-                    .child(SharedString::from(text))
+                    .when(!narrow || selection.is_none(), |this| this.child(div().truncate().child(SharedString::from(position))))
+                    .when_some(selection, |this, count| {
+                        this.child(
+                            div()
+                                .id("status-sql-selection")
+                                .test_support()
+                                .aria_label(SharedString::from(count.clone()))
+                                .px(px(Space::SM))
+                                .rounded(px(Radius::TAG))
+                                .bg(p.accent_soft)
+                                .text_color(p.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(SharedString::from(count)),
+                        )
+                    })
                     .into_any_element()
             });
 
@@ -3737,6 +3786,7 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .aria_label(SharedString::from(notice.clone()))
+                    .when(notice_key.is_some(), |this| this.tooltip_text(SharedString::from(notice.clone())))
                     // 没有消息时留白：“就绪”不提供任何信息，只留给无障碍名称。
                     .when(notice_key.is_some(), |this| this.child(SharedString::from(notice))),
             )
@@ -3836,52 +3886,51 @@ impl Workbench {
         };
         let _ = window;
 
+        // 第一次优先建立连接；已有连接时突出直接进入编辑器的入口。
+        let primary = if quick_connections.is_empty() { "conn-new-sidebar" } else { "new-query" };
         let quick_card = |id: &'static str, icon: IconName, heading: SharedString, desc: SharedString, chord: Option<&'static str>, command: &'static str, cx: &mut Context<Self>| {
+            let featured = command == primary;
             kit::interactive_states(div().id(id), &p, false)
                 .test_support()
                 .role(gpui_kit::Role::Button)
                 .aria_label(heading.clone())
-                .flex_1()
+                .aria_description(desc.clone())
+                .when(!stack_quick, |this| this.flex_1())
+                .when(stack_quick, |this| this.w_full())
                 .min_w_0()
-                .p(px(m.card_pad()))
+                .p(px(if stack_quick { Space::MD } else { m.card_pad() }))
                 .flex()
-                .flex_col()
+                .when(!stack_quick, |this| this.flex_col())
+                .when(stack_quick, |this| this.items_center())
                 .gap(px(Space::MD))
                 .rounded(px(Radius::PANEL))
                 .border_1()
-                .border_color(p.line)
-                .bg(p.raised)
-                .when(!p.dark, |this| this.shadow_xs())
-                .hover(|style| style.border_color(p.accent.opacity(0.6)).bg(if p.dark { p.hover } else { p.raised }))
+                .border_color(if featured { p.accent.opacity(0.4) } else { p.line })
+                .bg(if featured { p.accent_soft } else { p.surface })
+                .hover(|style| style.border_color(p.accent).bg(if featured { p.accent_soft } else { p.hover }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(Space::SM))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(kit::HitArea::CONTROL + Space::SM))
-                                .rounded(px(Radius::CONTROL))
-                                .bg(p.accent_soft)
-                                .border_1()
-                                .border_color(p.accent.opacity(0.2))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(kit::icon(icon, kit::IconSize::CONTROL, p.accent_text)),
-                        )
-                        .when_some(chord, |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p))),
+                        .child(kit::icon(icon, kit::IconSize::CONTROL + Space::XS, if featured { p.accent_text } else { p.text_muted }))
+                        .when_some(chord.filter(|_| !stack_quick), |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p))),
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .when(stack_quick, |this| this.flex_1())
                         .flex()
                         .flex_col()
                         .gap(px(Space::XS))
-                        .child(div().min_w_0().truncate().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(heading))
-                        .child(div().min_w_0().whitespace_normal().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(desc)),
+                        .child(
+                            div().min_w_0().whitespace_normal().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if featured { p.accent_text } else { p.text }).child(heading),
+                        )
+                        .child(div().min_w_0().whitespace_normal().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(desc)),
                 )
+                .when_some(chord.filter(|_| stack_quick), |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p)))
                 .on_click(act(command, cx))
                 .into_any_element()
         };
@@ -4218,7 +4267,7 @@ impl Workbench {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(840.))
+                    .max_w(px(920.))
                     .flex()
                     .flex_col()
                     .gap(px(m.section_gap() + Space::XS))
@@ -4228,7 +4277,7 @@ impl Workbench {
                             .flex_wrap()
                             .items_center()
                             .gap(px(Space::LG))
-                            .child(brand_mark(36., &p))
+                            .child(brand_mark(32., &p))
                             .child(
                                 div()
                                     .flex_1()
@@ -4246,7 +4295,6 @@ impl Workbench {
                             .flex()
                             .flex_col()
                             .gap(px(Space::MD))
-                            .child(kit::eyebrow(self.t("ui.welcome.quickStart"), &p))
                             .child(cards_row),
                     )
                     .when(has_panels, |this| {
@@ -4421,8 +4469,8 @@ impl Workbench {
         let narrow = self.model.viewport_width <= 720;
         let view_w = self.model.viewport_width.max(240) as f32;
         let view_h = self.model.viewport_height.max(240) as f32;
-        let panel_w = if narrow { (view_w - 32.).max(240.) } else { 640_f32.min(view_w - 64.) };
-        let panel_top = (view_h * 0.08).clamp(18., 72.);
+        let panel_w = if narrow { (view_w - 32.).max(240.) } else { 720_f32.min(view_w - 64.) };
+        let panel_top = (view_h * 0.06).clamp(18., 64.);
         let panel_h = (view_h - panel_top - 32.).max(220.);
         let pad = if narrow { 14. } else { m.page_pad };
         let focus_first = std::mem::take(&mut self.model.conn_modal.focus_first_pending);
@@ -4488,10 +4536,12 @@ impl Workbench {
                 .items_center()
                 .gap(px(Space::MD))
                 .px(px(pad))
-                .py(px(Space::LG))
+                .py(px(Space::MD))
+                .rounded_t(px(Radius::PANEL - kit::HAIRLINE))
+                .bg(p.chrome)
                 .border_b_1()
-                .border_color(p.line_soft)
-                .child(kit::engine_badge(engine.as_str(), 30.))
+                .border_color(p.line)
+                .child(kit::engine_badge(engine.as_str(), kit::HitArea::CONTROL))
                 .child(
                     div()
                         .flex()
@@ -6282,6 +6332,7 @@ impl Workbench {
             .min_h_0()
             .scroll_area_y()
             .scroll_handle(&self.history_scroll)
+            .pt(px(Space::SM))
             .px(px(m.page_pad))
             .pb(px(m.page_pad_y));
         let mut child_count = 0usize;
@@ -6683,17 +6734,16 @@ impl Workbench {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(10.))
-            .child(tabs)
-            .child(div().w(px(260.)).child(search.prefix(kit::input_prefix(IconName::Search, 13., p.text_faint)).cleanable(true)))
+            .gap(px(Space::SM))
+            .child(div().flex_1().min_w(px(180.)).max_w(px(360.)).child(search.prefix(kit::input_prefix(IconName::Search, 13., p.text_faint)).cleanable(true)))
             .when(section == HistorySection::Runs, |this| this.child(status_seg))
             .child(kit::tool_button("history-filter-connection", Some(IconName::Funnel), connection_label, act("history-filter-connection", cx)))
             .when(has_filters, |this| this.child(kit::tool_button("history-filter-reset", Some(IconName::X), self.t("history.filter.reset"), act("history-filter-reset", cx))))
             .when(selected_any && !preview_open, |this| this.child(kit::tool_button("history-preview-open", Some(IconName::Eye), self.t("history.page.sqlPreview"), act("history-detail", cx))))
             .child(div().flex_1())
             .when(section == HistorySection::Runs, |this| {
-                this.child(kit::tool_button("history-clear", Some(IconName::Trash), self.t("ui.history.clear"), act("history-clear", cx)))
-                    .child(kit::tool_button("history-refresh", Some(IconName::RefreshCw), self.t("redis.tab.refresh"), act("history-refresh", cx)))
+                this.child(kit::icon_button("history-clear", IconName::Trash, self.t("ui.history.clear"), act("history-clear", cx)))
+                    .child(kit::icon_button("history-refresh", IconName::RefreshCw, self.t("redis.tab.refresh"), act("history-refresh", cx)))
             })
             .when(section == HistorySection::Saved && can_save, |this| {
                 this.child(
@@ -6793,9 +6843,11 @@ impl Workbench {
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .flex_wrap()
                             .gap(px(Space::MD))
                             .child(kit::title(self.t("history.page.titleRuns"), TypeScale::LG, &p))
+                            .child(tabs)
+                            .child(div().flex_1())
                             .when(!self.model.tabs.is_empty(), |this| {
                                 this.child(kit::tool_button("history-back", Some(IconName::ArrowLeft), self.t("ui.page.backWorkspace"), act("back-workspace", cx)))
                             }),
@@ -6995,16 +7047,15 @@ impl Workbench {
                 act(format!("{id}-up"), cx),
             )
         };
-        // 一组设置的卡片：标题 + 逐行“名称/说明 + 控件”。行内换行，
+        // 设置按标题与行间分隔组织，行内自动换行，
         // 窄窗口里控件掉到下一行而不是把名称挤没。
         let group = |id: &'static str, title: SharedString, rows: Vec<(SharedString, Option<SharedString>, AnyElement)>, p: &Palette| {
-            let mut card = kit::card(p).flex().flex_col();
+            let mut card = div().flex().flex_col().border_t_1().border_color(p.line);
             let count = rows.len();
             for (index, (label, hint, control)) in rows.into_iter().enumerate() {
                 card = card.child(
                     div()
-                        .px(px(16.))
-                        .py(px(m.row_pad_y + 5.))
+                        .py(px(m.row_pad_y + Space::MD))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -7018,7 +7069,7 @@ impl Workbench {
                                 .flex_col()
                                 .gap(px(2.))
                                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                                .when_some(hint, |this, hint| this.child(div().text_size(px(TypeScale::SM)).text_color(p.text_faint).child(hint))),
+                                .when_some(hint, |this, hint| this.child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(hint))),
                         )
                         .child(control),
                 );
@@ -7031,7 +7082,7 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(kit::eyebrow(title, p))
+                .child(kit::title(title, TypeScale::MD, p))
                 .child(card)
         };
 
@@ -7561,17 +7612,14 @@ impl Workbench {
             .scroll_area_y()
             .child(
                 div()
-                    .max_w(px(760.))
+                    .max_w(px(880.))
                     .min_w_0()
                     .px(px(m.page_pad))
                     .py(px(m.page_pad_y))
                     .flex()
                     .flex_col()
                     .gap(px(m.section_gap()))
-                    .child(kit::title(self.t(section.label_key()), TypeScale::MD, &p))
-                    .child(section_body)
-                    // 写盘反馈贴着表单末尾：改动立即生效，保存结果就地可读。
-                    .child(self.settings_save_row(&p, &m, cx)),
+                    .child(section_body),
             );
 
         // 分区导航：宽窗口在左侧竖排，窄窗口折成顶部一行，右侧表单始终可滚动到底。
@@ -7596,7 +7644,13 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .gap(px(Space::XXS));
-            for (id, label, selected, click) in nav_items {
+            for (item, (id, label, selected, click)) in SettingsSection::ALL.into_iter().zip(nav_items) {
+                let icon = match item {
+                    SettingsSection::Appearance => IconName::Sun,
+                    SettingsSection::Data => IconName::Database,
+                    SettingsSection::Editor => IconName::SquareTerminal,
+                    SettingsSection::Local => IconName::Folder,
+                };
                 column = column.child(
                     kit::interactive_states(div().id(id), &p, false)
                         .test_support()
@@ -7611,6 +7665,8 @@ impl Workbench {
                         .text_size(px(TypeScale::SM))
                         .when(selected, |this| this.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
                         .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
+                        .gap(px(Space::MD))
+                        .child(kit::icon(icon, kit::IconSize::CONTROL, if selected { p.accent_text } else { p.text_muted }))
                         .child(label)
                         .on_click(click),
                 );
@@ -7637,7 +7693,14 @@ impl Workbench {
             .when(side_by_side, |this| this.flex_row())
             .when(!side_by_side, |this| this.flex_col())
             .child(nav)
-            .child(form);
+            .child(
+                div().flex_1().min_w_0().min_h_0().flex().flex_col()
+                    .child(form)
+                    .child(
+                        div().flex_none().border_t_1().border_color(p.line_soft)
+                            .px(px(m.page_pad)).py(px(Space::XS)).child(self.settings_save_row(&p, &m, cx)),
+                    ),
+            );
 
         div()
             .id("settings-page")
@@ -8449,10 +8512,16 @@ impl Workbench {
             SaveState::Failed { detail } => {
                 let hint = self.t("ui.settings.saveFailedHint");
                 let detail = if detail.trim().is_empty() { hint } else { SharedString::from(format!("{hint} {detail}")) };
-                kit::error_state_with_action(
-                    self.t("ui.settings.saveFailed"),
-                    detail,
-                    kit::secondary_button("settings-retry-save", Some(IconName::RefreshCw), self.t("ui.settings.retrySave"), act("settings-retry-save", cx)),
+                kit::banner_selectable(
+                    kit::BannerTone::Danger,
+                    IconName::CircleAlert,
+                    "settings-save-failure-detail",
+                    SharedString::from(format!("{} · {detail}", self.t("ui.settings.saveFailed"))),
+                    Some(
+                        kit::secondary_button("settings-retry-save", Some(IconName::RefreshCw), self.t("ui.settings.retrySave"), act("settings-retry-save", cx))
+                            .small()
+                            .into_any_element(),
+                    ),
                     p,
                 )
                 .into_any_element()
@@ -10002,7 +10071,7 @@ fn brand_mark(size: f32, p: &Palette) -> AnyElement {
 fn rail_entry(id: &'static str, page: AppPage) -> Option<(IconName, &'static str, bool)> {
     Some(match id {
         "activity-workspace" => (
-            IconName::Database,
+            IconName::SquareTerminal,
             "shell.nav.workspace",
             matches!(page, AppPage::Workspace | AppPage::Structure | AppPage::Compare | AppPage::Diagram),
         ),

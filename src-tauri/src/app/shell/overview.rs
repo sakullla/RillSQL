@@ -14,7 +14,7 @@ use crate::app::views::connections::LinkStatus;
 use crate::app::views::overview::{columns, format_size, OverviewColumn, OverviewLoad, OverviewState, OverviewTarget, MISSING};
 use crate::catalog::hierarchy::NavKind;
 use crate::catalog::{StatRow, StatsLevel};
-use crate::ui::kit::{self, Palette, Space, TypeScale};
+use crate::ui::kit::{self, Palette, Space, Tip as _, TypeScale};
 use crate::ui::read_table::RowPick;
 
 use super::conn_modal::{ConnectAction, ConnectIntent};
@@ -506,8 +506,9 @@ impl Workbench {
         } else {
             String::new()
         };
-        let narrow_header = self.model.viewport_width < 820;
-        let filter_w = if narrow_header { 160. } else { 220. };
+        let width = self.model.layout().content_width;
+        let narrow_header = width < 620;
+        let filter_w = if width < 820 { 160. } else { 240. };
         let filter = self.input_for(DraftField::OverviewFilter, &self.model.text("catalog.overview.filter"), false, window, cx);
         let header = div()
             .id("overview-header")
@@ -518,10 +519,10 @@ impl Workbench {
             .gap(px(Space::MD))
             .px(px(m.pane_pad()))
             .py(px(Space::MD))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_b_1()
-            .border_color(p.line_soft)
-            .child(kit::engine_badge(target.engine.as_str(), 18.))
+            .border_color(p.line)
+            .when(!narrow_header, |this| this.child(kit::engine_badge(target.engine.as_str(), kit::HitArea::CONTROL)))
             .child(
                 div()
                     .flex()
@@ -536,7 +537,8 @@ impl Workbench {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
                             .truncate()
-                            .child(SharedString::from(path)),
+                            .tooltip_text(SharedString::from(path.clone()))
+                        .child(SharedString::from(path)),
                     )
                     .child(
                         div()
@@ -548,7 +550,10 @@ impl Workbench {
                             .child(SharedString::from(format!("{} · {count_text}{size_text}{cached_text}", self.model.text(heading_key)))),
                     ),
             )
-            .child(div().w(px(filter_w)).flex_none().child(filter))
+            .child(
+                div().w(px(filter_w)).flex_none()
+                    .child(filter.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_muted)).cleanable(true)),
+            )
             .child(
                 kit::icon_button("overview-refresh", IconName::RefreshCw, self.t("catalog.overview.refresh"), act("overview-refresh", cx))
                     .xsmall()
@@ -591,7 +596,8 @@ impl Workbench {
                     .when(column.numeric(), |this| this.justify_end())
                     .text_size(px(TypeScale::XS))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if active { p.text } else { p.text_muted })
+                    .when(active, |this| this.bg(p.accent_soft))
+                    .text_color(if active { p.accent_text } else { p.text_muted })
                     .child(div().truncate().child(self.t(column.label_key())))
                     .when_some(arrow, |this, arrow| this.child(kit::icon(arrow, 11., p.text_muted)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

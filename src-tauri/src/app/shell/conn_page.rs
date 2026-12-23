@@ -173,9 +173,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(Space::MD))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_b_1()
-            .border_color(p.line_soft)
+            .border_color(p.line)
             .child(
                 div()
                     .flex()
@@ -214,7 +214,6 @@ impl Workbench {
                         )
                     })
                     .child(div().flex_1())
-                    .when(total > 0 && self.model.viewport_width >= 680, |this| this.child(layout_toggle))
                     .children(secondary)
                     .child(self.launcher_action("conn-new", IconName::Plus, self.t("common.newConnection"), Some(&focus), "conn-new-launcher", true, &p, cx)),
             )
@@ -236,8 +235,10 @@ impl Workbench {
                         .when(filtering, |this| {
                             this.child(kit::tool_button("conn-filter-clear", Some(IconName::X), self.t("connections.filter.clear"), act("conn-filter-clear", cx)).small())
                         })
-                        .child(self.tag_chips(&p, cx)),
+                        .child(div().flex_1())
+                        .child(layout_toggle),
                 )
+                .child(self.tag_chips(&p, cx))
             })
             .into_any_element()
     }

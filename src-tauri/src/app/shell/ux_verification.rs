@@ -107,6 +107,7 @@ impl UxCell {
 #[derive(Clone, Copy)]
 enum Scenario {
     WorkspaceTabs,
+    SqlSelection,
     ConnectionPassword,
     SearchPanel,
     QueryResultsMessages,
@@ -607,6 +608,51 @@ async fn render_workspace_surface(
     ux_shot(window, cx, out, stem, cell).await
 }
 
+async fn sql_selection(
+    cx: &mut gpui_kit::AsyncApp,
+    window: gpui_kit::AnyWindowHandle,
+    view: &gpui_kit::Entity<Workbench>,
+    out: &Path,
+    stem: &str,
+    cell: UxCell,
+) -> Result<(), String> {
+    let sql = "SELECT id, label, '订单' AS kind\nFROM orders\nWHERE id > 0\nORDER BY id;";
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
+            view.query.update(cx, |pane, _| pane.request_focus());
+            cx.notify();
+        });
+    });
+    ux_render(window, cx, 3).await?;
+    window
+        .update(cx, |_, window, cx| {
+            ensure!(view.read(cx).query_editor_focused(window, cx), "{stem}: SQL 编辑器没有焦点");
+            window.press("secondary-a", cx);
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+    ux_render(window, cx, 3).await?;
+    window
+        .update(cx, |_, window, cx| {
+            let caret = view.read(cx).query.read(cx).active_caret(cx).ok_or_else(|| format!("{stem}: 没有光标"))?;
+            ensure!(caret.lines == 4 && caret.chars == sql.chars().count(), "{stem}: 中文多行选区有误");
+            let run = window.find("context-act-run");
+            let label = crate::i18n::text(cell.locale_enum(), "query.run.selection");
+            ensure!(run.label() == Some(label.as_str()), "{stem}: 未切换为运行选中");
+            let target = window.find("context-bar-target");
+            ensure!(run.bounds().right() <= target.bounds().left(), "{stem}: 执行和目标顺序不符或重叠");
+            let count = window.find("status-sql-selection");
+            ensure!(count.visible() && inside_bounds(count.bounds(), window.find("status").bounds()), "{stem}: 选区统计不可见");
+            ensure!(view.read(cx).query_editor_text(cx) == sql, "{stem}: 选区改变了草稿");
+            // 原生隐藏窗口有焦点但可能未激活。明确记录，不能把逻辑选区断言当成背景像素证据。
+            println!("UX SELECTION {stem} active={} lines={} chars={}", window.is_window_active(), caret.lines, caret.chars);
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+    ux_shot(window, cx, out, stem, cell).await
+}
+
 async fn render_query_surface(
     cx: &mut gpui_kit::AsyncApp,
     window: gpui_kit::AnyWindowHandle,
@@ -744,7 +790,7 @@ async fn prepare_rich_error(
         category: ErrorCategory::MissingObject,
         raw_message: raw.to_owned(),
         code: Some("42P01".to_owned()),
-        detail: Some("relation missing_orders detail".to_owned()),
+        detail: Some(format!("relation missing_orders detail\n{}", "missing_orders_".repeat(15))),
         hint: Some("verify the table name".to_owned()),
         position: Some(ErrorAt::Char(at)),
         write_outcome: WriteOutcome::Rejected,
@@ -1817,6 +1863,7 @@ async fn run_scenario(
     cell: UxCell,
 ) -> Result<(), String> {
     match kind {
+        Scenario::SqlSelection => sql_selection(cx, window, view, out, stem, cell).await,
         Scenario::WorkspaceTabs => render_workspace_surface(cx, window, view, out, stem, cell).await,
         Scenario::ConnectionPassword => connection_password(cx, window, view, out, stem, cell).await,
         Scenario::SearchPanel => search_panel(cx, window, view, fixture, out, stem, cell).await,
@@ -1905,9 +1952,10 @@ async fn run_case(
     }
 }
 
-fn base_scenario_list() -> [(&'static str, Scenario, u32); 8] {
+fn base_scenario_list() -> [(&'static str, Scenario, u32); 9] {
     [
         ("workspace-tabs-target", Scenario::WorkspaceTabs, 1),
+        ("sql-selection", Scenario::SqlSelection, 1),
         ("connection-password-readonly", Scenario::ConnectionPassword, 2),
         ("object-search-panel", Scenario::SearchPanel, 1),
         ("query-results-messages", Scenario::QueryResultsMessages, 2),
@@ -2037,8 +2085,8 @@ fn workspace_core_ux_offscreen_matrix() {
             }
 
             let files = UX_FILES.load(Ordering::Relaxed);
-            let expected_scenarios = 64 + 32 + 24 + 26;
-            let expected_shots = 112 + 32 + 24 + 30;
+            let expected_scenarios = 72 + 32 + 24 + 26;
+            let expected_shots = 120 + 32 + 24 + 30;
             if only_for_run.is_none() {
                 if scenarios != expected_scenarios {
                     failures.push(format!("场景运行次数不对：{scenarios}，期望 {expected_scenarios}"));

@@ -1,6 +1,6 @@
 //! 工作项上下文栏：标题栏之下唯一的一行工具条。
 //!
-//! 左边是“在哪儿”（连接 / 库 / 对象与安全标记），右边是“能做什么”；主操作固定在最右端。
+//! 执行按钮紧邻目标和安全标记，编辑辅助和整段执行固定在右端。
 //! 目标与动作都从同一份 `WorkspaceContext` 派生。始终单行：窄内容列把次要动作收成图标，
 //! 目标只省略连接名，库、模式与对象保持可读。
 
@@ -75,12 +75,13 @@ impl Workbench {
             .tooltip_text(SharedString::from(target_tooltip))
             .flex()
             .items_center()
-            .gap(px(Space::SM))
+            .gap(px(if compact { Space::XS } else { Space::SM }))
             .min_w(px(Space::ZERO))
             .h(px(m.control_h))
-            .px(px(Space::MD))
+            .px(px(if compact { Space::XS } else { Space::MD }))
             .rounded(px(Radius::CONTROL))
-            // 目标读起来像一段路径而不是又一个输入框：平时无框，生产与目标缺失才描边示警。
+            // 目标紧邻执行入口，提示用户点击切换。生产和缺失状态优先显示警示。
+            .bg(if context.missing { p.warn_soft } else { p.chrome })
             .border_1()
             .border_color(if context.missing {
                 p.warn.opacity(0.55)
@@ -136,8 +137,8 @@ impl Workbench {
                                 .min_w(px(Space::ZERO))
                                 .whitespace_nowrap()
                                 .truncate()
-                                .text_color(if context.prod { p.danger } else { p.text_muted })
-                                .font_weight(FontWeight::NORMAL)
+                                .text_color(if context.prod { p.danger } else { p.text })
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(SharedString::from(tail)),
                         )
                     }),
@@ -178,6 +179,9 @@ impl Workbench {
                 this.open_query_target_picker(event.position(), cx);
             }));
 
+        // 执行入口固定在编辑器左上角。键盘和鼠标都使用同一份当前选择，
+        // 「运行全部」放在工具区，避免主按钮切换宽度时误点成整段执行。
+        let mut execution = None;
         let mut actions = div()
             .id("context-bar-actions")
             .test_support()
@@ -187,13 +191,13 @@ impl Workbench {
             .flex_nowrap()
             .items_center()
             .h(px(m.control_h))
-            .gap(px(Space::SM))
+            .gap(px(if compact { Space::XXS } else { Space::SM }))
             .flex_none();
         if context.has_item() && context.kind == WorkItemKind::Query {
             // 编辑辅助与运行同在一行，正文上方不再多一条查询工具条。
             actions = actions.child(self.query.read(cx).render_assist(compact, &self.query)).child(kit::vline(&p));
         }
-        // 次要动作在前、主操作在后：主操作始终是这一行最右边的按钮，位置不随窗口和目标长短变化。
+        // 事务与次要工具保持在右侧，活动事务仍有自己的风险提示条。
         if let Some(transaction) = self.transaction_quick(compact, cx) {
             actions = actions.child(transaction);
         }
@@ -203,7 +207,7 @@ impl Workbench {
                     let running = context.running || self.query.read(cx).busy();
                     let run_all_chord = crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter");
                     let run_all_tip = SharedString::from(format!("{} · {}", i18n::text(locale, "query.run.allTip"), kit::shortcut(run_all_chord)));
-                    let run_all: AnyElement = if compact {
+                    let run_all: AnyElement = if compact || self.query.read(cx).has_run_selection(cx) {
                         kit::icon_button("context-act-run-script", gpui_kit::assets::IconName::ListOrdered, self.t("query.run.all"), act("run-script", cx))
                             .disabled(running)
                             .tooltip(run_all_tip)
@@ -228,9 +232,9 @@ impl Workbench {
                                 .text_size(px(TypeScale::XS))
                                 .text_color(p.accent_text)
                                 .child(kit::status_dot(p.accent))
-                                .child(self.t("query.status.running")),
+                                .when(!compact, |this| this.child(self.t("query.status.running"))),
                         );
-                        actions = actions.child(
+                        execution = Some(
                             kit::danger_button(
                                 "context-act-stop",
                                 Some(gpui_kit::assets::IconName::Square),
@@ -241,26 +245,28 @@ impl Workbench {
                                 "{} · {}",
                                 i18n::text(locale, "ui.query.stop"),
                                 kit::shortcut(crate::app::keymap::command_chord("request-cancel").unwrap_or("Mod+."))
-                            ))),
+                            )))
+                            .into_any_element(),
                         );
                     } else if self.query.read(cx).awaiting_risk_confirmation() {
-                        actions = actions.child(
+                        execution = Some(
                             kit::secondary_button(
                                 "context-act-awaiting-confirm",
                                 Some(gpui_kit::assets::IconName::TriangleAlert),
                                 SharedString::from(crate::app::views::query::QueryPane::risk_waiting_label(locale)),
                                 |_, _, _| {},
                             )
-                            .tooltip(self.t("shell.tabs.awaitingConfirm")),
+                            .tooltip(self.t("shell.tabs.awaitingConfirm"))
+                            .into_any_element(),
                         );
                     } else {
                         let selected = self.query.read(cx).has_run_selection(cx);
                         let (label_key, tip_key) = if selected {
                             ("query.run.selection", "query.run.selectionTip")
                         } else {
-                            ("ui.query.run", "query.editor.menu.runCurrent")
+                            (if compact { "ui.query.run" } else { "query.run.current" }, "query.editor.menu.runCurrent")
                         };
-                        actions = actions.child(
+                        execution = Some(
                             kit::primary_button(
                                 "context-act-run",
                                 Some(gpui_kit::assets::IconName::Play),
@@ -271,7 +277,8 @@ impl Workbench {
                                 "{} · {}",
                                 i18n::text(locale, tip_key),
                                 kit::shortcut(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"))
-                            ))),
+                            )))
+                            .into_any_element(),
                         );
                     }
                 }
@@ -331,15 +338,15 @@ impl Workbench {
             .w_full()
             .h(px(bar_height))
             .min_w(px(Space::ZERO))
-            .pl(px(Space::SM))
-            .pr(px(Space::MD))
+            .px(px(if compact { Space::SM } else { Space::MD }))
             .flex()
             .flex_nowrap()
             .items_center()
-            .gap(px(Space::MD))
+            .gap(px(if compact { Space::XS } else { Space::MD }))
             .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
+            .children(execution)
             .child(target)
             .child(div().flex_1().min_w(px(Space::ZERO)))
             .child(actions);

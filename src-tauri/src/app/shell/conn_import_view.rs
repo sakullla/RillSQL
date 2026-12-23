@@ -30,39 +30,38 @@ impl Workbench {
         div()
             .id("connection-bundle-unlock")
             .size_full()
+            .scroll_area_y()
             .p(px(self.metrics().page_pad))
-            .flex()
-            .flex_col()
-            .gap(px(Space::LG))
-            .child(kit::title(
-                self.t("connections.page.importRillSql"),
-                TypeScale::LG,
-                &p,
-            ))
-            .child(self.t(message))
             .child(
                 div()
                     .max_w(px(UNLOCK_FORM_MAX_WIDTH))
-                    .child(kit::form_row(SharedString::from(label), input, &p)),
-            )
-            .child(
-                div()
                     .flex()
-                    .gap(px(Space::MD))
-                    .child(kit::secondary_button(
-                        "bundle-unlock-cancel",
-                        None,
-                        self.t("common.cancel"),
-                        act("conn-cancel-unlock", cx),
-                    ))
+                    .flex_col()
+                    .gap(px(Space::LG))
+                    .child(kit::title(self.t("connections.page.importRillSql"), TypeScale::LG, &p))
+                    .child(div().text_color(p.text_muted).child(self.t(message)))
+                    .child(kit::form_row(SharedString::from(label), input, &p))
                     .child(
-                        kit::primary_button(
-                            "bundle-unlock-confirm",
-                            None,
-                            self.t("connections.profile.bundleUnlock"),
-                            act("conn-unlock-import", cx),
-                        )
-                        .disabled(self.model.bundle_passphrase.trim().is_empty()),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(Space::MD))
+                            .child(kit::secondary_button(
+                                "bundle-unlock-cancel",
+                                None,
+                                self.t("common.cancel"),
+                                act("conn-cancel-unlock", cx),
+                            ))
+                            .child(
+                                kit::primary_button(
+                                    "bundle-unlock-confirm",
+                                    Some(IconName::Lock),
+                                    self.t("connections.profile.bundleUnlock"),
+                                    act("conn-unlock-import", cx),
+                                )
+                                .disabled(self.model.bundle_passphrase.trim().is_empty()),
+                            ),
                     ),
             )
             .into_any_element()
@@ -84,7 +83,12 @@ impl Workbench {
                     .replace("{selected}", &selected.to_string())
                     .replace("{total}", &preview.rows.len().to_string());
                 let footer = div()
+                    .flex_none()
+                    .pt(px(Space::MD))
+                    .border_t_1()
+                    .border_color(p.line)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(Space::MD))
                     .child(
@@ -143,7 +147,7 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(px(Space::SM))
-                    .child(div().text_color(p.danger).child(SharedString::from(error)))
+                    .child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, SharedString::from(error), None, &p))
                     .child(self.t("connections.profile.noSaved"))
                     .into_any_element(),
                 Some(
@@ -165,7 +169,13 @@ impl Workbench {
                 } else {
                     "connections.profile.loading"
                 };
-                (key, div().into_any_element(), None)
+                (
+                    key,
+                    div().flex_1().flex().items_center().justify_center()
+                        .child(self.spinners.element("profile-import-wait", gpui_kit::component::Size::Small, Some(p.accent), cx))
+                        .into_any_element(),
+                    None,
+                )
             }
         };
         div()
