@@ -20804,6 +20804,7 @@ async fn t9_scenario(
             t9_shot(window, cx, out, stem).await?;
         }
         "write-refused" => {
+            let sql = "UPDATE customers SET city = 'lyon' WHERE id = 1";
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
                     view.model.connections.rows = fixture.rows.clone();
@@ -20811,9 +20812,16 @@ async fn t9_scenario(
                     view.model.shell.sidebar_open = true;
                     cx.notify();
                 });
-                t9_query_tab(view, cx, "ro", "demo-uat", "main", "sqlite", "UPDATE customers SET city = 'lyon' WHERE id = 1");
+                t9_query_tab(view, cx, "ro", "demo-uat", "main", "sqlite", sql);
             });
-            t9_wait(cx, 600).await;
+            // 隐藏窗口不会定时绘制。像真实用户一样，等活动编辑器显示待执行的 SQL 再触发运行。
+            window.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.settle(cx));
+                window.render_frame(cx);
+            }).map_err(|error| error.to_string())?;
+            if !cx.update(|cx| view.read(cx).query_editor_text(cx) == sql) {
+                return Err("只读查询编辑器未显示待执行的 UPDATE".to_owned());
+            }
             cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
             let refused = t9_poll(cx, 15000, |cx| {
                 cx.update(|cx| !view.read(cx).query_note(cx).is_empty())
