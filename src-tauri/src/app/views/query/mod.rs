@@ -921,6 +921,15 @@ impl QueryPane {
         })
     }
 
+    /// 明确执行整段脚本时，范围始终是全文。欢迎页载入只读历史后可能还没有编辑器。
+    pub(crate) fn script_input(&self, id: &str, draft: &str, cx: &App) -> Option<RunInput> {
+        let text = match self.editors.get(id) {
+            Some(editor) => editor.read(cx).value(cx),
+            None => self.desk.tab_draft(id)?,
+        };
+        (text == draft).then(|| RunInput { draft: Arc::from(text), selection: 0..draft.len(), head: 0 })
+    }
+
     #[cfg(test)]
     pub(crate) fn select_sql(&self, range: Range<usize>, cx: &mut App) {
         let editor = &self.editors[self.desk.active_id().expect("active query")];
@@ -10937,6 +10946,12 @@ mod tests {
         let (window, pane) = open_sized(cx, 1100., 760.);
         let tab = bound("q", "SELECT id, amount\nFROM orders;");
         cx.update_window(window, |_, window, cx| {
+            let script = pane.update(cx, |pane, cx| {
+                let _ = pane.prepare(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, true, cx);
+                assert!(pane.run_input("q", &tab.draft, cx).is_none());
+                assert!(pane.script_input("q", "SELECT changed", cx).is_none());
+                pane.script_input("q", &tab.draft, cx).expect("整段脚本可在编辑器挂载前排队")
+            });
             pane.update(cx, |pane, cx| {
                 pane.set_density(Density::Standard);
                 let _ = pane.sync(std::slice::from_ref(&tab), Some("q"), Locale::ZhCn, window, cx);
@@ -10957,6 +10972,7 @@ mod tests {
             let selected = pane.read(cx).run_input("q", &tab.draft, cx).expect("实时选区");
             assert_eq!(selected.selection, 18..29);
             assert_ne!(selected, before);
+            assert_eq!(pane.read(cx).script_input("q", &tab.draft, cx), Some(script));
             window.render_frame(cx);
             let caret = pane.read(cx).active_caret(cx).expect("实时光标");
             assert_eq!(caret.line, 2);
