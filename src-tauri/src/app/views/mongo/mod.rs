@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use crate::ui::kit::{self, ControlSize, FieldSpec, Fields, Palette, Radius, Space, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
+use crate::ui::read_table::cell_focus_ring;
 use crate::ui::{EditMode, FormatViewer, FormatViewerEvent, TruncationState, ViewerSpec};
 
 use crate::application::mongo::{DeleteOutcome, InsertOutcome, ReplaceOutcome};
@@ -1801,7 +1802,7 @@ fn doc_cell(
     cell = cell.child(div().flex_1().min_w_0().truncate().child(SharedString::from(text)));
     let mut cell = kit::interactive(cell, p, false).tab_stop(false);
     if focused {
-        cell = cell.shadow(vec![kit::focus_ring(p.accent, kit::FOCUS_RING_W)]);
+        cell = cell.shadow(vec![cell_focus_ring(p)]);
     }
     let owner = entity.clone();
     let menu_owner = entity.clone();
@@ -2207,6 +2208,10 @@ mod tests {
                 assert_eq!(style.active_bg, Some(p.active));
                 assert_eq!(style.ring, Some(p.accent_text), "焦点环用高对比度强调色");
                 assert_eq!(style.ring_width, kit::FOCUS_RING_W, "焦点环 2px");
+                let ring = cell_focus_ring(&p);
+                assert_eq!(Some(ring.color), style.ring);
+                assert_eq!(ring.spread_radius, px(style.ring_width));
+                assert!(ring.inset);
                 assert!(style.focusable);
                 let disabled = kit::interaction_style(&p, true);
                 assert!(disabled.hover_bg.is_none() && disabled.active_bg.is_none() && disabled.ring.is_none() && !disabled.focusable);

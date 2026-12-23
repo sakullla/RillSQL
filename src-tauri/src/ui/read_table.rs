@@ -23,6 +23,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use super::kit::{self, ControlSize, Palette, Space, Tip as _, TypeScale};
 use crate::i18n::{self, Locale};
 
+/// 表格持有键盘焦点，活动单元格单独绘制与共享控件一致的内侧焦点环。
+pub(crate) fn cell_focus_ring(p: &Palette) -> gpui_kit::BoxShadow {
+    kit::focus_ring(p.accent_text, kit::FOCUS_RING_W)
+}
+
 // ---------------------------------------------------------------- 纯数据与复制文本
 
 /// 一列：标题、宽度、对齐与是否等宽。
@@ -457,7 +462,7 @@ impl TableDelegate for ReadDelegate {
             .items_center()
             .when(spec.align_right, |this| this.justify_end().font_features(kit::tabular_figures()))
             .when(selected, |this| this.bg(p.selection))
-            .when(focused, |this| this.shadow(vec![kit::focus_ring(p.accent, kit::FOCUS_RING_W)]))
+            .when(focused, |this| this.shadow(vec![cell_focus_ring(&p)]))
             .when_some(mono, |this, family| this.font_family(family))
             .text_size(px(TypeScale::SM))
             .text_color(p.text)
