@@ -15,7 +15,7 @@ use crate::error_info::{ErrorAt, ErrorCategory, ErrorInfo, FailureSource, Recove
 use crate::i18n::{self, Locale};
 use crate::query::commands::{BatchState, StatementState};
 use crate::query::desk::{CancelSummary, LogEntry, StatementView, Target};
-use crate::ui::kit::{self, Metrics, Palette, Radius, Space, TypeScale};
+use crate::ui::kit::{self, Metrics, Palette, Radius, ScrollAreaExt as _, Space, TypeScale};
 
 use super::QueryPane;
 
@@ -318,7 +318,7 @@ fn render_action_list(
     locale: Locale,
     entity: &Entity<QueryPane>,
 ) -> AnyElement {
-    let mut row = div().id(SharedString::from(format!("{id_prefix}-actions"))).test_support().flex().flex_wrap().items_center().gap(px(Space::MD));
+    let mut row = div().id(SharedString::from(format!("{id_prefix}-actions"))).test_support().min_w_0().flex().flex_wrap().items_center().gap(px(Space::SM));
     let no_position = i18n::text(locale, "query.diagnostic.reason.noPosition");
     let draft_changed = i18n::text(locale, "query.diagnostic.reason.draftChanged");
     let has_target = statement.is_some() || pinned.is_some();
@@ -334,7 +334,7 @@ fn render_action_list(
                 } else {
                     None
                 };
-                let button = kit::danger_soft_button(SharedString::from(locate_id.to_owned()), Some(IconName::Crosshair), label, move |_, _, cx| {
+                let button = kit::primary_button(SharedString::from(locate_id.to_owned()), Some(IconName::Crosshair), label, move |_, _, cx| {
                     locate.update(cx, |pane, cx| match pinned {
                         Some(pin) => pane.perform_pinned_diagnostic_action(pin, RecoveryAction::Locate, None, cx),
                         None => pane.perform_diagnostic_action(RecoveryAction::Locate, statement, None, cx),
@@ -351,7 +351,7 @@ fn render_action_list(
                 let copy_text = copy.clone();
                 let target = entity.clone();
                 row = row.child(
-                    kit::secondary_button(SharedString::from(copy_id.to_owned()), Some(IconName::Copy), label, move |_, _, cx| {
+                    kit::tool_button(SharedString::from(copy_id.to_owned()), Some(IconName::Copy), label, move |_, _, cx| {
                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_text.clone()));
                         target.update(cx, |pane, cx| {
                             pane.desk.set_active_note(&i18n::text(pane.locale, "query.errors.copied"));
@@ -361,16 +361,8 @@ fn render_action_list(
                     .small(),
                 );
             }
-            RecoveryAction::ShowExecutedSql => {
-                // 失败语句卡与消息条目都已经展示实际发送的 SQL；动作仍完整列出并说明已显示。
-                let reason = i18n::text(locale, "query.diagnostic.reason.sqlShown");
-                row = row.child(
-                    kit::tool_button(SharedString::from(format!("{id_prefix}-show-sql")), Some(IconName::SquareTerminal), label, |_, _, _| {})
-                        .xsmall()
-                        .disabled(true)
-                        .tooltip(SharedString::from(reason)),
-                );
-            }
+            // 原文、实际 SQL 和改写说明就在诊断下方，不再额外占位一个禁用按钮。
+            RecoveryAction::ShowExecutedSql => continue,
             _ => {
                 let (id, icon) = match action {
                     RecoveryAction::Retry => (format!("{id_prefix}-retry"), Some(IconName::RefreshCw)),
@@ -400,6 +392,39 @@ fn render_action_list(
     row.into_any_element()
 }
 
+/// 仅在有结构化分类、没有服务器建议时补一条处理建议。写入结果不明时优先提醒核对。
+fn recovery_hint(info: &ErrorInfo) -> Option<&'static str> {
+    if info.write_outcome == WriteOutcome::Unknown {
+        return Some("query.diagnostic.guide.write");
+    }
+    if info.inferred || info.hint.as_deref().is_some_and(|hint| !hint.trim().is_empty()) {
+        return None;
+    }
+    Some(match info.category {
+        ErrorCategory::Syntax => "query.diagnostic.guide.syntax",
+        ErrorCategory::MissingObject => "query.diagnostic.guide.object",
+        ErrorCategory::MissingColumn => "query.diagnostic.guide.column",
+        ErrorCategory::TypeOrConstraint => "query.diagnostic.guide.constraint",
+        ErrorCategory::Permission => "query.diagnostic.guide.permission",
+        ErrorCategory::Authentication => "query.diagnostic.guide.auth",
+        ErrorCategory::Timeout => "query.diagnostic.guide.timeout",
+        ErrorCategory::ConnectionLost => "query.diagnostic.guide.disconnected",
+        _ => return None,
+    })
+}
+
+/// 保留换行和原始复制文本。超长标识符独立横向滚动，不把右侧操作挤出视口。
+fn diagnostic_text(id: &str, text: String) -> AnyElement {
+    let long_token = text.split_whitespace().any(|token| token.chars().nth(32).is_some());
+    let content = kit::selectable_text(SharedString::from(format!("{id}-text")), SharedString::from(text));
+    if long_token {
+        div().id(SharedString::from(format!("{id}-scroll"))).min_w_0().flex_1().scroll_area_x()
+            .child(div().whitespace_nowrap().pb(px(Space::SM)).child(content)).into_any_element()
+    } else {
+        div().min_w_0().flex_1().child(content).into_any_element()
+    }
+}
+
 /// 统一的诊断块：类别摘要 + 结构化元信息 + 原始消息（只此一次）+ 动作。
 /// 调用方负责放置实际发送 SQL/改写说明与整体卡片容器。
 #[allow(clippy::too_many_arguments)]
@@ -419,20 +444,54 @@ pub fn render_body(
     metrics: Metrics,
     entity: &Entity<QueryPane>,
 ) -> AnyElement {
-    let _ = metrics;
-    let header = i18n::fill(&i18n::text(locale, "query.diagnostic.summary"), &[("summary", &summary(locale, info))]);
-    let meta = meta_text(locale, info);
+    let tone = match info.category {
+        ErrorCategory::Cancelled => p.text_muted,
+        ErrorCategory::Timeout | ErrorCategory::RiskBlocked | ErrorCategory::ReadOnly => p.warn,
+        _ => p.danger,
+    };
     let raw = if info.raw_message.trim().is_empty() {
         i18n::text(locale, "query.diagnostic.rawEmpty")
     } else {
         info.raw_message.clone()
     };
-    let copy = copy_text(locale, info);
-    let actions = render_actions(info, statement, pinned, copy, locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity);
+    let actions = render_actions(info, statement, pinned, copy_text(locale, info), locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity);
+    let mut facts = vec![i18n::text(locale, source_key(info.source))];
+    if info.write_outcome != WriteOutcome::Unknown {
+        facts.push(i18n::text(locale, write_outcome_key(info.write_outcome)));
+    }
+    if !draft_matches {
+        facts.push(i18n::text(locale, "query.diagnostic.reason.draftChanged"));
+    }
+    if info.code.is_none() {
+        if let Some(code) = crate::adapters::query::error_code(&info.raw_message) {
+            facts.push(i18n::fill(&i18n::text(locale, "query.diagnostic.codeInferred"), &[("code", &code)]));
+        }
+    }
+    let details = info.detail.as_ref().filter(|value| !value.trim().is_empty());
+    let hint = info.hint.as_ref().filter(|value| !value.trim().is_empty());
+    let field = |kind: &str, text: &str, is_hint: bool| {
+        let key = if is_hint { "query.diagnostic.hint" } else { "query.diagnostic.detail" };
+        let title = if is_hint { "query.diagnostic.hintLabel" } else { "query.diagnostic.detailLabel" };
+        let id = format!("{id_prefix}-{kind}");
+        div()
+            .id(SharedString::from(id.clone()))
+            .test_support()
+            .aria_label(SharedString::from(i18n::fill(&i18n::text(locale, key), &[(kind, text)])))
+            .flex()
+            .items_start()
+            .gap(px(Space::MD))
+            .text_size(px(TypeScale::SM))
+            .text_color(p.text)
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM)
+                .text_color(if is_hint { p.accent_text } else { p.text_muted })
+                .child(SharedString::from(i18n::text(locale, title))))
+            .child(diagnostic_text(&id, text.to_owned()))
+    };
     div()
         .flex()
         .flex_col()
-        .gap(px(Space::MD))
+        .min_w_0()
+        .gap(px(Space::SM))
         .child(
             div()
                 .flex()
@@ -446,126 +505,61 @@ pub fn render_body(
                         .flex_wrap()
                         .items_center()
                         .gap(px(Space::SM))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(kit::HitArea::INLINE + Space::XS))
-                                .rounded(px(Radius::CONTROL))
-                                .bg(p.danger_soft)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(kit::icon(IconName::CircleAlert, kit::IconSize::CONTROL, p.danger)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(TypeScale::MD))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child(SharedString::from(header)),
-                        )
-                        .when_some(info.code.clone().filter(|code| !code.trim().is_empty()), |this, code| {
-                            this.child(kit::pill(SharedString::from(format!("{} {code}", i18n::text(locale, "query.diagnostic.codeLabel"))), p.danger, p.danger_soft))
+                        .child(kit::icon(IconName::CircleAlert, kit::IconSize::CONTROL, tone))
+                        .child(div().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text).child(SharedString::from(summary(locale, info))))
+                        .when_some(info.code.as_deref().filter(|code| !code.trim().is_empty()), |this, code| {
+                            this.child(kit::pill(SharedString::from(code.to_owned()), tone, p.badge))
                         })
+                        .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted)
+                            .child(SharedString::from(position_text(locale, info.position))))
                         .when_some(info.result_set.filter(|(_, total)| *total > 1), |this, (at, total)| {
                             this.child(kit::pill(
                                 SharedString::from(i18n::fill(&i18n::text(locale, "query.diagnostic.resultSetShort"), &[("at", &(at + 1).to_string()), ("total", &total.to_string())])),
-                                p.text_muted,
-                                p.badge,
+                                p.text_muted, p.badge,
                             ))
                         }),
                 )
                 .child(actions),
         )
-        .child(
-            div()
-                .id(SharedString::from(meta_id.to_owned()))
-                .test_support()
-                .aria_label(SharedString::from(meta.clone()))
-                .min_w_0()
-                .text_size(px(TypeScale::XS))
-                .text_color(p.text_faint)
-                .child(SharedString::from(meta)),
-        )
+        .when_some(recovery_hint(info), |this, key| {
+            let warning = info.write_outcome == WriteOutcome::Unknown;
+            this.child(div().id(SharedString::from(format!("{id_prefix}-guide"))).test_support()
+                .text_size(px(TypeScale::SM)).text_color(if warning { p.warn } else { p.accent_text })
+                .when(warning, |this| this.font_weight(FontWeight::SEMIBOLD))
+                .child(SharedString::from(i18n::text(locale, key))))
+        })
         .child(
             div()
                 .id(SharedString::from(raw_id.to_owned()))
                 .test_support()
                 .aria_label(SharedString::from(raw.clone()))
+                .min_w_0()
                 .flex()
-                .items_stretch()
+                .px(px(Space::MD))
+                .py(px(metrics.row_pad_y))
                 .rounded(px(Radius::CONTROL))
                 .bg(p.sunken)
-                .border_1()
-                .border_color(p.line_soft)
-                .overflow_hidden()
-                .child(div().flex_none().w(px(Space::XXS)).bg(p.danger))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(Space::LG))
-                        .py(px(Space::MD))
-                        .text_size(px(TypeScale::SM))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .when(!info.raw_message.trim().is_empty(), |this| {
-                            this.child(kit::selectable_text(SharedString::from(format!("{raw_id}-text")), SharedString::from(info.raw_message.clone())))
-                        })
-                        .when(info.raw_message.trim().is_empty(), |this| {
-                            this.child(SharedString::from(i18n::text(locale, "query.diagnostic.rawEmpty")))
-                        }),
-                ),
+                .text_size(px(TypeScale::SM))
+                .text_color(p.text)
+                .child(diagnostic_text(raw_id, raw)),
         )
-        .when_some(info.detail.clone().filter(|detail| !detail.trim().is_empty()), |this, detail| {
-            let label = i18n::fill(&i18n::text(locale, "query.diagnostic.detail"), &[("detail", &detail)]);
-            this.child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-detail")))
-                    .test_support()
-                    .aria_label(SharedString::from(label.clone()))
-                    .flex()
-                    .items_start()
-                    .gap(px(Space::SM))
-                    .px(px(Space::MD))
-                    .py(px(Space::XS))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .child(kit::icon(IconName::Info, kit::IconSize::INLINE, p.text_faint))
-                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(p.text_faint).child(SharedString::from(i18n::text(locale, "query.diagnostic.detailLabel"))))
-                    .child(kit::selectable_text(SharedString::from(format!("{id_prefix}-detail-text")), SharedString::from(detail))),
-            )
-        })
-        .when_some(info.hint.clone().filter(|hint| !hint.trim().is_empty()), |this, hint| {
-            let label = i18n::fill(&i18n::text(locale, "query.diagnostic.hint"), &[("hint", &hint)]);
-            this.child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-hint")))
-                    .test_support()
-                    .aria_label(SharedString::from(label.clone()))
-                    .flex()
-                    .items_start()
-                    .gap(px(Space::SM))
-                    .rounded(px(Radius::CONTROL))
-                    .bg(p.accent_soft.opacity(0.55))
-                    .px(px(Space::MD))
-                    .py(px(Space::SM))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text)
-                    .child(kit::icon(IconName::Sparkles, kit::IconSize::INLINE, p.accent_text))
-                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(p.accent_text).child(SharedString::from(i18n::text(locale, "query.diagnostic.hintLabel"))))
-                    .child(kit::selectable_text(SharedString::from(format!("{id_prefix}-hint-text")), SharedString::from(hint))),
-            )
-        })
+        .when_some(hint, |this, text| this.child(field("hint", text, true)))
+        .when_some(details, |this, text| this.child(field("detail", text, false)))
+        .child(
+            div()
+                .id(SharedString::from(meta_id.to_owned()))
+                .test_support()
+                .aria_label(SharedString::from(meta_text(locale, info)))
+                .min_w_0()
+                .text_size(px(TypeScale::XS))
+                .text_color(p.text_muted)
+                .child(SharedString::from(facts.join(" · "))),
+        )
         .when(info.inferred, |this| {
-            this.child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-inferred")))
-                    .test_support()
-                    .text_size(px(TypeScale::XS))
-                    .text_color(p.text_faint)
-                    .child(SharedString::from(i18n::text(locale, "query.diagnostic.inferred"))),
-            )
+            this.child(div().id(SharedString::from(format!("{id_prefix}-inferred"))).test_support()
+                .text_size(px(TypeScale::XS)).text_color(p.text_muted)
+                .child(SharedString::from(i18n::text(locale, "query.diagnostic.inferred"))))
         })
         .into_any_element()
 }
@@ -788,6 +782,21 @@ mod tests {
         assert_eq!(info.result_set, Some((1, 2)));
         assert_eq!(info.sent_sql.as_deref(), Some("select * from missing limit 100"));
         assert!(!info.inferred);
+    }
+
+    #[test]
+    fn a_write_with_uncertain_outcome_always_warns_even_with_a_server_hint() {
+        let statement = view("unknown", "timeout", None, None, "update orders set total = 0");
+        let mut info = derive_info(&statement, None, "sqlite").unwrap();
+        info.hint = Some("check connection".into());
+        info.write_outcome = WriteOutcome::Unknown;
+        assert_eq!(recovery_hint(&info), Some("query.diagnostic.guide.write"));
+        info.write_outcome = WriteOutcome::NotApplicable;
+        info.category = ErrorCategory::Timeout;
+        assert_eq!(recovery_hint(&info), None);
+        info.hint = None;
+        info.inferred = false;
+        assert_eq!(recovery_hint(&info), Some("query.diagnostic.guide.timeout"));
     }
 
     #[test]

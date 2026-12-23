@@ -392,6 +392,8 @@ pub struct SqlEditor {
     current_statement: Option<Range<usize>>,
     /// 上次按光标计算时的 (版本, 光标, 选区, 长度, 深色)，同一帧内只算一次。
     tracked: Option<TrackKey>,
+    /// GPUI 在窗口未激活时不绘制原生选区，复用已有填色集合保留当前执行范围。
+    window_active: bool,
     /// 底部状态行：光标行列与选区大小，随 track 一起更新。
     caret: Caret,
     /// 是否显示编辑器内置 22px 光标状态栏：独立原型模式默认开启，嵌入查询窗口时关闭（光标信息并入全局状态栏）。
@@ -436,6 +438,8 @@ pub struct SqlEditor {
 /// 编辑器只呈现标记、摘要与动作；完整原文在结果语句卡/消息页里显示一次。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecError {
+    /// 本次执行的物理结果页。只有实际画到编辑器上的错误才会进入列表，不能用列表下标推断页号。
+    pub page: Option<usize>,
     /// 错误位置（驱动给的偏移/行；没有时是整条语句）。
     pub range: Range<usize>,
     /// 出错语句在草稿里的范围；铺语句底色用。
@@ -752,6 +756,7 @@ impl SqlEditor {
             dismissed: None,
             current_statement: None,
             tracked: None,
+            window_active: window.is_window_active(),
             caret: Caret::default(),
             show_status_bar: true,
             statement_marks,
@@ -822,32 +827,44 @@ impl SqlEditor {
             return false;
         }
         self.tracked = Some(key);
-        let value = text.to_string();
+        // 拖选时不要为每一帧复制、分句整份脚本。选区本身已明确执行范围，
+        // 暂停当前语句填色和签名弹层，只在行号旁标出被选行。
+        let selecting = !selection.is_empty();
+        let value = (!selecting).then(|| text.to_string());
         // 状态行只在光标或选区真的变了时才要求重绘；文本变化本来就会重绘。
-        let caret = caret_of(&value, selection, cursor);
+        let caret = match value.as_deref() {
+            Some(value) => caret_of(value, selection.clone(), cursor),
+            None => selection_caret(&text, selection.clone(), cursor),
+        };
         let caret_moved = caret != self.caret;
         self.caret = caret;
         let engine = self.engine();
-        let current = statement_at(&engine, &value, cursor);
+        let current = value.as_deref().and_then(|value| statement_at(&engine, value, cursor));
         let theme_changed = previous.is_some_and(|(_, _, _, _, was_dark, was_preset)| was_dark != dark || was_preset != preset);
-        if current != self.current_statement || theme_changed {
+        let was_selecting = previous.is_some_and(|(_, _, (start, end), ..)| start != end);
+        if current != self.current_statement || theme_changed || selecting || was_selecting {
             self.current_statement = current.clone();
             let accent = Palette::of(cx).accent;
             let mut color = accent;
             color.a = if dark { 0.09 } else { 0.05 };
             let mut gutter_color = accent;
             gutter_color.a = if dark { 0.55 } else { 0.45 };
-            let marks = current
-                .clone()
+            let fill_range = if selecting && !self.window_active {
+                color = cx.theme().selection;
+                Some(selection.clone())
+            } else {
+                current.clone()
+            };
+            let marks = fill_range
                 .map(|range| vec![RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color)])
                 .unwrap_or_default();
-            let gutter = current
-                .map(|range| vec![GutterDecoration::new(range).with_color(gutter_color)])
+            let gutter = (if selecting { Some(selection) } else { current })
+                .map(|range| vec![GutterDecoration::new(range).with_color(if selecting { accent } else { gutter_color })])
                 .unwrap_or_default();
             self.statement_marks.set(marks, cx);
             self.statement_gutter.set(gutter, cx);
         }
-        let mut hint = signature_at(&engine, &value, cursor);
+        let mut hint = value.as_deref().and_then(|value| signature_at(&engine, value, cursor));
         match (&hint, self.dismissed) {
             (Some(found), Some(open)) if found.open == open => hint = None,
             (_, Some(_)) => self.dismissed = None,
@@ -889,6 +906,7 @@ impl SqlEditor {
 
     /// 光标所在语句的高亮范围；随编辑移动，没有高亮时为 None。
     pub fn statement_highlight(&self, cx: &App) -> Option<Range<usize>> {
+        self.current_statement.as_ref()?;
         self.statement_marks.get_ranges(cx).into_iter().next()
     }
 
@@ -926,6 +944,7 @@ impl SqlEditor {
         self.errors = ranges;
         let locale = self.locale.get();
         self.facts.borrow_mut().errors = errors.iter().map(|error| (error.range.clone(), exec_error_markdown(error, locale))).collect();
+        self.detail_requested = None;
         self.exec_errors = errors;
         self.marked_text = Some(self.state.read(cx).text().to_string());
         self.reset_lens();
@@ -986,13 +1005,7 @@ impl SqlEditor {
         if index >= self.exec_errors.len() {
             return;
         }
-        let anchor = self
-            .error_lines(cx)
-            .into_iter()
-            .find(|(_, members)| members.contains(&index))
-            .map(|(_, members)| members[0])
-            .unwrap_or(index);
-        self.lens_pinned = Some(anchor);
+        self.lens_pinned = Some(index);
         self.state.update(cx, |state, cx| state.clear_diagnostic_popover(cx));
         cx.notify();
     }
@@ -1206,6 +1219,10 @@ impl SqlEditor {
 
     pub fn selected_range(&self, cx: &App) -> Range<usize> {
         self.state.read(cx).selected_range()
+    }
+
+    pub fn selection_head(&self, cx: &App) -> usize {
+        self.state.read(cx).cursor()
     }
 
     pub fn select_range(&self, range: Range<usize>, cx: &mut App) {
@@ -1446,6 +1463,13 @@ impl SqlEditor {
 
 impl Render for SqlEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = window.is_window_active();
+        if active != self.window_active {
+            self.window_active = active;
+            if !self.selected_range(cx).is_empty() {
+                self.tracked = None;
+            }
+        }
         let _ = self.track(cx);
         let (background, foreground) = self.theme_colors(cx.theme().is_dark());
         let focused = self.is_focused(window, cx);
@@ -1637,7 +1661,6 @@ fn inside_input(state: &EditorState, top: Pixels, height: Pixels) -> bool {
 
 /// 非遮挡错误详情条的最大高度：多条同错行可在条内滚动，不挤占过多代码视野。
 const ERROR_DETAIL_BAR_MAX_H: f32 = 132.;
-const ERROR_ACCENT_BAR_W: f32 = 3.;
 
 fn kit_icon_alert(color: gpui_kit::Hsla) -> AnyElement {
     crate::ui::kit::icon(gpui_kit::assets::IconName::TriangleAlert, 11., color).into_any_element()
@@ -1675,8 +1698,19 @@ pub fn caret_of(text: &str, selection: Range<usize>, head: usize) -> Caret {
     let picked = &text[start..end];
     let chars = picked.chars().count();
     // 选区停在下一行行首时，那一行没有被选中任何字符，不算进去。
-    let lines = picked.trim_end_matches('\n').matches('\n').count() + 1;
+    let lines = picked.strip_suffix('\n').unwrap_or(picked).matches('\n').count() + 1;
     Caret { line, col, chars, lines }
+}
+
+/// EditorState 的选区端点已是规范化的 UTF-8 字节偏移。末端在行首时，最后一行未被选中。
+fn selection_caret(text: &Rope, selection: Range<usize>, head: usize) -> Caret {
+    let point = text.offset_to_point(head);
+    let first = text.offset_to_point(selection.start);
+    let last = text.offset_to_point(selection.end);
+    let chars = text.byte_to_char_idx(selection.end) - text.byte_to_char_idx(selection.start);
+    let lines = last.row - first.row + usize::from(last.column > 0);
+    let col = text.byte_to_char_idx(head) - text.byte_to_char_idx(head - point.column) + 1;
+    Caret { line: point.row + 1, col, chars, lines }
 }
 
 impl SqlEditor {
@@ -1705,7 +1739,14 @@ impl SqlEditor {
             .bg(p.chrome)
             .text_size(px(TypeScale::XS))
             .text_color(p.text_faint)
-            .children(selection.map(|text| div().id("sql-editor-selection").text_color(p.text_muted).child(SharedString::from(text))))
+            .children(selection.map(|text| div().id("sql-editor-selection")
+                .test_support()
+                .rounded(px(Radius::CONTROL))
+                .bg(p.accent_soft)
+                .px(px(Space::SM))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.accent_text)
+                .child(SharedString::from(text))))
             .child(div().id("sql-editor-caret").test_support().child(SharedString::from(position)))
             .into_any_element()
     }
@@ -1736,7 +1777,8 @@ impl SqlEditor {
             let index = members[0];
             let error = &self.exec_errors[index];
             let label = lens_label(error, members.len(), locale);
-            let active = shown == Some(index);
+            let active = shown.is_some_and(|at| members.contains(&at));
+            let toggle_index = shown.filter(|_| active).unwrap_or(index);
             let ring = p.danger;
             let chip = div()
                 .id(("sql-error-lens-chip", index))
@@ -1758,12 +1800,12 @@ impl SqlEditor {
                 .cursor_pointer()
                 .occlude()
                 .tooltip_text(toggle_tip.clone())
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_error_detail(index, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_error_detail(toggle_index, cx)))
                 .on_key_down(cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
                     let mods = event.keystroke.modifiers;
                     if !mods.control && !mods.alt && !mods.platform && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                         cx.stop_propagation();
-                        this.toggle_error_detail(index, cx);
+                        this.toggle_error_detail(toggle_index, cx);
                     }
                 }))
                 .child(kit_icon_alert(p.danger))
@@ -1798,18 +1840,8 @@ impl SqlEditor {
             .find(|(_, members)| members.contains(&index))
             .map(|(_, members)| members)
             .unwrap_or_else(|| vec![index]);
-        let errors: Vec<ExecError> = members.iter().filter_map(|at| self.exec_errors.get(*at).cloned()).collect();
-        if errors.is_empty() {
-            return None;
-        }
         let p = Palette::of(cx);
         let locale = self.locale.get();
-        let copy_text = errors.iter().map(ExecError::copy_text).collect::<Vec<_>>().join("\n");
-        let locate_range = errors[0].range.clone();
-        let title_of = |error: &ExecError| match error.code.as_deref() {
-            Some(code) => i18n::fill(&i18n::text(locale, "query.errors.codeTitle"), &[("code", code)]),
-            None => i18n::text(locale, "query.log.error"),
-        };
         let mut entries = div()
             .id("sql-error-detail-list")
             .flex_1()
@@ -1818,95 +1850,79 @@ impl SqlEditor {
             .scroll_area_y()
             .flex()
             .flex_col()
-            .gap(px(Space::XS));
-        for (at, error) in errors.iter().enumerate() {
+            .gap(px(Space::XXS));
+        // 同行只画一个入口，展开后每条错误都有自己的操作。定位打开时将命中项置顶。
+        for (at, &member) in std::iter::once(&index).chain(members.iter().filter(|&&member| member != index)).enumerate() {
+            let error = &self.exec_errors[member];
             let slot = error_slot(index, at);
+            let range = error.range.clone();
+            let copy_text = error.copy_text();
+            let summary = SharedString::from(error.summary_text());
+            let code = error.code.as_deref().filter(|code| !code.trim().is_empty());
+            let text = self.state.read(cx).text();
+            let location = text.offset_to_point(range.start.min(text.len()));
+            let column = text.slice_line(location.row).byte_to_char_idx(location.column) + 1;
+            let position = i18n::fill(&i18n::text(locale, "query.editor.caret"), &[
+                ("line", &(location.row + 1).to_string()), ("col", &column.to_string()),
+            ]);
             entries = entries.child(
                 div()
+                    .flex_none()
                     .flex()
-                    .flex_col()
-                    .gap(px(Space::XXS))
+                    .items_center()
+                    .gap(px(Space::SM))
                     .child(
                         div()
-                            .id(("sql-error-detail-title", slot))
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(Space::XS))
-                            .text_size(px(TypeScale::XS))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.danger)
+                            .gap(px(Space::SM))
                             .child(kit_icon_alert(p.danger))
-                            .child(SharedString::from(title_of(error))),
+                            .child(
+                                div()
+                                    .id(("sql-error-detail-message", slot))
+                                    .test_support()
+                                    .aria_label(summary.clone())
+                                    .text_size(px(TypeScale::SM))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(summary),
+                            )
+                            .when_some(code, |this, code| {
+                                this.child(div().id(("sql-error-detail-title", slot))
+                                    .text_size(px(TypeScale::XS)).text_color(p.danger)
+                                    .child(SharedString::from(code.to_owned())))
+                            })
+                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(position))),
                     )
-                    .child(
-                        div()
-                            .id(("sql-error-detail-message", slot))
-                            .test_support()
-                            .aria_label(SharedString::from(error.summary_text()))
-                            .text_size(px(TypeScale::SM))
-                            .text_color(p.text)
-                            .child(SharedString::from(error.summary_text())),
-                    ),
+                    .child(crate::ui::kit::icon_button(
+                        ("sql-error-detail-locate", member),
+                        gpui_kit::assets::IconName::Crosshair,
+                        SharedString::from(i18n::text(locale, "query.error.locate")),
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_range(range.clone(), cx);
+                            this.focus(window, cx);
+                        }),
+                    ).small())
+                    .child(crate::ui::kit::icon_button(
+                        ("sql-error-detail-copy", member),
+                        gpui_kit::assets::IconName::Copy,
+                        SharedString::from(i18n::text(locale, "query.error.copy")),
+                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())),
+                    ).small())
+                    .child(crate::ui::kit::tool_button(
+                        ("sql-error-detail-details", member),
+                        None,
+                        SharedString::from(i18n::text(locale, "query.error.showDetails")),
+                        cx.listener(move |this, _, _, cx| {
+                            this.detail_requested = Some(member);
+                            this.dismiss_error_popover(cx);
+                        }),
+                    ).small()),
             );
         }
-        let actions = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(Space::XS))
-            .child(
-                crate::ui::kit::tool_button(
-                    ("sql-error-detail-details", index),
-                    Some(gpui_kit::assets::IconName::CircleAlert),
-                    SharedString::from(i18n::text(locale, "query.error.showDetails")),
-                    cx.listener(move |this, _, _, cx| {
-                        this.detail_requested = Some(index);
-                        this.dismiss_error_popover(cx);
-                    }),
-                )
-                .xsmall(),
-            )
-            .child(
-                crate::ui::kit::tool_button(
-                    ("sql-error-detail-locate", index),
-                    Some(gpui_kit::assets::IconName::Crosshair),
-                    SharedString::from(i18n::text(locale, "query.error.locate")),
-                    cx.listener(move |this, _, window, cx| {
-                        this.select_range(locate_range.clone(), cx);
-                        this.focus(window, cx);
-                    }),
-                )
-                .xsmall(),
-            )
-            .child(
-                crate::ui::kit::tool_button(
-                    ("sql-error-detail-copy", index),
-                    Some(gpui_kit::assets::IconName::Copy),
-                    SharedString::from(i18n::text(locale, "query.error.copy")),
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())),
-                )
-                .xsmall(),
-            )
-            .child(
-                crate::ui::kit::icon_button(
-                    ("sql-error-detail-clear", index),
-                    gpui_kit::assets::IconName::Eraser,
-                    SharedString::from(i18n::text(locale, "query.errors.clearMarks")),
-                    cx.listener(|this, _, _, cx| this.clear_errors(cx)),
-                )
-                .xsmall(),
-            )
-            .child(
-                crate::ui::kit::icon_button(
-                    ("sql-error-detail-dismiss", index),
-                    gpui_kit::assets::IconName::X,
-                    SharedString::from(i18n::text(locale, "query.error.dismiss")),
-                    cx.listener(|this, _, _, cx| {
-                        this.dismiss_error_popover(cx);
-                    }),
-                )
-                .xsmall(),
-            );
         Some(
             div()
                 .id("sql-error-detail-bar")
@@ -1916,20 +1932,29 @@ impl SqlEditor {
                 .items_start()
                 .bg(p.raised)
                 .border_t_1()
-                .border_color(p.line_soft)
-                .child(div().flex_none().w(px(ERROR_ACCENT_BAR_W)).self_stretch().bg(p.danger))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(Space::MD))
-                        .py(px(Space::SM))
-                        .flex()
-                        .items_start()
-                        .gap(px(Space::MD))
-                        .child(entries)
-                        .child(actions),
-                )
+                .border_color(p.line)
+                .px(px(Space::SM))
+                .py(px(Space::XS))
+                .gap(px(Space::XS))
+                .child(entries)
+                .child(crate::ui::kit::icon_button(
+                    ("sql-error-detail-clear", index),
+                    gpui_kit::assets::IconName::Eraser,
+                    SharedString::from(i18n::text(locale, "query.errors.clearMarks")),
+                    cx.listener(|this, _, window, cx| {
+                        this.clear_errors(cx);
+                        this.focus(window, cx);
+                    }),
+                ).small())
+                .child(crate::ui::kit::icon_button(
+                    ("sql-error-detail-dismiss", index),
+                    gpui_kit::assets::IconName::X,
+                    SharedString::from(i18n::text(locale, "query.error.dismiss")),
+                    cx.listener(|this, _, window, cx| {
+                        this.dismiss_error_popover(cx);
+                        this.focus(window, cx);
+                    }),
+                ).small())
                 .into_any_element(),
         )
     }
@@ -2377,6 +2402,19 @@ mod tests {
         assert_eq!((all.chars, all.lines), (text.chars().count(), 3));
         let inside = text.find("中").unwrap() + 1;
         assert_eq!(caret_of(text, inside..inside, inside).col, 4);
+    }
+
+    #[test]
+    fn indexed_selection_matches_unicode_caret_in_either_direction() {
+        let sql = "短名\nSELECT '汉字', '🌙';\n\nSELECT 2;";
+        let text = Rope::from(sql);
+        let start = sql.find("汉").unwrap();
+        for end in [sql.find("🌙").unwrap(), sql.rfind("SELECT").unwrap(), sql.len()] {
+            for head in [start, end] {
+                assert_eq!(selection_caret(&text, start..end, head), caret_of(sql, start..end, head));
+            }
+        }
+        assert_eq!(selection_caret(&text, start..sql.rfind("SELECT").unwrap(), start).lines, 2);
     }
 
     #[gpui_kit::test]
@@ -3388,6 +3426,11 @@ select 1;";
             assert_eq!(editor.read(cx).error_popover_open(), Some(0));
             assert!(window.try_find(("sql-error-detail-message", 0usize)).is_some());
             assert!(window.try_find(("sql-error-detail-message", 1usize)).is_some());
+            window.click(("sql-error-detail-copy", 1usize), cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(errors[1].message.clone()));
+            window.click(("sql-error-detail-locate", 1usize), cx);
+            window.render_frame(cx);
+            assert_eq!(editor.read(cx).selected_text(cx), "bad2");
             // Esc 收起，标记保留。
             window.press("escape", cx);
             window.render_frame(cx);
@@ -3574,6 +3617,7 @@ select 1;";
         let sql = "select * from missing_table;";
         let raw = "relation \"missing_table\" does not exist";
         let error = ExecError {
+            page: Some(0),
             range: 14..27,
             statement: Some(0..28),
             code: Some("42P01".to_owned()),

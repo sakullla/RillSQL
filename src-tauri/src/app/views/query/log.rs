@@ -166,8 +166,7 @@ impl LogPanel<'_> {
                     .gap(px(kit::Space::MD))
                     .border_b_1()
                     .border_color(p.line_soft)
-                    .when(failed, |this| this.bg(p.danger_soft.opacity(0.45)))
-                    .when(unknown, |this| this.bg(p.warn_soft.opacity(0.35)))
+                    .when(failed || unknown, |this| this.border_l_2().border_color(color))
                     .text_size(px(TypeScale::SM))
                     .when(clickable, |this| {
                         kit::interactive(this, p, false).on_click(move |_, _, cx| {
@@ -175,7 +174,16 @@ impl LogPanel<'_> {
                             open.update(cx, |pane, cx| pane.command(&command, cx));
                         })
                     })
-                    .child(div().flex_none().pt(px(kit::Space::SM)).child(kit::status_dot(color)))
+                    .child(div().flex_none().pt(px(kit::Space::XXS)).child(kit::icon(
+                        match entry.state() {
+                            StatementState::Ok => IconName::Check,
+                            StatementState::Error => IconName::CircleAlert,
+                            StatementState::Pending | StatementState::Running => IconName::Clock,
+                            StatementState::Skipped | StatementState::Cancelled => IconName::X,
+                            StatementState::Unknown | StatementState::Unrecognized => IconName::TriangleAlert,
+                        },
+                        kit::IconSize::INLINE, color,
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -187,8 +195,10 @@ impl LogPanel<'_> {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(kit::Space::MD))
-                                    .child(div().flex_none().text_color(p.text).child(SharedString::from(title)))
+                                    .flex_wrap()
+                                    .gap_x(px(kit::Space::MD))
+                                    .gap_y(px(kit::Space::XS))
+                                    .child(div().flex_none().text_color(p.text).font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(title)))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("query-log-status-{index}")))

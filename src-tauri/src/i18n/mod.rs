@@ -2503,6 +2503,9 @@ dict! {
     "redis.nodes.summarySlots" => "槽位覆盖", "Slot coverage";
     "redis.nodes.summaryKeys" => "总键数", "Total keys";
     "shell.shortcuts.runScript" => "执行整个脚本（全部语句）", "Run the whole script (every statement)";
+    "ui.explorer.locateShort" => "定位当前标签", "Reveal tab";
+    "ui.explorer.newShort" => "新建连接", "Connect";
+    "query.run.current" => "运行当前语句", "Run current";
     "query.run.selection" => "运行选中", "Run selection";
     "query.run.selectionTip" => "执行选中的 SQL", "Run the selected SQL";
     "query.run.all" => "运行全部", "Run all";
@@ -2958,7 +2961,16 @@ dict! {
     "query.diagnostic.position.none" => "引擎未提供位置", "No position provided by the engine";
     "query.diagnostic.position.char" => "语句内第 {pos} 个字符", "Character {pos} within the statement";
     "query.diagnostic.position.line" => "语句内第 {line} 行", "Line {line} within the statement";
-    "query.diagnostic.rawEmpty" => "没有服务器原始消息（本地拦截或原因见下方摘要）。", "No raw server message (blocked locally; see the summary).";
+    "query.diagnostic.rawEmpty" => "服务器未返回原始消息。", "No message was returned by the server.";
+    "query.diagnostic.guide.syntax" => "检查错误位置附近的拼写、括号和引号。", "Check spelling, parentheses and quotes near the error.";
+    "query.diagnostic.guide.object" => "核对当前数据库、架构和对象名称。", "Check the active database, schema and object name.";
+    "query.diagnostic.guide.column" => "核对列名、表别名和查询范围。", "Check column names, aliases and the tables in scope.";
+    "query.diagnostic.guide.constraint" => "核对字段类型、空值和唯一约束。", "Check types, nulls and unique constraints.";
+    "query.diagnostic.guide.permission" => "确认当前账号对目标对象拥有所需权限。", "Verify that this account has the required privileges on the target.";
+    "query.diagnostic.guide.auth" => "检查连接使用的账号与凭据。", "Check the account and credentials for this connection.";
+    "query.diagnostic.guide.timeout" => "检查连接状态、锁等待和查询耗时。", "Check connectivity, lock waits and query duration.";
+    "query.diagnostic.guide.disconnected" => "检查网络和服务状态。重新连接不会重放 SQL。", "Check the network and server. Reconnecting will not replay SQL.";
+    "query.diagnostic.guide.write" => "写入结果未知。再次执行前，请先核对数据和事务状态。", "The write outcome is unknown. Verify the data and transaction state before running again.";
     "query.diagnostic.inferred" => "来源或类别由原始消息文本回退识别，仅供参考。", "Source or category was inferred from the raw message text as a fallback.";
     "query.diagnostic.localWithCode" => "{summary}（错误码 {code}）", "{summary} (error code {code})";
     "query.diagnostic.resultSet" => "{base} · 结果集 {at}/{total}", "{base} · result set {at}/{total}";
@@ -3032,7 +3044,7 @@ dict! {
     "query.action.reason.targetChanged" => "当前目标已与结果来源不同，不能在新目标上续读旧结果。", "The current target differs from the result source, so the old result can't be continued on the new target.";
     "query.action.reason.draftChanged" => "草稿在执行后已更改，不能定位到旧位置。", "The draft changed after the run, so the old position can't be located.";
     "query.action.reason.noPosition" => "这条错误没有引擎提供的位置。", "The engine did not provide a position for this error.";
-    "query.error.showDetails" => "查看错误详情", "Show error details";
+    "query.error.showDetails" => "查看详情", "Details";
     "shell.shortcuts.showErrorDetails" => "显示错误详情", "Show error details";
     "shell.command.showErrorDetails" => "显示错误详情", "Show error details";
     // ---- 统一对象搜索 / 连接状态派生（R2）

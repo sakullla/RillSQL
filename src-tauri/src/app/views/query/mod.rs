@@ -420,7 +420,7 @@ pub fn error_marks(draft: &str, results: &[desk::StatementView]) -> Vec<(Range<u
                 found
             }
         };
-        if let Some(range) = range.filter(|range| range.end <= draft.len() && range.start < range.end) {
+        if let Some(range) = range.filter(|range| range.start < range.end && draft.get(range.clone()).is_some()) {
             let message = if view.message.trim().is_empty() {
                 if view.state().is_unknown() {
                     crate::i18n::text(crate::i18n::interface_locale(), "query.log.unknown")
@@ -449,7 +449,7 @@ pub fn exec_errors(draft: &str, results: &[desk::StatementView], engine: &str, l
             let summary = diagnostic::derive_info(view, Some(index), engine)
                 .map(|info| diagnostic::summary(locale, &info))
                 .unwrap_or_else(|| statement_message(locale, &view.status, &view.message));
-            Some(crate::ui::ExecError { range, statement, code, message, summary })
+            Some(crate::ui::ExecError { page: Some(index), range, statement, code, message, summary })
         })
         .collect()
 }
@@ -2042,7 +2042,7 @@ impl QueryPane {
         let range = editor.read(cx).selected_range(cx);
         self.desk.focus_tab(Some(&id));
         self.desk.set_tab_draft(&id, &text);
-        self.desk.set_selection(range.start, range.end, range.end);
+        self.desk.set_selection(range.start, range.end, editor.read(cx).selection_head(cx));
         self.captured = Some((id.clone(), range.start, range.end));
         if let Some(link) = self.links.get_mut(&id) {
             link.editor = text;
@@ -2257,7 +2257,7 @@ impl QueryPane {
 
     /// 在编辑器里选中这条结果的错误位置（与错误标记同一份范围）。
     /// 草稿在执行后改过时位置不再可信，不跳。
-    fn jump_to_error_view(&mut self, view: &desk::StatementView, pinned_draft: Option<&str>, cx: &mut Context<Self>) -> bool {
+    fn jump_to_error_view(&mut self, view: &desk::StatementView, page: Option<usize>, pinned_draft: Option<&str>, cx: &mut Context<Self>) -> bool {
         let Some((editor, text)) = self.validated_statement_text(view, pinned_draft, cx) else {
             return false;
         };
@@ -2266,10 +2266,10 @@ impl QueryPane {
         };
         editor.update(cx, |editor, cx| {
             editor.select_range(range.clone(), cx);
-            if let Some(error_ix) = editor.exec_errors().iter().position(|e| e.range == range) {
+            if let Some(error_ix) = editor.exec_errors().iter().position(|e| e.range == range && e.page == page) {
                 editor.open_error_detail(error_ix, cx);
-            } else if !editor.exec_errors().is_empty() {
-                editor.open_error_detail(0, cx);
+            } else {
+                editor.dismiss_error_popover(cx);
             }
         });
         self.focus_editor = true;
@@ -2280,7 +2280,7 @@ impl QueryPane {
         let Some(view) = self.desk.results().get(statement).cloned() else {
             return false;
         };
-        self.jump_to_error_view(&view, None, cx)
+        self.jump_to_error_view(&view, Some(statement), None, cx)
     }
 
     /// 结果头和错误面板的定位：优先当前正在看的失败语句，否则这批里第一条失败。
@@ -2487,8 +2487,22 @@ impl QueryPane {
 
     /// 错误详情命令/动作：把输出区切到失败语句（或消息页）并把焦点送进诊断。
     pub(crate) fn show_error_details(&mut self, cx: &mut Context<Self>) {
-        let failure = self.desk.results().iter().position(|view| diagnostic::derive_info(view, None, &self.diagnostic_engine()).is_some());
-        if let Some(index) = failure {
+        let engine = self.diagnostic_engine();
+        let failure = |view: &desk::StatementView| diagnostic::derive_info(view, None, &engine).is_some();
+        let current = self.desk.statement();
+        let index = if self.desk.results().get(current).is_some_and(failure) {
+            Some(current)
+        } else {
+            self.desk.results().iter().position(failure)
+        };
+        self.show_diagnostic_page(index, cx);
+    }
+
+    fn show_diagnostic_page(&mut self, page: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(index) = page.filter(|index| *index < self.desk.results().len()) {
+            if self.result_layout() == ResultLayout::Collapsed {
+                self.set_result_layout(ResultLayout::Normal);
+            }
             if self.desk.result_view() != ResultView::Current || self.desk.statement() != index {
                 self.desk.set_statement(index);
                 self.desk.set_result_view(ResultView::Current);
@@ -2560,7 +2574,11 @@ impl QueryPane {
                     cx.notify();
                     return;
                 };
-                if !self.jump_to_error_view(&view, pinned_draft.as_deref(), cx) {
+                let page = match target {
+                    Some(DiagnosticActionTarget::Page(page)) => Some(page),
+                    _ => None,
+                };
+                if !self.jump_to_error_view(&view, page, pinned_draft.as_deref(), cx) {
                     self.desk.set_active_note(&i18n::text(self.locale, "query.log.noPosition"));
                 }
             }
@@ -2648,10 +2666,10 @@ impl QueryPane {
         };
         editor.update(cx, |editor, cx| {
             editor.select_range(range.clone(), cx);
-            if let Some(error_ix) = editor.exec_errors().iter().position(|e| e.range == range) {
+            if let Some(error_ix) = editor.exec_errors().iter().position(|e| e.range == range && e.page == statement) {
                 editor.open_error_detail(error_ix, cx);
-            } else if !editor.exec_errors().is_empty() {
-                editor.open_error_detail(0, cx);
+            } else {
+                editor.dismiss_error_popover(cx);
             }
         });
         self.focus_editor = true;
@@ -4124,8 +4142,9 @@ impl QueryPane {
         self.ensure_known_objects(cx);
         let id = self.desk.active_id().map(str::to_owned);
         if let Some(editor) = id.as_deref().and_then(|id| self.editors.get(id)).cloned() {
-            if editor.update(cx, |editor, _| editor.take_detail_request()).is_some() {
-                self.show_error_details(cx);
+            if let Some(index) = editor.update(cx, |editor, _| editor.take_detail_request()) {
+                let page = editor.read(cx).exec_errors().get(index).and_then(|error| error.page);
+                self.show_diagnostic_page(page, cx);
             }
         }
         if self.focus_diagnostic {
@@ -4707,7 +4726,15 @@ impl QueryPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let horizontal = self.effective_split_axis() == SplitAxis::Horizontal;
-        let ratio = self.split_ratio().clamp(SPLIT_MIN_RATIO, SPLIT_MAX_RATIO);
+        // 新标签尚未运行时把大部分空间留给代码。已有拖动比例、横向布局、执行及错误状态不受影响。
+        let untouched = self.desk.active_id().is_some_and(|id| !self.split_ratios.contains_key(id));
+        let idle = !self.has_result_content() && self.desk.log().is_empty() && !self.running()
+            && self.desk.result_view() == ResultView::Current && self.desk.active_note().is_empty();
+        let ratio = if !horizontal && idle && untouched {
+            0.78
+        } else {
+            self.split_ratio().clamp(SPLIT_MIN_RATIO, SPLIT_MAX_RATIO)
+        };
         let dragging = self.split_dragging;
         let accent = p.accent;
         let line = if dragging { p.accent } else { p.line_soft };
@@ -4965,7 +4992,7 @@ impl QueryPane {
             .gap(px(Space::XXS))
             // 右端的耗时、行数和运行态不贴着窗口边缘。
             .pr(px(Space::SM))
-            .bg(p.surface)
+            .bg(p.chrome)
             .when(!horizontal, |this| this.border_t_1())
             .border_b_1()
             .border_color(p.line_soft)
@@ -5007,9 +5034,10 @@ impl QueryPane {
                 active = Some(items.len());
             }
             let label = titles.first().and_then(|title| title.clone()).unwrap_or_else(|| i18n::text(locale, "ui.query.results"));
+            let icon = self.desk.results().first().map(result_tab_icon).unwrap_or(IconName::Table);
             let entity = entity.clone();
             items.push(
-                tabs::tab(TabSpec::new("query-results-tab", IconName::Table, label).active(selected), p)
+                tabs::tab(TabSpec::new("query-results-tab", icon, label).active(selected), p)
                     .on_click(move |_, _, cx| entity.update(cx, |pane, cx| pane.command("query-view:current", cx)))
                     .into_any_element(),
             );
@@ -5031,16 +5059,13 @@ impl QueryPane {
                 let dot = match statement_progress(result, running) {
                     Progress::Running => Some(p.accent),
                     Progress::Queued => Some(p.text_faint),
-                    Progress::Done if statement_failed(result) => Some(p.danger),
-                    Progress::Done if skipped => Some(p.text_faint),
-                    Progress::Done if state == StatementState::Cancelled => Some(p.warn),
-                    Progress::Done if state.is_unknown() => Some(p.warn),
+
                     Progress::Done => None,
                 };
                 let entity = entity.clone();
                 let click = format!("statement:{index}");
                 items.push(
-                    tabs::tab(TabSpec::new(format!("query-act-statement-{index}"), IconName::Table, label).active(selected), p)
+                    tabs::tab(TabSpec::new(format!("query-act-statement-{index}"), result_tab_icon(result), label).active(selected), p)
                         .children(dot.map(kit::status_dot))
                         .on_click(move |_, _, cx| {
                             let id = click.clone();
@@ -5610,11 +5635,10 @@ impl QueryPane {
         let draft_matches = self.diagnostic_draft_matches(cx);
         let focus = self.diagnostic_focus.clone();
         if self.desk.result_view() == ResultView::Messages {
-            let results = self.desk.results().to_vec();
-            let log = self.desk.log();
+            // 日志只读取语句元信息，切换到消息时不复制所有数据行。
             let panel = log::LogPanel {
-                entries: log,
-                results: &results,
+                entries: self.desk.log(),
+                results: self.desk.results(),
                 engine: &engine,
                 draft_matches,
                 focus: &focus,
@@ -5643,74 +5667,43 @@ impl QueryPane {
                     .children(self.frame_spinner(3).map(|spinner| crate::ui::loading::loading_state(spinner, SharedString::from(self.running_text()), p)))
                     .into_any_element();
             }
-            // 空结果页顺带教会三种执行方式：快捷键和工具条按钮是一一对应的。
-            let hint = |key: &str, chord: &str| {
+            // 键位与动作并排显示，窄窗可换行。保留用户主动调整到很小的结果区时的可达性。
+            let hint = |label: &str, key: &str, command: &str, fallback: &str| {
                 div()
+                    .id(SharedString::from(format!("query-shortcut-{command}")))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(Space::XXL))
+                    .gap(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_muted)
-                    .child(SharedString::from(i18n::text(locale, key)))
-                    .child(kit::kbd(kit::shortcut(chord), p))
+                    .tooltip_text(t(key))
+                    .child(kit::kbd(kit::shortcut(crate::app::keymap::command_chord(command).unwrap_or(fallback)), p))
+                    .child(t(label))
             };
+            let run_label = if self.has_run_selection(cx) { "query.run.selection" } else { "ui.query.run" };
             return div()
                 .id("query-results-empty")
                 .test_support()
+                .aria_label(t("ui.query.noResults"))
                 .flex_1()
+                .min_h_0()
+                .scroll_area_y()
                 .flex()
-                .items_center()
-                .justify_center()
-                .p(px(Space::XL))
+                .flex_col()
                 .child(
                     div()
-                        .rounded(px(Radius::PANEL))
-                        .border_1()
-                        .border_color(p.line_soft)
-                        .bg(if p.dark { p.chrome.opacity(0.55) } else { p.raised })
-                        .px(px(Space::XXL))
-                        .py(px(Space::XL))
+                        .flex_none()
+                        .px(px(Space::LG))
+                        .py(px(Space::MD))
                         .flex()
-                        .flex_col()
-                        .gap(px(Space::MD))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::MD))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(kit::HitArea::CONTROL + Space::SM))
-                                        .rounded(px(Radius::CONTROL))
-                                        .bg(p.accent_soft)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(kit::icon(IconName::Table, kit::IconSize::CONTROL, p.accent_text)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(Space::XXS))
-                                        .child(kit::title(t("ui.query.results"), TypeScale::MD, p))
-                                        .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(t("ui.query.noResults"))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .pt(px(Space::MD))
-                                .border_t_1()
-                                .border_color(p.line_soft)
-                                .flex()
-                                .flex_col()
-                                .gap(px(Space::SM))
-                                .child(hint("query.empty.run", crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter")))
-                                .child(hint("query.empty.runCurrent", crate::app::keymap::command_chord("run-current").unwrap_or("Mod+Shift+Enter")))
-                                .child(hint("query.empty.runAll", crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter"))),
-                        ),
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(Space::XL))
+                        .gap_y(px(Space::SM))
+                        .child(hint(run_label, "query.empty.run", "execute-query", "Mod+Enter"))
+                        .child(hint("query.run.current", "query.empty.runCurrent", "run-current", "Mod+Shift+Enter"))
+                        .child(hint("query.run.all", "query.empty.runAll", "run-script", "Mod+Alt+Enter")),
                 )
                 .into_any_element();
         };
@@ -5951,6 +5944,18 @@ fn pinned_tab(
         .into_any_element()
 }
 
+/// 结果页签同时表达内容和状态，定位失败语句不需要辨识同色的小圆点。
+fn result_tab_icon(view: &desk::StatementView) -> IconName {
+    match view.state() {
+        StatementState::Error => IconName::CircleAlert,
+        StatementState::Cancelled | StatementState::Skipped => IconName::X,
+        StatementState::Unknown | StatementState::Unrecognized => IconName::TriangleAlert,
+        StatementState::Pending | StatementState::Running => IconName::Clock,
+        StatementState::Ok if view.columns.is_empty() => IconName::Check,
+        StatementState::Ok => IconName::Table,
+    }
+}
+
 /// 结果头里的失败状态。这里只留一句短状态：完整错误在下面的语句面板或消息页里显示一次，
 /// 头部再堆一遍同一段长错误就是重复。完整原文留在悬停提示里，需要时悬停即可读到。
 #[inline(never)]
@@ -6171,15 +6176,14 @@ fn statement_diagnostic_card(
         .focus_visible(move |style| style.border_color(accent))
         .flex()
         .flex_col()
-        .gap(px(Space::MD))
-        .p(px(Space::LG))
-        .rounded(px(Radius::PANEL))
+        .gap(px(Space::SM))
+        .p(px(Space::SM))
+        .rounded(px(Radius::CONTROL))
         .border_1()
-        .border_color(if failed { p.danger.opacity(0.38) } else { p.line_soft })
-        .bg(p.raised)
+        .border_color(p.surface)
+        .bg(p.surface)
         .min_w_0();
-    let identity = (logical_total > 1 || result.result_set.is_some_and(|(_, total)| total > 1))
-        .then(|| diagnostic::statement_identity(locale, statement, result.result_set));
+    let identity = (logical_total > 1).then(|| diagnostic::statement_identity(locale, statement, None));
     card.when_some(identity, |this, identity| this.child(kit::eyebrow(SharedString::from(identity), p)))
         .child(diagnostic::render_body(
             info,
@@ -11213,6 +11217,42 @@ mod tests {
     }
 
     /// R5：ErrorInfo 字段完整呈现、原文只出现一次、复制用原始消息；动作/命令打开详情，Esc 回焦编辑器。
+    #[gpui_kit::test]
+    fn choosing_the_second_error_on_one_line_opens_its_actual_page(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        let sql = "SELECT 1; SELECT bad_a; SELECT bad_b;";
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", sql)), Some("q"), Locale::ZhCn, window, cx);
+                let failure = |word: &str| {
+                    let at = sql.find(word).unwrap();
+                    let mut failed = result(&format!("SELECT {word};"), "error", &[], &[], None, word);
+                    failed.range = Some((at - 7, at + word.len() + 1));
+                    failed.error_mark = Some(ErrorMark::Offset(at));
+                    failed
+                };
+                pane.desk.plant_run(vec![result("SELECT 1;", "ok", &["n"], &["1"], None, ""), failure("bad_a"), failure("bad_b")]);
+                pane.desk.remember_executed_draft();
+                pane.set_result_layout(ResultLayout::Collapsed);
+            });
+            window.render_frame(cx);
+            window.click(("sql-error-lens-chip", 0usize), cx);
+            window.render_frame(cx);
+            window.click(("sql-error-detail-details", 1usize), cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).desk.statement(), 2);
+            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Normal);
+            assert_eq!(window.find("query-error-message").label(), Some("bad_b"));
+            window.click("query-error-jump-panel", cx);
+            window.render_frame(cx);
+            let editor = pane.read(cx).editors.get("q").unwrap().read(cx);
+            assert_eq!(editor.selected_text(cx), "bad_b");
+            assert_eq!(editor.error_popover_open(), Some(1));
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn diagnostics_render_error_info_once_and_editor_actions_open_details_with_escape_focus(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);

@@ -239,18 +239,20 @@ impl PlanView<'_> {
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let findings = self.plan.findings();
         let chip = |label: String, fg, bg| kit::pill(SharedString::from(label), fg, bg);
-        let mut summary = div().flex().flex_wrap().items_center().gap(px(Space::SM)).min_w_0();
+        let mut summary = div().flex().flex_wrap().items_center().gap(px(Space::MD)).min_w_0()
+            .font_features(kit::tabular_figures()).text_size(px(TypeScale::SM));
+        let metric = |label: String, color| div().text_color(color).child(SharedString::from(label));
         if let Some(cost) = self.plan.total_cost() {
-            summary = summary.child(chip(format!("{} {}", i18n::text(locale, "query.plan.cost"), cost_text(cost)), p.text_muted, p.badge));
+            summary = summary.child(metric(format!("{} {}", i18n::text(locale, "query.plan.cost"), cost_text(cost)), p.text_muted));
         }
         if let Some(time_ms) = self.plan.total_actual_time_ms() {
-            summary = summary.child(chip(format!("{} {}", i18n::text(locale, "query.plan.actualTime"), time_ms_text(time_ms)), p.info, p.accent_soft));
+            summary = summary.child(metric(format!("{} {}", i18n::text(locale, "query.plan.actualTime"), time_ms_text(time_ms)), p.accent_text));
         }
         if let Some(rows) = self.plan.result_rows() {
-            summary = summary.child(chip(i18n::fill(&i18n::text(locale, "query.plan.estRows"), &[("rows", &rows_text(rows))]), p.text_muted, p.badge));
+            summary = summary.child(metric(i18n::fill(&i18n::text(locale, "query.plan.estRows"), &[("rows", &rows_text(rows))]), p.text_muted));
         }
         if let Some(actual_rows) = self.plan.result_actual_rows() {
-            summary = summary.child(chip(i18n::fill(&i18n::text(locale, "query.plan.actualRowsSummary"), &[("rows", &rows_text(actual_rows))]), p.accent_text, p.accent_soft));
+            summary = summary.child(metric(i18n::fill(&i18n::text(locale, "query.plan.actualRowsSummary"), &[("rows", &rows_text(actual_rows))]), p.accent_text));
         }
         summary = summary.child(if findings.is_empty() {
             chip(i18n::text(locale, "query.plan.noIssues"), p.ok, p.ok_soft)
@@ -291,9 +293,9 @@ impl PlanView<'_> {
                     .child(kit::icon(IconName::Route, 14., p.accent_text))
                     .child(div().text_size(px(TypeScale::SM)).font_weight(FontWeight::SEMIBOLD).child(t("query.plan.title"))),
             )
-            .child(summary)
-            .child(div().flex_1())
             .child(toggle)
+            .child(div().flex_1())
+            .child(summary)
             .into_any_element()
     }
 
@@ -340,7 +342,7 @@ impl PlanView<'_> {
                 .gap(px(Space::XXS))
                 .px(px(Space::MD))
                 .py(px(Space::SM))
-                .bg(p.warn_soft)
+                .bg(p.chrome)
                 .border_b_1()
                 .border_color(p.line_soft);
             for (at, (issue, object)) in findings.iter().enumerate() {
@@ -444,7 +446,7 @@ impl PlanView<'_> {
                 .gap(px(Space::MD))
                 .border_b_1()
                 .border_color(p.line_soft)
-                .when(is_selected, |this| this.bg(p.selection))
+                .when(is_selected, |this| this.bg(p.selection).border_l_2().border_color(p.accent))
                 .when(!is_selected, |this| this.hover(|style| style.bg(p.hover)))
                 .on_click(move |_, window, cx| {
                     // 点节点：焦点交给树（之后方向键接着走），选中走与建议、键盘同一条命令。
