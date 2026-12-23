@@ -2710,10 +2710,16 @@ impl Workbench {
                 && tab.kind.is_query()
                 && tab.connection_id.as_deref() == Some(intent.connection_id.as_str())
         })?;
+        let pane = self.query.read(cx);
+        let input = if intent.command() == Some("run-script") {
+            pane.script_input(&tab.id, &tab.draft, cx)?
+        } else {
+            pane.run_input(&tab.id, &tab.draft, cx)?
+        };
         Some(PendingQuery {
             database: tab.database.clone(),
             engine: tab.engine.clone(),
-            input: self.query.read(cx).run_input(&tab.id, &tab.draft, cx)?,
+            input,
         })
     }
 
