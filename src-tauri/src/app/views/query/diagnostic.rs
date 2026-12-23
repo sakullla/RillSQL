@@ -455,7 +455,11 @@ pub fn render_body(
         info.raw_message.clone()
     };
     let actions = render_actions(info, statement, pinned, copy_text(locale, info), locatable, draft_matches, locate_id, copy_id, id_prefix, locale, entity);
-    let mut facts = vec![i18n::text(locale, source_key(info.source))];
+    // 服务器明确拒绝时，写入结果本身已经说明了来源。完整元数据仍用于复制和辅助阅读。
+    let mut facts = Vec::new();
+    if !(info.source == FailureSource::Server && info.write_outcome == WriteOutcome::Rejected) {
+        facts.push(i18n::text(locale, source_key(info.source)));
+    }
     if info.write_outcome != WriteOutcome::Unknown {
         facts.push(i18n::text(locale, write_outcome_key(info.write_outcome)));
     }
