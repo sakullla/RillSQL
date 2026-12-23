@@ -2641,16 +2641,19 @@ impl WorkbenchModel {
         Some(ConnectIntent::new(target.connection_id, action, Some(spec)))
     }
 
-    /// 按需连接的统一入口：已连接返回 false（调用方直接执行），否则排队并返回 true。
-    pub fn gate_on_demand(&mut self, id: &str) -> bool {
-        let Some(intent) = self.on_demand_intent(id) else { return false };
+    /// 只有确实需要等待连接的命令才创建续接快照。
+    pub(super) fn pending_on_demand(&self, id: &str) -> Option<ConnectIntent> {
+        let intent = self.on_demand_intent(id)?;
         if self.connections.row_status(&intent.connection_id) == LinkStatus::Connected {
-            return false;
+            return None;
         }
         // 没有载入这条连接时不知道它的真实状态：按原样执行，不凭空发一次连接。
-        if !self.connections.rows.iter().any(|row| row.saved.id == intent.connection_id) {
-            return false;
-        }
+        self.connections.rows.iter().any(|row| row.saved.id == intent.connection_id).then_some(intent)
+    }
+
+    #[cfg(test)]
+    pub fn gate_on_demand(&mut self, id: &str) -> bool {
+        let Some(intent) = self.pending_on_demand(id) else { return false };
         self.queue_connect(intent);
         true
     }

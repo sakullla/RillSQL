@@ -510,6 +510,13 @@ pub struct IntentOrigin {
     pub epoch: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingQuery {
+    pub database: Option<String>,
+    pub engine: Option<String>,
+    pub input: crate::app::views::query::RunInput,
+}
+
 /// 一个等待连接的续接动作。spec 是触发时的对象规格，replay 是连上后要重放的命令：
 /// 都按触发那一刻记下来，避免连接期间换了焦点就打开/执行别的对象。
 /// origin 是发起动作的工作项：连接完成、失败或取消都只回送这一项。
@@ -520,11 +527,12 @@ pub struct ConnectIntent {
     pub spec: Option<String>,
     pub replay: Option<String>,
     pub origin: Option<IntentOrigin>,
+    pub(super) query: Option<PendingQuery>,
 }
 
 impl ConnectIntent {
     pub fn new(connection_id: impl Into<String>, action: ConnectAction, spec: Option<String>) -> Self {
-        Self { connection_id: connection_id.into(), action, spec, replay: None, origin: None }
+        Self { connection_id: connection_id.into(), action, spec, replay: None, origin: None, query: None }
     }
 
     /// 连上后要重放的执行命令（只有 Run 用得到）。

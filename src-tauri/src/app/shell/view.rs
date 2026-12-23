@@ -28,6 +28,7 @@ use crate::state::Platform;
 use crate::application::AppServices;
 
 use super::jobs::{self, apply_done, job_request};
+use super::conn_modal::{ConnectIntent, PendingQuery};
 use super::menus::NavKey;
 use super::model::{item_display, DraftField, PendingJob, WorkItemKind, WorkTool, WorkbenchModel};
 use super::transaction::{GuardCause, GuardFact, GuardFollowup, GuardOutcome, TransactionRequest};
@@ -667,7 +668,16 @@ impl Workbench {
         }
         // 统一按需连接：树展开、连接行双击、打开数据/结构、新建查询到此对象都先到这里。
         // 已连接时返回 false，命令照常执行；否则连接在后台建立，动作排队等一次续接。
-        if self.model.gate_on_demand(id) {
+        if let Some(mut intent) = self.model.pending_on_demand(id) {
+            if crate::app::views::query::runs_query(id) {
+                self.sync_query(cx);
+                intent.query = self.pending_query(&intent, cx);
+                if intent.query.is_none() {
+                    self.cancel_changed_run(cx);
+                    return;
+                }
+            }
+            self.model.queue_connect(intent);
             self.persist_if_needed(cx);
             cx.notify();
             return;
@@ -2692,6 +2702,27 @@ impl Workbench {
             self.model.pending_column_focus = None;
         }
     }
+    fn pending_query(&self, intent: &ConnectIntent, cx: &App) -> Option<PendingQuery> {
+        let origin = intent.origin.as_ref()?;
+        let tab = self.model.tabs.iter().find(|tab| {
+            tab.id == origin.work_item
+                && tab.epoch == origin.epoch
+                && tab.kind.is_query()
+                && tab.connection_id.as_deref() == Some(intent.connection_id.as_str())
+        })?;
+        Some(PendingQuery {
+            database: tab.database.clone(),
+            engine: tab.engine.clone(),
+            input: self.query.read(cx).run_input(&tab.id, &tab.draft, cx)?,
+        })
+    }
+
+    fn cancel_changed_run(&mut self, cx: &mut Context<Self>) {
+        self.model.notice_key = Some("ui.conn.runChanged");
+        self.model.notice_detail.clear();
+        cx.notify();
+    }
+
     /// 连接成功的续接动作执行一次；连接失败的留在重试入口里，不丢用户想打开的对象。
     /// 动作只回发起它的工作项：发起项已关闭（或标签 id 被新工作项回收）就丢弃，
     /// 不落回当时活动的其他页签；需要重放的执行先切回原查询工作项。
@@ -2714,17 +2745,14 @@ impl Workbench {
                 continue;
             }
             if intent.action == super::conn_modal::ConnectAction::Run {
+                // 失败后重试也只能执行发起时的 SQL。命令面板定位连接/库同样用 Run，不涉及 SQL。
+                if intent.command().is_some_and(crate::app::views::query::runs_query)
+                    && (intent.query.is_none() || intent.query != self.pending_query(&intent, cx))
+                {
+                    self.cancel_changed_run(cx);
+                    continue;
+                }
                 if let Some(origin) = intent.origin.as_ref() {
-                    // 发起项的目标已改到别的连接（例如等待连接期间用户改选了目标）：
-                    // 这次执行意图按旧目标记录，不在新目标上重放。
-                    let same_target = self.model.tabs.iter().any(|tab| {
-                        tab.id == origin.work_item
-                            && tab.epoch == origin.epoch
-                            && tab.connection_id.as_deref() == Some(intent.connection_id.as_str())
-                    });
-                    if !same_target {
-                        continue;
-                    }
                     if self.model.active_tab.as_deref() != Some(origin.work_item.as_str()) {
                         let _ = self.model.activate_item(&origin.work_item);
                     }

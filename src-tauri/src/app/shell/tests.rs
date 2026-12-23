@@ -10602,6 +10602,107 @@ fn every_run_command_shares_the_same_gate() {
     }
 }
 
+const RUN_DRAFT: &str = "-- 中文注释\nSELECT '第一条'; SELECT '第二条';";
+
+fn pending_sqlite_query(
+    cx: &mut gpui_kit::TestAppContext,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<super::view::Workbench>, std::path::PathBuf) {
+    let (window, view, dir) = two_sqlite_connections(cx);
+    wait_for_shell_ready(cx, window, &view);
+    cx.update(crate::app::bind_keys);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.open_bound_query(
+                RUN_DRAFT.into(), Some("audit".into()), Some("审计".into()), Some("main".into()), Some("sqlite".into()),
+            );
+            view.settle(cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).query_editor_text(cx), RUN_DRAFT);
+        view.read(cx).query.clone().update(cx, |pane, cx| {
+            pane.select_sql(RUN_DRAFT.find("SELECT").unwrap()..RUN_DRAFT.find(';').unwrap(), cx);
+        });
+        window.render_frame(cx);
+    }).unwrap();
+    (window, view, dir)
+}
+
+#[gpui_kit::test]
+fn queued_sql_selection_button_and_shortcut_execute_only_the_selected_statement(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = pending_sqlite_query(cx);
+    let before = cx.update(|cx| view.read(cx).query_runs(cx));
+    for (index, label) in ["第一条", "第二条"].into_iter().enumerate() {
+        cx.update_window(window, |_, window, cx| {
+            if index == 0 {
+                window.click("context-act-run", cx);
+            } else {
+                view.read(cx).query.clone().update(cx, |pane, cx| {
+                    pane.select_sql(RUN_DRAFT.rfind("SELECT").unwrap()..RUN_DRAFT.rfind(';').unwrap(), cx);
+                });
+                window.render_frame(cx);
+                window.press("secondary-enter", cx);
+            }
+        }).unwrap();
+        assert!(pump_until(cx, window, &view, |view, cx| {
+            view.query_runs(cx) == before + index as u32 + 1 && !view.query.read(cx).busy() && view.query_cell(0, 0, cx) == label
+        }), "应只返回选中的 {label}");
+        cx.update(|cx| {
+            let source = view.read(cx).query.read(cx).exchange_query_source().expect("单语句单结果集");
+            assert_eq!(source.0, "audit");
+            assert_eq!(source.3.trim_end_matches(';'), format!("SELECT '{label}'"));
+        });
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn queued_sql_selection_changes_cancel_delayed_connection_and_retry(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = pending_sqlite_query(cx);
+    let before = cx.update(|cx| view.read(cx).query_runs(cx));
+    // 暂停在建连中，精确控制失败与重试时机，避免真实后台建连抢先完成。
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, _| {
+            view.model.connections.status.insert("audit".into(), LinkStatus::Connecting);
+        });
+        window.press("secondary-enter", cx);
+    }).unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.model.connect_intents.len(), 1);
+            view.model.connections.status.insert("audit".into(), LinkStatus::Failed);
+            view.model.fail_pending_intents();
+            let end = RUN_DRAFT.rfind(';').unwrap();
+            view.query.update(cx, |pane, cx| pane.select_sql(end..end, cx));
+            assert!(view.model.retry_pending_connect());
+        });
+    });
+    assert!(pump_until(cx, window, &view, |view, _| {
+        view.model.connections.row_status("audit") == LinkStatus::Connected && view.model.connect_intents.is_empty()
+    }));
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(view.read(cx).query_runs(cx), before);
+        assert_eq!(view.read(cx).model.notice_key, Some("ui.conn.runChanged"));
+        view.update(cx, |view, cx| {
+            view.model.connections.status.insert("audit".into(), LinkStatus::Connecting);
+            view.query.update(cx, |pane, cx| pane.select_sql(0..RUN_DRAFT.find('\n').unwrap(), cx));
+        });
+        window.render_frame(cx);
+        window.click("context-act-run", cx);
+    }).unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.model.connect_intents.len(), 1);
+            view.query.update(cx, |pane, cx| pane.select_sql(RUN_DRAFT.len()..RUN_DRAFT.len(), cx));
+            view.model.connections.status.insert("audit".into(), LinkStatus::Connected);
+            view.settle(cx);
+            assert!(view.model.connect_intents.is_empty());
+            assert_eq!(view.model.notice_key, Some("ui.conn.runChanged"));
+            assert_eq!(view.query_runs(cx), before);
+        });
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 查询页自己的「运行」（工具条按钮与「更多」里的运行项）不能绕过按需连接这道门：
 /// 未连接时只排一次打开连接，连上后这次执行被重放一次。
 #[gpui_kit::test]
@@ -10609,7 +10710,7 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
     let (window, view, dir) = two_sqlite_connections(cx);
     wait_for_shell_ready(cx, window, &view);
     cx.update_window(window, |_, window, cx| {
-        view.update(cx, |view, _| {
+        view.update(cx, |view, cx| {
             // 「审计」这条连接只保存没打开：闸门应先建连，再把这次执行续上。
             view.model.open_bound_query(
                 "select label from item".into(),
@@ -10618,8 +10719,10 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
                 Some("main".into()),
                 Some("sqlite".into()),
             );
+            view.settle(cx);
         });
         window.render_frame(cx);
+        assert_eq!(view.read(cx).query_editor_text(cx), "select label from item");
     })
     .unwrap();
     let runs_before = cx.update(|cx| view.read(cx).query_runs(cx));
