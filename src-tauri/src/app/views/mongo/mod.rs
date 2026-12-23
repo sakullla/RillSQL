@@ -1036,6 +1036,15 @@ pub fn quick_validate(text: &str, locale: Locale) -> Option<String> {
     }
 }
 
+fn page_range(skip: u64, rows: usize, total: i64) -> String {
+    let range = if rows == 0 {
+        "0".to_owned()
+    } else {
+        format!("{}–{}", skip.saturating_add(1), skip.saturating_add(rows as u64))
+    };
+    if total < 0 { range } else { format!("{range} / {total}") }
+}
+
 pub fn next_skip(current: u64, page: u64, direction: i32) -> u64 {
     if direction < 0 { current.saturating_sub(page) } else { current.saturating_add(page) }
 }
@@ -1147,11 +1156,7 @@ impl Render for MongoPane {
         });
 
         // ---- 工具条：主操作行（导航 / 视图切换 / 面包屑 / 分页 / 新增）+ 独立筛选行
-        let page_text = if self.total >= 0 {
-            format!("{}–{} / {}", if self.documents.is_empty() { 0 } else { self.skip + 1 }, self.skip + self.documents.len() as u64, self.total)
-        } else {
-            format!("{}–{}", self.skip + 1, self.skip + self.documents.len() as u64)
-        };
+        let page_text = page_range(self.skip, self.documents.len(), self.total);
         let primary_toolbar = stack_frame(|| {
             div()
                 .id("mongo-toolbar-primary")
@@ -1238,21 +1243,21 @@ impl Render for MongoPane {
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0().flex_wrap()
                         .flex()
                         .items_center()
                         .gap(px(Space::XS))
                         .child(mongo_icon("mongo-refresh", IconName::RefreshCw, &self.text("mongo.tab.refresh"), &entity))
-                        .child(mongo_icon("mongo-prev", IconName::ChevronLeft, &self.text("mongo.tab.prevPage"), &entity))
+                        .child(mongo_icon("mongo-prev", IconName::ChevronLeft, &self.text("mongo.tab.prevPage"), &entity).disabled(self.busy || self.skip == 0))
                         .child(
                             div()
-                                .px(px(Space::XS))
-                                .text_size(px(TypeScale::XS))
+                                .id("mongo-page-range").test_support().px(px(Space::XS))
+                                .text_size(px(TypeScale::SM))
                                 .font_features(kit::tabular_figures())
                                 .text_color(p.text_muted)
                                 .child(SharedString::from(page_text)),
                         )
-                        .child(mongo_icon("mongo-next", IconName::ChevronRight, &self.text("mongo.tab.nextPage"), &entity))
+                        .child(mongo_icon("mongo-next", IconName::ChevronRight, &self.text("mongo.tab.nextPage"), &entity).disabled(self.busy || !self.can_next()))
                         .child(kit::vline(&p))
                         .child(mongo_button("mongo-insert", Some(IconName::Plus), &self.text("mongo.tab.insert"), Kind::Primary, &entity)),
                 )
@@ -1274,11 +1279,11 @@ impl Render for MongoPane {
                     div().flex_1().min_w_0().child(
                         kit::text_input("mongo-filter-field", &filter, self.text("mongo.tab.filterLabel"))
                             .small()
-                            .prefix(kit::input_prefix(IconName::Funnel, kit::IconSize::INLINE, p.text_faint)),
+                            .prefix(kit::input_prefix(IconName::Funnel, kit::IconSize::INLINE, if self.filter_input.trim().is_empty() { p.text_faint } else { p.accent_text })),
                     ),
                 )
-                .child(mongo_button("mongo-filter", None, &self.text("mongo.tab.apply"), Kind::Secondary, &entity))
-                .child(mongo_button("mongo-clear-filter", None, &self.text("mongo.tab.clearFilter"), Kind::Tool, &entity))
+                .child(mongo_button("mongo-filter", None, &self.text("mongo.tab.apply"), if self.filter_input.trim() == self.applied_filter { Kind::Secondary } else { Kind::Primary }, &entity).disabled(self.busy))
+                .child(mongo_button("mongo-clear-filter", None, &self.text("mongo.tab.clearFilter"), Kind::Tool, &entity).disabled(self.busy || (self.filter_input.is_empty() && self.applied_filter.is_empty())))
         });
 
         // ---- 文档数据区：状态分派在这里，页面本身不参与横向滚动。
@@ -1993,6 +1998,13 @@ fn doc_icon(id: String, icon: IconName, label: String, entity: &Entity<MongoPane
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
+
+    #[test]
+    fn ranges_never_show_a_backwards_page_when_empty() {
+        assert_eq!(page_range(50, 0, -1), "0");
+        assert_eq!(page_range(50, 0, 50), "0 / 50");
+        assert_eq!(page_range(50, 3, 53), "51–53 / 53");
+    }
 
     #[test]
     fn columns_follow_fields_and_invalid_json_stays_local() {

@@ -2341,7 +2341,7 @@ impl Render for ExchangePane {
             );
         }
         let count = self.log.tasks.len();
-        for (index, task) in self.log.tasks.iter().enumerate() {
+        for (index, task) in self.log.tasks.iter().rev().enumerate() {
             let row = stack_frame(|| {
             let (fg, bg) = match task.phase {
                 Phase::Running => (p.accent_text, p.accent_soft),
@@ -2354,7 +2354,7 @@ impl Render for ExchangePane {
                     .px(px(14.))
                     .py(px(10.))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(10.))
                     .when(index + 1 < count, |this| this.border_b_1().border_color(p.line_soft))
                     .child(if task.running_now() { Spinner::new().xsmall().color(p.accent).into_any_element() } else { kit::status_dot(fg) })
@@ -2364,8 +2364,13 @@ impl Render for ExchangePane {
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .child(div().truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(task.kind.to_owned())))
-                            .child(div().truncate().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(if task.detail.is_empty() { task.path.clone().unwrap_or_default() } else { task.detail.clone() })))
+                            .child(div().truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(match task.kind {
+                                "export" => i18n::text(locale, "ui.exchange.export"),
+                                "import" => i18n::text(locale, "ui.exchange.import"),
+                                "dump" => i18n::text(locale, "export.dump.start"),
+                                kind => kind.to_owned(),
+                            })))
+                            .child(div().min_w_0().text_size(px(TypeScale::SM)).text_color(if matches!(task.phase, Phase::Failed | Phase::Blocked | Phase::Partial) { fg } else { p.text_muted }).child(SharedString::from(if task.detail.is_empty() { task.path.clone().unwrap_or_default() } else { task.detail.clone() })))
                             // 任务详情：实际发送的语句（用户原文，不含自动追加的读取上限）。
                             .when(task.sent_sql.is_some(), |this| {
                                 this.child(
@@ -2382,7 +2387,7 @@ impl Render for ExchangePane {
                                 )
                             }),
                     )
-                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(format!("{} {}", task.done_rows, i18n::text(locale, "ui.grid.rows")))))
+                    .child(div().font_features(kit::tabular_figures()).text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(format!("{} {}", task.done_rows, i18n::text(locale, "ui.grid.rows")))))
                     .child(kit::pill(t(task.label_key()), fg, bg))
                     .into_any_element()
             });

@@ -1955,16 +1955,13 @@ impl Render for ComparePane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(Space::SM))
-                .child(structure_btn)
-                .child(kit::secondary_button("compare-data", Some(IconName::Rows3), t(self, "compare.dialog.compareData"), compare_act("compare-data", &entity)));
+                .child(structure_btn.disabled(self.running))
+                .child(kit::secondary_button("compare-data", Some(IconName::Rows3), t(self, "compare.dialog.compareData"), compare_act("compare-data", &entity)).disabled(self.running));
             if self.running {
                 right = right
                     .child(kit::tool_button("compare-cancel", Some(IconName::X), t(self, "common.cancel"), compare_act("compare-cancel", &entity)))
                     .child(kit::inline_loading(SharedString::from(self.progress_text()), &m, &p));
             }
-            right = right
-                .child(kit::vline(&p))
-                .child(kit::tool_button("compare-back", Some(IconName::ArrowLeft), t(self, "compare.back"), compare_act("compare-back", &entity)));
 
             div()
                 .id("compare-title")
@@ -1983,10 +1980,11 @@ impl Render for ComparePane {
                 .bg(p.chrome)
                 .child(
                     div()
-                        .flex()
+                        .flex().flex_wrap()
                         .items_center()
                         .gap(px(Space::MD))
-                        .child(kit::title(t(self, if table_mode { "compare.table.title" } else { "compare.dialog.title" }), TypeScale::LG, &p))
+                        .child(kit::tool_button("compare-back", Some(IconName::ArrowLeft), t(self, "compare.back"), compare_act("compare-back", &entity)))
+                        .child(kit::vline(&p))
                         .child(kit::segmented_sized(mode_items, &p, m.control_h)),
                 )
                 .child(right)
@@ -2090,7 +2088,6 @@ impl Render for ComparePane {
                         .flex()
                         .flex_col()
                         .gap(px(Space::MD))
-                        .child(kit::inline_loading(SharedString::from(self.progress_text()), &m, &p))
                         .child(kit::skeleton_state(5, &m, &p)),
                 );
             }

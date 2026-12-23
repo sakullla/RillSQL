@@ -751,7 +751,7 @@ impl AdminPane {
     fn admin_field(&mut self, field: &'static str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let value = self.value_of(field);
         let state = self.fields.bind(field, &value, FieldSpec { placeholder, masked: false }, window, cx, |this: &mut Self, field, value, _| this.set_value(field, value));
-        div().flex_1().min_w(px(0.)).child(kit::text_input(SharedString::from(format!("admin-field-{field}")), &state, placeholder.to_owned()).small()).into_any_element()
+        div().flex_1().min_w(px(kit::ControlSize::FORM_MIN_W)).child(kit::text_input(SharedString::from(format!("admin-field-{field}")), &state, placeholder.to_owned()).small()).into_any_element()
     }
 }
 
@@ -770,7 +770,8 @@ fn op_card(
     p: &Palette,
 ) -> AnyElement {
     let entity = entity.clone();
-    let mut row = div().flex().items_center().gap(px(8.));
+    let has_inputs = !inputs.is_empty();
+    let mut row = div().flex().flex_wrap().items_center().gap(px(8.));
     for input in inputs {
         row = row.child(input);
     }
@@ -785,16 +786,19 @@ fn op_card(
         .p(px(14.))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(kit::Space::MD))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(div().flex_none().size(px(30.)).rounded(px(Radius::PANEL)).bg(p.accent_soft).flex().items_center().justify_center().child(kit::icon(icon, 15., p.accent_text)))
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(kit::icon(icon, kit::IconSize::CONTROL, p.accent_text))
+                .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(preview),
         );
+    if has_inputs {
+        card = card.child(row);
+    }
     if row_has_children(&inventory) {
         let mut list = div().flex().flex_wrap().gap(px(6.));
         for item in inventory {
@@ -812,7 +816,7 @@ fn op_card(
             )),
         );
     }
-    card.child(row).into_any_element()
+    card.into_any_element()
 }
 
 fn row_has_children(items: &[String]) -> bool {
@@ -828,7 +832,7 @@ impl Render for AdminPane {
             self.request_inventory(cx);
         }
         let p = Palette::of(cx);
-        let metrics = kit::Metrics::of(cx);
+        let metrics = kit::Metrics::of(cx).for_viewport(f32::from(window.viewport_size().width));
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let sections = self.session.sections();
@@ -1055,9 +1059,9 @@ impl Render for AdminPane {
                     .px(px(metrics.page_pad))
                     .pt(px(metrics.page_pad_y))
                     .pb(px(metrics.pane_pad()))
-                    .flex()
+                    .flex().flex_wrap()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(kit::Space::MD))
                     .border_b_1()
                     .border_color(p.line)
                     .child(kit::engine_badge(&self.session.target.engine, 30.))
@@ -1077,7 +1081,7 @@ impl Render for AdminPane {
                     .when(!probing, |header| {
                         header.child(div().id("admin-source").text_size(px(TypeScale::XS)).text_color(p.text_faint).max_w(px(320.)).truncate().child(SharedString::from(inventory.source_text(locale))))
                     })
-                    .child(kit::secondary_button("admin-refresh", Some(IconName::RefreshCw), t("admin.action.refresh"), {
+                    .child(kit::tool_button("admin-refresh", Some(IconName::RefreshCw), t("admin.action.refresh"), {
                         let entity = entity.clone();
                         move |_, _, cx| entity.update(cx, |pane, cx| pane.refresh(cx))
                     }))
@@ -1126,10 +1130,28 @@ impl Render for AdminPane {
             )));
         }
         column = column
-            .child(div().id("admin-body").flex_1().min_h(px(0.)).scroll_area_y().p(px(metrics.page_pad)).child(div().max_w(px(760.)).mx_auto().flex().flex_col().gap(px(metrics.section_gap())).child(states).child(cards)            .when(!note.is_empty(), |this| {
-                this.child(div().px(px(12.)).py(px(8.)).rounded(px(Radius::PANEL)).bg(p.hover).text_size(px(TypeScale::SM)).child(SharedString::from(note)))
-            })
-            .when_some(receipt.as_ref(), |this, receipt| this.child(receipt::panel("admin", receipt, &p, locale)))))
+            .child(
+                div()
+                    .id("admin-body")
+                    .flex_1()
+                    .min_h_0()
+                    .scroll_area_y()
+                    .p(px(metrics.page_pad))
+                    .child(
+                        div()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap(px(metrics.section_gap()))
+                            .child(states)
+                            .when(!note.is_empty(), |this| {
+                                this.child(kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(note), None, &p))
+                            })
+                            .when_some(receipt.as_ref(), |this, receipt| this.child(receipt::panel("admin", receipt, &p, locale)))
+                            .child(cards),
+                    ),
+            )
             .child(div().hidden().child(admin_button("admin-preview", "structure.action.preview", false, entity.clone(), locale)));
         if self.session.open {
             let dialog = stack_frame(|| {
@@ -1145,6 +1167,7 @@ impl Render for AdminPane {
                         .occlude()
                         .w(px(600.))
                         .max_w(relative(0.92))
+                        .max_h(relative(0.92))
                         .p(px(metrics.card_pad()))
                         .flex()
                         .flex_col()
@@ -1155,50 +1178,60 @@ impl Render for AdminPane {
                         .rounded(px(Radius::PANEL))
                         .shadow_lg()
                         .child(kit::title(t("structure.preview.title"), TypeScale::LG, &p))
-                        .child(kit::muted(SharedString::from(self.session.display_banner()), &p))
                         .child(
                             div()
-                                .id("admin-preview-sql")
-                                .max_h(px(260.))
+                                .id("admin-preview-content")
+                                .min_h_0()
                                 .scroll_area_y()
-                                .p(px(12.))
-                                .rounded(px(Radius::PANEL))
-                                .bg(p.chrome)
-                                .border_1()
-                                .border_color(p.line)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(TypeScale::SM))
-                                .child(SharedString::from(self.session.preview_sql().join("\n"))),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(kit::Space::MD))
+                                        .child(kit::muted(SharedString::from(self.session.display_banner()), &p))
+                                        .child(kit::muted(SharedString::from(self.session.preview_target()), &p))
+                                        .when(!self.session.preview_risks().is_empty(), |this| {
+                                            let mut risks = div().flex().flex_col().gap(px(4.));
+                                            for (level, text) in self.session.preview_risks() {
+                                                let (fg, bg) = if level == "danger" { (p.danger, p.danger_soft) } else if level == "warn" { (p.warn, p.warn_soft) } else { (p.text_muted, p.hover) };
+                                                risks = risks.child(div().px(px(10.)).py(px(6.)).rounded(px(Radius::PANEL)).bg(bg).text_color(fg).text_size(px(TypeScale::SM)).child(SharedString::from(text)));
+                                            }
+                                            this.child(risks)
+                                        })
+                                        .when(!self.session.preview_rule().is_empty(), |this| this.child(kit::muted(SharedString::from(self.session.preview_rule()), &p)))
+                                        .when(!blocked.is_empty(), |this| this.child(div().px(px(12.)).py(px(8.)).rounded(px(Radius::PANEL)).bg(p.danger_soft).text_color(p.danger).text_size(px(TypeScale::SM)).child(SharedString::from(blocked.join(" ")))))
+                                        // 部分成功时预览不收起：逐步回执就显示在这张卡片里，一眼看清哪一步没过。
+                                        .when_some(self.session.receipt(), |this, receipt| this.child(receipt::panel("admin-dialog", receipt, &p, locale)))
+                                        // 危险操作说明固定占一行：有 danger 级风险用危险色，其余用提醒色，措辞不同。
+                                        .child(
+                                            div()
+                                                .id(if dangerous { "admin-preview-danger" } else { "admin-preview-irreversible" })
+                                                .test_support()
+                                                .px(px(12.))
+                                                .py(px(8.))
+                                                .rounded(px(Radius::PANEL))
+                                                .bg(if dangerous { p.danger_soft } else { p.warn_soft })
+                                                .text_color(if dangerous { p.danger } else { p.warn })
+                                                .text_size(px(TypeScale::SM))
+                                                .child(t(if dangerous { "admin.preview.danger" } else { "admin.preview.irreversible" })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("admin-preview-sql")
+                                                .p(px(12.))
+                                                .rounded(px(Radius::PANEL))
+                                                .bg(p.chrome)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(TypeScale::SM))
+                                                .child(SharedString::from(self.session.preview_sql().join("\n"))),
+                                        ),
+                                ),
                         )
-                        .child(kit::muted(SharedString::from(self.session.preview_target()), &p))
-                        .when(!self.session.preview_risks().is_empty(), |this| {
-                            let mut risks = div().flex().flex_col().gap(px(4.));
-                            for (level, text) in self.session.preview_risks() {
-                                let (fg, bg) = if level == "danger" { (p.danger, p.danger_soft) } else if level == "warn" { (p.warn, p.warn_soft) } else { (p.text_muted, p.hover) };
-                                risks = risks.child(div().px(px(10.)).py(px(6.)).rounded(px(Radius::PANEL)).bg(bg).text_color(fg).text_size(px(TypeScale::SM)).child(SharedString::from(text)));
-                            }
-                            this.child(risks)
-                        })
-                        .when(!self.session.preview_rule().is_empty(), |this| this.child(kit::muted(SharedString::from(self.session.preview_rule()), &p)))
-                        .when(!blocked.is_empty(), |this| this.child(div().px(px(12.)).py(px(8.)).rounded(px(Radius::PANEL)).bg(p.danger_soft).text_color(p.danger).text_size(px(TypeScale::SM)).child(SharedString::from(blocked.join(" ")))))
-                        // 部分成功时预览不收起：逐步回执就显示在这张卡片里，一眼看清哪一步没过。
-                        .when_some(self.session.receipt(), |this, receipt| this.child(receipt::panel("admin-dialog", receipt, &p, locale)))
-                        // 危险操作说明固定占一行：有 danger 级风险用危险色，其余用提醒色，措辞不同。
                         .child(
                             div()
-                                .id(if dangerous { "admin-preview-danger" } else { "admin-preview-irreversible" })
-                                .test_support()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(Radius::PANEL))
-                                .bg(if dangerous { p.danger_soft } else { p.warn_soft })
-                                .text_color(if dangerous { p.danger } else { p.warn })
-                                .text_size(px(TypeScale::SM))
-                                .child(t(if dangerous { "admin.preview.danger" } else { "admin.preview.irreversible" })),
-                        )
-                        .child(
-                            div()
-                                .flex()
+                                .flex_none().flex().flex_wrap()
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(admin_button("admin-cancel", "structure.action.cancel", false, entity.clone(), locale))

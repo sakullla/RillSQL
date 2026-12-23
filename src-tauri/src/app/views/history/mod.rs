@@ -107,6 +107,15 @@ pub fn status_matches(status: &str, filter: &str) -> bool {
     }
 }
 
+// SQL 可能跨行，连接、数据库和查询名可按任意顺序组合检索。
+fn history_matches(terms: &[String], fields: &[&str]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let fields = fields.iter().map(|field| field.to_lowercase()).collect::<Vec<_>>();
+    terms.iter().all(|term| fields.iter().any(|field| field.contains(term)))
+}
+
 impl HistoryPage {
     pub fn filtered_runs(&self) -> Vec<&HistoryEntry> {
         self.iter_filtered_runs().collect()
@@ -114,7 +123,7 @@ impl HistoryPage {
 
     /// Renderers can stop at their row limit without collecting the entire history.
     pub fn iter_filtered_runs(&self) -> impl Iterator<Item = &HistoryEntry> {
-        let needle = self.filter_text.trim().to_ascii_lowercase();
+        let needle = self.filter_text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
         self.runs
             .iter()
             .filter(move |entry| {
@@ -124,12 +133,7 @@ impl HistoryPage {
                 if !status_matches(&entry.status, &self.filter_status) {
                     return false;
                 }
-                if needle.is_empty() {
-                    return true;
-                }
-                format!("{} {} {}", entry.sql, entry.connection_name, entry.database_name)
-                    .to_ascii_lowercase()
-                    .contains(&needle)
+                history_matches(&needle, &[&entry.sql, &entry.connection_name, &entry.database_name])
             })
     }
 
@@ -138,17 +142,14 @@ impl HistoryPage {
     }
 
     pub fn iter_filtered_saved(&self) -> impl Iterator<Item = &SavedQuery> {
-        let needle = self.filter_text.trim().to_ascii_lowercase();
+        let needle = self.filter_text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
         self.saved
             .iter()
             .filter(move |item| {
                 if !self.filter_connection.is_empty() && item.connection_id != self.filter_connection {
                     return false;
                 }
-                needle.is_empty()
-                    || item.name.to_ascii_lowercase().contains(&needle)
-                    || item.sql.to_ascii_lowercase().contains(&needle)
-                    || item.connection_name.to_ascii_lowercase().contains(&needle)
+                history_matches(&needle, &[&item.name, &item.sql, &item.connection_name, &item.database_name])
             })
     }
 
@@ -581,6 +582,21 @@ mod tests {
             engine: "postgres".into(),
             updated_at: "2026-11-07T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn search_terms_match_across_lines_and_context_in_both_lists() {
+        let mut page = HistoryPage {
+            runs: vec![run("r", "SELECT\n  'Été'", "shop", "ok")],
+            saved: vec![saved_item("s", "Été", "shop")],
+            filter_text: "app été  SHOP select".into(),
+            ..HistoryPage::default()
+        };
+        assert_eq!(page.iter_filtered_runs().count(), 1);
+        assert_eq!(page.iter_filtered_saved().count(), 1);
+        page.filter_text.push_str(" absent");
+        assert!(page.filtered_runs().is_empty());
+        assert!(page.filtered_saved().is_empty());
     }
 
     #[test]

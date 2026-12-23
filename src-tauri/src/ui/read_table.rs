@@ -455,15 +455,15 @@ impl TableDelegate for ReadDelegate {
             .px(px(Space::MD))
             .flex()
             .items_center()
-            .when(spec.align_right, |this| this.justify_end())
+            .when(spec.align_right, |this| this.justify_end().font_features(kit::tabular_figures()))
             .when(selected, |this| this.bg(p.selection))
-            .when(focused, |this| this.shadow(vec![kit::focus_ring(p.accent.opacity(0.65), 1.)]))
+            .when(focused, |this| this.shadow(vec![kit::focus_ring(p.accent, kit::FOCUS_RING_W)]))
             .when_some(mono, |this, family| this.font_family(family))
             .text_size(px(TypeScale::SM))
             .text_color(p.text)
             .overflow_hidden()
             .when(clipped, |this| this.tooltip_text(text.clone()))
-            .child(div().truncate().child(text))
+            .child(div().min_w_0().truncate().child(text))
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {

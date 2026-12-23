@@ -5304,7 +5304,7 @@ impl StructurePane {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::of(cx);
-        let metrics = kit::Metrics::of(cx);
+        let metrics = kit::Metrics::of(cx).for_viewport(if self.content_width > 0. { self.content_width } else { f32::from(window.viewport_size().width) });
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let section = self.session.section;
@@ -5370,7 +5370,7 @@ impl StructurePane {
                                 .child(SharedString::from(count.to_string())),
                         )
                     })
-                    .when(dirty_dot, |this| this.child(kit::status_dot(p.warn)))
+                    .when(dirty_dot, |this| this.child(kit::status_dot(p.warn)).bg(p.warn_soft))
                     .on_click(move |_, _, cx| {
                         owner.update(cx, |pane, cx| {
                             pane.session.section = value;
@@ -5494,7 +5494,7 @@ impl StructurePane {
                 })
         });
 
-        let show_meta_pills = existing && (self.content_width == 0. || self.content_width >= 680.);
+        let show_meta_pills = existing && !compact_header;
         let meta_pills: Vec<AnyElement> = if show_meta_pills {
             let mut pills = Vec::new();
             if let Some((tone, label)) = self.resolve_env_display(&self.session.target.environment) {
@@ -5521,7 +5521,10 @@ impl StructurePane {
             }
             pills
         } else {
-            Vec::new()
+            self.resolve_env_display(&self.session.target.environment)
+                .filter(|_| existing)
+                .map(|(tone, label)| vec![kit::env_tag(&tone, SharedString::from(label), &p)])
+                .unwrap_or_default()
         };
 
         let banner_text = SharedString::from(self.session.display_banner());
@@ -5662,11 +5665,11 @@ impl StructurePane {
                     .test_support()
                     .flex_none()
                     .px(px(metrics.page_pad))
-                    .pt(px(metrics.page_pad_y))
+                    .pt(px(kit::Space::MD))
                     .pb_0()
                     .flex()
                     .flex_col()
-                    .gap(px(kit::Space::SM))
+                    .gap(px(kit::Space::XS))
                     .bg(p.chrome)
                     .border_b_1()
                     .border_color(p.line_soft)
@@ -5675,7 +5678,7 @@ impl StructurePane {
                             .flex()
                             .items_center()
                             .gap(px(kit::Space::MD))
-                            .child(kit::engine_badge(&self.session.target.engine, 28.))
+                            .child(kit::engine_badge(&self.session.target.engine, kit::IconSize::RAIL))
                             .child(div().flex_1().min_w_0().flex().flex_col().child(title_row).child(banner_row))
                             .children(refresh_btn)
                             .when_some(
@@ -5690,7 +5693,7 @@ impl StructurePane {
                                             }),
                                         )
                                     } else {
-                                        this.child(kit::secondary_button("structure-open-data", Some(IconName::Table), t("ui.table.switchData"), move |_, _, cx| {
+                                        this.child(kit::tool_button("structure-open-data", Some(IconName::Table), t("ui.table.switchData"), move |_, _, cx| {
                                             sink(cx);
                                         }))
                                     }
@@ -5702,6 +5705,20 @@ impl StructurePane {
             );
 
         let mut body = div().flex().flex_col().gap(px(metrics.section_gap()));
+        if !self.session.note.is_empty() {
+            body = body.child(
+                kit::sunken(&p)
+                    .px(px(kit::Space::LG))
+                    .py(px(kit::Space::MD))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(self.session.note())),
+            );
+        }
+        // 逐步回执：成功、部分成功、被拦下都逐条列出 label、SQL、状态与原始 message。
+        if let Some(receipt) = self.session.receipt() {
+            body = body.child(receipt::panel("structure", receipt, &p, self.session.locale));
+        }
         let readonly_view = self.session.object_kind == "view" && self.session.mode != StructureMode::Create;
         let editing_columns = section == Section::Columns && self.form_visible() && !readonly_view;
         // 已有表的字段页用虚拟列表，自己滚动：外层不再滚动，列表占满剩余高度。
@@ -5778,20 +5795,6 @@ impl StructurePane {
                     body = body.child(incoming);
                 }
             }
-        }
-        if !self.session.note.is_empty() {
-            body = body.child(
-                kit::sunken(&p)
-                    .px(px(kit::Space::LG))
-                    .py(px(kit::Space::MD))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .child(SharedString::from(self.session.note())),
-            );
-        }
-        // 逐步回执：成功、部分成功、被拦下都逐条列出 label、SQL、状态与原始 message。
-        if let Some(receipt) = self.session.receipt() {
-            body = body.child(receipt::panel("structure", receipt, &p, self.session.locale));
         }
         let body = if virtual_columns {
             div()

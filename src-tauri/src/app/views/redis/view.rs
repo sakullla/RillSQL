@@ -2634,7 +2634,7 @@ impl RedisPane {
             .test_support()
             .role(gpui_kit::Role::Status)
             .aria_label(SharedString::from(self.status_line()))
-            .flex_none()
+            .flex_shrink(1.)
             .min_w(px(16.))
             .max_w(px(280.))
             .min_h(px(16.))
@@ -2643,7 +2643,8 @@ impl RedisPane {
             .gap(px(Space::XS))
             .text_size(px(TypeScale::XS))
             // 执行状态是次要信息：比页签更弱。
-            .text_color(p.text_faint)
+            .text_color(p.text_muted)
+            .when(!self.note.is_empty(), |this| this.tooltip_text(SharedString::from(self.note.clone())))
             .when(!self.note.is_empty(), |this| this.child(kit::icon(IconName::CircleCheck, 12., p.ok.opacity(0.8))))
             .child(div().min_w(px(0.)).truncate().child(SharedString::from(self.note.clone())))
             .into_any_element()
@@ -2655,7 +2656,8 @@ impl RedisPane {
             return None;
         }
         let keys_blocked = self.error.contains("KEYS");
-        let actions = div()
+        let message = self.error.clone();
+        let actions = div().flex_wrap()
             .flex()
             .items_center()
             .gap(px(Space::SM))
@@ -2663,6 +2665,9 @@ impl RedisPane {
                 this.child(action("redis-stale-refresh", Some(IconName::RefreshCw), &self.text("redis.retry.read"), Kind::Primary, entity).small())
             })
             .when(keys_blocked, |this| this.child(action("redis-use-scan", Some(IconName::Search), &self.text("redis.console.useScan"), Kind::Primary, entity).small()))
+            .child(kit::icon_button("redis-error-copy", IconName::Copy, SharedString::from(self.text("query.error.copy")), move |_, _, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(message.clone()));
+            }))
             .child(icon_btn("redis-error-dismiss", IconName::X, &self.text("redis.error.dismiss"), entity))
             .into_any_element();
         Some(
@@ -2672,7 +2677,19 @@ impl RedisPane {
                 .flex_none()
                 .px(px(m.pane_pad()))
                 .pt(px(Space::SM))
-                .child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, format!("{} · {}", self.text("redis.error.command.heading"), self.error), Some(actions), p))
+                .child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, self.text("redis.error.command.heading"), Some(actions), p))
+                .child(
+                    div()
+                        .id("redis-command-detail")
+                        .test_support()
+                        .max_h(px(m.bar_h() * 3.))
+                        .scroll_area_y()
+                        .px(px(Space::LG))
+                        .py(px(Space::SM))
+                        .text_size(px(TypeScale::SM))
+                        .text_color(p.text)
+                        .child(SharedString::from(self.error.clone())),
+                )
                 .into_any_element(),
         )
     }

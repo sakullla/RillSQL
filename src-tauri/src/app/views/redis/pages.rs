@@ -41,10 +41,6 @@ impl RedisPane {
             .flex()
             .items_center()
             .gap(px(Space::SM))
-            .rounded(px(Radius::CONTROL))
-            .border_1()
-            .border_color(p.line_soft)
-            .bg(if p.dark { p.raised } else { p.surface })
             .child(kit::engine_badge(crate::adapters::workbench_badge_id(crate::adapters::Workbench::Redis), IconSize::RAIL))
             .child(
                 div()
@@ -139,7 +135,8 @@ impl RedisPane {
             .relative()
             .flex_1()
             .min_w(px(0.))
-            .h_full()
+            .when(self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| this.flex_none().w_full().h(px(m.bar_h())))
+            .when(self.viewport_w >= kit::NARROW_PAGE_WIDTH, |this| this.h_full())
             .overflow_hidden()
             .flex()
             .items_end()
@@ -178,7 +175,8 @@ impl RedisPane {
             .id("redis-top-bar")
             .test_support()
             .flex_none()
-            .h(px(m.bar_h() + Space::SM))
+            .when(self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| this.flex_wrap().py(px(Space::XS)))
+            .when(self.viewport_w >= kit::NARROW_PAGE_WIDTH, |this| this.h(px(m.bar_h() + Space::SM)))
             .px(px(m.pane_pad()))
             .flex()
             .items_center()
@@ -190,8 +188,9 @@ impl RedisPane {
             .when(self.topology.fallback.is_some(), |this| {
                 this.child(div().id("redis-cluster-fallback").test_support().child(kit::pill(SharedString::from(self.text("redis.cluster.fallbackChip")), p.warn, p.warn_soft)))
             })
+            .when(self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| this.child(self.render_status(p)))
             .child(tabs_wrap)
-            .child(self.render_status(p))
+            .when(self.viewport_w >= kit::NARROW_PAGE_WIDTH, |this| this.child(self.render_status(p)))
             .into_any_element()
     }
 

@@ -763,6 +763,49 @@ impl ObjectEditorPane {
     }
 
     fn actions(&self, entity: &Entity<Self>, metrics: &kit::Metrics, p: &Palette, locale: Locale) -> AnyElement {
+        if let Some(plan) = &self.session.plan {
+            let back = entity.clone();
+            let owner = entity.clone();
+            let danger = self.session.verb == EditorVerb::Drop || plan.rebuild;
+            let confirm = move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                owner.update(cx, |pane, cx| pane.confirm(window, cx));
+            };
+            let label = SharedString::from(i18n::text(locale, "structure.action.confirm"));
+            return div()
+                .id("object-editor-footer")
+                .test_support()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .items_center()
+                .gap(px(Space::SM))
+                .px(px(metrics.card_pad()))
+                .py(px(Space::MD))
+                .bg(p.chrome)
+                .border_t_1()
+                .border_color(p.line_soft)
+                .child(kit::secondary_button(
+                    "object-editor-cancel",
+                    Some(IconName::ArrowLeft),
+                    SharedString::from(i18n::text(locale, "structure.action.cancel")),
+                    move |_, _, cx| {
+                        back.update(cx, |pane, cx| {
+                            pane.session.cancel();
+                            cx.notify();
+                        });
+                    },
+                ).disabled(self.executing))
+                .when(plan.blocked.is_empty(), |this| {
+                    let button = if danger {
+                        kit::danger_button("object-editor-confirm", Some(IconName::TriangleAlert), label, confirm)
+                    } else {
+                        kit::primary_button("object-editor-confirm", Some(IconName::Check), label, confirm)
+                    };
+                    this.child(button.disabled(self.executing))
+                })
+                .into_any_element();
+        }
         let mut left = div().flex().flex_wrap().items_center().gap(px(Space::SM));
         if self.session.is_edit() {
             let owner = entity.clone();
@@ -873,23 +916,9 @@ impl ObjectEditorPane {
         any.then(|| rows.into_any_element())
     }
 
-    fn preview_panel(&self, entity: &Entity<Self>, p: &Palette, locale: Locale, cx: &App) -> AnyElement {
+    fn preview_panel(&self, p: &Palette, locale: Locale, cx: &App) -> AnyElement {
         let mut panel = kit::card(p).p(px(Space::MD)).flex().flex_col().gap(px(Space::SM));
         if let Some(plan) = self.session.plan.as_ref() {
-            let mono = cx.theme().mono_font_family.clone();
-            for step in &plan.steps {
-                panel = panel.child(
-                    kit::sunken(p)
-                        .id(SharedString::from(format!("object-editor-sql-{}", step.label)))
-                        .max_h(px(Space::XXL * 8.))
-                        .scroll_area_y()
-                        .p(px(Space::SM))
-                        .font_family(mono.clone())
-                        .text_size(px(TypeScale::SM))
-                        .text_color(p.text)
-                        .child(crate::app::views::structure::receipt::highlighted_sql(&step.sql, cx)),
-                );
-            }
             if !plan.rule.is_empty() {
                 panel = panel.child(kit::muted(SharedString::from(crate::ddl::english::localize(&plan.rule, locale)), p));
             }
@@ -910,34 +939,20 @@ impl ObjectEditorPane {
                         .child(SharedString::from(blocked.join(" "))),
                 );
             }
-            let owner = entity.clone();
-            let cancel_owner = entity.clone();
-            let blocked = plan.blocked.is_empty();
-            panel = panel.child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(Space::SM))
-                    .child(kit::secondary_button(
-                        "object-editor-cancel",
-                        None,
-                        SharedString::from(i18n::text(locale, "structure.action.cancel")),
-                        move |_, _, cx| {
-                            cancel_owner.update(cx, |pane, cx| {
-                                pane.session.cancel();
-                                cx.notify();
-                            })
-                        },
-                    ))
-                    .when(blocked, |this| {
-                        this.child(kit::primary_button(
-                            "object-editor-confirm",
-                            Some(IconName::Check),
-                            SharedString::from(i18n::text(locale, "structure.action.confirm")),
-                            move |_, window, cx| owner.update(cx, |pane, cx| pane.confirm(window, cx)),
-                        ))
-                    }),
-            );
+            let mono = cx.theme().mono_font_family.clone();
+            for step in &plan.steps {
+                panel = panel.child(
+                    kit::sunken(p)
+                        .id(SharedString::from(format!("object-editor-sql-{}", step.label)))
+                        .max_h(px(Space::XXL * 8.))
+                        .scroll_area_y()
+                        .p(px(Space::SM))
+                        .font_family(mono.clone())
+                        .text_size(px(TypeScale::SM))
+                        .text_color(p.text)
+                        .child(crate::app::views::structure::receipt::highlighted_sql(&step.sql, cx)),
+                );
+            }
         }
         panel.into_any_element()
     }
@@ -965,7 +980,9 @@ impl ObjectEditorPane {
         let entity = cx.entity().clone();
         let title = SharedString::from(i18n::text(locale, title_key(self.session.kind)));
         let mut body = div().p(px(metrics.card_pad())).flex().flex_col().gap(px(metrics.section_gap()));
-        if self.session.is_edit() {
+        if self.session.plan.is_some() {
+            body = body.child(self.preview_panel(&p, locale, cx));
+        } else if self.session.is_edit() {
             // 编辑时对象名是身份，不在这里改：改名要新建再删旧的，不偷偷替换。
             body = body.child(kit::muted(SharedString::from(self.session.name.clone()), &p));
         } else {
@@ -987,12 +1004,14 @@ impl ObjectEditorPane {
                     .child(SharedString::from(crate::ddl::english::localize(&self.session.detail_error, locale))),
             );
         }
-        body = body.child(match self.session.kind {
-            ObjectKind::Event => self.event_form(&entity, &p, window, cx),
-            ObjectKind::Function | ObjectKind::Procedure => self.routine_form(window, cx),
-            ObjectKind::Trigger => self.trigger_form(&entity, window, cx),
-            _ => div().into_any_element(),
-        });
+        if self.session.plan.is_none() {
+            body = body.child(match self.session.kind {
+                ObjectKind::Event => self.event_form(&entity, &p, window, cx),
+                ObjectKind::Function | ObjectKind::Procedure => self.routine_form(window, cx),
+                ObjectKind::Trigger => self.trigger_form(&entity, window, cx),
+                _ => div().into_any_element(),
+            });
+        }
         if self.previewing {
             body = body.child(kit::inline_loading(i18n::text(locale, "structure.action.preview"), &metrics, &p));
         }
@@ -1006,9 +1025,6 @@ impl ObjectEditorPane {
                     .text_color(p.text_muted)
                     .child(SharedString::from(crate::ddl::english::localize(&self.session.note, locale))),
             );
-        }
-        if self.session.plan.is_some() {
-            body = body.child(self.preview_panel(&entity, &p, locale, cx));
         }
         if let Some(receipt) = self.receipt_panel(&p, locale) {
             body = body.child(receipt);
@@ -1044,7 +1060,11 @@ impl ObjectEditorPane {
                         if event.keystroke.key.as_str() == "escape" {
                             let closed = key_owner.update(cx, |pane, cx| {
                                 if !pane.executing {
+                                    if pane.session.plan.is_some() {
+                                    pane.session.cancel();
+                                } else {
                                     pane.close_in_window(window, cx);
+                                }
                                     cx.notify();
                                     true
                                 } else {

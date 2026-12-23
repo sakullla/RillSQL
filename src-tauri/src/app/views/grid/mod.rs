@@ -4889,9 +4889,8 @@ impl Render for GridPane {
             self.press = None;
         }
         self.focus_inside = focus_inside;
-        // 键盘焦点环：焦点在网格里、且最近一次输入来自键盘才画（与 kit 的 focus-visible 同一条判据），
-        // 鼠标点击选格不画环，方向键/Tab/翻页之后画。环画在当前焦点格上，不是整个表格外面一圈。
-        let ring = if focus_inside && window.last_input_was_keyboard() { self.session.focus_cell() } else { None };
+        // 鼠标框选与键盘移动都标出选区内的当前单元格。
+        let ring = if focus_inside { self.session.focus_cell() } else { None };
         if self.table.read(cx).delegate().focus_ring != ring {
             self.table.update(cx, |state, cx| {
                 state.delegate_mut().focus_ring = ring;
@@ -5075,6 +5074,9 @@ impl Render for GridPane {
             .child(div().id("grid-range").hidden().child(range))
             .child(div().id("grid-banner").hidden().child(banner));
         column = column.child(self.render_grid_body(loading, &p, m, &entity, cx));
+        if self.has_page_controls() {
+            column = column.child(self.render_page_footer(loading, &p, m, &entity));
+        }
         if let Some(bar) = self.render_edit_bar(&p, &entity) {
             column = column.child(bar);
         }
@@ -5402,8 +5404,8 @@ impl GridPane {
             .border_b_1()
             .border_color(p.line_soft)
             .child(left)
-            .child(self.render_tools_status(loading, p, entity))
-            .child(self.render_tools_actions(table_mode, p, entity))
+            .when(!self.has_page_controls(), |this| this.child(self.render_tools_status(loading, p, entity)))
+            .child(self.render_tools_actions(p, entity))
             .child(self.tools_width_probe(entity));
         tools.into_any_element()
     }
@@ -5595,7 +5597,7 @@ impl GridPane {
                     .id("grid-selection-stats")
                     .test_support()
                     .aria_label(SharedString::from(summary_txt.clone()))
-                    .flex_none()
+                    .min_w_0()
                     .px(px(Space::SM))
                     .h(px(STATUS_PILL_H))
                     .flex()
@@ -5605,8 +5607,8 @@ impl GridPane {
                     .text_size(px(TypeScale::XS))
                     .font_features(kit::tabular_figures())
                     .text_color(p.accent_text)
-                    .when_some(stats_tip, |this, tip| this.tooltip_text(tip))
-                    .child(SharedString::from(summary_txt)),
+                    .tooltip_text(stats_tip.unwrap_or_else(|| SharedString::from(summary_txt.clone())))
+                    .child(div().min_w_0().truncate().child(SharedString::from(summary_txt))),
             );
         }
         // 查询结果（R17）：结构上是单表 SELECT 的给一个可点的“解锁编辑”，代替只读标签；
@@ -5717,67 +5719,92 @@ impl GridPane {
             .into_any_element()
     }
 
-    /// 右侧：行范围与翻页（表数据）、新增/删除行、刷新、记录视图。每个按钮都带文字或说得清的图标。
+    /// 离线空表只提供连接和读取动作。
+    fn has_page_controls(&self) -> bool {
+        self.session.mode == GridMode::Table
+            && (self.session.target.connection_id.is_empty() || self.live_target() || self.session.source_len() > 0)
+    }
+
+    // 页码和选区统计随表格宽度换行，不挤占筛选和编辑动作。
     #[inline(never)]
-    fn render_tools_actions(&self, table_mode: bool, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+    fn render_page_footer(&self, loading: bool, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        let t = |key: &str| SharedString::from(i18n::text(self.locale, key));
+        // 范围写成“起–止 / 总数 行”；总数未知时点击统计（大表可能较慢，所以按需）。
+        let range = SharedString::from(self.session.range_text());
+        let counted = self.session.full_count().is_some();
+        let busy = self.fetching || self.loading_more;
+        let can_prev = self.session.can_page(false) && !busy;
+        let can_next = self.session.can_page(true) && !busy;
+        let mut prev_btn = grid_icon("grid-page-prev", IconName::ChevronLeft, t("grid.action.pagePrev"), entity.clone())
+            .xsmall()
+            .disabled(!can_prev);
+        if !self.session.can_page(false) {
+            prev_btn = prev_btn.tooltip(t("grid.state.firstPage"));
+        }
+        let mut next_btn = grid_icon("grid-page-next", IconName::ChevronRight, t("grid.action.pageNext"), entity.clone())
+            .xsmall()
+            .disabled(!can_next);
+        if !self.session.can_page(true) {
+            next_btn = next_btn.tooltip(t("grid.state.noMorePages"));
+        }
+        let pager = div()
+            .id("grid-pager")
+            .test_support()
+            .flex_none()
+            .font_features(kit::tabular_figures())
+            .flex()
+            .items_center()
+            .gap(px(Space::XXS))
+            .child(prev_btn)
+            .child(
+                div()
+                    .id("grid-range-label")
+                    .test_support()
+                    .role(gpui_kit::Role::Button)
+                    .cursor_pointer()
+                    .tooltip_text(if counted { t("grid.range.hint") } else { t("grid.count.hint") })
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .h(px(22.))
+                    .px(px(Space::SM))
+                    .rounded(px(Radius::TAG))
+                    .hover(|style| style.bg(p.hover))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .child(range)
+                    .when(!counted, |this| this.child(div().ml(px(Space::XS)).text_color(p.accent_text).child(t("grid.count.action"))))
+                    .on_click(pane_click(entity, "grid-count")),
+            )
+            .child(next_btn);
+        div()
+            .id("grid-footer")
+            .test_support()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .min_h(px(m.strip_h()))
+            .px(px(Space::MD))
+            .py(px(Space::XXS))
+            .gap(px(Space::SM))
+            .bg(p.chrome)
+            .border_t_1()
+            .border_color(p.line_soft)
+            .child(pager)
+            .child(self.render_tools_status(loading, p, entity))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_tools_actions(&self, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
         let compact = self.tools_compact();
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let writable = self.session.writable();
-        let mut actions = div().id("grid-tools-actions").flex_none().ml_auto().flex().items_center().gap(px(Space::XS));
-        // 连接没打开、一行都没读到时，翻页、统计、新增和刷新都无从谈起：正文里已有“连接并读取”，这里不再摆一排点了也没用的按钮。
-        let offline_empty = !self.session.target.connection_id.is_empty() && !self.live_target() && self.session.source_len() == 0;
-        if table_mode && !offline_empty {
-            // 范围写成“起–止 / 总数 行”；总数未知时点击统计（大表可能较慢，所以按需）。
-            let range = SharedString::from(self.session.range_text());
-            let counted = self.session.full_count().is_some();
-            let busy = self.fetching || self.loading_more;
-            let can_prev = self.session.can_page(false) && !busy;
-            let can_next = self.session.can_page(true) && !busy;
-            let mut prev_btn = grid_icon("grid-page-prev", IconName::ChevronLeft, t("grid.action.pagePrev"), entity.clone())
-                .xsmall()
-                .disabled(!can_prev);
-            if !self.session.can_page(false) {
-                prev_btn = prev_btn.tooltip(t("grid.state.firstPage"));
-            }
-            let mut next_btn = grid_icon("grid-page-next", IconName::ChevronRight, t("grid.action.pageNext"), entity.clone())
-                .xsmall()
-                .disabled(!can_next);
-            if !self.session.can_page(true) {
-                next_btn = next_btn.tooltip(t("grid.state.noMorePages"));
-            }
-            actions = actions
-                .child(
-                    div()
-                        .id("grid-pager")
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::XXS))
-                        .child(prev_btn)
-                        .child(
-                            div()
-                                .id("grid-range-label")
-                                .test_support()
-                                .role(gpui_kit::Role::Button)
-                                .cursor_pointer()
-                                .tooltip_text(if counted { t("grid.range.hint") } else { t("grid.count.hint") })
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .h(px(22.))
-                                .px(px(Space::SM))
-                                .rounded(px(Radius::TAG))
-                                .hover(|style| style.bg(p.hover))
-                                .text_size(px(TypeScale::SM))
-                                .text_color(p.text_muted)
-                                .child(range)
-                                .when(!counted, |this| this.child(div().ml(px(Space::XS)).text_color(p.accent_text).child(t("grid.count.action"))))
-                                .on_click(pane_click(entity, "grid-count")),
-                        )
-                        .child(next_btn),
-                );
+        let mut actions = div().id("grid-tools-actions").min_w_0().ml_auto().flex().flex_wrap().items_center().gap(px(Space::XS));
+        if self.has_page_controls() {
             if writable {
-                actions = actions.child(kit::vline(p));
                 actions = actions.child(if compact {
                     grid_icon("grid-insert", IconName::Plus, t("grid.action.insertShort"), entity.clone()).into_any_element()
                 } else {
@@ -5833,7 +5860,7 @@ impl GridPane {
                 .flex_none()
                 .flex()
                 .items_stretch()
-                .bg(p.warn_soft)
+                .bg(if summary.failed > 0 || summary.invalid > 0 { p.danger_soft } else { p.warn_soft })
                 .border_b_1()
                 .border_color(p.line_soft)
                 .child(div().flex_none().w(px(STAGED_ACCENT_W)).bg(bar_accent))
@@ -5848,7 +5875,7 @@ impl GridPane {
                         .flex_wrap()
                         .items_center()
                         .gap(px(Space::SM))
-                        .child(kit::icon(IconName::CircleDot, 13., bar_accent))
+                        .child(kit::icon(if summary.failed > 0 || summary.invalid > 0 { IconName::CircleAlert } else { IconName::CircleDot }, 13., bar_accent))
                         .child(div().text_size(px(TypeScale::SM)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(p.text).child(count("grid.changes.total", total)))
                         .when(summary.inserts > 0, |this| this.child(kit::pill(count("grid.write.stagedInserts", summary.inserts), p.ok, p.ok_soft)))
                         .when(summary.updates > 0, |this| this.child(kit::pill(count("grid.write.stagedUpdates", summary.updates), p.warn, p.raised)))
@@ -6919,10 +6946,10 @@ impl GridPane {
                         .debug_selector(|| "grid-preview".to_owned())
                         .track_focus(&self.preview_focus)
                         .p(px(Space::XL))
-                        .gap(px(Space::LG))
+                        .gap(px(Space::MD))
                         .child(
                             div()
-                                .flex()
+                                .flex_none().flex().flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(Space::MD))
@@ -6938,26 +6965,30 @@ impl GridPane {
                                     .xsmall(),
                                 ),
                         )
-                        .child(kit::muted(SharedString::from(self.session.display_banner()), p))
-                        .children(failure)
                         .child(
                             div()
-                                .id("grid-preview-sql")
-                                .max_h(px(280.))
+                                .id("grid-preview-content")
+                                .test_support()
+                                .min_h(px(Space::ZERO))
                                 .scroll_area_y()
-                                .p(px(Space::LG))
-                                .rounded(px(Radius::CONTROL))
-                                .bg(p.sunken)
-                                .border_1()
-                                .border_color(p.line_soft)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(TypeScale::SM))
-                                .text_color(p.text)
-                                .child(SharedString::from(sql)),
+                                .child(kit::muted(SharedString::from(self.session.display_banner()), p))
+                                .children(failure)
+                                .child(
+                                    div()
+                                        .id("grid-preview-sql")
+                                        .mt(px(Space::MD))
+                                        .p(px(Space::LG))
+                                        .rounded(px(Radius::CONTROL))
+                                        .bg(p.sunken)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(TypeScale::SM))
+                                        .text_color(p.text)
+                                        .child(SharedString::from(sql)),
+                                ),
                         )
                         .child(
                             div()
-                                .flex()
+                                .flex_none().flex().flex_wrap()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
@@ -7006,8 +7037,14 @@ impl GridPane {
             }
             (!parts.is_empty()).then(|| i18n::fill(&i18n::text(locale, "grid.failure.location"), &[("location", &parts.join(" · "))]))
         };
+        let copy = [Some(reason.as_str()), location.as_deref(), Some(scope.as_ref()), meta.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
         div()
             .id("grid-preview-error")
+            .mt(px(Space::MD))
             .debug_selector(|| "grid-preview-error".to_owned())
             .test_support()
             .flex()
@@ -7016,39 +7053,39 @@ impl GridPane {
             .p(px(Space::MD))
             .rounded(px(Radius::CONTROL))
             .bg(p.danger_soft)
-            .border_1()
-            .border_color(p.danger)
             .child(
                 div()
-                    .flex()
+                    .flex().flex_wrap()
                     .items_center()
                     .gap(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(p.danger)
                     .child(kit::icon(IconName::CircleAlert, 13., p.danger))
-                    .child(t("grid.preview.failedTitle")),
+                    .child(t("grid.preview.failedTitle"))
+                    .child(div().flex_1())
+                    .child(kit::tool_button("grid-failure-copy", Some(IconName::Copy), t("query.error.copy"), move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    }).xsmall()),
             )
-            .when_some(meta, |this, meta| {
-                this.child(div().id("grid-failure-meta").text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(meta)))
+            .child(div().id("grid-failure-reason").text_size(px(TypeScale::MD)).text_color(p.text).child(SharedString::from(reason)))
+            .child(div().text_size(px(TypeScale::SM)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(p.danger).child(scope))
+            .when_some(location, |this, location| {
+                this.child(div().id("grid-failure-location").text_size(px(TypeScale::SM)).text_color(p.text).child(SharedString::from(location)))
             })
-            .child(div().id("grid-failure-reason").text_size(px(TypeScale::SM)).text_color(p.text).child(SharedString::from(reason)))
+            .when_some(meta, |this, meta| {
+                this.child(div().id("grid-failure-meta").text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(meta)))
+            })
             .when_some(failure.statement.clone(), |this, statement| {
                 this.child(kit::eyebrow(t("grid.preview.failedStatement"), p)).child(
                     div()
                         .id("grid-preview-failed-sql")
-                        .max_h(px(96.))
-                        .scroll_area_y()
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_size(px(TypeScale::XS))
                         .text_color(p.text)
                         .child(SharedString::from(statement)),
                 )
             })
-            .when_some(location, |this, location| {
-                this.child(div().id("grid-failure-location").text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(location)))
-            })
-            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(scope))
             .into_any_element()
     }
 
@@ -7896,13 +7933,12 @@ impl TableDelegate for SheetDelegate {
                     .text_right()
                     .font_features(kit::tabular_figures())
             })
-            .when(row_number, |this| this.text_color(if selected { p.accent_text } else { p.text_faint }).cursor_pointer())
-            .when(empty, |this| this.text_color(p.text_faint).opacity(0.6).text_size(px(TypeScale::XS)))
+            .when(row_number, |this| this.bg(p.chrome).text_size(px(TypeScale::SM)).text_color(if selected { p.accent_text } else { p.text_muted }).cursor_pointer())
+            .when(empty, |this| this.text_color(p.text_muted).italic().text_size(px(TypeScale::XS)))
             .when(mark == 3, |this| this.line_through())
             .when_some(tone_line, |this, color| {
                 this.child(div().absolute().left_0().top_0().bottom_0().w(px(Space::XXS)).bg(color))
             })
-            .when(issue.is_some(), |this| this.border_1().border_color(p.danger))
             .when_some(tooltip, |this, tip| this.tooltip_text(tip))
             // 键盘焦点环：只有键盘刚动过、焦点还在网格里时才画（和 kit 的 focus-visible 同一条判据），
             // 宽度取设计 token 的 2px，颜色取强调色，深浅两套主题都够清楚。
@@ -7912,8 +7948,9 @@ impl TableDelegate for SheetDelegate {
             // 选中时保留选择色；未选中的暂存格用新增/修改/删除底色。
             .when(!selected, |this| this.when_some(tone_bg, |this, color| this.bg(color)))
             .when(find_hit && !selected, |this| this.bg(if find_current { p.warn.opacity(0.35) } else { p.warn_soft }))
-            .when(selected, |this| this.bg(p.selection))
+            .when(selected, |this| this.bg(if row_number { p.accent_soft } else { p.selection }))
             .when(find_current, |this| this.border_2().border_color(p.warn))
+            .when(issue.is_some(), |this| this.border_2().border_color(p.danger))
             .children(json_badge)
             .child(
                 div()
@@ -7923,11 +7960,9 @@ impl TableDelegate for SheetDelegate {
                         this.px(px(Space::XS))
                             .rounded(px(Radius::TAG))
                             .bg(p.badge)
-                            .border_1()
-                            .border_color(p.line_soft)
                             .text_size(px(TypeScale::XS))
                             .italic()
-                            .text_color(p.text_faint)
+                            .text_color(p.text_muted)
                     })
                     .when(pending, |this| {
                         // 新增行里交给数据库的格子（默认值 / 自动生成）：灰色斜体，和用户已填的值一眼分开（R2）。
@@ -8098,7 +8133,7 @@ impl TableDelegate for SheetDelegate {
                     .flex_shrink(1.)
                     .truncate()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(if sorted.is_some() { p.accent_text } else { p.text })
+                    .text_color(if sorted.is_some() || self.focus_ring.is_some_and(|(_, col)| logical == col) { p.accent_text } else { p.text })
                     .child(SharedString::from(name)),
             )
             .test_support();
@@ -10601,6 +10636,8 @@ mod pane_tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("grid-preview-error").is_some());
+            assert!(window.find("grid-failure-copy").visible());
+            assert!(window.find("grid-preview-cancel").visible());
             assert!(pane.read(cx).commit_failure_in_preview());
             assert!(window.try_find("grid-notice").is_none(), "预览里已有完整错误，工具条不重复截断副本");
             pane.update(cx, |pane, cx| pane.cancel_preview(cx));
@@ -13582,6 +13619,9 @@ mod filter_ui_tests {
             assert!((stats.sum - 60.0).abs() < 1e-6);
             assert!((stats.avg - 20.0).abs() < 1e-6);
             assert!(window.try_find("grid-selection-stats").is_some(), "多格选区显示即时统计胶囊");
+            let footer = window.find("grid-footer").bounds();
+            assert!(footer.top() >= window.find("grid-body").bounds().bottom(), "页码及统计不遮挡最后一行数据");
+            assert!(window.find("grid-range-label").bounds().right() <= window.find("grid-selection-stats").bounds().left());
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(dir);

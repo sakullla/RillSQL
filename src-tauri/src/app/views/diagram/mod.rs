@@ -1882,12 +1882,12 @@ impl Render for DiagramPane {
                 })
             };
             // 搜索框后面跟着命中计数与上一处/下一处；Enter / Shift+Enter 等价。
-            let mut search_box = div().flex().items_center().gap(px(Space::XS));
-            search_box = if narrow { search_box.flex_1().min_w(px(0.)) } else { search_box.flex_none() };
+            let mut search_box = div().min_w_0().flex().items_center().gap(px(Space::XS));
+            search_box = if narrow { search_box.flex_1().min_w(px(0.)) } else { search_box.flex_shrink(1.) };
             let input = kit::text_input("diagram-search", &search, t("diagram.search"))
                 .prefix(kit::input_prefix(IconName::Search, 13., p.text_faint))
                 .cleanable(true);
-            search_box = search_box.child(if narrow { div().flex_1().min_w(px(0.)).child(input) } else { div().w(px(220.)).child(input) });
+            search_box = search_box.child(if narrow { div().flex_1().min_w(px(0.)).child(input) } else { div().min_w(px(kit::ControlSize::FORM_MIN_W)).max_w(px(220.)).flex_shrink(1.).child(input) });
             if searching && match_count > 0 {
                 let prev = {
                     let entity = entity.clone();
@@ -1926,7 +1926,7 @@ impl Render for DiagramPane {
                 &[("tables", &diagram.tables.len().to_string()), ("keys", &diagram.edges.len().to_string())],
             ))
         });
-        let stats_el = stats.clone().map(|text| div().flex_none().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(text));
+        let stats_el = stats.clone().map(|text| div().flex_none().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(text));
         let header = if narrow {
             stack_frame(|| {
                 let (search_box, zoom_out, zoom_reset, zoom_in, zoom_fit, layout_reset, back) = tools;
@@ -1938,7 +1938,19 @@ impl Render for DiagramPane {
                     .bg(p.chrome)
                     .border_b_1()
                     .border_color(p.line_soft)
-                    .child(div().id("diagram-title").tooltip_text(t("diagram.readonly")).child(kit::page_header(title, &[], &pad_metrics, &p).children(stats_el)))
+                    .child(
+                        div()
+                            .id("diagram-title")
+                            .tooltip_text(t("diagram.readonly"))
+                            .h(px(pad_metrics.header_h()))
+                            .px(px(layout_pad))
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::MD))
+                            .child(back)
+                            .child(div().flex_1().min_w_0().truncate().child(title))
+                            .children(stats_el),
+                    )
                     .child(
                         div()
                             .id("diagram-tools")
@@ -1949,12 +1961,9 @@ impl Render for DiagramPane {
                             .px(px(layout_pad))
                             .pb(px(Space::MD))
                             .child(search_box)
-                            .child(zoom_out)
-                            .child(zoom_reset)
-                            .child(zoom_in)
+                            .child(kit::segment_track(&p).child(zoom_out).child(zoom_reset).child(zoom_in))
                             .child(zoom_fit)
-                            .children(layout_reset)
-                            .child(back),
+                            .children(layout_reset),
                     )
                     .into_any_element()
             })
@@ -1968,14 +1977,22 @@ impl Render for DiagramPane {
                     .flex_col()
                     .child(
                         div().id("diagram-title").tooltip_text(t("diagram.readonly")).child(
-                            kit::page_header(title, &[], &pad_metrics, &p)
+                            div()
+                                .h(px(pad_metrics.header_h()))
+                                .px(px(layout_pad))
+                                .flex()
+                                .items_center()
+                                .gap(px(Space::MD))
+                                .border_b_1()
+                                .border_color(p.line_soft)
+                                .bg(p.chrome)
+                                .child(back)
+                                .child(div().flex_1().min_w_0().truncate().child(title))
                                 .children(stats_el)
-                                .child(div().flex_1())
                                 .child(search_box)
-                                .child(div().flex().items_center().gap(px(Space::XXS)).child(zoom_out).child(zoom_reset).child(zoom_in))
+                                .child(kit::segment_track(&p).child(zoom_out).child(zoom_reset).child(zoom_in))
                                 .child(zoom_fit)
-                                .children(layout_reset)
-                                .child(back),
+                                .children(layout_reset),
                         ),
                     )
                     .into_any_element()

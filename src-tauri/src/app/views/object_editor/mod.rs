@@ -1174,6 +1174,11 @@ mod receipt_tests {
             });
             window.render_frame(cx);
             assert!(window.try_find("object-editor-confirm").is_some(), "预览确认按钮应渲染");
+            assert!(window.find("object-editor-confirm").visible());
+            assert!(window.try_find("object-editor-preview").is_none());
+            window.click("object-editor-cancel", cx);
+            window.render_frame(cx);
+            assert!(window.find("object-editor-preview").visible());
         })
         .unwrap();
 
