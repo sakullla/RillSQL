@@ -17,7 +17,21 @@ use super::chrome::{act, env_tone, item_icon, status_parts};
 use super::layout::context_compact;
 use super::model::WorkItemKind;
 use super::view::Workbench;
+use crate::app::views::grid::ToolsPlace;
 use crate::app::views::connections::LinkStatus;
+
+/// 表数据页的工具、事务与刷新排成一行要占的宽度（英文界面、选中了行时最宽），不含目标文字。
+const TABLE_TOOLS_W: f32 = 800.;
+/// 环境标签的估宽。
+const ENV_PILL_W: f32 = 48.;
+
+/// 变更预览打开时，表格被遮罩盖住；画在上下文栏里的同一组工具也要跟着变暗并挡住点击，不能在确认写入时改动数据。
+fn behind_preview(tools: gpui_kit::Div, blocked: bool) -> gpui_kit::Div {
+    if !blocked {
+        return tools;
+    }
+    div().relative().flex_none().child(tools.opacity(0.4)).child(div().absolute().inset_0().occlude())
+}
 
 impl Workbench {
     /// 当前工作项的上下文栏。没有活动工作项时可由对象树焦点回退展示目标，但不提供工作项动作。
@@ -74,6 +88,21 @@ impl Workbench {
         } else {
             self.read_only_pill("context-readonly", context.read_only, &p)
         };
+        // 表数据页：放得下时，查找、筛选、列与行操作和目标同在一行，表格上方不再多一条工具栏。
+        let table_tools = if context.has_item() && context.kind == WorkItemKind::Table {
+            let taken = crate::app::views::grid::text_width_estimate(&target_text, 7.) + if super::chrome::env_shown(&context.env) { ENV_PILL_W } else { 0. };
+            let place = if !compact && layout.content_width as f32 - taken >= TABLE_TOOLS_W { ToolsPlace::Bar } else { ToolsPlace::Row };
+            self.active_table_pane(cx).filter(|pane| {
+                pane.update(cx, |pane, cx| {
+                    if pane.set_tools_place(place) {
+                        cx.notify();
+                    }
+                    pane.tools_in_bar()
+                })
+            })
+        } else {
+            None
+        };
         let connected = context.connected;
         let health = connected
             .filter(|status| pending.is_none() && *status != LinkStatus::Connected)
@@ -129,7 +158,8 @@ impl Workbench {
                     .items_center()
                     .whitespace_nowrap()
                     .text_size(px(TypeScale::SM))
-                    .font_weight(if context.prod { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    // 目标只用一种字重，层级靠位置和分隔符；生产连接加粗提醒。
+                    .font_weight(if context.prod { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .child(
                         div()
                             .id("context-bar-target-prefix")
@@ -153,7 +183,6 @@ impl Workbench {
                                 .whitespace_nowrap()
                                 .truncate()
                                 .text_color(if context.prod { p.danger } else { p.text })
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(SharedString::from(tail)),
                         )
                     }),
@@ -208,6 +237,10 @@ impl Workbench {
             // 编辑辅助与运行同在一行，正文上方不再多一条查询工具条。
             actions = actions.child(self.query.read(cx).render_assist(compact, &self.query));
         }
+        if let Some(pane) = &table_tools {
+            let pane_ref = pane.read(cx);
+            actions = actions.child(behind_preview(div().child(pane_ref.render_bar_actions(&p, pane)), pane_ref.preview_open()));
+        }
         // 事务与次要工具保持在右侧，活动事务仍有自己的风险提示条。
         if let Some(transaction) = self.transaction_quick(cx) {
             actions = actions.child(transaction);
@@ -224,7 +257,7 @@ impl Workbench {
                         let fetching = pane.read(cx).fetching();
                         let label = self.t("grid.menu.refresh");
                         let icon = gpui_kit::assets::IconName::RefreshCw;
-                        let refresh = if compact {
+                        let refresh = if compact || table_tools.is_some() {
                             kit::icon_button("context-act-refresh", icon, label, act("grid-refresh", cx)).disabled(fetching).into_any_element()
                         } else {
                             kit::tool_button("context-act-refresh", Some(icon), label, act("grid-refresh", cx)).disabled(fetching).into_any_element()
@@ -254,6 +287,11 @@ impl Workbench {
             // 查询页的工具条与编辑器连成一片；其他页下面是表头或列表，需要一条分界。
             .when(context.kind != WorkItemKind::Query, |this| this.border_b_1().border_color(p.line_soft))
             .child(target)
+            .when_some(table_tools, |this, pane| {
+                let pane_ref = pane.read(cx);
+                let tools = div().flex_none().flex().items_center().gap(px(Space::XS)).children(pane_ref.render_bar_tools(&p, &pane));
+                this.child(kit::vline(&p)).child(behind_preview(tools, pane_ref.preview_open()))
+            })
             .child(div().flex_1().min_w(px(Space::ZERO)))
             .child(actions);
         Some(bar.into_any_element())

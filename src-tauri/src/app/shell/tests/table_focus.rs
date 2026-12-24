@@ -77,9 +77,10 @@ fn assert_keyboard_works(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::An
 
 /// 共享按钮自己持有焦点，测试看不到它的焦点绑定：从表格起按停靠点数走到。
 /// `the_named_stops_are_the_named_buttons` 按下回车核对那一站确实是这个按钮。
-const DISCARD_STOP: usize = 17;
-const PREVIEW_STOP: usize = 18;
-const RECORD_TOGGLE_STOP: usize = 8;
+const DISCARD_STOP: usize = 9;
+const PREVIEW_STOP: usize = 10;
+/// 宽窗口里工具与目标同一行，排在表格前面：从表格往回走。
+const RECORD_TOGGLE_BACK: usize = 3;
 /// 预览打开后从预览容器起。
 const PREVIEW_CANCEL_STOP: usize = 2;
 
@@ -93,10 +94,14 @@ fn step_to(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle,
 /// 只用键盘：停在按钮上按回车就是按那个按钮，不会变成编辑单元格，也不会替人确认写入。
 #[gpui_kit::test]
 fn the_named_stops_are_the_named_buttons(cx: &mut gpui_kit::TestAppContext) {
-    for (stop, name) in [(RECORD_TOGGLE_STOP, "详情"), (DISCARD_STOP, "放弃"), (PREVIEW_STOP, "预览"), (PREVIEW_STOP, "预览里的取消")] {
+    for (stop, name) in [(RECORD_TOGGLE_BACK, "详情"), (DISCARD_STOP, "放弃"), (PREVIEW_STOP, "预览"), (PREVIEW_STOP, "预览里的取消")] {
         let cx = &mut cx.new_app();
         let (window, _view, pane, dir) = start(cx, "表格");
-        step_to(cx, window, stop);
+        if name == "详情" {
+            super::query_workspace::step_back(cx, window, stop);
+        } else {
+            step_to(cx, window, stop);
+        }
         press(cx, window, "enter");
         if name == "预览里的取消" {
             step_to(cx, window, PREVIEW_CANCEL_STOP);
@@ -146,7 +151,7 @@ fn start(cx: &mut gpui_kit::TestAppContext, from: &str) -> (gpui_kit::AnyWindowH
         }
         "改动栏" => step_to(cx, window, DISCARD_STOP),
         "预览" => command(cx, window, &view, &pane, "grid-preview"),
-        "工具栏" => step_to(cx, window, RECORD_TOGGLE_STOP),
+        "工具栏" => super::query_workspace::step_back(cx, window, RECORD_TOGGLE_BACK),
         "表格" => assert!(in_grid(cx, window, &pane), "前提：键盘在表格里"),
         other => panic!("没有这个起点：{other}"),
     }
@@ -306,7 +311,11 @@ fn result_tools_live_in_the_results_head(cx: &mut gpui_kit::TestAppContext) {
             frame(cx, window);
         }
         assert!(!shown(cx, window, "grid-tools"), "{width}: 不单独占一行");
-        let tools = ["grid-find-toggle", "grid-filter-add", "grid-columns-manage", "grid-export-menu", "grid-record-toggle"];
+        // 标题条里常驻筛选与导出；查找、列、详情在“更多”里，窄窗口全部进“更多”。
+        let tools = ["grid-filter-add", "grid-export-menu"];
+        for id in ["grid-find-toggle", "grid-columns-manage", "grid-record-toggle"] {
+            assert!(!shown(cx, window, id), "{width}: {id} 不占标题条");
+        }
         if width > 1000. {
             cx.update_window(window, |_, window, _| {
                 let head = window.find("query-results-head").bounds();
@@ -315,14 +324,17 @@ fn result_tools_live_in_the_results_head(cx: &mut gpui_kit::TestAppContext) {
                 }
             })
             .unwrap();
-            click(cx, window, "grid-find-toggle");
         } else {
             for id in tools {
                 assert!(!shown(cx, window, id), "{id} 收进菜单");
             }
-            click(cx, window, "query-results-more");
-            click(cx, window, "grid-find-toggle");
         }
+        click(cx, window, "query-results-more");
+        for id in ["grid-find-toggle", "grid-columns-open", "grid-record-toggle"] {
+            assert!(shown(cx, window, id), "{width}: 菜单里有 {id}");
+        }
+        assert_eq!(shown(cx, window, "grid-export"), width < 1000., "导出只在标题条放不下时进菜单");
+        click(cx, window, "grid-find-toggle");
         assert!(shown(cx, window, "grid-find-bar"), "{width}: 查找可用");
         close_window(cx, window);
         let _ = std::fs::remove_dir_all(dir);
@@ -406,6 +418,56 @@ fn a_rejected_change_stays_and_becomes_the_current_cell(cx: &mut gpui_kit::TestA
     assert!(shown(cx, window, "grid-staged-summary"), "修改保留");
     assert!(in_grid(cx, window, &pane));
     assert_eq!(cx.update(|cx| pane.read(cx).focus_cell()), Some((2, 2)));
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 表数据页的工具：宽窗口与目标同一行，放不下时在表格上方单独一行；两种摆法都不重叠、不出界，按钮只有一份。
+#[gpui_kit::test]
+fn table_tools_share_the_target_row_when_there_is_room(cx: &mut gpui_kit::TestAppContext) {
+    for (width, together) in [(1360., true), (900., false), (640., false)] {
+        let cx = &mut cx.new_app();
+        let (window, _view, _pane, dir) = wide_table(cx, width);
+        frame(cx, window);
+        assert_eq!(!shown(cx, window, "grid-tools"), together, "{width}: 单独的工具行");
+        cx.update_window(window, |_, window, _| {
+            let bar = window.find("context-bar").bounds();
+            let mut right = f32::from(bar.left());
+            for id in ["grid-find-toggle", "grid-filter-add", "grid-columns-manage", "grid-insert", "grid-record-toggle"] {
+                let bounds = window.find(id).bounds();
+                assert_eq!(inside_bounds(bounds, bar), together, "{width}: {id} 与目标同一行");
+                assert!(f32::from(bounds.left()) >= right - 0.5, "{width}: {id} 不与前一个重叠");
+                right = f32::from(bounds.right());
+            }
+            assert!(right <= width + 0.5, "{width}: 工具不出界");
+        })
+        .unwrap();
+        close_window(cx, window);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 变更预览打开时，与目标同一行的表格工具也挡在遮罩后面：点不到，关掉预览才恢复。
+#[gpui_kit::test]
+fn table_tools_in_the_target_row_are_blocked_while_the_preview_is_open(cx: &mut gpui_kit::TestAppContext) {
+    let (window, _view, pane, dir) = start(cx, "预览");
+    assert!(previewing(cx, &pane), "前提：预览打开");
+    let rows = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| pane.read(cx).loaded_len());
+    let before = rows(cx);
+    for id in ["grid-insert", "grid-filter-add", "grid-record-toggle"] {
+        let at = cx.update_window(window, |_, window, _| window.find(id).bounds().center()).unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+        visual.simulate_click(at, gpui_kit::Modifiers::default());
+        frame(cx, window);
+    }
+    assert_eq!(rows(cx), before, "没有插入行");
+    assert!(previewing(cx, &pane) && shown(cx, window, "grid-record"), "预览与详情都没变");
+    cx.update(|cx| pane.update(cx, |pane, cx| pane.cancel_preview(cx)));
+    frame(cx, window);
+    frame(cx, window);
+    assert!(!previewing(cx, &pane), "预览已关闭");
+    click(cx, window, "grid-insert");
+    assert_eq!(rows(cx), before + 1, "关掉预览后可以插入");
     close_window(cx, window);
     let _ = std::fs::remove_dir_all(dir);
 }

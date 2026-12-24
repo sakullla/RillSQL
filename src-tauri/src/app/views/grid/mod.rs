@@ -7,6 +7,7 @@ mod record;
 mod session;
 pub(crate) mod temporal;
 pub use session::group_digits;
+pub(crate) use session::text_width_estimate;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -278,6 +279,9 @@ gpui_kit::actions!(rillsql_grid, [GridNextCell, GridPrevCell, GridFind, GridEdit
 /// 原位编辑格子的 key context：输入框在文字两端交还的 ←/→ 在这里停住，不落到表格的“上一列/下一列”。
 const GRID_EDIT_CONTEXT: &str = "GridEdit";
 
+/// 变更预览底部提示的最小宽度。
+const PREVIEW_HINT_MIN_W: f32 = 180.;
+
 /// 标题条给网格工具留了多少地方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadRoom {
@@ -287,6 +291,18 @@ pub enum HeadRoom {
     Icons,
     /// 放不下：收进宿主的菜单。
     Menu,
+}
+
+/// 表数据页的工具画在哪里。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolsPlace {
+    /// 单独使用网格：工具与选区统计都在网格里。
+    #[default]
+    Own,
+    /// 在外壳里，但上下文栏放不下：工具在网格自己的一行，选区统计在状态栏。
+    Row,
+    /// 工具画进外壳的上下文栏，与目标同在一行。
+    Bar,
 }
 
 /// 用户在宽窗口里开合了详情：外壳记下来，其他网格照做。
@@ -618,6 +634,8 @@ pub struct GridPane {
     keyboard: KeyboardWatch,
     /// 工具画在宿主的标题条里（查询结果），自己不再占一行。
     tools_in_head: bool,
+    /// 表数据页的工具画在哪里，由外壳每帧告知；单独使用网格时是 `Own`。
+    tools_place: ToolsPlace,
     /// “导出到文件”的出口：外壳打开导出面板。
     export_sink: Option<ActionSink>,
     /// 事务控件动作的出口：外壳执行同一条命令，页面不自己驱动事务状态。
@@ -1014,6 +1032,7 @@ impl GridPane {
             structure_sink: None,
             keyboard: KeyboardWatch::default(),
             tools_in_head: false,
+            tools_place: ToolsPlace::Own,
             export_sink: None,
             pending_viewer: false,
             record_open: false,
@@ -4955,10 +4974,10 @@ fn row_height(m: kit::Metrics) -> Pixels {
     px(m.grid_row_h())
 }
 
-/// 单元格左右内边距：按密度取分栏内边距的一半（紧凑 5 / 标准 6 / 宽松 8），
+/// 单元格左右内边距：比分栏内边距小一档（紧凑 8 / 标准 10 / 宽松 14），右对齐的数字与下一列的文字之间隔得开。
 /// 上下由行高与垂直居中决定，不再叠一层裸间距。列宽测量与自适应也读它。
 fn cell_padding(m: kit::Metrics) -> gpui_kit::Edges<Pixels> {
-    let horizontal = px(m.pane_pad() / 2.);
+    let horizontal = px(m.pane_pad() - Space::XXS);
     gpui_kit::Edges { top: px(0.), bottom: px(0.), left: horizontal, right: horizontal }
 }
 
@@ -5238,7 +5257,7 @@ impl Render for GridPane {
             self.sync_search(window, cx);
             None
         } else {
-            Some(self.render_tools(loading, &p, m, &entity, window, cx))
+            self.render_tools(loading, &p, m, &entity, window, cx)
         };
         let find_bar = self.render_find_bar(&p, m, &entity, window, cx);
         if std::mem::take(&mut self.focus_find) {
@@ -5575,11 +5594,17 @@ impl GridPane {
     /// 复制、设为 NULL、复制为新行、外键跳转这些按格子发生的动作放在右键菜单与快捷键里，
     /// 不在工具条上摆一排无字图标；未提交修改有自己的一条（见 render_changes_bar）。
     #[inline(never)]
-    fn render_tools(&mut self, loading: bool, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn render_tools(&mut self, loading: bool, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         self.sync_search(window, cx);
         let table_mode = self.session.mode == GridMode::Table;
+        // 工具已经画进外壳的上下文栏：这一行只剩返回入口和生效中的整表筛选、排序，一样都没有就不占地方。
+        let in_bar = self.tools_in_bar();
+        let server_filter = self.session.find_scope() == FindScope::Server && !self.session.find_text().trim().is_empty();
+        if in_bar && self.return_label().is_none() && !server_filter && self.session.sort_text().is_none() {
+            return None;
+        }
         let mut left = div().id("grid-tools-left").flex().flex_wrap().items_center().gap(px(Space::XS)).min_w(px(0.));
         // 从别的记录跳过来的：回去的入口排在最前面，不靠快捷键也找得到。
         if let Some(name) = self.return_label() {
@@ -5592,10 +5617,12 @@ impl GridPane {
                     .child(kit::tool_button("grid-fk-return", Some(IconName::ArrowLeft), SharedString::from(label.clone()), pane_click(entity, "grid-fk-return")).tooltip(SharedString::from(label))),
             );
         }
-        left = left.child(self.render_find_slot(p, entity));
-        left = left.child(self.render_filter_slot(true, entity)).children(self.render_columns_slot(true, p, entity));
+        if !in_bar {
+            left = left.child(self.render_find_slot(p, entity));
+            left = left.child(self.render_filter_slot(true, entity)).children(self.render_columns_slot(true, p, entity));
+        }
         // 整表筛选（服务器范围的关键字）是筛选，不是查找：单独一枚筛选标签，点 × 退回只在已读取行里查找。
-        if self.session.find_scope() == FindScope::Server && !self.session.find_text().trim().is_empty() {
+        if server_filter {
             let label = i18n::fill(&i18n::text(locale, "grid.find.serverChip"), &[("text", self.session.find_text().trim())]);
             left = left.child(
                 div()
@@ -5629,6 +5656,7 @@ impl GridPane {
 
         let tools = div()
             .id("grid-tools")
+            .test_support()
             .relative()
             .flex_none()
             .min_h(px(if table_mode { m.tools_h() } else { m.bar_h() }))
@@ -5643,8 +5671,30 @@ impl GridPane {
             .border_color(p.line_soft)
             .child(left)
             .when(!self.has_page_controls(), |this| this.child(self.render_tools_status(loading, p, entity)))
-            .child(self.render_tools_actions(p, entity));
-        tools.into_any_element()
+            .when(!in_bar, |this| this.child(self.render_tools_actions(self.tools_compact(), self.tools_compact(), p, entity)));
+        Some(tools.into_any_element())
+    }
+
+    /// 外壳每帧告知表数据页的工具画在哪里；变了返回 true。
+    pub fn set_tools_place(&mut self, place: ToolsPlace) -> bool {
+        std::mem::replace(&mut self.tools_place, place) != place
+    }
+
+    /// 工具此刻在外壳的上下文栏里。离线空表仍用自己的一行，那里还要说明为什么没有数据。
+    pub fn tools_in_bar(&self) -> bool {
+        self.tools_place == ToolsPlace::Bar && self.session.mode == GridMode::Table && self.has_page_controls()
+    }
+
+    /// 上下文栏里紧跟目标的一组：查找、筛选、列。
+    pub fn render_bar_tools(&self, p: &Palette, entity: &Entity<GridPane>) -> Vec<gpui_kit::AnyElement> {
+        let mut items = vec![self.render_find_slot(p, entity), self.render_filter_slot(true, entity)];
+        items.extend(self.render_columns_slot(true, p, entity));
+        items
+    }
+
+    /// 上下文栏靠右的一组：新增、删除行带文字，其余是图标。
+    pub fn render_bar_actions(&self, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        self.render_tools_actions(false, true, p, entity)
     }
 
     /// 查找按钮：展开时高亮；整表关键字仍生效时带计数徽标，免得把筛过的结果当成全部数据。
@@ -5767,38 +5817,43 @@ impl GridPane {
         self.export_sink = Some(export);
     }
 
-    /// 标题条里的工具。`room` 决定带不带文字；放不下时只留锁，其余由宿主收进菜单（见 `head_menu`）。
+    /// 标题条里的工具：能不能改、筛选、导出。查找、列与详情平时在宿主的“更多”菜单里（见 `head_menu`），
+    /// 有隐藏列时列按钮才露出来，免得少了几列却看不出。放不下时筛选与导出也进菜单。
     pub fn render_head_tools(&self, room: HeadRoom, p: &Palette, entity: &Entity<GridPane>) -> Vec<gpui_kit::AnyElement> {
         let labeled = room == HeadRoom::Full;
         let mut items = Vec::new();
-        if room != HeadRoom::Menu {
-            items.push(self.render_find_slot(p, entity));
-            items.push(self.render_filter_slot(labeled, entity));
-            items.extend(self.render_columns_slot(false, p, entity));
-            items.push(self.render_export_menu(labeled, entity));
-        }
         items.extend(self.render_lock(!labeled, p, entity));
         if room != HeadRoom::Menu {
-            let record = grid_icon("grid-record-toggle", IconName::PanelRight, SharedString::from(i18n::text(self.locale, "grid.record.open")), entity.clone());
-            items.push(record.selected(self.record_open).into_any_element());
+            items.push(self.render_filter_slot(labeled, entity));
+            if self.columns_in_head() {
+                items.extend(self.render_columns_slot(false, p, entity));
+            }
+            items.push(self.render_export_menu(labeled, entity));
         }
         items
     }
 
-    /// 标题条放不下工具时，宿主菜单里的同一组动作：命令、图标与文案。
-    pub fn head_menu(&self) -> [(&'static str, IconName, &'static str); 5] {
-        [
-            ("grid-find-toggle", IconName::Search, "grid.action.search"),
-            ("grid-filter-toggle", IconName::ListFilter, "grid.action.filter"),
-            ("grid-columns-open", IconName::Columns3, "grid.column.manage"),
-            ("grid-record-toggle", IconName::PanelRight, "grid.record.open"),
-            ("grid-export", IconName::ArrowDownUp, "grid.export.file"),
-        ]
+    fn columns_in_head(&self) -> bool {
+        !self.session.hidden_columns().is_empty()
     }
 
-    /// 列面板在标题条收起时没有自己的按钮：宿主把锚点放在菜单按钮上。
-    pub fn columns_anchor(&self) -> gpui_kit::AnyElement {
-        column_pick::anchor_probe(&self.picker_anchors, column_pick::ColumnPickTarget::Manage)
+    /// 宿主“更多”菜单里的表格动作：命令、图标、文案、快捷键所属命令。`packed` 时筛选与导出也在这里。
+    pub fn head_menu(&self, packed: bool) -> Vec<(&'static str, IconName, &'static str)> {
+        let mut items = vec![("grid-find-toggle", IconName::Search, "grid.action.search")];
+        if packed {
+            items.push(("grid-filter-toggle", IconName::ListFilter, "grid.action.filter"));
+        }
+        items.push(("grid-columns-open", IconName::Columns3, "grid.column.manage"));
+        items.push(("grid-record-toggle", IconName::PanelRight, if self.record_open { "grid.record.close" } else { "grid.record.open" }));
+        if packed {
+            items.push(("grid-export", IconName::ArrowDownUp, "grid.export.file"));
+        }
+        items
+    }
+
+    /// 列面板的锚点：标题条里没有列按钮时，宿主把它放在“更多”按钮上。
+    pub fn columns_anchor(&self, packed: bool) -> Option<gpui_kit::AnyElement> {
+        (packed || !self.columns_in_head()).then(|| column_pick::anchor_probe(&self.picker_anchors, column_pick::ColumnPickTarget::Manage))
     }
 
     /// 导出：复制成各种格式，或者打开导出到文件。
@@ -5996,7 +6051,7 @@ impl GridPane {
             .flex()
             .items_center()
             .gap(px(Space::SM))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
             .child(
@@ -6071,7 +6126,8 @@ impl GridPane {
             .justify_end()
             .gap(px(6.));
         status = status.children(self.render_notices(loading, p));
-        if let Some(stats) = self.session.selection_stats() {
+        // 外壳的状态栏已经写着选区统计，不在页脚再说一遍。
+        if let Some(stats) = self.session.selection_stats().filter(|_| self.tools_place == ToolsPlace::Own) {
             let cells_txt = i18n::fill(&i18n::text(locale, "grid.selection.summary"), &[("count", &stats.cells.to_string())]);
             let mut parts = vec![cells_txt];
             if let Some(non_null) = stats.non_null_count {
@@ -6239,7 +6295,7 @@ impl GridPane {
             .px(px(Space::MD))
             .py(px(Space::XXS))
             .gap(px(Space::SM))
-            .bg(p.chrome)
+            .bg(p.surface)
             .border_t_1()
             .border_color(p.line_soft)
             .child(pager)
@@ -6248,8 +6304,7 @@ impl GridPane {
     }
 
     #[inline(never)]
-    fn render_tools_actions(&self, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
-        let compact = self.tools_compact();
+    fn render_tools_actions(&self, compact: bool, structure_icon: bool, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let writable = self.session.writable();
@@ -6268,7 +6323,7 @@ impl GridPane {
             actions = actions.child(kit::vline(p)).child(self.render_copy_menu(entity));
             if let Some(sink) = self.structure_sink.clone() {
                 let label = t("ui.table.switchStructure");
-                actions = actions.child(if compact {
+                actions = actions.child(if structure_icon {
                     kit::icon_button("grid-open-structure", IconName::TableProperties, label.clone(), move |_, _, cx| sink(cx)).tooltip(label).into_any_element()
                 } else {
                     kit::tool_button("grid-open-structure", Some(IconName::TableProperties), label, move |_, _, cx| sink(cx)).into_any_element()
@@ -6345,6 +6400,8 @@ impl GridPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
+                        // 窄窗口折行时，落到第二行的主按钮仍在右侧。
+                        .justify_end()
                         .gap(px(Space::SM))
                         .child(kit::icon(if summary.failed > 0 || summary.invalid > 0 { IconName::CircleAlert } else { IconName::CircleDot }, 13., bar_accent))
                         .child(div().text_size(px(TypeScale::SM)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(p.text).child(count("grid.changes.total", total)))
@@ -6832,13 +6889,21 @@ impl GridPane {
                 }
             }))
             .child(sheet)
-            .child(kit::resize_handle("grid-record-resize", SharedString::from(i18n::text(self.locale, "grid.record.open")), self.record_dragging, p, move |_, _, cx| {
-                reset.update(cx, |pane, cx| {
-                    pane.side_width = RECORD_SIDE_DEFAULT;
-                    cx.notify();
-                });
-            }))
-            .child(self.render_record(p, m, entity, width))
+            // 详情自己有左边线：拖拽条叠在它的左内边距里，平时不画线，也不在表格与详情之间留一道空隙。
+            .child(div().relative().flex_none().h_full().child(self.render_record(p, m, entity, width)).child(
+                div().absolute().top_0().bottom_0().left_0().child(kit::resize_handle_plain(
+                    "grid-record-resize",
+                    SharedString::from(i18n::text(self.locale, "grid.record.open")),
+                    self.record_dragging,
+                    p,
+                    move |_, _, cx| {
+                        reset.update(cx, |pane, cx| {
+                            pane.side_width = RECORD_SIDE_DEFAULT;
+                            cx.notify();
+                        });
+                    },
+                )),
+            ))
     }
 
     #[inline(never)]
@@ -6859,11 +6924,14 @@ impl GridPane {
                 // 行号列后面不画竖线；用户冻结了数据列时才标出冻结的边界。
                 .fixed_cols_border(self.session.frozen_count() > 0)
                 // 横向滚动条不叠在表格上：放到表格下面单独的一条里（见 grid_hscroll_band），
-                // 滚到最底时最后一行不被它压住（ADR-8）。纵向条仍浮在右侧，末列后的留白给它让位。
-                .scrollbar_visible(true, false)
+                // 滚到最底时最后一行不被它压住（ADR-8）。纵向条同样单独占一列（见 grid_vscroll_gutter）：
+                // 不管横向滚到哪里，右边缘的数字都不在它下面。
+                .scrollbar_visible(false, false)
                 .accessibility_label("shared-grid");
             let hbar = grid_hscroll_band(&table, cx);
-            let sheet = div().flex_1().min_w(px(0.)).min_h(px(0.)).h_full().flex().flex_col().child(div().flex_1().min_h(px(0.)).child(data_table)).child(hbar);
+            let vbar = grid_vscroll_gutter(&table, row_height(m), cx);
+            let rows = div().flex_1().min_h(px(0.)).flex().child(div().flex_1().min_w(px(0.)).h_full().child(data_table)).child(vbar);
+            let sheet = div().flex_1().min_w(px(0.)).min_h(px(0.)).h_full().flex().flex_col().child(rows).child(hbar);
             let content = if self.record_open {
                 self.render_with_record(sheet, p, m, entity, cx)
             } else {
@@ -7535,22 +7603,35 @@ impl GridPane {
                             div()
                                 .flex_none().flex().flex_wrap()
                                 .items_center()
+                                .justify_end()
                                 .gap(px(8.))
                                 .child(
                                     div()
                                         .id("grid-preview-hint")
+                                        .test_support()
                                         .flex_1()
-                                        .min_w_0()
+                                        // 按钮多时提示自己占一行，不被挤成一字一行。
+                                        .min_w(px(PREVIEW_HINT_MIN_W))
                                         .child(kit::muted(t(self.preview_hint_key()), p)),
                                 )
-                                .when(unverified, |this| {
-                                    this.when(self.session.mode == GridMode::Table, |this| {
-                                        this.child(kit::secondary_button("grid-outcome-refresh", Some(IconName::RefreshCw), t("grid.commit.refreshCheck"), pane_click(entity, "grid-refresh")))
-                                    })
-                                    .child(kit::secondary_button("grid-outcome-verified", None, t("grid.commit.markVerified"), pane_click(entity, "grid-outcome-verified")))
-                                })
-                                .child(grid_button("grid-preview-cancel", false, t("grid.preview.cancel"), busy, false, entity.clone()))
-                                .child(grid_button("grid-preview-confirm", true, confirm_label, busy, unverified, entity.clone())),
+                                // 按钮是一组：放不下时整组换到下一行，不把“确认写入”单独甩下去。
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(Space::MD))
+                                        .when(unverified, |this| {
+                                            this.when(self.session.mode == GridMode::Table, |this| {
+                                                this.child(kit::secondary_button("grid-outcome-refresh", Some(IconName::RefreshCw), t("grid.commit.refreshCheck"), pane_click(entity, "grid-refresh")))
+                                            })
+                                            .child(kit::secondary_button("grid-outcome-verified", None, t("grid.commit.markVerified"), pane_click(entity, "grid-outcome-verified")))
+                                        })
+                                        .child(grid_button("grid-preview-cancel", false, t("grid.preview.cancel"), busy, false, entity.clone()))
+                                        .child(grid_button("grid-preview-confirm", true, confirm_label, busy, unverified, entity.clone())),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -8148,10 +8229,53 @@ fn column_disabled_item(
 }
 
 
-/// 末列之后的留白：纵向滚动条浮在表格右缘（宽 [`Scrollbar::width`]），再多留 8px，
-/// 横向滚到最右时末列（含右对齐的数字）既不贴边也不被滚动条盖住（ADR-8）。
+/// 末列之后的留白：横向滚到最右时末列（含右对齐的数字）不贴边。纵向滚动条另占一列，不在这段留白里。
 pub(crate) fn grid_trailing_gap() -> gpui_kit::Pixels {
-    gpui_kit::component::scroll::Scrollbar::width() + px(8.)
+    px(Space::MD)
+}
+
+/// 表格右侧的纵向滚动条列：行放不下时才出现，宽度等于滚动条，表格因此变窄，不会被它盖住。
+/// 顶上一段与表头同高、接着表头的分隔线，滚动条只对着数据行。
+fn grid_vscroll_gutter(table: &Entity<TableState<SheetDelegate>>, header: Pixels, cx: &App) -> gpui_kit::AnyElement {
+    use gpui_kit::component::scroll::Scrollbar;
+    let handle = table.read(cx).vertical_scroll_handle.clone();
+    // 与横向条带同理：是否溢出要画完才知道，变了再画一帧。两条都只会让对方更需要出现，不会来回跳。
+    let overflows = |handle: &gpui_kit::UniformListScrollHandle| f32::from(handle.0.borrow().base_handle.max_offset().y) > 1.;
+    let overflowing = overflows(&handle);
+    let probe = {
+        let handle = handle.clone();
+        let table = table.downgrade();
+        gpui_kit::canvas(
+            move |_, _, cx| {
+                if overflows(&handle) != overflowing {
+                    let table = table.clone();
+                    cx.defer(move |cx| {
+                        let owner = table.upgrade().and_then(|table| table.read(cx).delegate().owner.clone());
+                        if let Some(pane) = owner.and_then(|owner| owner.upgrade()) {
+                            pane.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_0()
+    };
+    if !overflowing {
+        return probe.into_any_element();
+    }
+    div()
+        .id("grid-vscroll")
+        .debug_selector(|| "grid-vscroll".to_owned())
+        .flex_none()
+        .w(Scrollbar::width())
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(div().flex_none().h(header).bg(cx.theme().table_head).border_b_1().border_color(cx.theme().border))
+        .child(div().relative().flex_1().min_h(px(0.)).child(Scrollbar::vertical(&handle).id("grid-vscroll-bar").viewport_from_layout().max_fps(60)))
+        .child(probe)
+        .into_any_element()
 }
 
 /// 表格下方的横向滚动条带：高度等于滚动条宽度，左侧让出冻结列（它们不随横向滚动）。
@@ -8681,7 +8805,6 @@ impl TableDelegate for SheetDelegate {
     }
 
     fn render_last_empty_col(&mut self, _: &mut Window, _: &mut Context<TableState<Self>>) -> impl IntoElement {
-        // 组件默认只留 12px，比浮在右缘的纵向滚动条（16px）还窄：滚到最右时末列被它压住。
         div().id("grid-trailing-gap").debug_selector(|| "grid-trailing-gap".to_owned()).w(grid_trailing_gap()).h_full().flex_shrink_0()
     }
 
@@ -8727,7 +8850,8 @@ impl TableDelegate for SheetDelegate {
                     .min_w(px(0.))
                     .flex_shrink(1.)
                     .truncate()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    // 界面字体没有 500 这一档，列名用半粗才与数据分得出层级。
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(if sorted.is_some() || self.focus_ring.is_some_and(|(_, col)| logical == col) { p.accent_text } else { p.text })
                     .child(SharedString::from(name)),
             )
@@ -10542,8 +10666,8 @@ mod pane_tests {
         });
     }
 
-    /// ADR-8：宽表横向滚到最右、纵向滚到最底时，末列右侧留出比浮动纵向滚动条更宽的空隙，
-    /// 横向滚动条在表格下方单独一条，不压住最后一行。
+    /// ADR-8：两条滚动条各占一条，不管横向滚到哪里，格子都画在纵向滚动条左边；滚到最右时末列不贴边，
+    /// 滚到最底时最后一行不被横向滚动条压住。
     #[gpui_kit::test]
     fn wide_table_scrolled_to_the_end_keeps_last_column_and_row_clear_of_scrollbars(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
@@ -10563,7 +10687,14 @@ mod pane_tests {
         })
         .unwrap();
         let mut visual = VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| window.render_frame(cx));
         let body = visual.debug_bounds("grid-body").expect("网格主体");
+        let bar = gpui_kit::component::scroll::Scrollbar::width();
+        // 还没横向滚动时就已经让位：表格的可视区到滚动条为止。
+        let rail = visual.debug_bounds("grid-vscroll").expect("行放不下时有纵向滚动条列");
+        assert_eq!(rail.size.width, bar);
+        let viewport = visual.update(|_, cx| pane.read(cx).table.read(cx).horizontal_scroll_handle.bounds());
+        assert!(viewport.size.width > px(0.) && viewport.right() <= rail.left() + px(0.5), "表格可视区 {viewport:?} 不伸到滚动条 {rail:?} 下面");
         // 先横向、再纵向各滚到底：滚轮增量远大于内容，由视口夹到最大偏移。
         for delta in [gpui_kit::point(px(-100_000.), px(0.)), gpui_kit::point(px(0.), px(-100_000.))] {
             visual.simulate_event(gpui_kit::ScrollEvent { position: body.center(), delta: gpui_kit::ScrollDelta::Pixels(delta), ..Default::default() });
@@ -10576,10 +10707,8 @@ mod pane_tests {
         let cell = visual.debug_bounds(cell_selector).expect("末行末列格子已滚进视野");
         let gap = visual.debug_bounds("grid-trailing-gap").expect("末列后的留白");
         let band = visual.debug_bounds("grid-hscroll").expect("表格下方的横向滚动条带");
-        let bar = gpui_kit::component::scroll::Scrollbar::width();
-        assert!(gap.size.width >= bar + px(8.), "留白比滚动条宽：{:?}", gap.size.width);
-        // 留白起点就是末列（含格内边距）的右缘：它必须在浮动纵向滚动条占的那一条左边。
-        assert!(gap.left() <= body.right() - bar, "末列不在浮动纵向滚动条下面：列右缘 {:?} 网格右缘 {:?}", gap.left(), body.right());
+        assert_eq!(gap.size.width, grid_trailing_gap());
+        assert!(gap.right() <= rail.left() + px(0.5), "末列和留白都在滚动条左边：{gap:?} {rail:?}");
         assert!(cell.right() <= gap.left() + px(0.5), "末列之后紧跟留白");
         assert!(cell.bottom() <= band.top() + px(0.5), "最后一行不被横向滚动条压住：cell {:?} band {:?}", cell.bottom(), band.top());
         assert_eq!(band.size.height, bar, "横向条带高度就是滚动条宽度");
@@ -13376,13 +13505,13 @@ mod workbench_tests {
     /// 三档宽度（1360/900/640）下即使列宽总和远大于窗口，网格正文也不会撑出窗口。
     #[gpui_kit::test]
     fn grid_geometry_comes_from_tokens_and_stays_inside_three_widths(cx: &mut TestAppContext) {
-        // token：紧凑 24 / 标准 28 / 宽松 36，内边距是分栏内边距的一半。
+        // token：紧凑 24 / 标准 28 / 宽松 36，内边距比分栏内边距小一档。
         for (metrics, expected) in [(kit::Metrics::compact(), 24.), (kit::Metrics::standard(), 28.), (kit::Metrics::relaxed(), 36.)] {
             assert_eq!(row_height(metrics), px(expected), "行高跟密度走");
             let pad = cell_padding(metrics);
             assert_eq!((pad.top, pad.bottom), (px(0.), px(0.)), "上下由行高与居中决定");
             assert_eq!(pad.left, pad.right, "左右内边距对称");
-            assert_eq!(pad.left, px(metrics.pane_pad() / 2.), "内边距按密度算，不是裸数字");
+            assert_eq!(pad.left, px(metrics.pane_pad() - kit::Space::XXS), "内边距按密度算，不是裸数字");
         }
         assert_ne!(kit::Palette::light().selection, kit::Palette::dark().selection, "两套主题的选中底色不同");
         assert_ne!(kit::Palette::light().chrome, kit::Palette::dark().chrome, "表头底色也随主题变");
@@ -13415,7 +13544,7 @@ mod workbench_tests {
     #[gpui_kit::test]
     fn density_and_theme_reach_the_rendered_grid(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
-        for (metrics, expected) in [(kit::Metrics::compact(), 5.), (kit::Metrics::standard(), 6.), (kit::Metrics::relaxed(), 8.)] {
+        for (metrics, expected) in [(kit::Metrics::compact(), 8.), (kit::Metrics::standard(), 10.), (kit::Metrics::relaxed(), 14.)] {
             cx.update(|cx| {
                 metrics.publish(cx);
             });

@@ -459,6 +459,9 @@ fn modifiers_do_not_hide_a_computed_column() {
         ("sqlserver", "SELECT DISTINCT TOP 5 PERCENT label AS id, label FROM orders", None),
         ("mysql", "SELECT SQL_NO_CACHE id, 'x' AS label FROM orders", Some(vec!["id"])),
         ("mysql", "SELECT HIGH_PRIORITY id, label FROM orders", Some(vec!["id", "label"])),
+        // MySQL 里 SQL_CACHE 是列名，id 是它的别名，不是主键；MariaDB 里才是修饰词。
+        ("mysql", "SELECT SQL_CACHE id, label FROM orders", None),
+        ("mariadb", "SELECT SQL_CACHE id, label FROM orders", Some(vec!["id", "label"])),
         ("postgres", "SELECT high_priority id, label FROM orders", None),
         ("sqlite", "SELECT top id, label FROM orders", None),
     ] {

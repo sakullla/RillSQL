@@ -2469,7 +2469,9 @@ impl SharedGrid {
                 self.applied = FilterSource::Visual;
             }
             FilterMode::Sql => {
-                self.applied = FilterSource::Sql;
+                // 等这次读取时已经换回可视化、而且两者等价：来源同样回到可视化条件。
+                let same = self.filter_mode == FilterMode::Visual && self.is_generated(&pending.expression);
+                self.applied = if same { FilterSource::Visual } else { FilterSource::Sql };
                 self.applied_sql = pending.expression;
             }
         }
@@ -2628,12 +2630,26 @@ impl SharedGrid {
     }
 
     /// 一次读取发出去了：记下它带着的可视化条件，与 `page_request` 取的是同一份。
+    /// 直接表达式就是由已应用条件生成的那一句时也算带着它们：读取途中换回可视化，落地的行不必再筛。
     pub fn note_read(&mut self) {
-        self.reading_filters = match &self.pending_filter {
-            Some(pending) if pending.mode == FilterMode::Visual => pending.drafts.clone(),
-            None if self.applied == FilterSource::Visual => self.applied_filters.clone(),
-            _ => Vec::new(),
+        let sql = match &self.pending_filter {
+            Some(pending) if pending.mode == FilterMode::Visual => {
+                self.reading_filters = pending.drafts.clone();
+                return;
+            }
+            Some(pending) => pending.expression.as_str(),
+            None if self.applied == FilterSource::Visual => {
+                self.reading_filters = self.applied_filters.clone();
+                return;
+            }
+            None => self.applied_sql.as_str(),
         };
+        self.reading_filters = if self.is_generated(sql) { self.applied_filters.clone() } else { Vec::new() };
+    }
+
+    /// 这句表达式与已应用的可视化条件等价。
+    fn is_generated(&self, sql: &str) -> bool {
+        self.generate_sql().is_ok_and(|generated| generated.trim() == sql.trim())
     }
 
     /// 读取请求。条件非法时返回原因：调用方不能发出这条查询，也不能清掉旧结果。
@@ -7302,7 +7318,8 @@ pub(crate) fn text_width_estimate(text: &str, half: f32) -> f32 {
 
 pub(crate) fn estimate_width<'a>(column: &GridColumn, values: impl Iterator<Item = Option<&'a str>>) -> f32 {
     // 表头按实际渲染的缩写（type_abbr）计算：单元格内边距 + 列名 + 类型徽标 + 主键图标，既不虚宽也不裁切类型字形。
-    let mut header = text_width_estimate(&column.name, 8.0) + 28.0;
+    // 列名多是小写字母，半粗实测约 7.3px 一字；估宽了首屏就会少放半列。
+    let mut header = text_width_estimate(&column.name, 7.4) + 28.0;
     let abbr = type_abbr(&column.type_name);
     if !abbr.is_empty() {
         header += text_width_estimate(&abbr, 6.8) + 16.0;
@@ -10717,6 +10734,64 @@ mod filter_model_tests {
         grid.set_filter("name", "eq", "ANN");
         grid.apply_filters(false).unwrap();
         assert_eq!(grid.loaded_len(), 1);
+    }
+
+    /// SQL 条件的读取还没回来就换回等价的可视化条件：整页替换和续读落地的行都是数据库筛好的，不在本地重筛。
+    #[test]
+    fn switching_back_during_a_sql_read_keeps_the_rows_the_database_chose() {
+        let ids = |grid: &SharedGrid| grid.rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+        let land = |grid: &mut SharedGrid| {
+            let rows = vec![row_of("1", vec![Some("1"), Some("Ann")]), row_of("2", vec![Some("2"), Some("ANN")])];
+            let (columns, schema) = (grid.columns.clone(), grid.schema.clone());
+            grid.commit_applied_filter();
+            grid.replace_fetched(columns, rows, 0, None, true, schema);
+        };
+        let start = || {
+            let mut grid = customers();
+            grid.set_filter("name", "eq", "ann");
+            grid.apply_filters(true).unwrap();
+            grid.note_read();
+            land(&mut grid);
+            grid.switch_filter_mode(FilterMode::Sql).unwrap();
+            grid.apply_filters(true).unwrap();
+            grid.note_read();
+            grid
+        };
+        // 第一次按 SQL 读取的途中换回。
+        let mut grid = start();
+        grid.switch_filter_mode(FilterMode::Visual).unwrap();
+        land(&mut grid);
+        assert_eq!((ids(&grid), grid.applied_source()), (vec!["1".to_owned(), "2".to_owned()], FilterSource::Visual));
+
+        // SQL 已生效，刷新的途中换回；随后续读。
+        let mut grid = start();
+        land(&mut grid);
+        assert_eq!(grid.applied_source(), FilterSource::Sql);
+        grid.note_read();
+        grid.switch_filter_mode(FilterMode::Visual).unwrap();
+        land(&mut grid);
+        assert_eq!(ids(&grid), ["1", "2"]);
+        grid.switch_filter_mode(FilterMode::Sql).unwrap();
+        grid.apply_filters(true).unwrap();
+        grid.note_read();
+        land(&mut grid);
+        grid.note_read();
+        grid.switch_filter_mode(FilterMode::Visual).unwrap();
+        grid.append_page(vec![row_of("5", vec![Some("5"), Some("aNN")])], None, false);
+        assert_eq!(ids(&grid), ["1", "2", "5"]);
+
+        // 手写的表达式不等价：不能当成按可视化条件筛过。
+        let mut grid = start();
+        land(&mut grid);
+        grid.set_filter_sql("id > 0");
+        grid.apply_filters(true).unwrap();
+        grid.note_read();
+        land(&mut grid);
+        assert_eq!(grid.applied_source(), FilterSource::Sql);
+        grid.set_filter_sql("");
+        grid.switch_filter_mode(FilterMode::Visual).unwrap();
+        grid.apply_filters(false).unwrap();
+        assert!(ids(&grid).is_empty(), "只剩本地判断，没有与 ann 逐字相同的行");
     }
 
     #[test]

@@ -69,6 +69,8 @@ pub struct TabSpec {
     pub spinner: Option<AnyView>,
     /// 页签形态：面板子页签或融合顶栏工作区页签。
     pub style: TabStyle,
+    /// 不画类型图标：同一排页签都是同一类东西时，图标不说明任何事。
+    pub plain: bool,
 }
 
 impl TabSpec {
@@ -89,7 +91,14 @@ impl TabSpec {
             pinned: None,
             spinner: None,
             style: TabStyle::Panel,
+            plain: false,
         }
+    }
+
+    /// 只有文字，不画类型图标。
+    pub fn plain(mut self, plain: bool) -> Self {
+        self.plain = plain;
+        self
     }
 
     /// 切换为融合顶栏工作区页签样式。
@@ -269,10 +278,10 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
             this.child(if workspace {
                 mark.left(px(Space::XS)).top(px(Space::SM)).bottom(px(Space::SM)).w(px(TAB_MARK_H))
             } else {
-                mark.left(px(Space::MD)).right(px(Space::MD)).bottom_0().h(px(TAB_MARK_H))
+                mark.left(px(TAB_PAD_L)).right(px(TAB_PAD_R)).bottom_0().h(px(TAB_MARK_H))
             })
         })
-        .child(leading)
+        .when(!spec.plain, |this| this.child(leading))
         .child(
             kit::control_text(title, TypeScale::SM, weight, tone)
                 .id(ElementId::Name(SharedString::from(format!("{}-title", spec.id))))

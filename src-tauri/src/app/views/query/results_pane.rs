@@ -416,7 +416,7 @@ impl QueryPane {
             .into_any_element()
     }
 
-    /// 结果头右端：全屏与收起直接可点，固定、分栏方向与复制收在菜单里。
+    /// 结果头右端：全屏与收起直接可点，表格的查找、列、详情与固定、分栏方向、复制收在菜单里。
     #[inline(never)]
     pub(super) fn render_view_actions(&self, entity: &Entity<QueryPane>, cx: &App) -> [AnyElement; 3] {
         let locale = self.locale;
@@ -486,9 +486,10 @@ impl QueryPane {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let menu_entity = entity.clone();
-        // 标题条放不下的表格工具排在菜单最前面；列面板也从这个按钮下面展开。
-        let packed = self.grid_on_screen() && self.head_room() == HeadRoom::Menu;
-        let anchor = packed.then(|| self.grid.read(cx).columns_anchor());
+        // 不常用的表格工具排在菜单最前面，标题条放不下时筛选与导出也在这里；列面板从这个按钮下面展开。
+        let on_grid = self.grid_on_screen();
+        let packed = self.head_room() == HeadRoom::Menu;
+        let anchor = on_grid.then(|| self.grid.read(cx).columns_anchor(packed)).flatten();
         let button = kit::inline_menu_button("query-results-more")
             .icon(IconName::Ellipsis)
             .tooltip(t("query.results.more"))
@@ -519,14 +520,16 @@ impl QueryPane {
                     .disabled(disabled)
                     .on_click(move |_, _, cx| entity.update(cx, |pane, cx| pane.command(command, cx)))
                 };
-                let menu = if packed {
-                    pane.grid.read(cx).head_menu().into_iter().fold(menu, |menu, (command, icon, key)| {
+                let menu = if on_grid {
+                    pane.grid.read(cx).head_menu(packed).into_iter().fold(menu, |menu, (command, icon, key)| {
                         let grid = pane.grid.clone();
                         let label = SharedString::from(i18n::text(locale, key));
+                        let chord = crate::app::keymap::shortcut(if command == "grid-find-toggle" { "grid-find" } else { command })
+                            .map(|shortcut| SharedString::from(crate::app::keymap::display_chord(shortcut.chord())));
                         menu.item(
                             PopupMenuItem::element(move |_, cx| {
                                 let p = Palette::of(cx);
-                                kit::popup_menu_row(Some(icon), label.clone(), None, false, &p).id(command).test_support().aria_label(label.clone())
+                                kit::popup_menu_row(Some(icon), label.clone(), chord.clone(), false, &p).id(command).test_support().aria_label(label.clone())
                             })
                             .on_click(move |_, _, cx| {
                                 grid.update(cx, |grid, cx| {

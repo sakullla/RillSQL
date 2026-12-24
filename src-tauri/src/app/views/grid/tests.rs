@@ -622,13 +622,14 @@ fn tab_through_a_wide_new_row_keeps_the_cell_fully_visible(cx: &mut TestAppConte
         visual.update(|_, cx| assert!(pane.read(cx).editing(), "第 {step} 列在编辑"));
         visual.update(|window, cx| window.render_frame(cx));
         let body = visual.debug_bounds("grid-body").expect("网格主体");
+        // 有纵向滚动条时，可视区到它为止。
+        let right = visual.debug_bounds("grid-vscroll").map_or(body.right(), |rail| rail.left());
         let number_selector: &'static str = format!("grid-cell-{row}-0").leak();
         let number = visual.debug_bounds(number_selector).expect("行号格");
         let selector: &'static str = format!("grid-cell-{row}-{}", step + 1).leak();
         let cell = visual.debug_bounds(selector).unwrap_or_else(|| panic!("第 {step} 列的格子画出来了"));
-        let bar = gpui_kit::component::scroll::Scrollbar::width();
         assert!(cell.left() >= number.right() - px(0.5), "第 {step} 列没有钻到固定的行号列下面：{cell:?} {number:?}");
-        assert!(cell.right() <= body.right() - bar + px(0.5), "第 {step} 列右缘完整可见：{cell:?} {body:?}");
+        assert!(cell.right() <= right + px(0.5), "第 {step} 列右缘完整可见：{cell:?} {body:?}");
         assert!(number.right() <= body.left() + px(72.), "行号列固定在左侧：{number:?} {body:?} {cell:?}");
         visual.update(|window, cx| {
             window.input(&format!("v{step}"), cx);

@@ -772,7 +772,7 @@ impl SqlEditor {
             stale_lint: 0,
             stale_completion: 0,
             folded_lines: 0,
-            font_size: 13.0,
+            font_size: 14.0,
             theme: "auto".to_owned(),
             _subscription: subscription,
             _accept_tab: accept_tab,
@@ -2848,7 +2848,7 @@ mod tests {
     fn font_size_and_theme_follow_settings(cx: &mut TestAppContext) {
         let (window, editor) = open(cx);
         cx.update(|cx| {
-            assert_eq!(editor.read(cx).font_size(), 13);
+            assert_eq!(editor.read(cx).font_size(), 14);
             assert_eq!(editor.read(cx).theme(), "auto");
             editor.update(cx, |editor, _| {
                 editor.set_font_size(20);

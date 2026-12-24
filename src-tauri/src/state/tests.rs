@@ -306,8 +306,34 @@ fn session_work_item_spec_round_trips_and_old_state_without_it_still_parses() {
 fn comfortable_density_normalizes_and_unknown_shell_values_do_not_stick() {
     let shell = shell_from_legacy(&json!({"density": "comfortable", "editorTheme": "nope", "locale": "fr"})).unwrap();
     assert_eq!(shell.density, "standard");
+    assert_eq!(shell.editor_font, 13, "旧数据缺字号时按旧版默认");
     assert_eq!(shell.editor_theme, "studio");
     assert_eq!(shell.locale, "zh-CN");
+}
+
+/// 新安装按新默认显示；旧版数据缺字段或认不出时仍按旧版的紧凑与 13，不跟着新默认变。
+#[test]
+fn new_installs_and_legacy_data_keep_their_own_defaults() {
+    let fresh = ShellSettings::default();
+    assert_eq!((fresh.density.as_str(), fresh.editor_font), ("standard", 14));
+    for old in [json!({}), json!({"density": "nope", "editorFont": "big"}), json!({"density": 3, "editorFont": null})] {
+        let shell = shell_from_legacy(&old).unwrap();
+        assert_eq!((shell.density.as_str(), shell.editor_font), ("compact", 13), "{old}");
+    }
+    let kept = shell_from_legacy(&json!({"density": "relaxed", "editorFont": 16})).unwrap();
+    assert_eq!((kept.density.as_str(), kept.editor_font), ("relaxed", 16));
+}
+
+/// 已保存的紧凑与 13 就是用户的设置：重启后原样，不因为等于旧默认值而换掉。
+#[tokio::test]
+async fn a_saved_compact_density_and_font_survive_a_restart() {
+    let dir = temp_dir("saved-compact");
+    let store = StateStore::new(&dir);
+    let state = AppState::new(ShellSettings { density: "compact".into(), editor_font: 13, ..Default::default() }, SessionState::default());
+    store.save(&state).await.unwrap();
+    let back = StateStore::new(&dir).load().await.unwrap();
+    assert_eq!((back.shell.density.as_str(), back.shell.editor_font), ("compact", 13));
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

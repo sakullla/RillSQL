@@ -308,6 +308,8 @@ mod select_modifier_tests {
             ("sqlserver", " topic FROM t", "topic FROM t"),
             ("mysql", " DISTINCT SQL_CALC_FOUND_ROWS STRAIGHT_JOIN id FROM t", "id FROM t"),
             ("mariadb", " HIGH_PRIORITY SQL_CACHE id FROM t", "id FROM t"),
+            ("mysql", " SQL_CACHE id FROM t", "SQL_CACHE id FROM t"),
+            ("mysql", " SQL_NO_CACHE SQL_CACHE id FROM t", "SQL_CACHE id FROM t"),
             ("mysql", " sql_no_cache, id FROM t", "sql_no_cache, id FROM t"),
             ("mysql", " SQL_NO_CACHE sql_cache AS id FROM t", "sql_cache AS id FROM t"),
             ("mysql", " sql_buffer_result.id FROM t", "sql_buffer_result.id FROM t"),

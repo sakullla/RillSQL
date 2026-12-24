@@ -14,10 +14,11 @@ pub(in crate::adapters) struct MysqlSyntax {
 pub(in crate::adapters) const MYSQL_SYNTAX: MysqlSyntax = MysqlSyntax { mariadb: false };
 pub(in crate::adapters) const MARIADB_SYNTAX: MysqlSyntax = MysqlSyntax { mariadb: true };
 
-/// SELECT 与列项之间允许出现的修饰词。
+/// SELECT 与列项之间允许出现的修饰词。`SQL_CACHE` 只有 MariaDB 还认得，MySQL 8 里它是普通标识符，
+/// `SELECT SQL_CACHE id` 是把 `SQL_CACHE` 列命名为 id：放在最后，MySQL 取用时去掉。
 const SELECT_MODIFIERS: &[&str] = &[
     "ALL", "DISTINCT", "DISTINCTROW", "HIGH_PRIORITY", "STRAIGHT_JOIN", "SQL_SMALL_RESULT", "SQL_BIG_RESULT", "SQL_BUFFER_RESULT",
-    "SQL_CACHE", "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS",
+    "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS", "SQL_CACHE",
 ];
 
 impl SqlSyntax for MysqlSyntax {
@@ -36,7 +37,7 @@ impl SqlSyntax for MysqlSyntax {
 
     /// 除 DISTINCT 外还有一组可任意组合的优化与缓存修饰词。
     fn skip_select_modifiers<'a>(&self, list: &'a str) -> &'a str {
-        skip_words(list, SELECT_MODIFIERS)
+        skip_words(list, if self.mariadb { SELECT_MODIFIERS } else { &SELECT_MODIFIERS[..SELECT_MODIFIERS.len() - 1] })
     }
 
     /// MySQL 词法把 `_binary`、`_utf8mb4` 等读作字符集引导符；下划线开头一律加引号。

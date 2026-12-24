@@ -416,7 +416,10 @@ async fn apply_cell(
         view.update(cx, |view, cx| {
             view.perform(cell.locale_command(), cx);
             view.perform(if cell.dark { "theme-dark" } else { "theme-light" }, cx);
-            view.perform(cell.density_command(), cx);
+            // “default” 不动密度：画的就是没有任何已保存设置时的样子。
+            if cell.density != "default" {
+                view.perform(cell.density_command(), cx);
+            }
         });
     });
     for _ in 0..4 {
@@ -1937,6 +1940,8 @@ async fn run_case(
         }
         .metrics();
         ensure!(rendered.2 == expected_density, "{stem}: 渲染密度指标没有切到 {}", cell.density);
+        let font = cx.update(|cx| view.read(cx).model.settings.to_settings().editor_font);
+        ensure!(cell.density != "default" || font == 14, "{stem}: 新安装的编辑器字号是 {font}");
         let status_height_ok = (f32::from(rendered.3) - expected_density.status_h).abs() <= 0.75;
         ensure!(
             status_height_ok,
@@ -2104,8 +2109,22 @@ fn workspace_core_ux_offscreen_matrix() {
                 }
             }
 
+            // 全新安装：不下发密度与字号，确认默认值就是标准密度、14 号编辑器字体。
+            for dark in [false, true] {
+                let cell = UxCell { locale: "zh", width: 1360., height: 900., density: "default", preset: ThemePreset::Studio, dark };
+                for name in pages::FRESH_SCENES {
+                    let stem = format!("ux-fresh-{name}_{}", cell.tag());
+                    if skip(&stem) {
+                        continue;
+                    }
+                    println!("UX RUN {stem}");
+                    let result = run_case(cx, &page_fixture, &out_for_run, &stem, cell, Scenario::Page(name)).await;
+                    let _ = record(stem, 1, result, &mut report_lines);
+                }
+            }
+
             let files = UX_FILES.load(Ordering::Relaxed);
-            let page_runs = (pages::cells().len() * pages::SCENES.len()) as u32;
+            let page_runs = (pages::cells().len() * pages::SCENES.len() + 2 * pages::FRESH_SCENES.len()) as u32;
             let base_count = base_scenario_list().len();
             let base_shots: u32 = base_scenario_list().iter().map(|(_, _, count)| count).sum();
             let expected_scenarios = (base_cells().len() * base_count) as u32 + 32 + 24 + 26 + page_runs;
@@ -2300,6 +2319,9 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("sidebar-history", &["sidebar", "sidebar-history", "cmd-activity-history"]),
     ("sidebar-collapsed", &["top-sidebar", "top-menu", "top-search"]),
 ];
+
+/// “全新安装”另拍的场景。
+pub(super) const FRESH_SCENES: [&str; 2] = ["query-results-rich", "table-rich"];
 
 /// 页面基线格：1360 宽中文深浅色是改造前后的对照图，另两格守住窄窗与英文。
 pub(super) fn cells() -> [UxCell; 4] {

@@ -5380,7 +5380,7 @@ fn public_settings_reach_the_query_pane_without_a_restart(cx: &mut gpui_kit::Tes
     cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
     cx.update(|cx| {
         let query = view.read(cx).query.read(cx);
-        assert_eq!(query.editor_font(), 14, "font-up 应下发到 QueryPane");
+        assert_eq!(query.editor_font(), 15, "font-up 应下发到 QueryPane");
         assert_eq!(query.editor_theme(), "linen");
         assert_eq!(crate::ui::kit::active_preset(cx), crate::ui::kit::ThemePreset::Linen);
         assert_eq!(query.page_size(), 150);
@@ -6727,6 +6727,65 @@ fn two_sqlite_connections(
     (window, view, dir)
 }
 
+/// 新安装的首帧就是标准密度，与设置一致，不会先画成紧凑再跳。
+#[gpui_kit::test]
+fn the_first_frame_uses_the_same_density_as_the_settings(cx: &mut gpui_kit::TestAppContext) {
+    use crate::ui::kit::Metrics;
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-first-frame-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1360., 800.);
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(Metrics::of(cx), Metrics::standard(), "还没画第一帧就已经是默认档");
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).metrics(), Metrics::standard());
+        assert_eq!(Metrics::of(cx), view.read(cx).model.shell.density.metrics(), "首帧与设置一致");
+        assert_eq!(f32::from(window.find("status").bounds().size.height), Metrics::standard().status_h);
+        assert_eq!(view.read(cx).query.read(cx).editor_font(), 14);
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 已保存紧凑与 13 的用户，启动后界面就是紧凑与 13。
+#[gpui_kit::test]
+fn a_saved_compact_density_reaches_the_window_after_start(cx: &mut gpui_kit::TestAppContext) {
+    use crate::ui::kit::Metrics;
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-saved-compact-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    let saved = crate::state::ShellSettings { density: "compact".into(), editor_font: 13, ..Default::default() };
+    let state = crate::state::AppState::new(saved, crate::state::SessionState::default());
+    super::jobs::runtime().block_on(services.save_state(&state)).unwrap();
+    let (window, view) = open_workbench_sized(cx, services, true, 1360., 800.);
+    let started = std::time::Instant::now();
+    loop {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        let (density, font) = cx.update(|cx| (Metrics::of(cx), view.read(cx).query.read(cx).editor_font()));
+        if (density, font) == (Metrics::compact(), 13) {
+            break;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "已保存的紧凑与 13 没有生效：{density:?} {font}");
+        std::thread::park_timeout(std::time::Duration::from_millis(25));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 状态文件损坏：用新安装的默认值启动并提示，之后的写盘也不覆盖原文件。
+#[tokio::test]
+async fn a_damaged_state_file_starts_with_new_defaults_and_is_not_overwritten() {
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-damaged-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = services_at(&dir);
+    std::fs::write(services.state.path(), b"{ not json").unwrap();
+    let startup = super::model::load_startup(&services, None, crate::state::Platform::Windows).await;
+    assert_eq!((startup.state.shell.density.as_str(), startup.state.shell.editor_font), ("standard", 14));
+    assert_eq!(startup.warning_key, Some("shell.state.malformed"));
+    assert!(super::model::persist_state(&services, &startup.state).await.is_err());
+    assert_eq!(std::fs::read(services.state.path()).unwrap(), b"{ not json");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 启动后的外壳要同时读到连接列表和目录对象，资源管理器才会真的画出行。
 fn wait_for_shell_ready(
     cx: &mut gpui_kit::TestAppContext,
@@ -7817,15 +7876,15 @@ fn locale_theme_and_density_refresh_existing_inputs_tree_and_palette(cx: &mut gp
         })
         .unwrap();
     assert!(dark, "theme-dark 要立即作用到已渲染界面");
-    // 默认紧凑（规范 S9）；切到标准后已有树行变高（树 23 -> 30）。
-    cx.update(|cx| view.update(cx, |view, cx| view.perform("density-standard", cx)));
-    let standard_height = cx
+    // 新安装默认标准；切到紧凑后已有树行变矮（树 28 -> 23）。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("density-compact", cx)));
+    let compact_height = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
             f32::from(window.find(gpui_kit::SharedString::from(format!("nav-{group}"))).bounds().size.height)
         })
         .unwrap();
-    assert!(standard_height > zh_height, "密度切换要改变已有树行高度：{zh_height} -> {standard_height}");
+    assert!(compact_height < zh_height, "密度切换要改变已有树行高度：{zh_height} -> {compact_height}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7946,14 +8005,14 @@ fn query_log_side_panel_and_record_view_follow_locale_theme_and_density(cx: &mut
     assert_eq!(dark.colors, Some(dark.palette), "消息页/右侧面板立即换成深色底色");
     assert_eq!(dark.record, en.record, "记录视图在主题切换后仍在");
 
-    // 默认是紧凑密度（规范 S9）；切到标准后行高与控件高都变大（标准 行 32 / 控件 30）。
-    assert_eq!(dark.side_mode_h, crate::ui::kit::Metrics::compact().control_h, "默认紧凑：分段控件取紧凑控件高");
-    cx.update(|cx| view.update(cx, |view, cx| view.perform("density-standard", cx)));
-    let standard = seen(cx);
-    assert!(standard.log_row_h > dark.log_row_h, "密度切换要改变消息行高：{} -> {}", dark.log_row_h, standard.log_row_h);
-    assert!(standard.side_mode_h > dark.side_mode_h, "密度切换要改变右侧分段控件高度：{} -> {}", dark.side_mode_h, standard.side_mode_h);
-    assert_eq!(standard.side_mode_h, crate::ui::kit::Metrics::standard().control_h, "分段控件取标准控件高");
-    assert_eq!(standard.record, en.record, "记录视图在密度切换后仍在");
+    // 新安装默认是标准密度；切到紧凑后行高与控件高都变小（紧凑 行 26 / 控件 26）。
+    assert_eq!(dark.side_mode_h, crate::ui::kit::Metrics::standard().control_h, "默认标准：分段控件取标准控件高");
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("density-compact", cx)));
+    let compact = seen(cx);
+    assert!(compact.log_row_h < dark.log_row_h, "密度切换要改变消息行高：{} -> {}", dark.log_row_h, compact.log_row_h);
+    assert!(compact.side_mode_h < dark.side_mode_h, "密度切换要改变右侧分段控件高度：{} -> {}", dark.side_mode_h, compact.side_mode_h);
+    assert_eq!(compact.side_mode_h, crate::ui::kit::Metrics::compact().control_h, "分段控件取紧凑控件高");
+    assert_eq!(compact.record, en.record, "记录视图在密度切换后仍在");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -11360,8 +11419,9 @@ fn hundreds_of_connections_render_only_the_visible_explorer_rows(cx: &mut gpui_k
             f32::from(view.read(cx).explorer_scroll.max_offset().y)
         );
         // 行高就是密度 token：连接行 row_h、分组标题 tree_row_h，没有被 flex 压扁。
-        assert_eq!(f32::from(window.try_find("side-c000").unwrap().bounds().size.height), 26.);
-        assert_eq!(f32::from(window.try_find("side-group-g1").unwrap().bounds().size.height), 23.);
+        let m = crate::ui::kit::Metrics::standard();
+        assert_eq!(f32::from(window.try_find("side-c000").unwrap().bounds().size.height), m.row_h);
+        assert_eq!(f32::from(window.try_find("side-group-g1").unwrap().bounds().size.height), m.tree_row_h);
         assert!(window.try_find("side-c299").is_none(), "视口外的连接行不创建元素");
         // 滚到底：窗口跟着滚动重算，远处的行才被创建，顶部的行被回收。
         window.scroll(
@@ -11670,7 +11730,7 @@ fn object_browser_geometry_holds_at_1360_900_and_640(cx: &mut gpui_kit::TestAppC
             assert!(f32::from(sidebar.bounds().origin.x) <= 64. + 1., "{width}: 侧栏贴着活动栏");
             let row = window.try_find("side-c00").expect("连接行");
             assert!(f32::from(row.bounds().size.width) <= sidebar_w, "{width}: 行不横向溢出");
-            assert_eq!(f32::from(row.bounds().size.height), 26., "{width}: 紧凑行高");
+            assert_eq!(f32::from(row.bounds().size.height), crate::ui::kit::Metrics::standard().row_h, "{width}: 默认标准行高");
             let list = window.try_find("explorer-list").expect("列表");
             assert!(f32::from(list.bounds().size.width) <= sidebar_w, "{width}: 列表不横向溢出");
             let mut created = 0;
@@ -11682,7 +11742,7 @@ fn object_browser_geometry_holds_at_1360_900_and_640(cx: &mut gpui_kit::TestAppC
             let overlay_now = view.read(cx).model.painted().sidebar_overlay;
             assert_eq!(overlay_now, overlay, "{width}: 是否覆盖式侧栏");
             println!(
-                "WIDTH {width} sidebar {sidebar_w} list {} overlay {overlay} rows {created} row_h 26",
+                "WIDTH {width} sidebar {sidebar_w} list {} overlay {overlay} rows {created}",
                 f32::from(list.bounds().size.width)
             );
         })
@@ -17349,6 +17409,7 @@ fn t3_status_bar_shows_live_caret_and_selection_stats(cx: &mut gpui_kit::TestApp
         let caret_label = caret.label().unwrap_or_default().to_owned();
         assert!(caret_label.contains('1'), "光标初始应在 1 行 1 列，实际：{caret_label}");
         assert!(window.try_find("status-selection").is_none(), "单格选区不显示多格统计");
+        assert!(window.try_find("status-connection").is_none(), "没有绑定连接的查询不写连接状态");
 
         // 全选结果网格 3×2 数值区域，状态栏应立即呈现选区统计且不与提示重叠。
         view.update(cx, |view, cx| {

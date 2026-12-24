@@ -826,7 +826,7 @@ impl QueryPane {
             last_save_dir: None,
             pending_saved: Vec::new(),
             row_count: None,
-            density: Density::Compact,
+            density: Density::Standard,
             narrow: false,
             viewport_width: 1200.,
             content_width: None,
@@ -862,7 +862,7 @@ impl QueryPane {
             split_ratios: HashMap::new(),
             split_dragging: false,
             _grid_watch: grid_watch,
-            editor_font: 13,
+            editor_font: 14,
             editor_theme: "auto".to_owned(),
             page_size: 100,
             preview_kb: 1,
@@ -5124,7 +5124,7 @@ impl QueryPane {
     #[inline(never)]
     fn render_results_head(&mut self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
         let room = self.head_room();
-        // 看的是表格时，查找、筛选、列与导出就在这一行的右侧，不单独占一行。
+        // 看的是表格时，筛选与导出就在这一行的右侧，不单独占一行；其余表格工具在“更多”里。
         let tools = if self.grid_on_screen() { self.grid.read(cx).render_head_tools(room, p, &self.grid) } else { Vec::new() };
         let notices = self.render_result_notices(p, cx);
         let tabs = self.render_result_tabs(p, metrics, entity);
@@ -5186,7 +5186,7 @@ impl QueryPane {
             let icon = self.desk.results().first().map(result_tab_icon).unwrap_or(IconName::Table);
             let entity = entity.clone();
             items.push(
-                tabs::tab(TabSpec::new("query-results-tab", icon, label).active(selected), p)
+                tabs::tab(TabSpec::new("query-results-tab", icon, label).active(selected).plain(icon == IconName::Table), p)
                     .on_click(move |_, _, cx| entity.update(cx, |pane, cx| pane.command("query-view:current", cx)))
                     .into_any_element(),
             );
@@ -5214,7 +5214,7 @@ impl QueryPane {
                 let entity = entity.clone();
                 let click = format!("statement:{index}");
                 items.push(
-                    tabs::tab(TabSpec::new(format!("query-act-statement-{index}"), result_tab_icon(result), label).active(selected), p)
+                    tabs::tab(TabSpec::new(format!("query-act-statement-{index}"), result_tab_icon(result), label).active(selected).plain(result_tab_icon(result) == IconName::Table), p)
                         .children(dot.map(kit::status_dot))
                         .on_click(move |_, _, cx| {
                             let id = click.clone();
@@ -5262,12 +5262,12 @@ impl QueryPane {
         };
         let log_entity = entity.clone();
         let log_tab = tabs::tab(
-            TabSpec::new("query-log-tab", IconName::ClipboardList, log_label.clone())
+            // 有失败记录时带上和出错结果页签同一个图标，不只靠标题文本。
+            TabSpec::new("query-log-tab", if log_failed { IconName::CircleAlert } else { IconName::ClipboardList }, log_label.clone())
+                .plain(!log_failed)
                 .active(self.desk.result_view() == ResultView::Messages),
             p,
         );
-        // 有失败记录时用状态点表达，不只靠标题文本。
-        let log_tab = if log_failed { log_tab.child(kit::status_dot(p.danger)) } else { log_tab };
         log_tab
             .on_click(move |_, _, cx| log_entity.update(cx, |pane, cx| pane.command("query-view:messages", cx)))
             .into_any_element()
@@ -5323,22 +5323,6 @@ impl QueryPane {
                     .text_color(if summary.failed() { p.danger } else { p.warn })
                     .tooltip_text(SharedString::from(tooltip))
                     .child(SharedString::from(label))
-                    .into_any_element(),
-            );
-        }
-        if let ResultTiming::Elapsed(ms) = timing {
-            items.push(
-                div()
-                    .id("query-elapsed")
-                    .px(px(Space::SM))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .text_size(px(TypeScale::SM))
-                    .font_features(kit::tabular_figures())
-                    .text_color(p.text_faint)
-                    .child(kit::icon(IconName::Clock, 12., p.text_faint))
-                    .child(SharedString::from(elapsed_label(ms)))
                     .into_any_element(),
             );
         }
@@ -5444,8 +5428,25 @@ impl QueryPane {
             }
         }
         items.extend(self.render_note(p, entity));
+        // 行数与耗时是一句话：“9 行 · 42 ms”。
+        let counted = summary.is_some();
         if let Some(summary) = summary {
             items.push(self.render_row_summary(summary, running, p, metrics, entity));
+        }
+        if let ResultTiming::Elapsed(ms) = timing {
+            let label = elapsed_label(ms);
+            items.push(
+                div()
+                    .id("query-elapsed")
+                    .flex_none()
+                    .pr(px(Space::SM))
+                    .when(!counted, |this| this.pl(px(Space::SM)))
+                    .text_size(px(TypeScale::SM))
+                    .font_features(kit::tabular_figures())
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(if counted { format!("· {label}") } else { label }))
+                    .into_any_element(),
+            );
         }
         if let Some(more) = self.render_load_more(running, p, metrics, entity) {
             items.push(more);
@@ -5477,8 +5478,11 @@ impl QueryPane {
     fn render_row_summary(&self, summary: String, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         // 执行中每帧都会重绘：这时不取结果快照、不做可统计判断，只画纯文本。
+        let plain = |summary: String| {
+            div().id("query-row-summary").flex_none().pl(px(Space::SM)).pr(px(Space::XS)).text_size(px(TypeScale::SM)).text_color(p.text_muted).font_features(kit::tabular_figures()).child(SharedString::from(summary))
+        };
         if running || self.desk.result_view() != ResultView::Current {
-            return div().id("query-row-summary").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(SharedString::from(summary)).into_any_element();
+            return plain(summary).into_any_element();
         }
         let results = self.desk.results();
         let countable = results.len() == 1
@@ -5486,7 +5490,9 @@ impl QueryPane {
             && is_pageable(&results[0])
             && self.load_more_allowed();
         if !countable {
-            return div().id("query-row-summary").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(SharedString::from(summary)).into_any_element();
+            // 结果没有被截断：悬停行数就能确认已经读完。
+            let whole = results.len() == 1 && !results[0].truncated && is_pageable(&results[0]);
+            return plain(summary).when(whole, |this| this.tooltip_text(SharedString::from(i18n::text(locale, "query.results.allLoaded")))).into_any_element();
         }
         let loaded = results[0].rows.len() as i64;
         let loaded_text = crate::app::views::grid::group_digits(loaded);
@@ -5538,8 +5544,9 @@ impl QueryPane {
         if running || self.desk.result_view() != ResultView::Current || results.len() != 1 || !is_pageable(&results[0]) || !self.load_more_allowed() {
             return None;
         }
-        Some(match load_more_plan(results, self.page_size) {
-            Some((_, limit)) => {
+        // 没有被截断时没有下一段可读，行数的悬停说明已经写明读完了。
+        let (_, limit) = load_more_plan(results, self.page_size)?;
+        Some({
                 let loaded = results[0].rows.len() as u64;
                 let more = entity.clone();
                 kit::interactive(div().id("query-load-more"), p, false)
@@ -5562,20 +5569,6 @@ impl QueryPane {
                         more.update(cx, |pane, cx| pane.load_more(cx));
                     })
                     .into_any_element()
-            }
-            // 结果没有被截断：明确告诉用户已经读完，而不是看起来没有分页入口。
-            // 地方不够时让给结果页签和工具：行数已经说明读了多少。
-            None if self.head_room() != crate::app::views::grid::HeadRoom::Full => return None,
-            None => div()
-                .id("query-load-more-done")
-                .h(px(metrics.control_h))
-                .px(px(Space::MD))
-                .flex()
-                .items_center()
-                .text_size(px(TypeScale::SM))
-                .text_color(p.text_muted)
-                .child(SharedString::from(i18n::text(locale, "query.results.allLoaded")))
-                .into_any_element(),
         })
     }
 

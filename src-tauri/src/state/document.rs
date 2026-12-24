@@ -92,12 +92,17 @@ fn default_empty_display() -> String {
     "hint".to_owned()
 }
 
+/// 旧版界面自己的默认值：旧数据缺字段或写着认不出的值时按它还原，不跟着新安装的默认值变。
+const LEGACY_DENSITY: &str = "compact";
+const LEGACY_EDITOR_FONT: i64 = 13;
+
+/// 还没有保存过任何状态时的设置。
 impl Default for ShellSettings {
     fn default() -> Self {
         Self {
             theme: "system".to_owned(),
-            density: "compact".to_owned(),
-            editor_font: 13,
+            density: "standard".to_owned(),
+            editor_font: 14,
             editor_theme: "studio".to_owned(),
             locale: "zh-CN".to_owned(),
             page_size: 100,
@@ -326,7 +331,7 @@ fn walk_keys(value: &Value, found: &mut Vec<String>) {
 /// 旧 `rillsql.shell`。未知密度和配色按现有前端规则归一；密码字段直接丢掉。
 pub fn shell_from_legacy(value: &Value) -> Result<ShellSettings, String> {
     let object = value.as_object().ok_or_else(|| "rillsql.shell 不是 JSON 对象，没有写入新状态。".to_owned())?;
-    let mut settings = ShellSettings::default();
+    let mut settings = ShellSettings { density: LEGACY_DENSITY.to_owned(), editor_font: LEGACY_EDITOR_FONT, ..ShellSettings::default() };
     if let Some(theme) = optional_string(object, "theme")? {
         settings.theme = theme;
     }
@@ -481,7 +486,7 @@ fn normalize_density(value: &Value) -> String {
     match value.as_str() {
         Some("comfortable") => "standard".to_owned(),
         Some(density) if DENSITIES.contains(&density) => density.to_owned(),
-        _ => ShellSettings::default().density,
+        _ => LEGACY_DENSITY.to_owned(),
     }
 }
 

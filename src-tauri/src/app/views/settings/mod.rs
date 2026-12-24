@@ -720,10 +720,8 @@ mod tests {
         assert_eq!(normalize_editor_theme("pine"), "pine");
         assert_eq!(normalize_locale("fr"), "zh-CN");
         let mut form = SettingsForm::default();
-        assert_eq!(form.density, "compact");
+        assert_eq!((form.density.as_str(), form.editor_font), ("standard", 14), "新安装的默认值");
         assert_eq!(form.editor_theme, "studio");
-        form.cycle_density();
-        assert_eq!(form.density, "standard");
         form.cycle_density();
         assert_eq!(form.density, "relaxed");
         form.cycle_density();

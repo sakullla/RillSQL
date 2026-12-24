@@ -463,7 +463,8 @@ const fn sql_tokens(keyword: (u32, u32), string: (u32, u32)) -> [SqlTokenColor; 
         token("punctuation", (0x4c4c55, 0xb8b8c2)),
         token("variable", TEXT),
         token("property", TEXT),
-        token("attribute", (0x8f4511, 0xf0b27a)),
+        // SQL 里的 attribute 是 ASC、DESC 这类修饰词，和关键字同色同重。
+        SqlTokenColor { scope: "attribute", light: keyword.0, dark: keyword.1, bold: true, italic: false },
         token("variable.special", (0xa0195f, 0xfa95b5)),
     ]
 }
@@ -1105,9 +1106,9 @@ impl Metrics {
     }
 
     /// 当前外壳密度。外壳每帧把自己的密度发布到这里，子视图像取色板一样取尺寸，
-    /// 不必逐个实体下发；没发布过（独立测试窗口）时取默认的紧凑密度（规范 S9）。
+    /// 不必逐个实体下发；没发布过时取新安装的默认密度，首帧不会先换一档再跳回来。
     pub fn of(cx: &App) -> Self {
-        cx.try_global::<DensityMetrics>().map(|global| global.0).unwrap_or_else(Self::compact)
+        cx.try_global::<DensityMetrics>().map(|global| global.0).unwrap_or_else(|| crate::app::Shell::default().density.metrics())
     }
 
     /// 发布密度；变了返回 true，调用方据此通知子视图重绘。
@@ -3622,7 +3623,7 @@ mod palette_tests {
         assert_eq!((compact.row_h, compact.tree_row_h, compact.control_h), (26., 23., 26.), "紧凑密度按规范 S2.2 / S9");
         assert_eq!((standard.row_h, standard.tree_row_h, standard.control_h), (32., 28., 30.), "标准密度：树行 28");
         assert_eq!((relaxed.row_h, relaxed.tree_row_h, relaxed.control_h), (40., 36., 34.), "宽松密度不小于标准");
-        assert_eq!(crate::app::Shell::default().density, crate::app::Density::Compact, "默认密度为紧凑（规范 S9）");
+        assert_eq!(crate::app::Shell::default().density, crate::app::Density::Standard, "新安装的默认密度为标准");
     }
 
     /// 自定义可点元素的四态：可用时有 hover/active 底色与 2px 焦点环，禁用时全部去掉且不可聚焦。
@@ -4446,17 +4447,18 @@ mod metric_tests {
         assert_eq!(Metrics::compact().page_pad_for(640.), Metrics::compact().page_pad, "紧凑档钳制后不变");
     }
 
-    /// 密度全局量：未发布时回落紧凑，发布同值不触发重绘，改档才返回 true。
+    /// 密度全局量：未发布时回落到新安装的默认档（与外壳默认设置同一份），发布同值不触发重绘，改档才返回 true。
     #[gpui_kit::test]
-    fn density_global_defaults_to_compact_and_reports_real_changes(cx: &mut TestAppContext) {
+    fn density_global_defaults_to_standard_and_reports_real_changes(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            assert_eq!(Metrics::of(cx), Metrics::compact(), "未发布时回落紧凑（规范 S9）");
-            assert!(Metrics::standard().publish(cx), "第一次发布有变化");
-            assert_eq!(Metrics::of(cx), Metrics::standard());
-            assert!(!Metrics::standard().publish(cx), "同值重复发布不触发重绘");
-            assert!(Metrics::compact().publish(cx), "切回紧凑也是变化");
+            assert_eq!(Metrics::of(cx), Metrics::standard(), "未发布时与新安装默认一致");
+            assert_eq!(Metrics::of(cx), crate::app::Shell::default().density.metrics(), "首帧不会先画成另一档");
+            assert!(Metrics::compact().publish(cx), "发布另一档有变化");
             assert_eq!(Metrics::of(cx), Metrics::compact());
+            assert!(!Metrics::compact().publish(cx), "同值重复发布不触发重绘");
+            assert!(Metrics::standard().publish(cx), "切回标准也是变化");
+            assert_eq!(Metrics::of(cx), Metrics::standard());
         });
     }
 

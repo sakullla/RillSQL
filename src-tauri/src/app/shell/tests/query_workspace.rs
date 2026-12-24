@@ -625,12 +625,12 @@ fn the_more_menus_leave_the_keyboard_somewhere_visible(cx: &mut gpui_kit::TestAp
         click(cx, window, item);
         assert_typing_lands_in_the_editor(cx, window, &view, &format!("鼠标 {item}"));
         tab_to(cx, window, trigger);
-        // 左右分栏时标题条变窄，表格工具收在菜单最前面。
-        let packed = cx.update_window(window, |_, window, _| window.try_find("grid-find-toggle").is_none()).unwrap();
+        // 查找、列、详情排在菜单最前面；左右分栏时标题条变窄，筛选与导出也收进来。
+        let packed = cx.update_window(window, |_, window, _| window.try_find("grid-filter-add").is_none()).unwrap();
         press(cx, window, "enter");
         let steps = match trigger {
             "query-results-more" if packed => 7,
-            "query-results-more" => 2,
+            "query-results-more" => 5,
             _ => 1,
         };
         for _ in 0..steps {
@@ -651,8 +651,9 @@ fn the_more_menus_leave_the_keyboard_somewhere_visible(cx: &mut gpui_kit::TestAp
     .unwrap();
     tab_to(cx, window, "query-results-more");
     press(cx, window, "enter");
-    press(cx, window, "down");
-    press(cx, window, "down");
+    for _ in 0..5 {
+        press(cx, window, "down");
+    }
     press(cx, window, "enter");
     cx.update_window(window, |_, window, cx| {
         assert_eq!(layout(&view, cx), ResultLayout::Normal, "改分栏同时退出全屏");

@@ -1661,6 +1661,8 @@ impl Workbench {
                     .min_w_0()
                     .truncate()
                     .text_size(px(TypeScale::SM))
+                    // 没连上的连接退后一档，一眼看出哪些能直接用；失败的仍是正文色，旁边有红色标记。
+                    .when(state == ConnectionUiState::Disconnected, |this| this.text_color(p.text_muted))
                     // 只有当前目标所在的连接加一档字重，整列连接名保持常规。
                     .when(current_target, |this| this.font_weight(FontWeight::MEDIUM))
                     .child(name),
@@ -3455,6 +3457,27 @@ impl Workbench {
                     .into_any_element()
             });
 
+        // 当前页签的连接状态：侧栏收起或滚走时，这里仍能看出还连着没有。事务进行中已说明连着，不再重复。
+        let connection_chip = (in_work_view && !has_transaction)
+            .then(|| self.model.active_tab().and_then(|tab| tab.connection_id.clone()))
+            .flatten()
+            .map(|id| {
+                let dot = connection_state_color(self.model.connection_ui_state(&id), &p);
+                let label = self.t(self.model.connection_state_label_key(&id));
+                div()
+                    .id("status-connection")
+                    .test_support()
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::XS))
+                    .child(kit::status_dot(dot))
+                    .child(label)
+                    .into_any_element()
+            });
+        let has_lead = has_transaction || connection_chip.is_some();
+
         div()
             .id("status")
             .test_support()
@@ -3470,7 +3493,8 @@ impl Workbench {
             .text_size(px(TypeScale::XS))
             .text_color(p.text_muted)
             .children(transaction_status)
-            .when(has_transaction && notice_key.is_some(), |this| this.child(kit::vline(&p)))
+            .children(connection_chip)
+            .when(has_lead && notice_key.is_some(), |this| this.child(kit::vline(&p)))
             .child(
                 div()
                     .id("status-notice")
