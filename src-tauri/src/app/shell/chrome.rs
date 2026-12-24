@@ -530,17 +530,8 @@ impl Workbench {
             .id("workbench-content")
             .test_support()
             .track_focus(&self.focus)
-            // 点到连接、历史、设置页里就离开侧栏：方向键跟着到那一页的列表。
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
-                if this.model.shell.focus == FocusTarget::Sidebar {
-                    match this.model.shell.page {
-                        AppPage::Connections => this.model.shell.focus = FocusTarget::Connections,
-                        AppPage::Settings => this.model.shell.focus = FocusTarget::Settings,
-                        AppPage::History => this.model.shell.focus = FocusTarget::Editor,
-                        _ => {}
-                    }
-                }
-            }))
+            // 点到内容区里（任何页面、任何鼠标键）就离开侧栏；键盘进入由 `on_focus_in` 处理。
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.model.leave_sidebar_focus()))
             .relative()
             .flex_1()
             .min_h_0()
@@ -630,6 +621,10 @@ impl Workbench {
     /// 浮层打开时，方向键、回车与 Esc 归浮层。回车经由 `perform` 执行，保证效果完整。
     fn overlay_key(&mut self, event: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        // 点侧栏的按钮不抢键盘焦点：键仍从内容区的控件发出时，它属于内容区，不属于侧栏当前行。
+        if self.content_holds_keyboard(window, cx) {
+            self.model.leave_sidebar_focus();
+        }
         // 事务保护层独占键盘：Esc 取消，其他按键不在后面操作（对话框本身不是表单）。
         if self.model.transaction_guard.is_some() {
             if key == "escape" {
@@ -856,9 +851,9 @@ impl Workbench {
                 cx.notify();
                 return;
             }
-            // Delete 把固定或最近的对象从侧栏移除；树上的对象不响应，删除只走确认层。
+            // Delete 把固定或最近的对象从侧栏移除，只在键盘真的停在列表上时；树上的对象不响应，删除只走确认层。
             if key == "delete" {
-                if let Some(command) = self.model.shortcut_remove_command() {
+                if let Some(command) = self.model.shortcut_remove_command().filter(|_| self.nav_focus.is_focused(window)) {
                     self.perform(&command, cx);
                 }
                 cx.notify();
@@ -994,9 +989,8 @@ impl Workbench {
             }
             if self.model.menu.is_some() {
                 let id = self.model.menu.as_ref().and_then(|menu| menu.current().map(|item| item.command()));
-                self.model.menu = None;
-                self.model.shell.focus = self.model.menu_return;
-                if let Some(id) = id {
+                let run = self.model.close_menu_to_run();
+                if let Some(id) = id.filter(|_| run) {
                     self.perform(&id, cx);
                 }
                 self.model.tab_menu_target = None;
@@ -1019,6 +1013,11 @@ impl Workbench {
         let _ = self.model.key(nav);
         self.restore_if_closed(overlay_was_open, window, cx);
         cx.notify();
+    }
+
+    /// 键盘焦点在内容区的某个控件上。内容区根节点自己有焦点只是“没有具体控件”的落点，不算。
+    pub(super) fn content_holds_keyboard(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.focus.contains_focused(window, cx) && !self.focus.is_focused(window)
     }
 
     /// 弹层关闭后把真实键盘焦点送回触发区域；模型里的 focus 只是可读状态。
@@ -8982,9 +8981,9 @@ impl Workbench {
                             cx.notify();
                             return;
                         }
-                        this.model.menu = None;
-                        this.model.shell.focus = this.model.menu_return;
-                        this.perform(&id, cx);
+                        if this.model.close_menu_to_run() {
+                            this.perform(&id, cx);
+                        }
                         this.model.tab_menu_target = None;
                         this.restore_focus(window, cx);
                     })),

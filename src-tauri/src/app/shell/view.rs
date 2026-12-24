@@ -371,6 +371,7 @@ impl Workbench {
         let mongo = cx.new(|_| MongoPane::new(Arc::clone(&services)));
         super::chrome::bind_palette_keys(cx);
         let palette_owner = cx.entity().downgrade();
+        let focus = cx.focus_handle().tab_stop(true);
         let child_subscriptions = vec![
             cx.observe(&query, |_, _, cx| cx.notify()),
             cx.observe(&admin, |_, _, cx| cx.notify()),
@@ -413,6 +414,12 @@ impl Workbench {
             // 句柄随工作台释放，回调只同步主题，不触碰草稿、标签、连接或后台任务。
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.sync_window_appearance(window.appearance(), cx);
+            }),
+            // 键盘焦点进到内容区的控件上（Tab、程序聚焦），外壳记着的焦点同时离开侧栏。
+            cx.on_focus_in(&focus, window, |this, window, cx| {
+                if this.content_holds_keyboard(window, cx) {
+                    this.model.leave_sidebar_focus();
+                }
             }),
             // 窗口失焦时关掉右键菜单：回来时不会还挂着一个指向旧现场的菜单。
             cx.observe_window_activation(window, |this, window, cx| {
@@ -467,7 +474,7 @@ impl Workbench {
             transaction_task_connection: None,
             auto_begin_attempt: None,
             transaction_revisions: std::collections::BTreeMap::new(),
-            focus: cx.focus_handle().tab_stop(true),
+            focus,
             nav_focus: cx.focus_handle().tab_stop(true),
             overview_focus: cx.focus_handle(),
             tab_rename_focused: false,
@@ -790,13 +797,6 @@ impl Workbench {
         if id == "settings-retry-save" {
             self.persist_settings(cx);
             return;
-        }
-        // 侧栏里停在固定或最近的对象上时，Delete 只把它从侧栏移除，不碰表格与数据库。
-        if id == "mark-delete" && self.model.shell.focus == crate::app::FocusTarget::Sidebar && self.model.shell.sidebar_open {
-            if let Some(command) = self.model.shortcut_remove_command() {
-                self.perform(&command, cx);
-                return;
-            }
         }
         // 历史页的 Delete 与条目右键菜单一致：删除当前选中的记录。
         // 表格的标记删除只在工作台的网格上有意义，不能在次级页里空转。

@@ -820,6 +820,8 @@ pub struct WorkbenchModel {
     pub nav_source: Vec<NavConnection>,
     /// 对象树菜单右键的那一行；菜单动作只认它，绝不回落到别的对象。
     pub nav_menu_node: Option<String>,
+    /// 网格右键菜单属于哪个工作项（`WorkItem::epoch`）：菜单里的命令只作用于它。
+    grid_menu_item: Option<u64>,
     /// “刷新此节点”按整条连接重读时：连接 id → 被点的节点。
     /// 读取失败时保留原子树并把原因挂在这个节点上，而不是用空结果重建。
     pub nav_node_refresh: std::collections::BTreeMap<String, String>,
@@ -1017,6 +1019,7 @@ impl WorkbenchModel {
             nav_loading: 0,
             nav_source: Vec::new(),
             nav_menu_node: None,
+            grid_menu_item: None,
             nav_node_refresh: std::collections::BTreeMap::new(),
             draft_cursor: None,
             exchange_open: false,
@@ -1133,13 +1136,15 @@ impl WorkbenchModel {
     }
 
     pub fn set_width(&mut self, width: i32) {
-        let was_overlay = self.viewport_width <= super::layout::SIDEBAR_OVERLAY_MAX;
+        let before = self.viewport_width;
         self.viewport_width = width;
-        // 窗口从覆盖宽度变回停靠宽度：恢复用户在停靠时选的开合，窄窗口里的临时开合不算数。
-        if was_overlay && width > super::layout::SIDEBAR_OVERLAY_MAX {
-            if let Some(open) = self.shortcuts.open_pref {
-                self.shell.sidebar_open = open;
-            }
+        let widened_past = |edge: i32| before <= edge && width > edge;
+        // 从覆盖宽度变回停靠宽度：恢复停靠时该有的开合，窄窗口里的临时开合不算数。
+        // 没有保存过偏好时，默认开合还取决于第二个断点：拖动会先经过中间宽度，越过它再定一次。
+        if widened_past(super::layout::SIDEBAR_OVERLAY_MAX)
+            || (self.shortcuts.open_pref.is_none() && widened_past(super::shortcuts::SIDEBAR_AUTO_HIDE_MAX))
+        {
+            self.shell.sidebar_open = self.sidebar_opens_at(width);
         }
     }
 
@@ -3334,6 +3339,9 @@ impl WorkbenchModel {
     pub fn open_grid_menu(&mut self) {
         let target = if self.grid_writable { MenuTarget::WritableGrid } else { MenuTarget::ReadonlyGrid };
         self.open_menu(MenuPlace::Grid, target);
+        // 菜单属于这张网格：关闭后焦点回到它，命令只作用于此刻的工作项。
+        self.menu_return = FocusTarget::Grid;
+        self.grid_menu_item = self.active_tab().map(|tab| tab.epoch);
         // 条目按现场事实现算：只读、未提交修改、外键、筛选/排序各自决定出现哪些动作。
         let mut facts = self.grid_menu.clone();
         facts.writable = facts.writable && self.grid_writable;
@@ -3345,6 +3353,14 @@ impl WorkbenchModel {
     pub fn open_tree_menu(&mut self, object: bool) {
         let target = if object { MenuTarget::Object } else { MenuTarget::Connection };
         self.open_menu(MenuPlace::ObjectTree, target);
+    }
+
+    /// 执行菜单条目前收起菜单，焦点回到打开菜单前的位置。
+    /// 返回 false 表示网格菜单所属的工作项已经不是当前项：不执行，免得落到另一张网格上。
+    pub(super) fn close_menu_to_run(&mut self) -> bool {
+        let grid = self.menu.take().is_some_and(|menu| menu.place == MenuPlace::Grid);
+        self.shell.focus = self.menu_return;
+        !grid || self.grid_menu_item == self.active_tab().map(|tab| tab.epoch)
     }
 
     /// 只关右键菜单（滚动、切换标签、窗口失焦、右键点遮罩）：焦点回到打开菜单前的位置，其它浮层不动。
@@ -3516,8 +3532,9 @@ impl WorkbenchModel {
                     return None;
                 }
                 let id = self.menu.as_ref().and_then(|menu| menu.current().map(|item| item.id.to_owned()));
-                self.menu = None;
-                self.shell.focus = self.menu_return;
+                if !self.close_menu_to_run() {
+                    return None;
+                }
                 if let Some(id) = id {
                     let _ = self.dispatch(&id);
                     return Some(id);

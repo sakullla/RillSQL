@@ -16,7 +16,7 @@ use super::conn_modal::ConnectIntent;
 use super::explorer::{ExplorerItem, ExplorerRow};
 use super::layout::{clamp_sidebar, SIDEBAR_DEFAULT, SIDEBAR_OVERLAY_MAX};
 use super::menus::{MenuPlace, MenuTarget, NavKey, OpenMenu};
-use super::model::{WorkItemKind, WorkbenchModel};
+use super::model::{WorkItemKind, WorkbenchModel, WorkTool};
 
 /// 最近对象最多记这么多条；固定的对象不在“最近”里重复显示，多记几条才补得满显示名额。
 pub const RECENT_KEEP: usize = 20;
@@ -219,10 +219,15 @@ impl WorkbenchModel {
         self.shortcuts.section = SidebarSection::Objects;
     }
 
-    /// 从侧栏进入整页：键盘跟着到那一页，方向键不再留在侧栏列表里。
+    /// 焦点从侧栏进到内容区：键盘跟着到当前页面，按键与命令不再作用于侧栏当前行。
     pub(super) fn leave_sidebar_focus(&mut self) {
         if self.shell.focus == FocusTarget::Sidebar {
-            self.shell.focus = FocusTarget::Editor;
+            self.shell.focus = match self.shell.page {
+                AppPage::Connections => FocusTarget::Connections,
+                AppPage::Settings => FocusTarget::Settings,
+                AppPage::Workspace if self.tool == WorkTool::Table => FocusTarget::Grid,
+                _ => FocusTarget::Editor,
+            };
         }
     }
 
@@ -442,7 +447,8 @@ impl WorkbenchModel {
 
     // ------------------------------------------------------------ 命令
 
-    /// 固定命令作用的对象。右键时只认被点的那一行；焦点在侧栏时先看侧栏当前行，否则先看活动工作项。
+    /// 固定命令作用的对象。右键时只认被点的那一行；焦点在侧栏时只看侧栏当前行，
+    /// 否则只看活动工作项；没有对象就由调用方说明，不借另一边的目标。
     fn pin_candidate(&self) -> Option<ObjectTarget> {
         let from_node = |id: &str| {
             let node = self.nav.node(id).filter(|node| node.kind == NavKind::Object)?;
@@ -464,9 +470,9 @@ impl WorkbenchModel {
             item_target(tab.kind, tab.spec.as_deref()?).map(|target| self.with_engine(target))
         };
         if self.shell.focus == FocusTarget::Sidebar {
-            from_sidebar().or_else(from_tab)
+            from_sidebar()
         } else {
-            from_tab().or_else(from_sidebar)
+            from_tab()
         }
     }
 
@@ -694,6 +700,26 @@ mod tests {
         assert!(model.shortcuts.pinned.is_empty());
     }
 
+    /// 固定命令只看焦点所在的一边：表格里固定的是当前标签，侧栏里固定的是侧栏当前行，没有对象就说明。
+    #[test]
+    fn pin_command_never_borrows_the_target_from_the_other_side() {
+        let mut model = model();
+        model.toggle_object_pin(target("pg", "orders"));
+        model.explorer_current = Some(ExplorerRow::Shortcut(shortcut_key(&target("pg", "orders"))));
+        model.open_item(WorkItemKind::Table, target("pg", "customers").spec());
+        let names = |model: &WorkbenchModel| model.shortcuts.pinned.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
+        assert_eq!(model.shell.focus, FocusTarget::Grid);
+        let _ = model.dispatch("toggle-pin-object");
+        assert_eq!(names(&model).len(), 2, "表格里固定当前标签，侧栏那一行不变：{:?}", names(&model));
+        model.shell.focus = FocusTarget::Sidebar;
+        let _ = model.dispatch("toggle-pin-object");
+        assert_eq!(names(&model), ["customers"], "侧栏里只动侧栏当前行");
+        model.explorer_current = Some(ExplorerRow::Connection("pg".into()));
+        let _ = model.dispatch("toggle-pin-object");
+        assert_eq!(names(&model), ["customers"], "侧栏当前行不是对象时不动当前标签");
+        assert_eq!(model.notice_key, Some("ui.sidebar.pinNeedsObject"));
+    }
+
     /// 应用内改名与删除只影响同一个对象，固定顺序不变。
     #[test]
     fn rename_and_drop_follow_only_the_same_object() {
@@ -743,6 +769,35 @@ mod tests {
         assert_eq!(model.shortcuts.open_pref, Some(false));
         model.set_width(1360);
         assert!(!model.shell.sidebar_open);
+    }
+
+    /// 没有保存过偏好：窗口变宽时按宽度恢复默认，拖动途中经过中等宽度也一样；保存过的偏好优先。
+    #[test]
+    fn widening_the_window_restores_the_default_or_saved_sidebar() {
+        for steps in [&[1360][..], &[721, 800, 960, 961, 1360]] {
+            let mut model = model();
+            model.set_width(1360);
+            model.shell.sidebar_open = true;
+            model.set_width(640);
+            model.close_overlay_sidebar();
+            assert!(!model.shell.sidebar_open);
+            for width in steps {
+                model.set_width(*width);
+                assert_eq!(model.shell.sidebar_open, model.sidebar_opens_at(*width), "{steps:?} 到 {width}");
+            }
+            assert!(model.shell.sidebar_open, "{steps:?}: 回到宽窗口后默认展开");
+            assert_eq!(model.shortcuts.open_pref, None, "自动恢复不算用户偏好");
+        }
+        for pref in [true, false] {
+            let mut model = model();
+            model.shortcuts.open_pref = Some(pref);
+            model.set_width(640);
+            model.shell.sidebar_open = !pref;
+            for width in [800, 1360] {
+                model.set_width(width);
+                assert_eq!(model.shell.sidebar_open, pref, "{width}: 保存过的开合优先");
+            }
+        }
     }
 
     /// 侧栏状态写入再读出不变；没有这一节的旧会话照常读取；未知版本拒绝。

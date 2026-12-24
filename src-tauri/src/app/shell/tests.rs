@@ -22916,6 +22916,194 @@ fn overlay_sidebar_works_from_the_keyboard_and_escape_returns_focus(cx: &mut gpu
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 固定着 `item` 并从固定项打开了它的数据（两行），随后在侧栏切到“历史”再切回“对象”：
+/// 侧栏当前行仍是那个固定对象，外壳记着的焦点在侧栏。返回第二行的行 id。
+fn pinned_table_after_switching_sections(
+    cx: &mut gpui_kit::TestAppContext,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<super::view::Workbench>, std::path::PathBuf, String) {
+    let (window, view, dir) = sqlite_notes_workbench(cx, true);
+    exec_outside(&dir.join("items.sqlite"), "INSERT INTO item (id, label) VALUES (1, 'first'), (2, 'second')");
+    wait_for_shell_ready(cx, window, &view);
+    cx.update(crate::app::bind_keys);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.toggle_object_pin(ObjectTarget::new("notes", "笔记", "main", "", "item", "sqlite", "dev"));
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(shortcut_id("shortcut", "notes", "item"), cx);
+    })
+    .unwrap();
+    assert!(pump_until(cx, window, &view, |view, cx| view.table_cell(1, 1, cx) == "second"), "固定对象的数据没有读出来");
+    let row = cx.update(|cx| {
+        let pane = view.read(cx).table_pane(cx).expect("table pane");
+        pane.update(cx, |pane, _| {
+            pane.choose_cell(1, 1);
+            pane.state_snapshot().0.expect("selection").1
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        for tab in ["sidebar-tab-history", "sidebar-tab-objects"] {
+            window.click(tab, cx);
+            window.render_frame(cx);
+        }
+        let model = &view.read(cx).model;
+        assert!(matches!(model.explorer_current_row(), Some(super::explorer::ExplorerRow::Shortcut(_))), "前提：侧栏当前行是固定对象");
+        assert_eq!(model.shell.focus, crate::app::FocusTarget::Sidebar, "前提：刚操作过侧栏");
+    })
+    .unwrap();
+    (window, view, dir, row)
+}
+
+/// 表格里删除一行只标记这一行，不动侧栏的固定对象：右键菜单（点击、回车）与 Delete 键都一样。
+#[gpui_kit::test]
+fn deleting_a_grid_row_never_removes_the_pinned_object(cx: &mut gpui_kit::TestAppContext) {
+    for path in ["menu-click", "menu-enter", "delete-key", "keyboard-menu"] {
+        let (window, view, dir, row) = pinned_table_after_switching_sections(cx);
+        cx.update_window(window, |_, window, cx| {
+            let cell = crate::app::views::grid::cell_element_id(&row, 2);
+            match path {
+                "delete-key" => {
+                    window.click(cell, cx);
+                    window.render_frame(cx);
+                    window.press("delete", cx);
+                }
+                "keyboard-menu" => {
+                    // 不经鼠标打开菜单：没有一次点击替它把焦点带离侧栏。
+                    view.update(cx, |view, cx| view.perform("menu-grid", cx));
+                    window.render_frame(cx);
+                    window.click("ctx-mark-delete", cx);
+                }
+                _ => {
+                    window.right_click(cell, cx);
+                    window.render_frame(cx);
+                    if path == "menu-click" {
+                        window.click("ctx-mark-delete", cx);
+                    } else {
+                        view.update(cx, |view, _| {
+                            let menu = view.model.menu.as_mut().expect("网格菜单");
+                            menu.index = menu.items.iter().position(|item| item.id == "mark-delete").expect("mark-delete");
+                        });
+                        window.press("enter", cx);
+                    }
+                }
+            }
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).model.shortcuts.pinned.len(), 1, "{path}: 固定对象被移除");
+            assert!(view.read(cx).table_uncommitted(cx), "{path}: 行没有被标记");
+            assert_eq!(view.read(cx).model.shell.focus, crate::app::FocusTarget::Grid, "{path}: 焦点留在表格");
+            view.update(cx, |view, cx| view.perform("grid-preview", cx));
+            let (_, sql) = view.read(cx).table_preview(cx);
+            assert!(sql.contains("DELETE") && sql.contains('2'), "{path}: 标记的应是第二行：{sql}");
+        })
+        .unwrap();
+        close_window(cx, window);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 反过来：键盘在侧栏的固定对象上时，Delete 只移除固定，不标记表格里的行。
+#[gpui_kit::test]
+fn delete_in_the_sidebar_never_marks_a_grid_row(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir, _) = pinned_table_after_switching_sections(cx);
+    cx.update_window(window, |_, window, cx| {
+        let nav = view.read(cx).nav_focus.clone();
+        window.focus(&nav, cx);
+        window.render_frame(cx);
+        window.press("delete", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).model.shortcuts.pinned.is_empty(), "侧栏里的 Delete 移除固定");
+        assert!(!view.read(cx).table_uncommitted(cx), "侧栏里的 Delete 不标记表格行");
+    })
+    .unwrap();
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 网格菜单开着时活动标签被换掉：菜单里的删除不落到新标签的表上。
+#[gpui_kit::test]
+fn a_grid_menu_only_acts_on_the_item_it_was_opened_for(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir, row) = pinned_table_after_switching_sections(cx);
+    let first = cx.update(|cx| view.read(cx).model.active_tab.clone()).expect("item tab");
+    exec_outside(&dir.join("items.sqlite"), "CREATE TABLE other (id INTEGER PRIMARY KEY, label TEXT)");
+    exec_outside(&dir.join("items.sqlite"), "INSERT INTO other VALUES (7, 'other')");
+    cx.update(|cx| view.update(cx, |view, cx| {
+        view.model.open_item(WorkItemKind::Table, item_spec("notes", "笔记", "other"));
+        cx.notify();
+    }));
+    assert!(pump_until(cx, window, &view, |view, cx| view.table_cell(0, 1, cx) == "other"));
+    let second = cx.update(|cx| view.read(cx).model.active_tab.clone()).expect("other tab");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.model.activate_item(&first);
+            view.settle(cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.right_click(crate::app::views::grid::cell_element_id(&row, 2), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).model.menu.as_ref().is_some_and(|menu| menu.items.iter().any(|item| item.id == "mark-delete" && item.enabled)));
+        view.update(cx, |view, _| view.model.active_tab = Some(second.clone()));
+        let before = view.read(cx).model.shell.marked_delete;
+        window.click("ctx-mark-delete", cx);
+        assert_eq!(view.read(cx).model.shell.marked_delete, before, "菜单的目标已经换掉，不执行");
+        for id in [&first, &second] {
+            let pane = view.read(cx).table_panes_for(id).expect("pane");
+            assert!(!pane.read(cx).uncommitted(), "{id}: 不应被标记");
+        }
+        assert!(view.read(cx).model.menu.is_none());
+    })
+    .unwrap();
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 键盘焦点进到表格或编辑器（不经鼠标），外壳记着的焦点就离开侧栏；固定命令随之只看当前标签。
+#[gpui_kit::test]
+fn keyboard_focus_entering_the_workspace_leaves_the_sidebar(cx: &mut gpui_kit::TestAppContext) {
+    use crate::app::FocusTarget;
+    let (window, view, dir, _) = pinned_table_after_switching_sections(cx);
+    // 焦点事件只在窗口处于前台时派发，与真实窗口一致。
+    cx.update_window(window, |_, window, _| window.activate_window()).unwrap();
+    cx.run_until_parked();
+    let into = |cx: &mut gpui_kit::TestAppContext, handle: gpui_kit::FocusHandle| {
+        let nav = cx.update(|cx| view.read(cx).nav_focus.clone());
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, _| view.model.shell.focus = FocusTarget::Sidebar);
+            window.focus(&nav, cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).model.shell.focus, FocusTarget::Sidebar);
+            window.focus(&handle, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| view.read(cx).model.shell.focus)
+    };
+    let grid = cx.update(|cx| view.read(cx).table_pane(cx).expect("pane").read(cx).focus_handle());
+    assert_eq!(into(cx, grid), FocusTarget::Grid);
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("new-query", cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).query_editor_focused(window, cx));
+    })
+    .unwrap();
+    let editor = cx.update_window(window, |_, window, cx| window.focused(cx).expect("editor focus")).unwrap();
+    assert_eq!(into(cx, editor), FocusTarget::Editor);
+    // 编辑器里没有“当前对象”：命令说明原因，不去动侧栏那一行。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("toggle-pin-object", cx)));
+    cx.update(|cx| {
+        let model = &view.read(cx).model;
+        assert_eq!(model.shortcuts.pinned.len(), 1, "查询标签上的固定命令不能取消侧栏里的固定");
+        assert_eq!(model.notice_key, Some("ui.sidebar.pinNeedsObject"));
+    });
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 640 宽、页签溢出：淡出带不压在边缘页签的关闭图标上。
 #[gpui_kit::test]
 fn overflow_fade_never_covers_the_close_icon_of_an_edge_tab(cx: &mut gpui_kit::TestAppContext) {
