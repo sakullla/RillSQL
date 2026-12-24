@@ -742,6 +742,12 @@ pub struct WorkbenchModel {
     pub welcome: WelcomePage,
     pub menu: Option<OpenMenu>,
     pub menu_return: FocusTarget,
+    /// 每个查询标签手动定过的结果区开合与比例；查询页每次对齐时带回，随会话写盘。
+    pub result_panes: std::collections::HashMap<String, crate::state::ResultPaneState>,
+    /// 刚从会话恢复，还没交给查询页。
+    pub result_panes_restored: bool,
+    /// 刚激活了一个工作项：键盘若还停在侧栏里，下一帧跟到打开的内容上。
+    pub keyboard_follows: bool,
     pub close_prompt: Option<ClosePrompt>,
     /// 批量关闭（其他/右侧/全部）待处理的工作项；确认后继续，取消即停止。
     pub close_batch: Vec<String>,
@@ -967,6 +973,9 @@ impl WorkbenchModel {
             welcome: WelcomePage::default(),
             menu: None,
             menu_return: FocusTarget::Editor,
+            result_panes: std::collections::HashMap::new(),
+            result_panes_restored: false,
+            keyboard_follows: false,
             close_prompt: None,
             close_batch: Vec::new(),
             release_close: false,
@@ -7188,6 +7197,7 @@ impl WorkbenchModel {
         self.tool = kind.tool();
         self.shell.page = kind.page();
         self.shell.focus = kind.focus();
+        self.keyboard_follows = true;
         match kind {
             WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => self.table_spec = spec,
             WorkItemKind::Redis => self.redis_spec = spec,
@@ -8202,6 +8212,7 @@ impl WorkbenchModel {
                 .iter()
                 .map(|tab| {
                     let mut stored = tab_to_session(tab);
+                    stored.result_pane = self.result_panes.get(&tab.id).copied();
                     if self.renamed_tabs.contains(&tab.id) {
                         stored.title_key = serde_json::from_value(serde_json::json!({ "key": CUSTOM_TITLE_KEY })).ok();
                     }
@@ -8228,6 +8239,13 @@ impl WorkbenchModel {
             .map(|tab| tab.id.clone())
             .filter(|id| self.tabs.iter().any(|tab| &tab.id == id && tab.kind.is_query()))
             .collect();
+        self.result_panes = session
+            .tabs
+            .iter()
+            .filter_map(|tab| Some((tab.id.clone(), tab.result_pane?)))
+            .filter(|(id, _)| self.tabs.iter().any(|tab| &tab.id == id && tab.kind.is_query()))
+            .collect();
+        self.result_panes_restored = true;
         self.group_pinned();
         self.relabel_query_tabs();
         self.tool = WorkTool::Query;
@@ -8280,6 +8298,7 @@ fn tab_to_session(tab: &WorkItem) -> SessionTab {
         doc_collection: None,
         admin_schema: None,
         title_key: None,
+        result_pane: None,
     }
 }
 

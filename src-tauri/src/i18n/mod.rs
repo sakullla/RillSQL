@@ -703,7 +703,6 @@ dict! {
     "grid.readonly.queryResult" => "查询结果不能新增行；表数据页才可新增。", "Rows cannot be inserted into a query result; open the table data to insert.";
 
     "grid.errors.viewReadonly" => "视图是只读的，不能新增、修改或删除数据。", "Views are read-only; data cannot be inserted, modified or deleted.";
-    "query.run.runScript" => "执行脚本", "Run script";
     "query.run.cancel" => "取消", "Cancel";
     "query.outline.heading" => "语句大纲", "Statement outline";
     "query.fileIo.open" => "打开 SQL 文件", "Open SQL file";
@@ -892,8 +891,9 @@ dict! {
     "query.results.loadMore" => "加载更多", "Load more";
     "query.results.loadNext" => "再读取 {count} 行", "Load {count} more rows";
     "query.results.allLoaded" => "已全部读取", "All rows loaded";
-    "query.results.pin" => "固定这个结果（下次执行不会替换它）", "Pin this result (the next run won't replace it)";
     "query.results.pinShort" => "固定", "Pin";
+    "query.results.more" => "更多结果操作", "More result actions";
+    "query.note.dismiss" => "关闭提示", "Dismiss message";
     "query.results.menu.copySql" => "复制 SQL", "Copy SQL";
     "query.results.menu.copyMessages" => "复制消息", "Copy messages";
     "query.results.menu.noSql" => "当前没有可复制的语句。", "There is no statement to copy.";
@@ -937,6 +937,8 @@ dict! {
     "query.rewrite.topReplace" => "把 {keyword} 改成 {value}", "changed {keyword} to {value}";
     "query.rewrite.fetchReplace" => "把 FETCH 行数改成 {value}", "changed FETCH rows to {value}";
     "query.side.toggle" => "显示 / 隐藏右侧面板", "Show / hide the side panel";
+    "query.side.show" => "显示右侧面板", "Show the side panel";
+    "query.side.hide" => "隐藏右侧面板", "Hide the side panel";
     "query.side.close" => "收起右侧面板", "Collapse the side panel";
     "query.side.object" => "对象", "Object";
     "query.side.noObject" => "光标处没有可识别的对象。", "No known object under the cursor.";
@@ -2509,8 +2511,8 @@ dict! {
     "query.run.current" => "运行当前语句", "Run current";
     "query.run.selection" => "运行选中", "Run selection";
     "query.run.selectionTip" => "执行选中的 SQL", "Run the selected SQL";
+    "query.run.more" => "其他运行方式", "More ways to run";
     "query.run.all" => "运行全部", "Run all";
-    "query.run.allTip" => "按顺序执行编辑器里的全部语句", "Run every statement in the editor, in order";
     "query.editor.caret" => "行 {line}，列 {col}", "Ln {line}, Col {col}";
     "query.editor.selection" => "已选 {chars} 个字符", "{chars} selected";
     "query.editor.selectionLines" => "已选 {chars} 个字符，{lines} 行", "{chars} selected, {lines} lines";
@@ -2719,16 +2721,14 @@ dict! {
     "transaction.state.active" => "事务进行中", "Transaction active";
     "transaction.state.aborted" => "事务已中止", "Transaction aborted";
     "transaction.state.unknown" => "事务结果未知", "Transaction outcome unknown";
+    "transaction.state.idleHint" => "当前每条语句执行后立即提交；可切换为手动提交", "Each statement commits as soon as it runs; you can switch to manual commit";
     "transaction.state.activeHint" => "同一连接的查询、网格与结构共享这个事务；提交前修改只在同连接可见", "Queries, grids and structure on this connection share this transaction; uncommitted changes stay visible only to this connection";
     "transaction.state.abortedHint" => "数据库已把事务置为中止：只能回滚，或回滚到保存点", "The database aborted the transaction: roll back, or roll back to a savepoint";
     "transaction.state.unknownHint" => "无法确认数据库中的事务状态；不会自动重放写入，请用独立查询核对", "The transaction state cannot be confirmed; writes are never replayed, verify with an independent query";
     "transaction.unresolved.state" => "上一事务：{state}", "Previous transaction: {state}";
     "transaction.unresolved.hint" => "上一事务的最终结果无法确认；独立查询核对后才能关闭", "The previous transaction outcome cannot be confirmed; verify it independently before closing";
-    "transaction.action.begin" => "手动提交", "Manual commit";
+    "transaction.action.begin" => "切换为手动提交", "Switch to manual commit";
     "transaction.banner.active" => "修改在提交前只有当前连接可见", "Changes stay visible only to this connection until you commit";
-    "transaction.status.auto" => "自动提交", "Auto-commit";
-    "transaction.status.autoTip" => "点击切换为手动提交：开启事务，修改在提交前不生效", "Click to switch to manual commit: start a transaction so changes apply only after commit";
-    "transaction.status.active" => "事务中", "In transaction";
     "transaction.status.busy" => "处理中…", "Working…";
     "transaction.action.beginTip" => "开启事务，修改在提交前不生效", "Start a transaction; changes apply only after commit";
     "transaction.action.commit" => "提交", "Commit";
@@ -2822,7 +2822,7 @@ dict! {
     "shell.welcome.openLocalOrSqlHint" => "直接打开 SQLite 文件或载入本地 SQL 脚本", "Open a SQLite file or load a local SQL script";
     "query.split.horizontal" => "左右分栏", "Side-by-side split";
     "query.split.vertical" => "上下分栏", "Top-bottom split";
-    "query.split.toggleHint" => "切换上下 / 左右分栏（双击分隔条复位）", "Toggle vertical / horizontal split (double-click divider to reset)";
+    "query.split.narrow" => "窗口较窄，只能上下分栏", "The window is too narrow for a side-by-side split";
     "query.split.resetHint" => "拖拽调整比例，双击复位", "Drag to resize, double-click to reset";
     "query.error.toggleDetail" => "查看错误详情", "Toggle error details";
     "query.error.locate" => "定位到错误行", "Jump to error line";

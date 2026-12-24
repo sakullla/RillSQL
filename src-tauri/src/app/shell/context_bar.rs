@@ -1,6 +1,6 @@
 //! 工作项上下文栏：标题栏之下唯一的一行工具条。
 //!
-//! 执行按钮紧邻目标和安全标记，编辑辅助和整段执行固定在右端。
+//! 目标和安全标记在左；格式化、执行计划、更多、事务依次靠右，运行按钮固定在最右端。
 //! 目标与动作都从同一份 `WorkspaceContext` 派生。始终单行：窄内容列把次要动作收成图标，
 //! 目标只省略连接名，库、模式与对象保持可读。
 
@@ -95,8 +95,8 @@ impl Workbench {
             .h(px(m.control_h))
             .px(px(if compact { Space::XS } else { Space::MD }))
             .rounded(px(Radius::CONTROL))
-            // 目标紧邻执行入口，提示用户点击切换。生产和缺失状态优先显示警示。
-            .bg(if context.missing { p.warn_soft } else { p.chrome })
+            // 平时只有文字，悬停才浮出底色。生产和缺失状态优先显示警示。
+            .when(context.missing, |this| this.bg(p.warn_soft))
             .border_1()
             .border_color(if context.missing {
                 p.warn.opacity(0.55)
@@ -193,9 +193,6 @@ impl Workbench {
                 this.open_query_target_picker(event.position(), cx);
             }));
 
-        // 执行入口固定在编辑器左上角。键盘和鼠标都使用同一份当前选择，
-        // 「运行全部」放在工具区，避免主按钮切换宽度时误点成整段执行。
-        let mut execution = None;
         let mut actions = div()
             .id("context-bar-actions")
             .test_support()
@@ -209,92 +206,17 @@ impl Workbench {
             .flex_none();
         if context.has_item() && context.kind == WorkItemKind::Query {
             // 编辑辅助与运行同在一行，正文上方不再多一条查询工具条。
-            actions = actions.child(self.query.read(cx).render_assist(compact, &self.query)).child(kit::vline(&p));
+            actions = actions.child(self.query.read(cx).render_assist(compact, &self.query));
         }
         // 事务与次要工具保持在右侧，活动事务仍有自己的风险提示条。
-        if let Some(transaction) = self.transaction_quick(compact, cx) {
+        if let Some(transaction) = self.transaction_quick(cx) {
             actions = actions.child(transaction);
         }
         if context.has_item() {
             match context.kind {
                 WorkItemKind::Query => {
                     let running = context.running || self.query.read(cx).busy();
-                    let run_all_chord = crate::app::keymap::command_chord("run-script").unwrap_or("Mod+Alt+Enter");
-                    let run_all_tip = SharedString::from(format!("{} · {}", i18n::text(locale, "query.run.allTip"), kit::shortcut(run_all_chord)));
-                    let run_all: AnyElement = if compact || self.query.read(cx).has_run_selection(cx) {
-                        kit::icon_button("context-act-run-script", gpui_kit::assets::IconName::ListOrdered, self.t("query.run.all"), act("run-script", cx))
-                            .disabled(running)
-                            .tooltip(run_all_tip)
-                            .into_any_element()
-                    } else {
-                        kit::tool_button("context-act-run-script", Some(gpui_kit::assets::IconName::ListOrdered), self.t("query.run.all"), act("run-script", cx))
-                            .disabled(running)
-                            .tooltip(run_all_tip)
-                            .into_any_element()
-                    };
-                    actions = actions.child(run_all);
-                    if running {
-                        actions = actions.child(
-                            div()
-                                .id("context-run-state")
-                                .test_support()
-                                .role(Role::Status)
-                                .aria_label(self.t("query.status.running"))
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::XXS))
-                                .text_size(px(TypeScale::XS))
-                                .text_color(p.accent_text)
-                                .child(kit::status_dot(p.accent))
-                                .when(!compact, |this| this.child(self.t("query.status.running"))),
-                        );
-                        execution = Some(
-                            kit::danger_button(
-                                "context-act-stop",
-                                Some(gpui_kit::assets::IconName::Square),
-                                self.t("ui.query.stop"),
-                                act("request-cancel", cx),
-                            )
-                            .tooltip(SharedString::from(format!(
-                                "{} · {}",
-                                i18n::text(locale, "ui.query.stop"),
-                                kit::shortcut(crate::app::keymap::command_chord("request-cancel").unwrap_or("Mod+."))
-                            )))
-                            .into_any_element(),
-                        );
-                    } else if self.query.read(cx).awaiting_risk_confirmation() {
-                        execution = Some(
-                            kit::secondary_button(
-                                "context-act-awaiting-confirm",
-                                Some(gpui_kit::assets::IconName::TriangleAlert),
-                                SharedString::from(crate::app::views::query::QueryPane::risk_waiting_label(locale)),
-                                |_, _, _| {},
-                            )
-                            .tooltip(self.t("shell.tabs.awaitingConfirm"))
-                            .into_any_element(),
-                        );
-                    } else {
-                        let selected = self.query.read(cx).has_run_selection(cx);
-                        let (label_key, tip_key) = if selected {
-                            ("query.run.selection", "query.run.selectionTip")
-                        } else {
-                            (if compact { "ui.query.run" } else { "query.run.current" }, "query.editor.menu.runCurrent")
-                        };
-                        execution = Some(
-                            kit::primary_button(
-                                "context-act-run",
-                                Some(gpui_kit::assets::IconName::Play),
-                                self.t(label_key),
-                                act("execute-query", cx),
-                            )
-                            .tooltip(SharedString::from(format!(
-                                "{} · {}",
-                                i18n::text(locale, tip_key),
-                                kit::shortcut(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"))
-                            )))
-                            .into_any_element(),
-                        );
-                    }
+                    actions = actions.child(self.run_control(running, compact, &p, cx));
                 }
                 WorkItemKind::Table => {
                     if let Some(pane) = self.active_table_pane(cx) {
@@ -358,13 +280,117 @@ impl Workbench {
             .items_center()
             .gap(px(if compact { Space::XS } else { Space::MD }))
             .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line_soft)
-            .children(execution)
+            // 查询页的工具条与编辑器连成一片；其他页下面是表头或列表，需要一条分界。
+            .when(context.kind != WorkItemKind::Query, |this| this.border_b_1().border_color(p.line_soft))
             .child(target)
             .child(div().flex_1().min_w(px(Space::ZERO)))
             .child(actions);
         Some(bar.into_any_element())
+    }
+
+    /// 查询的运行控件：一个主按钮加下拉，执行中原位换成停止，等待风险确认时原位说明。
+    /// 主按钮的文案就是它要执行的范围：有选区是选中部分，否则是光标所在的语句。
+    #[inline(never)]
+    fn run_control(&self, running: bool, compact: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        let locale = self.model.locale();
+        let with_chord = |key: &str, command: &str| {
+            let text = i18n::text(locale, key);
+            SharedString::from(match crate::app::keymap::command_chord(command) {
+                Some(chord) => format!("{text} · {}", kit::shortcut(chord)),
+                None => text,
+            })
+        };
+        if running {
+            let state = div()
+                .id("context-run-state")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(self.t("query.status.running"))
+                .flex()
+                .items_center()
+                .gap(px(Space::XXS))
+                .text_size(px(TypeScale::XS))
+                .text_color(p.accent_text)
+                .child(kit::status_dot(p.accent))
+                .when(!compact, |this| this.child(self.t("query.status.running")));
+            let stop = kit::danger_button("context-act-stop", Some(IconName::Square), self.t("ui.query.stop"), act("request-cancel", cx))
+                .tooltip(with_chord("ui.query.stop", "request-cancel"));
+            return div().flex().items_center().gap(px(Space::SM)).child(state).child(stop).into_any_element();
+        }
+        let query = self.query.read(cx);
+        if query.awaiting_risk_confirmation() {
+            return kit::secondary_button(
+                "context-act-awaiting-confirm",
+                Some(IconName::TriangleAlert),
+                SharedString::from(crate::app::views::query::QueryPane::risk_waiting_label(locale)),
+                |_, _, _| {},
+            )
+            .tooltip(self.t("shell.tabs.awaitingConfirm"))
+            .into_any_element();
+        }
+        let selected = query.has_run_selection(cx);
+        let (label_key, tip_key) = if selected {
+            ("query.run.selection", "query.run.selectionTip")
+        } else {
+            (if compact { "ui.query.run" } else { "query.run.current" }, "query.editor.menu.runCurrent")
+        };
+        let mut run = kit::primary_button("context-act-run", Some(IconName::Play), self.t(label_key), act("execute-query", cx))
+            .tooltip(with_chord(tip_key, "execute-query"));
+        if let Some(chord) = crate::app::keymap::command_chord("execute-query").filter(|_| !compact) {
+            run = run.hint(kit::shortcut(chord));
+        }
+        // 两段共用一块底色，中间一条细线：看起来是一个控件，点击范围各自独立。
+        div()
+            .id("context-run-control")
+            .test_support()
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(px(Radius::CONTROL))
+            .bg(p.accent)
+            .child(run)
+            .child(div().flex_none().w(px(1.)).h(px(IconSize::CONTROL)).bg(p.on_accent.opacity(0.35)))
+            .child(self.run_menu(selected, cx))
+            .into_any_element()
+    }
+
+    /// 其他执行方式：只执行当前语句（忽略选区）、执行全部。
+    #[inline(never)]
+    fn run_menu(&self, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        let locale = self.model.locale();
+        let owner = cx.entity().downgrade();
+        kit::primary_menu_button("context-act-run-menu")
+            .h(px(self.metrics().control_h))
+            .icon(IconName::ChevronDown)
+            .tooltip(self.t("query.run.more"))
+            .accessibility_label(self.t("query.run.more"))
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let item = |id: &'static str, command: &'static str, icon: IconName, key: &'static str| {
+                    let owner = owner.clone();
+                    let label = SharedString::from(i18n::text(locale, key));
+                    let chord = crate::app::keymap::command_chord(command).map(|chord| SharedString::from(kit::shortcut(chord)));
+                    PopupMenuItem::element(move |_, cx| {
+                        let p = Palette::of(cx);
+                        kit::popup_menu_row(Some(icon), label.clone(), chord.clone(), false, &p).id(id).test_support()
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.update(cx, |this, cx| this.perform(command, cx));
+                        }
+                    })
+                };
+                let menu = if selected {
+                    menu.item(item("context-act-run-selection", "execute-query", IconName::Play, "query.run.selection"))
+                } else {
+                    menu
+                };
+                menu.item(item("context-act-run-current", "run-current", IconName::CornerDownLeft, "query.run.current"))
+                    .item(item("context-act-run-script", "run-script", IconName::ListOrdered, "query.run.all"))
+            })
+            .into_any_element()
     }
 }
 

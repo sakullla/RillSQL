@@ -371,6 +371,7 @@ impl Workbench {
         let mongo = cx.new(|_| MongoPane::new(Arc::clone(&services)));
         super::chrome::bind_palette_keys(cx);
         let palette_owner = cx.entity().downgrade();
+        let keyboard_owner = palette_owner.clone();
         let focus = cx.focus_handle().tab_stop(true);
         let child_subscriptions = vec![
             cx.observe(&query, |_, _, cx| cx.notify()),
@@ -419,6 +420,16 @@ impl Workbench {
             cx.on_focus_in(&focus, window, |this, window, cx| {
                 if this.content_holds_keyboard(window, cx) {
                     this.model.leave_sidebar_focus();
+                }
+            }),
+            // 快捷键先于按键监听派发，走不到根节点的校正：按键时键盘在内容区的控件上，它就属于内容区，
+            // 不属于刚点过的侧栏那一行。命令面板据此记住打开前的焦点。
+            cx.intercept_keystrokes({
+                let owner = keyboard_owner;
+                move |_, window, cx| {
+                    if let Some(owner) = owner.upgrade() {
+                        owner.update(cx, |this, cx| this.settle_keyboard_side(window, cx));
+                    }
                 }
             }),
             // 窗口失焦时关掉右键菜单：回来时不会还挂着一个指向旧现场的菜单。
@@ -1341,7 +1352,11 @@ impl Workbench {
         let density = self.model.shell.density;
         // 待连接目标按发起它的活动查询工作项取：切到别的页签不会显示或绑定到别人的连接。
         let pending_target = self.model.pending_target_connection();
+        let restored = std::mem::take(&mut self.model.result_panes_restored).then(|| self.model.result_panes.clone());
         let effect = self.query.update(cx, |pane, cx| {
+            if let Some(panes) = restored {
+                pane.adopt_result_panes(&panes);
+            }
             pane.remember_environments(environments);
             pane.set_query_timeout_sec(timeout);
             pane.set_pending_target(pending_target.as_deref(), cx);
@@ -1364,7 +1379,14 @@ impl Workbench {
         self.model.set_catalog(pane.tree_objects(), pane.tree_error());
     }
 
+    /// 查询页的结果区开合、比例或方向被手动改过：收回来并随会话写盘。
+    pub(crate) fn save_query_layout(&mut self, cx: &mut Context<Self>) {
+        self.sync_query(cx);
+        self.persist_if_needed(cx);
+    }
+
     fn apply_query_effect(&mut self, effect: SyncEffect) {
+        self.model.result_panes = effect.result_panes;
         for (id, draft) in effect.drafts {
             if let Some(tab) = self.model.tabs.iter_mut().find(|tab| tab.id == id) {
                 tab.draft = draft;
@@ -3592,6 +3614,30 @@ impl Workbench {
         }
     }
 
+    /// 键盘在内容区的控件上时，外壳记着的焦点离开侧栏。
+    pub(super) fn settle_keyboard_side(&mut self, window: &Window, cx: &App) {
+        if self.model.shell.focus == crate::app::FocusTarget::Sidebar && self.content_holds_keyboard(window, cx) {
+            self.model.leave_sidebar_focus();
+        }
+    }
+
+    /// 从侧栏打开表、查询等工作项之后，真实键盘焦点跟过去：方向键与 Delete 随即作用于打开的内容。
+    /// 只在键盘还停在侧栏的列表或搜索框里时移动；概览、Redis 与文档页的焦点本来就留在侧栏。
+    fn follow_opened_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.model.keyboard_follows) || self.has_transient_overlay(cx) {
+            return;
+        }
+        if !matches!(self.model.shell.focus, crate::app::FocusTarget::Grid | crate::app::FocusTarget::Editor) {
+            return;
+        }
+        let in_sidebar = self.nav_focus.is_focused(window)
+            || self.fields.is_focused(super::model::DraftField::ObjectSearch, window, cx)
+            || self.fields.is_focused(super::model::DraftField::ObjectFilter, window, cx);
+        if in_sidebar {
+            self.restore_focus(window, cx);
+        }
+    }
+
     /// 执行结束后补读一次历史；最终状态还没写进历史库时稍后再读。
     fn pump_history_follow(&mut self, cx: &mut Context<Self>) {
         let Some(epoch) = self.model.take_history_follow() else { return };
@@ -4491,6 +4537,7 @@ impl Render for Workbench {
         self.ensure_visible_table_pane(window, cx);
         self.apply_pending_column_focus(cx);
         self.focus_after_sidebar_toggle(window, cx);
+        self.follow_opened_item(window, cx);
         // 唯一的例外：对比页的交接（放入查询页、返回、运行标记）在这里也收一次。只有两次 take 和一次
         // 布尔读取，不遍历、不分配；对比页的按钮直接改它自己的实体，嵌套更新里观察回调还没轮到时，
         // 下一帧仍能拿到交接，关闭窗口的判断也不会读到旧的运行标记。
@@ -4563,7 +4610,6 @@ impl Workbench {
         self.monitor_connections(cx);
         self.pump_jobs(cx);
         self.pump_shortcuts(cx);
-        self.pump_history_follow(cx);
         self.pump_reorder(cx);
         self.pump_transactions(cx);
         self.sync_transaction_views(cx);
@@ -4608,6 +4654,8 @@ impl Workbench {
         self.sync_view_settings(cx);
         self.sync_density(cx);
         self.sync_query(cx);
+        // 执行结束是上面这一步才知道的：紧接着补读历史，不等下一次事件。
+        self.pump_history_follow(cx);
         if self.applied_display_revision != self.model.display_revision {
             self.applied_display_revision = self.model.display_revision;
             self.sync_navigation_index(cx);
@@ -4801,6 +4849,7 @@ fn query_command(id: &str) -> bool {
             | "toggle-side"
             | "close-side"
             | "switch-pane-focus"
+            | "toggle-results"
             | "pin-result"
             | "refresh-tree"
             | "confirm-variables"

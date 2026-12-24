@@ -314,7 +314,6 @@ pub struct Shell {
     pub palette_tables_only: bool,
     pub sidebar_open: bool,
     pub help_open: bool,
-    pub results_open: bool,
     pub page: AppPage,
     pub tab_index: usize,
     pub close_requests: u32,
@@ -341,7 +340,6 @@ impl Default for Shell {
             palette_tables_only: false,
             sidebar_open: true,
             help_open: false,
-            results_open: true,
             page: AppPage::Workspace,
             tab_index: 0,
             close_requests: 0,
@@ -524,10 +522,6 @@ impl Shell {
             }
             "autocomplete" => Effect::ShowCompletions,
             "toggle-comment" | "toggle-block-comment" => Effect::ToggleComment,
-            "toggle-results" => {
-                self.results_open = !self.results_open;
-                Effect::None
-            }
             "format" => Effect::FormatSql,
             "explain" => Effect::ExplainSql,
             "leave-editor" => {

@@ -1,0 +1,358 @@
+//! 结果区的开合、尺寸与随会话保存。
+//!
+//! 开合有两个来源：用户没动过时按内容自动决定（从未执行就完全不画，有内容就分栏显示）；
+//! 用户收起、展开或全屏之后以用户为准。变量输入、批次暂停、失败、取消与本地拦截要人处理时，
+//! `reveal_results` 撤销“收起”，尺寸不变。
+
+use super::*;
+
+/// 用户没拖过分隔条时编辑器占的比例：上下分栏时多留给结果，左右分栏各半。
+pub(super) const DEFAULT_SPLIT_RATIO: f32 = 0.4;
+pub(super) const DEFAULT_SIDE_BY_SIDE_RATIO: f32 = 0.5;
+/// 收起细栏里状态说明的最大宽度。
+const BAR_LABEL_MAX_W: f32 = 720.;
+
+/// 一个查询标签的结果区此刻怎么画。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResultLayout {
+    /// 还没有任何内容：编辑器占满，什么都不画。
+    #[default]
+    Hidden,
+    /// 编辑器与结果分栏。
+    Normal,
+    /// 结果占满查询页，编辑器不画；Esc 退出。
+    Maximized,
+    /// 有内容但收起：只画编辑器，底部留一条细栏。
+    Collapsed,
+}
+
+impl QueryPane {
+    /// 活动标签的结果区布局。用户的选择优先；没选过、或没有内容可收起与全屏时按内容决定。
+    pub fn result_layout(&self) -> ResultLayout {
+        let present = self.results_present();
+        match self.desk.active_id().and_then(|id| self.result_layout.get(id)).copied() {
+            Some(ResultLayout::Normal) => ResultLayout::Normal,
+            Some(layout) if present => layout,
+            None if present => ResultLayout::Normal,
+            _ => ResultLayout::Hidden,
+        }
+    }
+
+    /// 活动标签的结果区有东西可看：执行过、有结果或消息，或有等着处理的变量与拦截说明。
+    fn results_present(&self) -> bool {
+        let Some(id) = self.desk.active_id() else { return false };
+        self.has_result_content()
+            || self.running()
+            || self.desk.log_batch() > 0
+            || self.desk.result_view() != ResultView::Current
+            || self.local_diagnostics.contains_key(id)
+            || !self.desk.variables().is_empty()
+    }
+
+    /// 记下用户对活动标签的选择；`None` 交回自动。
+    pub(super) fn choose_layout(&mut self, layout: Option<ResultLayout>, cx: &mut Context<Self>) {
+        let Some(id) = self.desk.active_id().map(str::to_owned) else { return };
+        match layout {
+            Some(layout) => self.result_layout.insert(id, layout),
+            None => self.result_layout.remove(&id),
+        };
+        // 键盘还在即将消失的结果区里时，下一帧交回编辑器。
+        self.leave_results = !matches!(self.result_layout(), ResultLayout::Normal | ResultLayout::Maximized);
+        self.save_results_pane(cx);
+        cx.notify();
+    }
+
+    /// 展开与收起（Mod+J、收起按钮、细栏与右键菜单）。没有内容时展开的是空结果区，收起后不留细栏。
+    pub(super) fn toggle_results(&mut self, cx: &mut Context<Self>) {
+        let present = self.results_present();
+        let next = match self.result_layout() {
+            ResultLayout::Hidden => Some(ResultLayout::Normal),
+            ResultLayout::Collapsed => None,
+            ResultLayout::Normal | ResultLayout::Maximized => present.then_some(ResultLayout::Collapsed),
+        };
+        self.choose_layout(next, cx);
+    }
+
+    /// 有内容要看或要处理：撤销这个标签的“收起”，全屏与尺寸不变。
+    pub(super) fn reveal_results(&mut self, tab: &str) {
+        if self.result_layout.get(tab) == Some(&ResultLayout::Collapsed) {
+            self.result_layout.remove(tab);
+        }
+    }
+
+    /// 活动标签当前的分割比例（编辑器所占，0.15..=0.85）。
+    pub fn split_ratio(&self) -> f32 {
+        let default = if self.effective_split_axis() == SplitAxis::Horizontal { DEFAULT_SIDE_BY_SIDE_RATIO } else { DEFAULT_SPLIT_RATIO };
+        self.desk.active_id().and_then(|id| self.split_ratios.get(id)).copied().unwrap_or(default)
+    }
+
+    // ------------------------------------------------------------ 会话
+
+    /// 会话恢复：按标签放回上次手动定过的开合、比例与方向。
+    pub fn adopt_result_panes(&mut self, panes: &HashMap<String, ResultPaneState>) {
+        for (id, pane) in panes {
+            match pane.open {
+                Some(true) => self.result_layout.insert(id.clone(), ResultLayout::Normal),
+                Some(false) => self.result_layout.insert(id.clone(), ResultLayout::Collapsed),
+                None => self.result_layout.remove(id),
+            };
+            match pane.ratio.filter(|ratio| ratio.is_finite()) {
+                Some(ratio) => self.split_ratios.insert(id.clone(), ratio.clamp(SPLIT_MIN_RATIO, SPLIT_MAX_RATIO)),
+                None => self.split_ratios.remove(id),
+            };
+            if pane.side_by_side {
+                self.split_axis.insert(id.clone(), SplitAxis::Horizontal);
+            } else {
+                self.split_axis.remove(id);
+            }
+        }
+    }
+
+    /// 各标签手动定过的结果区。全屏是临时查看，不带到下次启动。
+    pub(super) fn result_panes(&self) -> HashMap<String, ResultPaneState> {
+        self.desk
+            .tab_ids()
+            .into_iter()
+            .map(|id| {
+                let open = match self.result_layout.get(&id) {
+                    Some(ResultLayout::Normal) => Some(true),
+                    Some(ResultLayout::Collapsed) => Some(false),
+                    _ => None,
+                };
+                let pane = ResultPaneState {
+                    open,
+                    ratio: self.split_ratios.get(&id).copied(),
+                    side_by_side: self.split_axis.get(&id) == Some(&SplitAxis::Horizontal),
+                };
+                (id, pane)
+            })
+            .filter(|(_, pane)| *pane != ResultPaneState::default())
+            .collect()
+    }
+
+    /// 开合、比例或方向改过：请外壳收回并随会话写盘。
+    pub(super) fn save_results_pane(&self, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.clone() else { return };
+        cx.defer(move |cx| {
+            if let Some(owner) = owner.upgrade() {
+                owner.update(cx, |view, cx| view.save_query_layout(cx));
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ 绘制
+
+    /// 只画编辑器：没有内容时占满；收起时底部留细栏。两种情况下提示都贴在底部，不会因为没有结果区而看不到。
+    #[inline(never)]
+    pub(super) fn render_editor_only(&self, editor_row: AnyElement, collapsed: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
+        let note = self.render_note(p, entity);
+        let noted = !note.is_empty();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(editor_row))
+            .when(noted, |this| {
+                let dismiss = entity.clone();
+                this.child(
+                    div()
+                        .id("query-note-bar")
+                        .test_support()
+                        .flex_none()
+                        .h(px(metrics.tabs_h))
+                        .px(px(Space::MD))
+                        .flex()
+                        .items_center()
+                        .gap(px(Space::SM))
+                        .bg(p.surface)
+                        .border_t_1()
+                        .border_color(p.line_soft)
+                        .children(note)
+                        .child(div().flex_1())
+                        .child(
+                            kit::icon_button("query-note-dismiss", IconName::X, i18n::text(self.locale, "query.note.dismiss"), move |_, _, cx| {
+                                dismiss.update(cx, |pane, cx| pane.command("dismiss-note", cx));
+                            })
+                            .xsmall(),
+                        ),
+                )
+            })
+            .when(collapsed, |this| this.child(self.render_collapsed_bar(p, metrics, entity)))
+            .into_any_element()
+    }
+
+    /// 最近一次操作的说明；格式化失败时带“定位”。
+    pub(super) fn render_note(&self, p: &Palette, entity: &Entity<QueryPane>) -> Vec<AnyElement> {
+        let locale = self.locale;
+        let note = self.desk.active_note();
+        let mut items = Vec::new();
+        if note.is_empty() {
+            return items;
+        }
+        items.push(
+            div()
+                .id("query-note")
+                .test_support()
+                .aria_label(SharedString::from(note.clone()))
+                .min_w_0()
+                .max_w(px(NOTICE_MAX_W))
+                .truncate()
+                .px(px(Space::SM))
+                .text_size(px(TypeScale::SM))
+                .text_color(if self.failure_view().is_some() { p.danger } else { p.text_muted })
+                .tooltip_text(SharedString::from(note.clone()))
+                .child(SharedString::from(note))
+                .into_any_element(),
+        );
+        let locatable = self
+            .format_failure
+            .as_ref()
+            .is_some_and(|(id, _, draft)| self.desk.active_id() == Some(id.as_str()) && self.desk.draft() == *draft);
+        if locatable {
+            let entity = entity.clone();
+            items.push(
+                kit::secondary_button("query-format-jump", Some(IconName::Crosshair), i18n::text(locale, "query.errors.locate"), move |_, _, cx| {
+                    entity.update(cx, |pane, cx| pane.command("jump-format-error", cx));
+                })
+                .into_any_element(),
+            );
+        }
+        items
+    }
+
+    /// 细栏上写什么：先说等着处理的事，再说结果如何，最后才是行数。
+    pub(super) fn collapsed_label(&self) -> (String, Option<bool>) {
+        let locale = self.locale;
+        let t = |key: &str| i18n::text(locale, key);
+        if self.desk.batch_state() == BatchState::AwaitingDecision {
+            return (t("query.batch.paused"), Some(false));
+        }
+        if !self.desk.variables().is_empty() {
+            return (t("query.variables.title"), Some(false));
+        }
+        if self.running() {
+            return (self.running_text(), None);
+        }
+        if let Some(local) = self.desk.active_id().and_then(|id| self.local_diagnostics.get(id)) {
+            return (local.reason.lines().next().unwrap_or_default().to_owned(), Some(false));
+        }
+        if self.failure_view().is_some() {
+            return (t("query.log.error"), Some(true));
+        }
+        if self.result_timing() == ResultTiming::Cancelled {
+            return (t("query.status.cancelled"), Some(false));
+        }
+        match self.desk.shown_result().filter(|result| !result.columns.is_empty()) {
+            Some(result) => {
+                let count = crate::app::views::grid::group_digits(result.rows.len() as i64);
+                (i18n::fill(&t("query.results.collapsedBar"), &[("count", &count)]), None)
+            }
+            None => (t("query.results.collapsedEmpty"), None),
+        }
+    }
+
+    /// 收起时编辑器下方的细栏：点一下展开；右键同样是结果区菜单。
+    #[inline(never)]
+    fn render_collapsed_bar(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
+        let (label, alert) = self.collapsed_label();
+        let tone = match alert {
+            Some(true) => p.danger,
+            Some(false) => p.warn,
+            None => p.text_muted,
+        };
+        let open = entity.clone();
+        let menu = entity.clone();
+        kit::interactive(div().id("query-results-collapsed"), p, false)
+            .test_support()
+            .role(gpui_kit::Role::Button)
+            .aria_label(SharedString::from(label.clone()))
+            .flex_none()
+            .h(px(metrics.tabs_h))
+            .px(px(Space::LG))
+            .flex()
+            .items_center()
+            .gap(px(Space::SM))
+            .bg(p.surface)
+            .border_t_1()
+            .border_color(p.line_soft)
+            .text_size(px(TypeScale::SM))
+            .text_color(tone)
+            .child(kit::icon(if alert.is_some() { IconName::TriangleAlert } else { IconName::ChevronUp }, kit::IconSize::INLINE, tone))
+            .child(div().min_w_0().max_w(px(BAR_LABEL_MAX_W)).truncate().child(SharedString::from(label)))
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                menu.update(cx, |pane, _| pane.results_menu_requested = true);
+            })
+            .on_click(move |_, _, cx| {
+                open.update(cx, |pane, cx| pane.command("result-collapse", cx));
+            })
+            .into_any_element()
+    }
+
+    /// 结果头右端：全屏与收起直接可点，固定、分栏方向与复制收在菜单里。
+    #[inline(never)]
+    pub(super) fn render_view_actions(&self, entity: &Entity<QueryPane>) -> [AnyElement; 3] {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        // 全屏 / 退出全屏：没有结果时禁用，悬停说明原因。
+        let maximized = self.result_layout() == ResultLayout::Maximized;
+        let (icon, key) = if maximized { (IconName::Minimize2, "query.results.menu.restore") } else { (IconName::Maximize2, "query.results.menu.maximize") };
+        let blocked = if maximized { None } else { self.maximize_blocked() };
+        let tip = blocked.map_or_else(|| i18n::text(locale, key), |blocked| diagnostic::reason_text(locale, blocked));
+        let maximize = kit::icon_button("query-act-result-maximize", icon, t(key), pane_act("result-maximize", entity))
+            .xsmall()
+            .tooltip(SharedString::from(tip))
+            .selected(maximized)
+            .disabled(blocked.is_some())
+            .into_any_element();
+        let chord = crate::app::keymap::command_chord("toggle-results").map(kit::shortcut).unwrap_or_default();
+        let collapse = kit::icon_button("query-act-result-collapse", IconName::ChevronDown, t("query.results.menu.collapse"), pane_act("result-collapse", entity))
+            .xsmall()
+            .tooltip(SharedString::from([i18n::text(locale, "query.results.menu.collapse"), chord].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")))
+            .into_any_element();
+        [maximize, collapse, self.render_results_more(entity)]
+    }
+
+    #[inline(never)]
+    fn render_results_more(&self, entity: &Entity<QueryPane>) -> AnyElement {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let menu_entity = entity.clone();
+        kit::inline_menu_button("query-results-more")
+            .icon(IconName::Ellipsis)
+            .tooltip(t("query.results.more"))
+            .accessibility_label(t("query.results.more"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let pane = menu_entity.read(cx);
+                let facts = pane.results_menu_facts();
+                let horizontal = pane.effective_split_axis() == SplitAxis::Horizontal;
+                let (split_icon, split_key) = if horizontal { (IconName::Rows3, "query.split.vertical") } else { (IconName::Columns3, "query.split.horizontal") };
+                let pin_blocked = (!pane.desk.can_pin()).then(|| pane.pin_blocked().map(|blocked| diagnostic::reason_text(locale, blocked)).unwrap_or_default());
+                let split_blocked = pane.narrow.then(|| i18n::text(locale, "query.split.narrow"));
+                let no_sql = (!facts.has_sql).then(|| i18n::text(locale, "query.results.menu.noSql"));
+                let no_messages = (!facts.has_messages).then(|| i18n::text(locale, "query.log.empty"));
+                // 不可用的项写明原因，不只是变灰。
+                let item = |id: &'static str, command: &'static str, icon: IconName, key: &'static str, blocked: Option<String>| {
+                    let entity = menu_entity.clone();
+                    let label = SharedString::from(i18n::text(locale, key));
+                    let disabled = blocked.is_some();
+                    let reason = blocked.filter(|reason| !reason.is_empty()).map(SharedString::from);
+                    PopupMenuItem::element(move |_, cx| {
+                        let p = Palette::of(cx);
+                        kit::popup_menu_row(Some(icon), label.clone(), None, false, &p)
+                            .id(id)
+                            .test_support()
+                            .aria_label(label.clone())
+                            .when_some(reason.clone(), |this, reason| this.aria_description(reason.clone()).tooltip_text(reason))
+                    })
+                    .disabled(disabled)
+                    .on_click(move |_, _, cx| entity.update(cx, |pane, cx| pane.command(command, cx)))
+                };
+                menu.item(item("query-act-pin", "pin-result", IconName::Bookmark, "query.results.pinShort", pin_blocked))
+                    .item(item("query-act-split-axis", "toggle-split-axis", split_icon, split_key, split_blocked))
+                    .separator()
+                    .item(item("query-act-copy-sql", "result-copy-sql", IconName::Copy, "query.results.menu.copySql", no_sql))
+                    .item(item("query-act-copy-messages", "result-copy-messages", IconName::ClipboardList, "query.results.menu.copyMessages", no_messages))
+            })
+            .into_any_element()
+    }
+}

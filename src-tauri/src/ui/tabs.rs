@@ -425,23 +425,7 @@ pub fn reveal_step(pending: &mut Option<Reveal>, visible: bool) -> Option<usize>
 /// 不必用户手动横向拖动。调用方每帧用 `tab_visible` + `reveal_step` 确认它真的进来了
 /// 才停止给 `Some`（超过 `REVEAL_MAX_FRAMES` 帧仍确认不了就放弃），
 /// 确认之后不再动滚动位置，用户手动横向滚开不会被每帧拉回。
-#[allow(clippy::too_many_arguments)]
-pub fn tab_strip(
-    id: impl Into<SharedString>,
-    aria_label: impl Into<SharedString>,
-    list_id: impl Into<SharedString>,
-    tabs: Vec<AnyElement>,
-    actions: Vec<AnyElement>,
-    scroll: &gpui_kit::ScrollHandle,
-    reveal: Option<usize>,
-    layout: &Metrics,
-    p: &Palette,
-) -> AnyElement {
-    // 面板页签条画在内容区上，淡出到内容色。底色不同的容器改用 `tab_strip_on`。
-    tab_strip_on(id, aria_label, list_id, tabs, actions, scroll, reveal, layout, p.surface, p)
-}
-
-/// 与 `tab_strip` 相同，`backdrop` 是页签条所在容器的底色：溢出一侧淡出到它。
+/// `backdrop` 是页签条所在容器的底色：溢出一侧淡出到它。
 #[allow(clippy::too_many_arguments)]
 pub fn tab_strip_on(
     id: impl Into<SharedString>,
@@ -686,7 +670,7 @@ mod tab_tests {
             )
             .track_focus(&self.focus[2])
             .into_any_element();
-            let strip = tab_strip(
+            let strip = tab_strip_on(
                 "tabs",
                 "打开的标签",
                 "tab-list",
@@ -695,6 +679,7 @@ mod tab_tests {
                 &self.scroll,
                 reveal,
                 &layout,
+                p.surface,
                 &p,
             );
             let root = div().id("tab-probe").test_support().size_full().flex().flex_col();

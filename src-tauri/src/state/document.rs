@@ -168,6 +168,23 @@ pub struct SessionTab {
     pub admin_schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_key: Option<TitleKey>,
+    /// 查询标签手动定过的结果区。旧会话没有这一项时全部按默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_pane: Option<ResultPaneState>,
+}
+
+/// 用户在一个查询标签上手动定过的结果区。没动过的项为空，由界面按内容决定。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResultPaneState {
+    /// `true` 手动展开，`false` 手动收起。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+    /// 编辑器所占比例。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f32>,
+    /// 左右分栏；默认上下。
+    pub side_by_side: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -412,6 +429,7 @@ fn tab_from_legacy(value: &Value) -> Result<SessionTab, String> {
         doc_collection: optional_text(tab, "docCollection")?,
         admin_schema: optional_text(tab, "adminSchema")?,
         title_key: title_key_from(tab.get("titleKey"))?,
+        result_pane: None,
     })
 }
 
@@ -556,6 +574,7 @@ mod pinned_tests {
             doc_collection: None,
             admin_schema: None,
             title_key: None,
+            result_pane: None,
         }
     }
 

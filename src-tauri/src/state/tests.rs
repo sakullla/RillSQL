@@ -285,6 +285,7 @@ fn session_work_item_spec_round_trips_and_old_state_without_it_still_parses() {
         doc_collection: None,
         admin_schema: None,
         title_key: None,
+        result_pane: None,
     });
     let bytes = to_bytes(&state).unwrap();
     let parsed = parse_stored(&bytes).unwrap();

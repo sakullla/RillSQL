@@ -22,6 +22,8 @@ use crate::app::Shell;
 use gpui_kit::AppContext as _;
 use gpui_kit::test::TestWindowExt;
 
+mod query_workspace;
+
 fn services_at(dir: &std::path::Path) -> Arc<AppServices> {
     Arc::new(AppServices::new(Arc::new(Service::new_for_test(dir.join("connections.sqlite")))))
 }
@@ -3843,7 +3845,7 @@ fn multiline_selection_updates_the_primary_action_and_status_without_changing_th
         assert!(selection.label().is_some_and(|text| text.contains(count.as_str()) && text.contains("2 行")));
         let run = window.find("context-act-run");
         assert_eq!(run.label(), Some("运行选中"));
-        assert!(run.bounds().right() <= window.find("context-bar-target").bounds().left());
+        assert!(run.bounds().left() >= window.find("context-bar-target").bounds().right());
         window.press("left", cx);
         window.render_frame(cx);
     }).unwrap();
@@ -7765,7 +7767,7 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
             })
             .unwrap();
         cx.update_window(window, |_, window, cx| {
-            window.click("query-side-toggle", cx);
+            crate::app::views::query::click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
             let side = check(window, "query-side-panel");
             let grid = check(window, "query-grid");
@@ -8018,7 +8020,7 @@ fn query_log_side_panel_and_record_view_follow_locale_theme_and_density(cx: &mut
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             if window.try_find("query-side-panel").is_none() {
-                window.click("query-side-toggle", cx);
+                crate::app::views::query::click_more_item(window, "query-side-toggle", cx);
                 window.render_frame(cx);
             }
             window.click("query-log-tab", cx);
@@ -8150,7 +8152,7 @@ fn query_workspace_scenario(cx: &mut gpui_kit::TestAppContext) -> [bool; 6] {
                 let _ = pane.grid_command("grid-record-toggle", cx);
             });
             window.render_frame(cx);
-            window.click("query-side-toggle", cx);
+            crate::app::views::query::click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
             let toolbar = window.find("context-act-run").visible() && window.find("context-bar-target").visible();
             let outline = window.find("query-outline").visible();
@@ -15181,6 +15183,8 @@ fn result_area_right_click_opens_its_own_menu_and_menus_close_on_scroll_right_cl
         assert!(view.update(cx, |view, _| view.model.close_menu()));
         assert_eq!(place(&view, cx), None);
         // 结果区菜单的“收起”经外壳转发到当前查询标签。
+        view.update(cx, |view, cx| view.perform("prev-tab", cx));
+        window.render_frame(cx);
         view.update(cx, |view, cx| view.perform("result-collapse", cx));
         window.render_frame(cx);
         assert_eq!(view.read(cx).query.read(cx).result_layout(), crate::app::views::query::ResultLayout::Collapsed);
@@ -15787,7 +15791,7 @@ fn the_shared_transaction_bar_begins_commits_and_reads_one_snapshot(cx: &mut gpu
         cx.update_window(window, |_, window, _| window.try_find(id).is_some()).unwrap()
     };
     assert!(!find(cx, "transaction-bar"), "自动提交时不再单独占一行事务条");
-    assert!(find(cx, "tx-begin"), "自动提交下状态栏可以开始事务");
+    assert!(find(cx, "transaction-mode"), "自动提交下由上下文栏的事务控件说明状态并提供切换");
     assert!(!find(cx, "tx-commit"), "没有活动事务时不显示提交");
     assert!(!find(cx, "tx-isolation-menu"), "默认不显示隔离级别等高级入口");
     assert!(!find(cx, "tx-savepoint-menu"), "默认不显示保存点入口");
@@ -16799,12 +16803,11 @@ fn query_toolbar_compacts_for_docked_sidebar_at_900px(cx: &mut gpui_kit::TestApp
         for id in [
             "context-bar-target",
             "context-act-run",
-            "context-act-run-script",
+            "context-act-run-menu",
             "tx-rollback",
             "tx-commit",
             "query-act-format",
             "query-act-explain",
-            "query-side-toggle",
             "query-more",
         ] {
             let el = window.find(id);
@@ -19268,16 +19271,15 @@ fn workspace_chrome_layers_own_target_run_and_transaction_once(cx: &mut gpui_kit
             "运行当前语句"
         };
         assert_eq!(run.label(), Some(expected), "主运行操作标明执行范围");
-        assert!(run.bounds().right() <= target.bounds().left(), "运行入口与目标相邻且互不遮挡");
+        assert!(run.bounds().left() >= target.bounds().right(), "目标在左、运行在右，互不遮挡");
         assert!(inside_bounds(run.bounds(), context), "主操作在上下文栏内");
 
-        let begin = window.find("tx-begin");
-        assert!(begin.visible(), "自动提交下的手动事务入口在上下文栏");
-        assert!(inside_bounds(begin.bounds(), context), "事务动作归上下文栏");
-        let status_tx = window.find("status-transaction");
-        assert!(status_tx.visible(), "状态栏仅显示事务状态文字");
-        assert!(inside_bounds(status_tx.bounds(), status), "事务状态文字在状态栏内");
-        assert!(!inside_bounds(begin.bounds(), status), "状态栏不承载事务动作");
+        let mode = window.find("transaction-mode");
+        assert_eq!(mode.label(), Some("自动提交"), "事务控件写明当前方式");
+        assert!(inside_bounds(mode.bounds(), context), "事务控件归上下文栏");
+        assert!(mode.bounds().right() <= run.bounds().left(), "事务控件在运行左边");
+        assert!(window.try_find("tx-begin").is_none(), "切换动作在菜单里，不和状态混在一起");
+        assert!(window.try_find("status-transaction").is_none(), "自动提交只在一处写明，状态栏不重复");
     })
     .unwrap();
 
@@ -19427,10 +19429,13 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
                 assert!(run.visible(), "{note}: 主操作可见");
                 assert!(run.label().is_some_and(|label| !label.is_empty()), "{note}: 主操作有文字或可访问名称");
                 assert!(run.label().is_some_and(|label| label.contains(run_label) || label.contains(stop_label)), "{note}: 主操作文案随语言与状态");
-                let run_all = window.find("context-act-run-script");
-                assert!(run_all.visible(), "{note}: context-act-run-script 可见");
-                assert!(run_all.label().is_some_and(|label| !label.is_empty()), "{note}: context-act-run-script 有可访问名称");
-                assert!(inside_bounds(run_all.bounds(), bar_bounds), "{note}: context-act-run-script 留在上下文栏内");
+                let run_menu = window.find("context-act-run-menu");
+                assert!(run_menu.visible(), "{note}: 其他运行方式的下拉可见");
+                assert!(inside_bounds(run_menu.bounds(), bar_bounds), "{note}: 下拉留在上下文栏内");
+                assert!(run_menu.bounds().left() >= run.bounds().right(), "{note}: 下拉紧跟主按钮");
+                for id in ["query-act-format", "query-act-explain", "query-more"] {
+                    assert!(window.find(id).bounds().right() <= run.bounds().left(), "{note}: 运行固定在最右端，{id} 在它左边");
+                }
 
                 for id in ["context-env", "context-readonly"] {
                     assert!(window.find(id).visible(), "{note}: 安全状态 {id} 与操作同在一行");
@@ -19442,7 +19447,7 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
                     assert!(f32::from(target_text.bounds().size.width) >= 48., "{note}: 目标要有可读宽度");
                     assert!(inside_bounds(target_text.bounds(), target_bounds));
                     assert!(!bounds_overlap(run.bounds(), target_bounds));
-                    for id in ["query-act-format", "query-act-explain", "query-side-toggle", "query-more"] {
+                    for id in ["query-act-format", "query-act-explain", "query-more"] {
                         let tool = window.find(id);
                         assert!(tool.visible() && inside_bounds(tool.bounds(), bar_bounds), "{note}: {id} 可达");
                     }
@@ -19528,7 +19533,7 @@ fn focus_returns_after_closing_overlay_sidebar_query_side_overlays_and_secondary
 
     // 2) 查询窄侧栏：外部遮罩关闭后焦点回到查询编辑器。
     cx.update_window(window, |_, window, cx| {
-        window.click("query-side-toggle", cx);
+        crate::app::views::query::click_more_item(window, "query-side-toggle", cx);
         window.render_frame(cx);
         window.render_frame(cx);
         assert!(window.try_find("query-side-overlay").is_some(), "窄宽查询侧栏以覆盖层打开");
@@ -19721,7 +19726,8 @@ fn assert_context_bar_geometry(cx: &mut gpui_kit::TestAppContext, window: gpui_k
         for id in [
             "context-act-run",
             "context-act-stop",
-            "context-act-run-script",
+            "context-act-run-menu",
+            "transaction-mode",
             "context-act-preview",
             "context-act-discard",
             "context-act-refresh",

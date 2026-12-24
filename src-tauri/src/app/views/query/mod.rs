@@ -6,6 +6,7 @@ mod diagnostic;
 mod log;
 mod plan_canvas;
 mod plan_view;
+mod results_pane;
 mod risk_panel;
 mod side;
 mod target;
@@ -39,7 +40,9 @@ use crate::query::assist::{self, ExplainMode, LintFinding, RunScope, TreeObject}
 use crate::query::commands::{BatchAnswer, BatchDecision, BatchState, RunDto, StatementState};
 use crate::query::desk::{self, BeginRun, Desk, DraftLink, DraftSync, ErrorMark, PreparedRun, ResultView, Target, Ticket};
 use crate::query::exec::AutoRewrite;
+use crate::state::ResultPaneState;
 
+pub use results_pane::ResultLayout;
 pub use side::{SideMode, SideState};
 use batch::BatchControl;
 use crate::ui::{ObjectHandler, ObjectLink, SqlEditor};
@@ -110,6 +113,8 @@ pub struct SyncEffect {
     pub opens: Vec<OpenRequest>,
     pub targets: Vec<TargetRequest>,
     pub selected_object: Option<String>,
+    /// 每个标签手动定过的结果区开合、比例与方向，随会话保存。
+    pub result_panes: HashMap<String, ResultPaneState>,
 }
 
 /// 编辑器与结果区的分栏方向（按标签独立记忆；视口窄于 800px 时自动回退为上下分栏）。
@@ -120,7 +125,6 @@ pub enum SplitAxis {
     Horizontal,
 }
 
-const DEFAULT_SPLIT_RATIO: f32 = 0.5;
 const SPLIT_MIN_RATIO: f32 = 0.15;
 const SPLIT_MAX_RATIO: f32 = 0.85;
 const SPLIT_MIN_EDITOR_H: f32 = 120.;
@@ -139,18 +143,6 @@ impl Render for SplitGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size(px(ZERO_PX))
     }
-}
-
-/// 一个查询标签的结果区布局。只存在内存里，按标签区分，不写入会话。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ResultLayout {
-    /// 编辑器与结果上下分栏。
-    #[default]
-    Normal,
-    /// 结果占满查询页，编辑器不画；Esc 退出。
-    Maximized,
-    /// 只画编辑器，底部留一条“显示结果”细栏。
-    Collapsed,
 }
 
 /// 查询结果区（结果页签头、消息页、语句状态）右键时的现场事实，外壳据此生成结果区菜单。
@@ -254,9 +246,11 @@ pub struct QueryPane {
     grid_menu_requested: bool,
     /// 结果区（页签头、消息页、语句状态）收到右键：外壳据此打开结果区菜单而不是编辑器菜单。
     results_menu_requested: bool,
-    /// 每个查询标签自己的结果区布局（普通 / 全屏 / 收起）。
+    /// 用户给每个查询标签选过的结果区开合（展开 / 全屏 / 收起）；没选过的按内容自动决定。
     result_layout: HashMap<String, ResultLayout>,
-    /// 每个查询标签自己的编辑器 / 结果分栏方向与分割比例（默认上下 50/50）。
+    /// 结果区刚收起：键盘若还在里面，下一帧交回编辑器。
+    leave_results: bool,
+    /// 每个查询标签自己的编辑器 / 结果分栏方向与手动拖过的分割比例。
     split_axis: HashMap<String, SplitAxis>,
     split_ratios: HashMap<String, f32>,
     split_dragging: bool,
@@ -843,6 +837,7 @@ impl QueryPane {
             grid_menu_requested: false,
             results_menu_requested: false,
             result_layout: HashMap::new(),
+            leave_results: false,
             split_axis: HashMap::new(),
             split_ratios: HashMap::new(),
             split_dragging: false,
@@ -981,7 +976,7 @@ impl QueryPane {
 
     /// 活动查询标签结果网格的实时多格选区统计（供外壳状态栏读取；收起或非表格结果时返回 None）。
     pub fn active_selection_stats(&self, cx: &App) -> Option<SelectionStats> {
-        if self.result_layout() == ResultLayout::Collapsed || self.desk.result_view() == ResultView::Messages {
+        if matches!(self.result_layout(), ResultLayout::Hidden | ResultLayout::Collapsed) || self.desk.result_view() == ResultView::Messages {
             return None;
         }
         if !self.desk.shown_result().is_some_and(|result| !result.columns.is_empty()) {
@@ -998,11 +993,6 @@ impl QueryPane {
     /// 当前实际生效的分栏方向：视口窄于 800px 时自动回退为上下分栏，避免左右两栏挤压。
     pub fn effective_split_axis(&self) -> SplitAxis {
         if self.narrow { SplitAxis::Vertical } else { self.split_axis() }
-    }
-
-    /// 活动标签当前的分割比例（0.15..=0.85，默认 0.5）。
-    pub fn split_ratio(&self) -> f32 {
-        self.desk.active_id().and_then(|id| self.split_ratios.get(id)).copied().unwrap_or(DEFAULT_SPLIT_RATIO)
     }
 
     /// 切换活动标签的上下 / 左右分栏；若当前结果区全屏或收起，自动回到普通分栏态。
@@ -1022,18 +1012,20 @@ impl QueryPane {
         } else {
             self.split_axis.insert(id, next);
         }
-        if self.result_layout() != ResultLayout::Normal {
-            self.set_result_layout(ResultLayout::Normal);
+        if matches!(self.result_layout(), ResultLayout::Maximized | ResultLayout::Collapsed) {
+            self.choose_layout(None, cx);
         }
+        self.save_results_pane(cx);
         cx.notify();
     }
 
-    /// 双击分隔条复位活动标签的分割比例为 50/50。
+    /// 双击分隔条：活动标签的分割比例回到默认。
     pub fn reset_split_ratio(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.desk.active_id().map(str::to_owned) {
             self.split_ratios.remove(&id);
         }
         self.split_dragging = false;
+        self.save_results_pane(cx);
         cx.notify();
     }
 
@@ -1269,9 +1261,17 @@ impl QueryPane {
         self.grid.read(cx).viewer_open()
     }
 
-    #[cfg(test)]
+    /// 结果表格的键盘焦点。
     pub fn grid_focus_handle(&self, cx: &App) -> gpui_kit::FocusHandle {
         self.grid.read(cx).focus_handle()
+    }
+
+    /// 测试用：把活动编辑器的光标放到某个位置。
+    #[cfg(test)]
+    pub fn place_caret(&self, at: usize, cx: &mut App) {
+        if let Some(editor) = self.desk.active_id().and_then(|id| self.editors.get(id)).cloned() {
+            editor.update(cx, |editor, cx| editor.select_range(at..at, cx));
+        }
     }
 
     #[cfg(test)]
@@ -1598,6 +1598,16 @@ impl QueryPane {
             if let Ok(index) = index.parse::<usize>() {
                 let _ = self.jump_to_statement(index, cx);
             }
+            cx.notify();
+            return;
+        }
+        if id == "toggle-results" {
+            self.toggle_results(cx);
+            return;
+        }
+        if id == "dismiss-note" {
+            self.desk.set_active_note("");
+            self.format_failure = None;
             cx.notify();
             return;
         }
@@ -1989,6 +1999,7 @@ impl QueryPane {
             opens: std::mem::take(&mut self.opens),
             targets: std::mem::take(&mut self.targets),
             selected_object: self.selected_object.take(),
+            result_panes: self.result_panes(),
         }
     }
 
@@ -2489,6 +2500,7 @@ impl QueryPane {
         let Some(id) = self.desk.active_id().map(str::to_owned) else {
             return;
         };
+        self.reveal_results(&id);
         self.local_diagnostics.insert(
             id,
             diagnostic::LocalDiagnostic { info, reason, sql, statement, target },
@@ -2544,10 +2556,10 @@ impl QueryPane {
     }
 
     fn show_diagnostic_page(&mut self, page: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(id) = self.desk.active_id().map(str::to_owned) {
+            self.reveal_results(&id);
+        }
         if let Some(index) = page.filter(|index| *index < self.desk.results().len()) {
-            if self.result_layout() == ResultLayout::Collapsed {
-                self.set_result_layout(ResultLayout::Normal);
-            }
             if self.desk.result_view() != ResultView::Current || self.desk.statement() != index {
                 self.desk.set_statement(index);
                 self.desk.set_result_view(ResultView::Current);
@@ -2779,10 +2791,6 @@ impl QueryPane {
                 }
             }
         }
-        // 收起时再运行：结果区自动展开，新结果、变量输入和拒绝说明都看得到。
-        if let Some(id) = self.desk.active_id().map(str::to_owned) {
-            self.expand_collapsed(&id);
-        }
         if self.refuse_missing_target(cx) {
             return;
         }
@@ -2825,6 +2833,10 @@ impl QueryPane {
                 cx.notify();
             }
             BeginRun::Variables(fields) => {
+                // 变量在结果区里填：收起时展开。
+                if let Some(id) = self.desk.active_id().map(str::to_owned) {
+                    self.reveal_results(&id);
+                }
                 self.pending_analyze = analyze;
                 self.variable_values.clear();
                 for field in fields {
@@ -2910,7 +2922,8 @@ impl QueryPane {
     }
 
     fn spawn_run(&mut self, prepared: PreparedRun, cx: &mut Context<Self>) {
-        self.expand_collapsed(&prepared.tab_id);
+        // 所有守卫都过了、真的开始执行：收起的结果区展开。
+        self.reveal_results(&prepared.tab_id);
         let ticket = Ticket { tab_id: prepared.tab_id.clone(), token: prepared.token, version: prepared.version };
         self.run_clock.insert(prepared.tab_id.clone(), std::time::Instant::now());
         let services = Arc::clone(&self.services);
@@ -3092,9 +3105,15 @@ impl QueryPane {
             Err(_) => false,
         };
         let cancel_text = i18n::text(self.locale, "query.run.cancel");
+        let needed_attention = self.desk.tab_needs_attention(&ticket.tab_id);
         let accepted = self.desk.finish_polled(&self.services.tasks, ticket, result, &cancel_text);
         if accepted && !pending && self.batch_controls.get(&ticket.tab_id).is_some_and(|control| control.ticket == *ticket) {
             self.batch_controls.remove(&ticket.tab_id);
+        }
+        // 执行中被收起：批次暂停、失败、取消或结果未知时重新展开；全部成功时尊重用户的收起。
+        // 只在刚变成这种状态时展开一次，之后用户仍可以收起。
+        if accepted && !needed_attention && self.desk.tab_needs_attention(&ticket.tab_id) {
+            self.reveal_results(&ticket.tab_id);
         }
         // 过期/重复快照不得改写新批次的事务效果缓存。
         if accepted {
@@ -4352,6 +4371,12 @@ impl QueryPane {
             }
             return;
         }
+        if std::mem::take(&mut self.leave_results) {
+            let inside = self.grid_focus_handle(cx).contains_focused(window, cx)
+                || self.plan_focus.contains_focused(window, cx)
+                || self.diagnostic_focus.contains_focused(window, cx);
+            self.focus_editor |= inside;
+        }
         if !self.focus_editor {
             return;
         }
@@ -4483,41 +4508,19 @@ impl Render for QueryPane {
         let toolbar = self.owner.is_none().then(|| self.render_standalone_toolbar(&p, metrics, &entity));
         let target_popover = self.render_target_popover(&p, metrics, &entity, cx);
         let layout = self.result_layout();
-        // 三种结果布局按标签各自保存：全屏时不画编辑器，收起时只画编辑器和底部细栏。
+        // 结果布局按标签各自保存：全屏时不画编辑器，收起或没有内容时只画编辑器。
         // 结果表格始终是同一个实体，切换布局时滚动位置与选区不丢。
         let body = match layout {
             ResultLayout::Maximized => self.render_results(running, &p, metrics, &mono, &entity, window, cx),
-            ResultLayout::Collapsed => {
+            ResultLayout::Hidden | ResultLayout::Collapsed => {
                 let editor_row = self.render_editor_row(&p, metrics, &mono, &entity, cx);
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(div().flex_1().min_h_0().child(editor_row))
-                    .child(self.render_collapsed_bar(&p, metrics, &entity))
-                    .into_any_element()
+                self.render_editor_only(editor_row, layout == ResultLayout::Collapsed, &p, metrics, &entity)
             }
             ResultLayout::Normal => {
                 let editor_row = self.render_editor_row(&p, metrics, &mono, &entity, cx);
                 let results_panel = self.render_results(running, &p, metrics, &mono, &entity, window, cx);
                 self.render_split_normal(editor_row, results_panel, &p, &entity, cx)
             }
-        };
-
-        let local_card = self
-            .desk
-            .active_id()
-            .and_then(|id| self.local_diagnostics.get(id))
-            .map(|local| diagnostic::render_local_card(local, self.locale, &p, metrics, &entity));
-        let body = match local_card {
-            Some(card) if layout != ResultLayout::Collapsed => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(div().id("query-local-diagnostic-wrap").test_support().flex_none().px(px(Space::LG)).py(px(Space::SM)).child(card))
-                .child(div().flex_1().min_h_0().child(body))
-                .into_any_element(),
-            _ => body,
         };
         let risks = self.render_risks(&p, metrics, &mono, &entity, window, cx);
         div()
@@ -4538,6 +4541,25 @@ impl Render for QueryPane {
     }
 }
 
+/// 测试用：打开工具条的“更多”菜单并点其中一项。
+#[cfg(test)]
+pub(crate) fn click_more_item(window: &mut Window, id: &'static str, cx: &mut App) {
+    click_menu_item(window, "query-more", id, cx);
+}
+
+/// 测试用：点开一个下拉按钮，再点菜单里的一项。
+#[cfg(test)]
+pub(crate) fn click_menu_item(window: &mut Window, trigger: &'static str, id: &'static str, cx: &mut App) {
+    use gpui_kit::test::TestWindowExt as _;
+    window.click(trigger, cx);
+    window.render_frame(cx);
+    assert!(window.find(id).visible(), "{trigger} 的菜单里有 {id}");
+    window.click(id, cx);
+    // 菜单的关闭事件要等本次 update 结束才派发；同一次 update 里接着操作时，先点触发按钮收起它。
+    window.click(trigger, cx);
+    window.render_frame(cx);
+}
+
 /// 结果头里提醒胶囊的高度。
 const STATUS_NOTICE_H: f32 = 20.;
 
@@ -4546,7 +4568,7 @@ impl QueryPane {
     const COMPACT_TOOLS_WIDTH: f32 = 980.;
     const ERROR_SUMMARY_MAX_W: f32 = 360.;
 
-    /// 编辑辅助：格式化、执行计划、打开 SQL、更多菜单与右侧面板开关。
+    /// 编辑辅助：格式化、执行计划与更多菜单（右侧面板、补全、大纲、打开与保存 SQL）。
     /// 外壳把它画进上下文栏，和运行按钮同在一行；命令仍由查询页自己处理。
     #[inline(never)]
     pub(crate) fn render_assist(&self, compact: bool, entity: &Entity<QueryPane>) -> AnyElement {
@@ -4581,11 +4603,6 @@ impl QueryPane {
             .child(format_btn)
             // 计划入口是一个带菜单的按钮：预估（Mod+Shift+E 仍是预估）与实际执行分析。
             .child(self.render_explain_menu(compact, explain_tip, entity))
-            .child(
-                kit::icon_button("query-side-toggle", IconName::PanelRight, t("query.side.toggle"), pane_act("toggle-side", entity))
-                    .tooltip(t("query.side.toggle"))
-                    .selected(self.side_open()),
-            )
             .child(self.render_more_menu(entity))
             .into_any_element()
     }
@@ -4705,21 +4722,26 @@ impl QueryPane {
             .icon(IconName::Ellipsis)
             .tooltip(t("ui.query.more"))
             .accessibility_label(t("ui.query.more"))
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let side_open = more_entity.read(cx).side_open();
                 let item = |id: &'static str, icon_name: IconName, key: &'static str, chord: Option<&'static str>| {
                     let entity = more_entity.clone();
+                    // 右侧面板沿用原按钮的 id，其余按命令命名。
+                    let element = SharedString::from(if id == "toggle-side" { "query-side-toggle".to_owned() } else { format!("query-more-item-{id}") });
                     let label = SharedString::from(i18n::text(locale, key));
                     let hint = chord.map(|c| SharedString::from(kit::shortcut(c)));
                     PopupMenuItem::element(move |_, cx| {
                         let p = Palette::of(cx);
                         kit::popup_menu_row(Some(icon_name), label.clone(), hint.clone(), false, &p)
+                            .id(element.clone())
+                            .test_support()
+                            .aria_label(label.clone())
                     })
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |pane, cx| pane.command(id, cx));
                     })
                 };
-                menu.item(item("run-current", IconName::CornerDownLeft, "query.editor.menu.runCurrent", crate::app::keymap::command_chord("run-current")))
-                    .item(item("run-script", IconName::ListOrdered, "query.run.runScript", crate::app::keymap::command_chord("run-script")))
+                menu.item(item("toggle-side", IconName::PanelRight, if side_open { "query.side.hide" } else { "query.side.show" }, None))
                     .separator()
                     .item(item(
                         "autocomplete",
@@ -4771,15 +4793,7 @@ impl QueryPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let horizontal = self.effective_split_axis() == SplitAxis::Horizontal;
-        // 新标签尚未运行时把大部分空间留给代码。已有拖动比例、横向布局、执行及错误状态不受影响。
-        let untouched = self.desk.active_id().is_some_and(|id| !self.split_ratios.contains_key(id));
-        let idle = !self.has_result_content() && self.desk.log().is_empty() && !self.running()
-            && self.desk.result_view() == ResultView::Current && self.desk.active_note().is_empty();
-        let ratio = if !horizontal && idle && untouched {
-            0.78
-        } else {
-            self.split_ratio().clamp(SPLIT_MIN_RATIO, SPLIT_MAX_RATIO)
-        };
+        let ratio = self.split_ratio().clamp(SPLIT_MIN_RATIO, SPLIT_MAX_RATIO);
         let dragging = self.split_dragging;
         let accent = p.accent;
         let line = if dragging { p.accent } else { p.line_soft };
@@ -4879,6 +4893,7 @@ impl QueryPane {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if this.split_dragging {
                     this.split_dragging = false;
+                    this.save_results_pane(cx);
                     cx.notify();
                 }
             }))
@@ -5015,6 +5030,15 @@ impl QueryPane {
         if let Some(row) = self.render_variables(p, metrics, entity, window, cx) {
             results_panel = results_panel.child(row);
         }
+        // 本地拦截的说明画在结果区最上面；没有旧结果时它就是全部内容。
+        if let Some(local) = self.desk.active_id().and_then(|id| self.local_diagnostics.get(id)) {
+            let card = diagnostic::render_local_card(local, self.locale, p, metrics, entity);
+            let wrap = div().id("query-local-diagnostic-wrap").test_support().px(px(Space::LG)).py(px(Space::MD));
+            if self.desk.shown_result().is_none() && self.desk.result_view() != ResultView::Messages && !running {
+                return results_panel.child(wrap.flex_1().min_h_0().scroll_area_y().child(card)).into_any_element();
+            }
+            results_panel = results_panel.child(wrap.flex_none().child(card));
+        }
         results_panel.child(self.render_results_body(running, p, metrics, mono, entity, cx)).into_any_element()
     }
 
@@ -5024,9 +5048,8 @@ impl QueryPane {
     fn render_results_head(&mut self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
         let notices = self.render_result_notices(p, cx);
         let tabs = self.render_result_tabs(p, metrics, entity);
-        let [log_tab, split_axis, pin, maximize, collapse] = self.render_head_actions(p, metrics, entity);
-        let view_actions = [split_axis, pin, maximize, collapse];
-        let horizontal = self.result_layout() == ResultLayout::Normal && self.effective_split_axis() == SplitAxis::Horizontal;
+        let log_tab = self.render_log_tab(p, entity);
+        let view_actions = self.render_view_actions(entity);
         div()
             .id("query-results-head")
             .test_support()
@@ -5037,8 +5060,7 @@ impl QueryPane {
             .gap(px(Space::XXS))
             // 右端的耗时、行数和运行态不贴着窗口边缘。
             .pr(px(Space::SM))
-            .bg(p.chrome)
-            .when(!horizontal, |this| this.border_t_1())
+            .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
             // 页签条按内容取宽、空间不够时再收缩并横向滚动：消息页签紧跟在结果页签之后，
@@ -5048,7 +5070,6 @@ impl QueryPane {
             .child(div().flex_1())
             .children(notices)
             .children(self.render_head_status(running, p, metrics, entity))
-            .child(kit::vline(p))
             .children(view_actions)
             .into_any_element()
     }
@@ -5130,7 +5151,8 @@ impl QueryPane {
             .result_scroll_pending
             .is_some_and(|reveal| tabs::tab_visible(&self.result_scroll, reveal.index));
         let reveal = tabs::reveal_step(&mut self.result_scroll_pending, visible);
-        tabs::tab_strip(
+        // 结果头与内容同底色，溢出一侧淡出到同一个颜色。
+        tabs::tab_strip_on(
             "query-result-tabs",
             i18n::text(locale, "query.results.tabs"),
             "query-result-tab-list",
@@ -5139,56 +5161,15 @@ impl QueryPane {
             &self.result_scroll,
             reveal,
             &metrics,
+            p.surface,
             p,
         )
     }
-    /// 消息页签（在页签条之外、紧随其后：页签再多也不会被挤出视口）与固定按钮。
-    /// 收起时编辑器下方的细栏：说明有多少行结果，点一下展开；右键同样是结果区菜单。
-    #[inline(never)]
-    fn render_collapsed_bar(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
-        let locale = self.locale;
-        let label = if self.desk.batch_state() == BatchState::AwaitingDecision {
-            i18n::text(locale, "query.batch.paused")
-        } else if let Some(result) = self.desk.shown_result().filter(|result| !result.columns.is_empty()) {
-            i18n::fill(
-                &i18n::text(locale, "query.results.collapsedBar"),
-                &[("count", &crate::app::views::grid::group_digits(result.rows.len() as i64))],
-            )
-        } else {
-            i18n::text(locale, "query.results.collapsedEmpty")
-        };
-        let open = entity.clone();
-        let menu = entity.clone();
-        kit::interactive(div().id("query-results-collapsed"), p, false)
-            .test_support()
-            .role(gpui_kit::Role::Button)
-            .aria_label(SharedString::from(label.clone()))
-            .flex_none()
-            .h(px(metrics.tabs_h))
-            .px(px(kit::Space::LG))
-            .flex()
-            .items_center()
-            .gap(px(kit::Space::SM))
-            .bg(p.chrome)
-            .border_t_1()
-            .border_color(p.line_soft)
-            .text_size(px(TypeScale::SM))
-            .text_color(p.text_muted)
-            .child(kit::icon(IconName::ChevronUp, 12., p.text_muted))
-            .child(SharedString::from(label))
-            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                menu.update(cx, |pane, _| pane.results_menu_requested = true);
-            })
-            .on_click(move |_, _, cx| {
-                open.update(cx, |pane, cx| pane.command("result-collapse", cx));
-            })
-            .into_any_element()
-    }
 
+    /// 消息页签：在页签条之外、紧随其后，页签再多也不会被挤出视口。
     #[inline(never)]
-    fn render_head_actions(&self, p: &Palette, _metrics: Metrics, entity: &Entity<QueryPane>) -> [AnyElement; 5] {
+    fn render_log_tab(&self, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
-        let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let log = self.desk.log();
         let log_failed = log.iter().any(|entry| entry.failed());
         let log_label = if log.is_empty() {
@@ -5204,63 +5185,9 @@ impl QueryPane {
         );
         // 有失败记录时用状态点表达，不只靠标题文本。
         let log_tab = if log_failed { log_tab.child(kit::status_dot(p.danger)) } else { log_tab };
-        let log_tab = log_tab
+        log_tab
             .on_click(move |_, _, cx| log_entity.update(cx, |pane, cx| pane.command("query-view:messages", cx)))
-            .into_any_element();
-        let horizontal = self.effective_split_axis() == SplitAxis::Horizontal;
-        let split_entity = entity.clone();
-        let (split_icon, split_label) = if horizontal {
-            (IconName::Rows3, t("query.split.vertical"))
-        } else {
-            (IconName::Columns3, t("query.split.horizontal"))
-        };
-        let split_axis = kit::icon_button("query-act-split-axis", split_icon, split_label, move |_, _, cx| {
-            split_entity.update(cx, |pane, cx| pane.command("toggle-split-axis", cx));
-        })
-        .xsmall()
-        .tooltip(t("query.split.toggleHint"))
-        .selected(horizontal)
-        .disabled(self.narrow)
-        .into_any_element();
-        let pin_entity = entity.clone();
-        // 固定当前结果：行内命中档，没有可固定的结果时禁用（不挂点击、不进 Tab 序列）；禁用原因进悬停与上下文栏。
-        let pin_blocked = self.pin_blocked();
-        let pin_tip = pin_blocked
-            .map(|blocked| diagnostic::reason_text(locale, blocked))
-            .unwrap_or_else(|| i18n::text(locale, "query.results.pin"));
-        let pin = kit::icon_button("query-act-pin", IconName::Bookmark, t("query.results.pin"), move |_, _, cx| {
-            pin_entity.update(cx, |pane, cx| pane.command("pin-result", cx));
-        })
-        .xsmall()
-        .tooltip(SharedString::from(pin_tip))
-        .disabled(!self.desk.can_pin())
-        .into_any_element();
-        // 全屏 / 退出全屏：没有结果时禁用；收起：结果区收成底部细栏，编辑器占满。
-        let maximized = self.result_layout() == ResultLayout::Maximized;
-        let max_entity = entity.clone();
-        let (max_icon, max_key) = if maximized { (IconName::Minimize2, "query.results.menu.restore") } else { (IconName::Maximize2, "query.results.menu.maximize") };
-        let maximize_tip = if !maximized {
-            self.maximize_blocked()
-                .map(|blocked| diagnostic::reason_text(locale, blocked))
-                .unwrap_or_else(|| i18n::text(locale, max_key))
-        } else {
-            i18n::text(locale, max_key)
-        };
-        let maximize = kit::icon_button("query-act-result-maximize", max_icon, t(max_key), move |_, _, cx| {
-            max_entity.update(cx, |pane, cx| pane.command("result-maximize", cx));
-        })
-        .xsmall()
-        .tooltip(SharedString::from(maximize_tip))
-        .selected(maximized)
-        .disabled(!maximized && !self.has_result_content())
-        .into_any_element();
-        let collapse_entity = entity.clone();
-        let collapse = kit::icon_button("query-act-result-collapse", IconName::ChevronDown, t("query.results.menu.collapse"), move |_, _, cx| {
-            collapse_entity.update(cx, |pane, cx| pane.command("result-collapse", cx));
-        })
-        .xsmall()
-        .into_any_element();
-        [log_tab, split_axis, pin, maximize, collapse]
+            .into_any_element()
     }
 
     /// 页签头右侧：耗时/运行态、说明、行数摘要、加载更多。
@@ -5280,7 +5207,6 @@ impl QueryPane {
                 format!("{} {}", crate::app::views::grid::group_digits(result.rows.len() as i64), i18n::text(locale, "ui.grid.rows"))
             }
         });
-        let failed_note = self.failure_view().is_some();
         // 耗时：执行中显示运行态，取消后显示已取消，完成后显示当前语句自己的耗时。
         let timing = self.result_timing();
         if running && self.desk.batch_state() != BatchState::AwaitingDecision {
@@ -5434,37 +5360,7 @@ impl QueryPane {
                 );
             }
         }
-        let note = self.desk.active_note();
-        if !note.is_empty() {
-            items.push(
-                div()
-                    .id("query-note")
-                    .test_support()
-                    .aria_label(SharedString::from(note.clone()))
-                    .min_w_0()
-                    .max_w(px(NOTICE_MAX_W))
-                    .truncate()
-                    .px(px(Space::SM))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(if failed_note { p.danger } else { p.text_muted })
-                    .tooltip_text(SharedString::from(note.clone()))
-                    .child(SharedString::from(note))
-                    .into_any_element(),
-            );
-            let draft_unchanged = self
-                .format_failure
-                .as_ref()
-                .is_some_and(|(id, _, draft)| self.desk.active_id() == Some(id.as_str()) && self.desk.draft() == *draft);
-            if draft_unchanged {
-                let entity = entity.clone();
-                items.push(
-                    kit::secondary_button("query-format-jump", Some(IconName::Crosshair), i18n::text(locale, "query.errors.locate"), move |_, _, cx| {
-                        entity.update(cx, |pane, cx| pane.command("jump-format-error", cx));
-                    })
-                    .into_any_element(),
-                );
-            }
-        }
+        items.extend(self.render_note(p, entity));
         if let Some(summary) = summary {
             items.push(self.render_row_summary(summary, running, p, metrics, entity));
         }
@@ -6521,27 +6417,6 @@ impl QueryPane {
         std::mem::take(&mut self.results_menu_requested)
     }
 
-    /// 活动标签的结果区布局；没有活动标签时是普通布局。
-    pub fn result_layout(&self) -> ResultLayout {
-        self.desk.active_id().and_then(|id| self.result_layout.get(id)).copied().unwrap_or_default()
-    }
-
-    fn set_result_layout(&mut self, layout: ResultLayout) {
-        let Some(id) = self.desk.active_id().map(str::to_owned) else { return };
-        if layout == ResultLayout::Normal {
-            self.result_layout.remove(&id);
-        } else {
-            self.result_layout.insert(id, layout);
-        }
-    }
-
-    /// 收起的标签开始执行时回到普通布局；全屏与普通布局不变。
-    fn expand_collapsed(&mut self, tab: &str) {
-        if self.result_layout.get(tab) == Some(&ResultLayout::Collapsed) {
-            self.result_layout.remove(tab);
-        }
-    }
-
     /// 活动标签有可看的结果（当前结果或固定结果）：全屏按钮据此启用。
     pub fn has_result_content(&self) -> bool {
         !self.desk.results().is_empty() || !self.desk.pinned().is_empty()
@@ -6577,24 +6452,20 @@ impl QueryPane {
 
     /// 结果区的全屏、收起、关闭（隐藏结果区，结果保留）与复制。布局只改活动标签自己的那一份。
     fn result_command(&mut self, id: &str, cx: &mut Context<Self>) {
-        let layout = self.result_layout();
         match id {
             "result-maximize" => {
-                if layout == ResultLayout::Maximized {
-                    self.set_result_layout(ResultLayout::Normal);
+                if self.result_layout() == ResultLayout::Maximized {
+                    self.choose_layout(None, cx);
                 } else if self.has_result_content() {
-                    self.set_result_layout(ResultLayout::Maximized);
+                    self.choose_layout(Some(ResultLayout::Maximized), cx);
                 }
             }
-            "result-collapse" => {
-                let next = if layout == ResultLayout::Collapsed { ResultLayout::Normal } else { ResultLayout::Collapsed };
-                self.set_result_layout(next);
-            }
-            "result-restore" => self.set_result_layout(ResultLayout::Normal),
+            "result-collapse" => self.toggle_results(cx),
+            "result-restore" => self.choose_layout(None, cx),
             // 关闭结果只把结果区让给编辑器：结果原样保留，收起细栏的“展开”或下一次运行把它们带回来。
             "result-close" => {
                 if self.has_result_content() {
-                    self.set_result_layout(ResultLayout::Collapsed);
+                    self.choose_layout(Some(ResultLayout::Collapsed), cx);
                 }
             }
             "result-copy-sql" | "result-copy-messages" => {
@@ -6613,8 +6484,7 @@ impl QueryPane {
         if self.result_layout() != ResultLayout::Maximized || self.grid.read(cx).editing() {
             return false;
         }
-        self.set_result_layout(ResultLayout::Normal);
-        cx.notify();
+        self.choose_layout(None, cx);
         true
     }
 }
@@ -6649,6 +6519,7 @@ pub fn requires_active_query(id: &str) -> bool {
             | "save-query"
             | "pin-result"
             | "toggle-side"
+            | "toggle-results"
             | "jump-error"
             | "clear-error-marks"
             | "jump-format-error"
@@ -8098,7 +7969,7 @@ mod tests {
             pane.update(cx, |pane, cx| pane.command("outline:9", cx));
             assert_eq!(editor.read(cx).selected_text(cx).trim_end_matches(';'), "select 3 from item", "不存在的大纲项什么也不做");
             // 大纲行本身可以点击（右侧大纲面板默认收起，先展开）。
-            window.click("query-side-toggle", cx);
+            click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
             window.click("query-outline-2", cx);
             window.render_frame(cx);
@@ -8116,7 +7987,7 @@ mod tests {
                 let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            window.click("query-side-toggle", cx);
+            click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
             assert!(window.try_find("query-outline-run-2").is_some(), "每条大纲都有运行图标");
             pane.update(cx, |pane, cx| pane.command("outline-run:2", cx));
@@ -8586,14 +8457,8 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(pane.read(cx).cell(0, 0, cx), "a");
             assert!(window.try_find("query-pinned-1").is_none());
-            // 固定结果走共享的纯图标动作：行内命中档、按钮角色与无障碍名称就位（Tab 可达由
-            // ui::kit::control_tests::icon_button_keeps_icon_action_hit_area_role_and_states 守住）。
-            let pin = window.find("query-act-pin");
-            assert_eq!(pin.role(), Some(gpui_kit::Role::Button), "固定结果是纯图标按钮");
-            assert_eq!(pin.label(), Some(i18n::text(Locale::ZhCn, "query.results.pin").as_str()), "固定按钮的无障碍名称");
-            assert!((f32::from(pin.bounds().size.width) - kit::HitArea::INLINE).abs() < 0.5, "固定按钮是行内命中档");
-            assert!(pin.visible(), "有结果时固定按钮可见");
-            window.click("query-act-pin", cx);
+            // 固定结果在结果头的“更多结果操作”菜单里。
+            click_menu_item(window, "query-results-more", "query-act-pin", cx);
             window.render_frame(cx);
             assert!(window.find("query-pinned-1").visible(), "固定后多出一个固定页签");
             assert_eq!(window.find("query-pinned-1").selected(), Some(true));
@@ -8697,6 +8562,67 @@ mod tests {
         run
     }
 
+    /// 执行中收起结果区：全部成功时保持收起；失败、取消、部分成功与批次暂停时自动展开，已返回的数据还在。
+    #[gpui_kit::test]
+    fn a_collapsed_results_area_opens_only_when_something_needs_attention(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(std::slice::from_ref(&bound("q", "SELECT * FROM thread_items; SELECT 2")), Some("q"), Locale::ZhCn, window, cx);
+                assert_eq!(pane.result_layout(), ResultLayout::Hidden, "从未执行");
+                for (status, second, expected) in [
+                    ("ok", "ok", ResultLayout::Collapsed),
+                    ("error", "error", ResultLayout::Normal),
+                    ("cancelled", "cancelled", ResultLayout::Normal),
+                    ("unknown", "unknown", ResultLayout::Normal),
+                    ("awaiting-decision", "error", ResultLayout::Normal),
+                ] {
+                    let ticket = run_in(pane);
+                    assert_eq!(pane.result_layout(), ResultLayout::Normal, "{status}: 开始执行后展开");
+                    assert!(pane.apply_run_snapshot(&ticket, Ok(two_statement_run("running", "running")), cx));
+                    pane.command("toggle-results", cx);
+                    assert_eq!(pane.result_layout(), ResultLayout::Collapsed, "{status}: 执行中可以收起");
+                    let _ = pane.apply_run_snapshot(&ticket, Ok(two_statement_run(status, second)), cx);
+                    assert_eq!(pane.result_layout(), expected, "{status}");
+                    assert_eq!(pane.desk.results()[0].state(), StatementState::Ok, "{status}: 已返回的结果保留");
+                    if status == "awaiting-decision" {
+                        // 暂停期间的重复快照不会反复撑开用户收起的结果区。
+                        pane.command("toggle-results", cx);
+                        let _ = pane.apply_run_snapshot(&ticket, Ok(two_statement_run(status, second)), cx);
+                        assert_eq!(pane.result_layout(), ResultLayout::Collapsed);
+                        assert_eq!(pane.collapsed_label(), (i18n::text(Locale::ZhCn, "query.batch.paused"), Some(false)), "细栏说明在等什么");
+                    } else {
+                        pane.choose_layout(None, cx);
+                    }
+                }
+            });
+        })
+        .unwrap();
+    }
+
+    /// 变量要填、执行被本地拦截时，收起的结果区重新打开：这些内容只画在结果区里。
+    #[gpui_kit::test]
+    fn variables_and_local_refusals_reopen_a_collapsed_results_area(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            for (draft, id) in [("SELECT :answer AS answer", "query-act-confirm-variables"), ("-- 只有注释", "query-local-diagnostic")] {
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(std::slice::from_ref(&bound("q", draft)), Some("q"), Locale::ZhCn, window, cx);
+                    pane.desk.plant_run(vec![result("SELECT 1", "ok", &["n"], &["1"], None, "")]);
+                    pane.choose_layout(Some(ResultLayout::Collapsed), cx);
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("query-results").is_none(), "{draft}: 前提是收起");
+                pane.update(cx, |pane, cx| pane.command("execute-query", cx));
+                window.render_frame(cx);
+                assert_eq!(pane.read(cx).result_layout(), ResultLayout::Normal, "{draft}");
+                assert!(window.find(id).visible(), "{draft}: {id} 可见");
+                assert!(!pane.read(cx).running(), "{draft}: 没有发送");
+            }
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn a_cancelled_or_failed_run_still_logs_the_statements_that_finished(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
@@ -8787,7 +8713,10 @@ mod tests {
             assert!(!pane.read(cx).has_run_selection(cx), "无选区时外壳上下文栏显示运行");
             assert!(window.try_find("query-act-execute-query").is_none(), "查询页工具栏不再重复运行入口");
             assert!(window.try_find("query-act-run-script").is_none(), "运行全部只归外壳上下文栏");
-            assert!(window.try_find("query-results-empty").is_some(), "空结果页列出三种执行方式");
+            assert!(window.try_find("query-results").is_none(), "还没执行过：编辑器占满");
+            pane.update(cx, |pane, cx| pane.command("toggle-results", cx));
+            window.render_frame(cx);
+            assert!(window.try_find("query-results-empty").is_some(), "手动打开的空结果页列出三种执行方式");
             let editor = pane.read(cx).editors.get("a").cloned().unwrap();
             editor.update(cx, |editor, cx| editor.select_range(10..18, cx));
             window.render_frame(cx);
@@ -8826,7 +8755,7 @@ mod tests {
             window.render_frame(cx);
             // 宽窗口下右侧面板默认收起，将水平空间留给 SQL 编辑器；点击工具条开关按需展开。
             assert!(window.try_find("query-side-panel").is_none(), "右侧面板默认收起");
-            window.click("query-side-toggle", cx);
+            click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
             let panel = window.find("query-side-panel").bounds();
             let editor = window.find("query-editor").bounds();
@@ -8862,7 +8791,7 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(window.try_find("query-side-panel").is_none(), "b 保持默认收起");
-            window.click("query-side-toggle", cx);
+            click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
             assert!(window.try_find("query-outline").is_some(), "b 展开后是默认的大纲页");
             // 收起按钮和工具条开关也是共享的纯图标动作：角色、无障碍名称、命中档一致。
@@ -8870,11 +8799,9 @@ mod tests {
             assert_eq!(close.role(), Some(gpui_kit::Role::Button), "收起是纯图标按钮");
             assert_eq!(close.label(), Some(i18n::text(Locale::ZhCn, "query.side.close").as_str()), "收起按钮的无障碍名称");
             assert!((f32::from(close.bounds().size.width) - kit::HitArea::INLINE).abs() < 0.5, "收起是行内命中档");
-            assert_eq!(window.find("query-side-toggle").selected(), Some(true), "面板打开时工具条开关是选中态");
             window.click("query-side-close", cx);
             window.render_frame(cx);
             assert!(window.try_find("query-side-panel").is_none(), "收起后不再画右侧面板");
-            assert_ne!(window.find("query-side-toggle").selected(), Some(true), "面板收起后开关不再是选中态");
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(&[a.clone(), b.clone()], Some("a"), Locale::ZhCn, window, cx);
             });
@@ -8886,14 +8813,16 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(window.try_find("query-side-panel").is_none(), "b 保持收起");
-            let toggle = window.find("query-side-toggle");
-            assert_eq!(toggle.role(), Some(gpui_kit::Role::Button), "右侧面板开关是纯图标按钮");
-            assert_eq!(toggle.label(), Some(i18n::text(Locale::ZhCn, "query.side.toggle").as_str()), "开关的无障碍名称");
-            assert!((f32::from(toggle.bounds().size.width) - kit::HitArea::CONTROL).abs() < 0.5, "开关是工具条命中档");
-            window.click("query-side-toggle", cx);
+            click_more_item(window, "query-side-toggle", cx);
             window.render_frame(cx);
-            assert!(window.try_find("query-side-panel").is_some(), "工具条按钮重新打开");
-            assert_eq!(window.find("query-side-toggle").selected(), Some(true), "重开后开关回到选中态");
+            assert!(window.try_find("query-side-panel").is_some(), "更多菜单重新打开");
+        })
+        .unwrap();
+        // 菜单项写明点下去会发生什么。
+        cx.update_window(window, |_, window, cx| {
+            window.click("query-more", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("query-side-toggle").label(), Some(i18n::text(Locale::ZhCn, "query.side.hide").as_str()));
         })
         .unwrap();
     }
@@ -9276,10 +9205,18 @@ mod tests {
                 let _ = pane.sync(&tabs, Some("q"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            // 没有结果：全屏按钮禁用，命令也不切换布局。
-            assert_eq!(window.find("query-act-result-maximize").disabled(), Some(true));
+            // 从未执行：编辑器占满，不画结果区也不留细栏，全屏命令不切换布局。
+            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Hidden);
+            assert!(window.try_find("query-results").is_none() && window.try_find("query-results-collapsed").is_none());
             pane.update(cx, |pane, cx| pane.command("result-maximize", cx));
-            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Normal);
+            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Hidden);
+            // 手动打开空结果区：全屏按钮禁用；再收起回到占满。
+            pane.update(cx, |pane, cx| pane.command("toggle-results", cx));
+            window.render_frame(cx);
+            assert_eq!(window.find("query-act-result-maximize").disabled(), Some(true));
+            pane.update(cx, |pane, cx| pane.command("toggle-results", cx));
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Hidden);
             assert!(window.try_find("query-editor").is_some());
 
             pane.update(cx, |pane, cx| {
@@ -9310,7 +9247,7 @@ mod tests {
                 let _ = pane.sync(&tabs, Some("r"), Locale::ZhCn, window, cx);
             });
             window.render_frame(cx);
-            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Normal);
+            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Hidden);
             assert!(window.try_find("query-editor").is_some());
             pane.update(cx, |pane, cx| {
                 let _ = pane.sync(&tabs, Some("q"), Locale::ZhCn, window, cx);
@@ -9352,7 +9289,7 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(pane.read(cx).split_axis(), SplitAxis::Vertical, "每个标签一份分栏方向");
-            assert!((pane.read(cx).split_ratio() - DEFAULT_SPLIT_RATIO).abs() < 0.001, "每个标签一份分割比例");
+            assert!((pane.read(cx).split_ratio() - results_pane::DEFAULT_SPLIT_RATIO).abs() < 0.001, "每个标签一份分割比例");
         })
         .unwrap();
     }
@@ -9422,7 +9359,7 @@ mod tests {
                 pane.desk.plant_run(vec![result("SELECT * FROM customers", "ok", &["id"], &["1"], None, "")]);
             });
             window.render_frame(cx);
-            window.click("query-act-pin", cx);
+            click_menu_item(window, "query-results-more", "query-act-pin", cx);
             window.render_frame(cx);
             assert_eq!(window.find("query-pinned-1").label(), Some("SELECT · customers"), "固定页签用快照标题");
             // 再执行别的语句：固定页签保留固定时的标题。
@@ -9462,7 +9399,7 @@ mod tests {
             assert_eq!(window.find("query-act-statement-0").label(), Some("SELECT · t (1)"), "同批重名靠序号区分");
             assert_eq!(window.find("query-act-statement-1").label(), Some("SELECT · t (2)"));
             let current = window.find("query-act-statement-1").label().unwrap().to_owned();
-            window.click("query-act-pin", cx);
+            click_menu_item(window, "query-results-more", "query-act-pin", cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find("query-pinned-1").label(),
@@ -10350,7 +10287,7 @@ mod tests {
             }
             assert!(window.try_find("query-act-format").is_some());
             assert!(window.try_find("query-act-explain").is_some());
-            assert!(window.try_find("query-side-toggle").is_some());
+            assert!(window.try_find("query-more").is_some());
         })
         .unwrap();
     }
@@ -10844,7 +10781,7 @@ mod tests {
                 for id in ["query-run-slot", "query-connection", "query-tx-controls", "query-tx-rollback", "query-tx-commit"] {
                     assert!(window.try_find(id).is_none(), "{width}px: 查询页工具栏不再重复 {id}");
                 }
-                for id in ["query-act-format", "query-act-explain", "query-side-toggle"] {
+                for id in ["query-act-format", "query-act-explain", "query-more"] {
                     let bounds = window.find(id).bounds();
                     assert!(f32::from(bounds.size.width) > 0., "{width}px: {id} 宽度应大于 0");
                     assert!(f32::from(bounds.left()) >= 0., "{width}px: {id} 不应左溢出 ({:?})", bounds);
@@ -10856,10 +10793,10 @@ mod tests {
                 }
 
                 let format_bounds = window.find("query-act-format").bounds();
-                let side_bounds = window.find("query-side-toggle").bounds();
+                let more_bounds = window.find("query-more").bounds();
                 assert!(
-                    f32::from(side_bounds.left()) >= f32::from(format_bounds.right()),
-                    "{width}px: 侧栏按钮应在格式化按钮右侧且不重叠"
+                    f32::from(more_bounds.left()) >= f32::from(format_bounds.right()),
+                    "{width}px: 更多按钮应在格式化按钮右侧且不重叠"
                 );
             })
             .unwrap();
@@ -10915,22 +10852,22 @@ mod tests {
             }
 
             let format_bounds = window.find("query-act-format").bounds();
-            let side_bounds = window.find("query-side-toggle").bounds();
+            let more_bounds = window.find("query-more").bounds();
             assert!(
-                f32::from(side_bounds.left()) >= f32::from(format_bounds.right()) - 0.5,
-                "666px 可用宽度下编辑辅助与侧栏开关不重叠"
+                f32::from(more_bounds.left()) >= f32::from(format_bounds.right()) - 0.5,
+                "666px 可用宽度下格式化与更多按钮不重叠"
             );
             let viewport = window.viewport_size();
             assert!(
-                f32::from(side_bounds.right()) <= f32::from(viewport.width) + 0.5,
+                f32::from(more_bounds.right()) <= f32::from(viewport.width) + 0.5,
                 "工具栏右边界 {:.1} 不应溢出窗口 {}",
-                f32::from(side_bounds.right()),
+                f32::from(more_bounds.right()),
                 f32::from(viewport.width)
             );
-            let right_group_w = f32::from(side_bounds.right()) - f32::from(format_bounds.left());
+            let right_group_w = f32::from(more_bounds.right()) - f32::from(format_bounds.left());
             assert!(
                 right_group_w <= 666.0,
-                "666px 可用宽度下编辑辅助与侧栏开关总占用 {right_group_w:.1}px 不应溢出 666px"
+                "666px 可用宽度下编辑辅助总占用 {right_group_w:.1}px 不应溢出 666px"
             );
         })
         .unwrap();
@@ -10987,7 +10924,7 @@ mod tests {
 
             // 3. 宽屏切换左右分栏：编辑器在左、结果区在右；支持自定义比例与复位。
             assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Vertical);
-            window.click("query-act-split-axis", cx);
+            click_menu_item(window, "query-results-more", "query-act-split-axis", cx);
             window.render_frame(cx);
             assert_eq!(pane.read(cx).split_axis(), SplitAxis::Horizontal);
             assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Horizontal);
@@ -11000,7 +10937,7 @@ mod tests {
             });
             assert!((pane.read(cx).split_ratio() - 0.35).abs() < 0.001);
             pane.update(cx, |pane, cx| pane.command("reset-split-ratio", cx));
-            assert!((pane.read(cx).split_ratio() - DEFAULT_SPLIT_RATIO).abs() < 0.001, "双击/复位恢复 50/50");
+            assert!((pane.read(cx).split_ratio() - results_pane::DEFAULT_SIDE_BY_SIDE_RATIO).abs() < 0.001, "双击/复位恢复左右各半");
 
             // 4. 视口缩窄到 < 800px 自动回退为上下分栏；加宽后恢复左右分栏偏好。
             pane.update(cx, |pane, cx| {
@@ -11010,7 +10947,6 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(pane.read(cx).effective_split_axis(), SplitAxis::Vertical, "窄于 800px 自动回退上下分栏");
             assert_eq!(pane.read(cx).split_axis(), SplitAxis::Horizontal, "保存的偏好不丢失");
-            assert_eq!(window.find("query-act-split-axis").disabled(), Some(true));
             pane.update(cx, |pane, cx| {
                 pane.set_content_width(1100.);
                 cx.notify();
@@ -11344,7 +11280,7 @@ mod tests {
                 };
                 pane.desk.plant_run(vec![result("SELECT 1;", "ok", &["n"], &["1"], None, ""), failure("bad_a"), failure("bad_b")]);
                 pane.desk.remember_executed_draft();
-                pane.set_result_layout(ResultLayout::Collapsed);
+                pane.choose_layout(Some(ResultLayout::Collapsed), cx);
             });
             window.render_frame(cx);
             window.click(("sql-error-lens-chip", 0usize), cx);
@@ -11717,10 +11653,16 @@ mod tests {
         })
         .unwrap();
         cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.command("toggle-results", cx));
             window.render_frame(cx);
             assert_eq!(pane.read(cx).pin_blocked(), Some(diagnostic::ActionBlocked::NoResult));
-            assert_eq!(window.find("query-act-pin").disabled(), Some(true), "没有结果时固定按钮禁用");
-            assert!(!diagnostic::reason_text(Locale::ZhCn, diagnostic::ActionBlocked::NoResult).is_empty(), "原因写进按钮提示");
+            window.click("query-results-more", cx);
+            window.render_frame(cx);
+            let reason = diagnostic::reason_text(Locale::ZhCn, diagnostic::ActionBlocked::NoResult);
+            assert_eq!(window.find("query-act-pin").description(), Some(reason.as_str()), "不能固定的原因写在菜单项上");
+            window.click("query-act-pin", cx);
+            window.render_frame(cx);
+            assert!(pane.read(cx).desk.pinned().is_empty(), "不可用的项点了不生效");
         })
         .unwrap();
     }
@@ -12332,7 +12274,7 @@ mod tests {
                 assert!(f32::from(plan_head.bottom()) <= f32::from(plan_body.top()) + 0.5, "{width}: 计划头与计划主体不重叠");
                 assert!(f32::from(tools.bottom()) <= f32::from(canvas.top()) + 0.5, "{width}: 画布工具条在视口外，不压住节点 {tools:?} / {canvas:?}");
                 // 打开右侧面板：窄宽是覆盖层，不改变结果区/计划布局；宽屏并排不重叠。
-                window.click("query-side-toggle", cx);
+                click_more_item(window, "query-side-toggle", cx);
                 window.render_frame(cx);
                 let side = within(window, "query-side-panel");
                 if pane.read(cx).narrow {

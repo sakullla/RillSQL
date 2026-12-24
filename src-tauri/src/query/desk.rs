@@ -615,6 +615,19 @@ impl Desk {
         self.tabs.iter().any(|tab| tab.id == id && BatchState::from_wire(&tab.status) == BatchState::AwaitingDecision)
     }
 
+    /// 这个标签最近一次执行停在需要人看或人决定的地方：批次暂停、失败、取消、跳过或结果未知。
+    pub fn tab_needs_attention(&self, id: &str) -> bool {
+        self.tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| {
+            let batch = BatchState::from_wire(&tab.status);
+            batch == BatchState::AwaitingDecision
+                || (!tab.running
+                    && (batch.is_failed()
+                        || tab.cancelled
+                        || tab.cancel_summary.is_some()
+                        || tab.results.iter().any(|view| view.state() != StatementState::Ok)))
+        })
+    }
+
     pub fn has_tab(&self, id: &str) -> bool {
         self.tabs.iter().any(|tab| tab.id == id)
     }

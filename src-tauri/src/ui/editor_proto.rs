@@ -137,15 +137,13 @@ pub fn signature_at(engine: &str, text: &str, cursor: usize) -> Option<Signature
     })
 }
 
-/// 光标所在语句的范围。光标落在语句之间的空白里、或草稿只有一条语句时没有高亮。
+/// “运行当前语句”会执行的那一条，与执行走同一份定位：光标在语句里是它自己，在语句之间的空白里是前一条。
+/// 空白、只有注释或无法切分时没有，那时执行同样会拒绝并说明原因。
 pub fn statement_at(engine: &str, text: &str, cursor: usize) -> Option<Range<usize>> {
     // 与大纲同一套切分：未绑定或未知引擎按 postgres 切。
     let engine = crate::adapters::query::sql_dialect_id(engine);
-    let pieces = crate::query::split_sql(engine, text).pieces;
-    if pieces.len() < 2 {
-        return None;
-    }
-    pieces.iter().find(|piece| piece.start <= cursor && cursor <= piece.end).map(|piece| piece.start..piece.end)
+    let located = crate::query::assist::locate_statement(engine, text, cursor);
+    located.piece.filter(|_| located.refusal.is_none()).map(|piece| piece.start..piece.end)
 }
 
 struct ObjectHintsGlobal(ObjectHints);
@@ -388,7 +386,7 @@ pub struct SqlEditor {
     signature: Option<SignatureHint>,
     /// Esc 关掉的那对括号（左括号偏移）；光标离开或换了调用后失效。
     dismissed: Option<usize>,
-    /// 光标所在语句的范围（低对比底色）。
+    /// 将要执行的语句的范围（行号左侧细线）。
     current_statement: Option<Range<usize>>,
     /// 上次按光标计算时的 (版本, 光标, 选区, 长度, 深色)，同一帧内只算一次。
     tracked: Option<TrackKey>,
@@ -398,8 +396,9 @@ pub struct SqlEditor {
     caret: Caret,
     /// 是否显示编辑器内置 22px 光标状态栏：独立原型模式默认开启，嵌入查询窗口时关闭（光标信息并入全局状态栏）。
     show_status_bar: bool,
+    /// 窗口未激活时代替原生选区的底色；当前语句不铺底色，不盖住内容。
     statement_marks: RangeDecorationCollection,
-    /// 当前语句行号侧细竖条，配合低饱和底色清晰标识执行范围。
+    /// 将要执行的语句或选区在行号左侧的细线。
     statement_gutter: GutterDecorationCollection,
     error_marks: RangeDecorationCollection,
     /// 出错语句的整段底色（比错误位置本身浅一档）。
@@ -845,22 +844,10 @@ impl SqlEditor {
         if current != self.current_statement || theme_changed || selecting || was_selecting {
             self.current_statement = current.clone();
             let accent = Palette::of(cx).accent;
-            let mut color = accent;
-            color.a = if dark { 0.09 } else { 0.05 };
-            let mut gutter_color = accent;
-            gutter_color.a = if dark { 0.55 } else { 0.45 };
-            let fill_range = if selecting && !self.window_active {
-                color = cx.theme().selection;
-                Some(selection.clone())
-            } else {
-                current.clone()
-            };
-            let marks = fill_range
-                .map(|range| vec![RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color)])
-                .unwrap_or_default();
-            let gutter = (if selecting { Some(selection) } else { current })
-                .map(|range| vec![GutterDecoration::new(range).with_color(if selecting { accent } else { gutter_color })])
-                .unwrap_or_default();
+            let marks = (selecting && !self.window_active)
+                .then(|| RangeDecoration::new(selection.clone()).with_style(RangeDecorationStyle::Fill).with_color(cx.theme().selection));
+            let gutter = (if selecting { Some(selection) } else { current }).map(|range| GutterDecoration::new(range).with_color(accent));
+            let (marks, gutter): (Vec<_>, Vec<_>) = (marks.into_iter().collect(), gutter.into_iter().collect());
             self.statement_marks.set(marks, cx);
             self.statement_gutter.set(gutter, cx);
         }
@@ -904,10 +891,10 @@ impl SqlEditor {
         self.signature.as_ref()
     }
 
-    /// 光标所在语句的高亮范围；随编辑移动，没有高亮时为 None。
+    /// 将要执行的语句标出的范围；随编辑移动，没有可执行的语句时为 None。
     pub fn statement_highlight(&self, cx: &App) -> Option<Range<usize>> {
         self.current_statement.as_ref()?;
-        self.statement_marks.get_ranges(cx).into_iter().next()
+        self.statement_gutter.get_ranges(cx).into_iter().next()
     }
 
     /// 执行失败的位置：每个范围同时画在行号旁和文本底色上。
@@ -3064,13 +3051,24 @@ mod tests {
     }
 
     #[test]
-    fn current_statement_highlight_skips_whitespace_between_statements() {
+    fn the_marked_statement_is_the_one_run_current_executes() {
         let text = "select 1;\n\nselect 2;\n\nselect 3;";
         let second = text.find("select 2").unwrap();
         let range = statement_at("sqlite", text, second + 3).expect("光标在第二条语句里");
         assert!(text[range.clone()].contains("select 2") && !text[range].contains("select 1"));
-        assert_eq!(statement_at("sqlite", text, text.find("\n\n").unwrap() + 1), None, "语句之间的空白不高亮");
-        assert_eq!(statement_at("sqlite", "select 1", 3), None, "只有一条语句时不高亮");
+        let gap = statement_at("sqlite", text, text.find("\n\n").unwrap() + 1).expect("语句之间的空白标出将执行的前一条");
+        assert!(text[gap].contains("select 1"));
+        assert_eq!(statement_at("sqlite", "select 1", 3), Some(0..8), "只有一条语句时也标出");
+        for (sql, why) in [("  \n", "空白"), ("-- 只有注释\n", "只有注释"), ("select 'open", "引号没闭合")] {
+            assert_eq!(statement_at("sqlite", sql, sql.len()), None, "{why}：没有可执行的语句就不标");
+            let pick = crate::query::assist::sql_to_run(sql, sql.len(), sql.len(), sql.len(), crate::query::assist::RunScope::Auto, "sqlite");
+            assert!(crate::query::assist::prepare_send(sql, &pick, "sqlite").is_err(), "{why}：执行同样拒绝");
+        }
+        // 标出的范围始终就是执行的范围。
+        for cursor in 0..=text.len() {
+            let pick = crate::query::assist::sql_to_run(text, cursor, cursor, cursor, crate::query::assist::RunScope::Auto, "sqlite");
+            assert_eq!(statement_at("sqlite", text, cursor), Some(pick.from..pick.to), "光标 {cursor}");
+        }
         // 中文开头的语句不能切在字符中间。
         let chinese = "中文;
 select 1;";
@@ -3110,7 +3108,8 @@ select 1;";
             let gap = text.find("\n\n").unwrap() + 1;
             editor.update(cx, |editor, cx| editor.select_range(gap..gap, cx));
             window.render_frame(cx);
-            assert_eq!(editor.read(cx).statement_highlight(cx), None, "空白里不高亮");
+            let marked = editor.read(cx).statement_highlight(cx).expect("空白里标出将执行的前一条");
+            assert!(text[marked].starts_with("select 1"));
 
             // 悬停与跳转定义走同一份解析。
             let orders = text.find("orders").unwrap() + 1;

@@ -111,6 +111,10 @@ pub(super) fn act<S: Into<String>>(id: S, cx: &mut Context<Workbench>) -> impl F
         if let Some(entity) = entity.upgrade() {
             let had_overlay = entity.read_with(cx, |this, cx| this.has_transient_overlay(cx));
             entity.update(cx, |this, cx| {
+                // 命令面板与固定命令按“键盘在哪一边”取目标；点侧栏按钮不抢键盘，先校正再执行。
+                if matches!(id.as_str(), "command-palette" | "quick-open" | "toggle-pin-object") {
+                    this.settle_keyboard_side(window, cx);
+                }
                 this.perform(&id, cx);
                 if had_overlay && !this.has_transient_overlay(cx) {
                     this.restore_focus(window, cx);
@@ -415,6 +419,14 @@ impl Workbench {
                     entity.update(cx, |this, cx| this.accept_exchange_drop(paths, cx));
                 }
             })
+            // 外壳的右键菜单开着时，方向键、回车与 Esc 归菜单：键盘可能还在表格里，不能先被表格拿去编辑单元格。
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if this.model.menu.is_some() && this.model.transaction_guard.is_none() && !modifiers.modified() && super::view::nav_key(&event.keystroke.key).is_some() {
+                    this.overlay_key(event, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| this.overlay_key(event, window, cx)))
             .child(self.topbar(cx))
             .child(
@@ -2190,26 +2202,50 @@ impl Workbench {
         let ui = self.model.transactions.clone();
         let actions = TransactionActions::of(&snapshot, capabilities);
         let busy = ui.busy || self.transaction_busy();
-        // 自动提交且没有待核对的旧事务时不展开事务条，上下文栏只放一个手动提交入口。
+        // 自动提交且没有待核对的旧事务时不展开事务条，上下文栏只放一个写明当前方式的控件。
         let quiet = snapshot.state == crate::transaction::TransactionState::Idle
             && snapshot.unresolved.is_none()
             && !self.model.settings.transaction_advanced;
         Some(TransactionBarFacts { snapshot, capabilities, ui, actions, busy, quiet })
     }
 
-    /// 上下文栏里的“手动提交”入口：只在自动提交的常态下出现。
-    pub(super) fn transaction_quick(&mut self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 上下文栏里的事务控件：自动提交时按钮写明当前方式，切换动作在它的菜单里。
+    /// 事务一开始它就让位给下面的事务条，提交、回滚与核对不进菜单。
+    #[inline(never)]
+    pub(super) fn transaction_quick(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::component::Disableable as _;
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
         let facts = self.transaction_facts_for_bar()?;
-        if !facts.quiet || !facts.actions.begin || facts.busy {
+        if !facts.quiet || !(facts.actions.begin || facts.busy) {
             return None;
         }
-        let label = self.t("transaction.action.begin");
-        let tip = self.t("transaction.status.autoTip");
-        let button: AnyElement = if compact {
-            kit::icon_button(transaction::BEGIN, IconName::GitCommitHorizontal, label, act(transaction::BEGIN, cx)).tooltip(tip).into_any_element()
-        } else {
-            kit::tool_button(transaction::BEGIN, Some(IconName::GitCommitHorizontal), label, act(transaction::BEGIN, cx)).tooltip(tip).into_any_element()
-        };
+        let state = self.t(transaction::state_key(facts.snapshot.state));
+        let action = self.t("transaction.action.begin");
+        let hint = self.t("transaction.action.beginTip");
+        let owner = cx.entity().downgrade();
+        let button = kit::menu_button("transaction-mode")
+            .label(state.clone())
+            .dropdown_caret(true)
+            .disabled(facts.busy)
+            .tooltip(self.t("transaction.state.idleHint"))
+            .accessibility_label(state)
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let (owner, action, hint) = (owner.clone(), action.clone(), hint.clone());
+                menu.item(
+                    PopupMenuItem::element(move |_, cx| {
+                        let p = Palette::of(cx);
+                        kit::popup_menu_row(Some(IconName::GitCommitHorizontal), action.clone(), None, false, &p)
+                            .id(transaction::BEGIN)
+                            .test_support()
+                            .tooltip_text(hint.clone())
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(owner) = owner.upgrade() {
+                            owner.update(cx, |this, cx| this.perform(transaction::BEGIN, cx));
+                        }
+                    }),
+                )
+            });
         Some(div().id("transaction-quick").test_support().flex_none().child(button).into_any_element())
     }
 
@@ -2410,13 +2446,13 @@ impl Workbench {
             let button: AnyElement = if compact {
                 kit::icon_button(transaction::BEGIN, IconName::GitCommitHorizontal, t("transaction.action.begin"), act(transaction::BEGIN, cx))
                     .xsmall()
-                    .tooltip(t("transaction.status.autoTip"))
+                    .tooltip(t("transaction.action.beginTip"))
                     .disabled(busy)
                     .into_any_element()
             } else {
                 kit::secondary_button(transaction::BEGIN, Some(IconName::GitCommitHorizontal), t("transaction.action.begin"), act(transaction::BEGIN, cx))
                     .small()
-                    .tooltip(t("transaction.status.autoTip"))
+                    .tooltip(t("transaction.action.beginTip"))
                     .disabled(busy)
                     .into_any_element()
             };
@@ -2465,7 +2501,7 @@ impl Workbench {
         Some(column.into_any_element())
     }
 
-    /// 状态栏里的事务状态：只显示文字和状态点，提交/回滚/手动提交动作唯一归上下文栏。
+    /// 状态栏里的事务状态：事务未结束时显示文字和状态点，动作唯一归上下文栏与事务条。
     fn status_transaction(&self, p: &Palette) -> Option<AnyElement> {
         if !matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure) {
             return None;
@@ -2483,12 +2519,16 @@ impl Workbench {
         }
         let busy = self.model.transactions.busy || self.transaction_busy();
         let idle = snapshot.state == crate::transaction::TransactionState::Idle;
+        // 自动提交已由上下文栏的事务控件写明，这里不再说第二遍。
+        if idle && !busy {
+            return None;
+        }
         let (dot, key, hint) = if busy {
             (p.accent, "transaction.status.busy", "transaction.state.activeHint")
         } else {
             match snapshot.state {
-                crate::transaction::TransactionState::Idle => (p.line_strong, "transaction.status.auto", "transaction.state.activeHint"),
-                crate::transaction::TransactionState::Active => (p.accent, "transaction.status.active", "transaction.state.activeHint"),
+                crate::transaction::TransactionState::Idle => (p.line_strong, "transaction.state.idle", "transaction.state.idleHint"),
+                crate::transaction::TransactionState::Active => (p.accent, "transaction.state.active", "transaction.state.activeHint"),
                 crate::transaction::TransactionState::Aborted => (p.warn, "transaction.state.aborted", "transaction.state.abortedHint"),
                 crate::transaction::TransactionState::Unknown => (p.danger, "transaction.state.unknown", "transaction.state.unknownHint"),
             }

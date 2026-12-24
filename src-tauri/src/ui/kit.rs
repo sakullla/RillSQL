@@ -1904,6 +1904,8 @@ pub struct ActionButton {
     icon: Option<IconName>,
     trailing_icon: Option<IconName>,
     label: SharedString,
+    /// 文字后面的快捷键提示，比正文小一档、淡一档。
+    hint: Option<SharedString>,
     aria_label: Option<SharedString>,
     tooltip: Option<SharedString>,
     variant: ActionVariant,
@@ -1928,6 +1930,7 @@ impl ActionButton {
             icon,
             trailing_icon: None,
             label: label.into(),
+            hint: None,
             aria_label: None,
             tooltip: None,
             variant,
@@ -1938,6 +1941,12 @@ impl ActionButton {
             focus: None,
             on_click: Box::new(on_click),
         }
+    }
+
+    /// 在文字后面显示快捷键；无障碍名称仍只是文字。
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
     }
 
     /// 跟随当前密度的标准控件高度。
@@ -2145,6 +2154,9 @@ impl RenderOnce for ActionButton {
                 .font_weight(if matches!(effective_variant, ActionVariant::Primary | ActionVariant::Danger) { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .child(self.label),
         );
+        if let Some(hint) = self.hint {
+            el = el.child(div().text_size(px(TypeScale::XS)).text_color(fg.opacity(0.8)).child(hint));
+        }
         if let Some(trailing) = self.trailing_icon {
             el = el.child(icon(trailing, IconSize::INLINE, p.text_faint));
         }
@@ -2345,6 +2357,12 @@ where
 pub fn menu_button(id: impl Into<ElementId>) -> gpui_kit::component::button::Button {
     use gpui_kit::component::button::ButtonVariants as _;
     gpui_kit::component::button::Button::new(id).ghost().small()
+}
+
+/// 主按钮右侧的下拉段：与 `primary_button` 同底色，拼成一个分段按钮。
+pub fn primary_menu_button(id: impl Into<ElementId>) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::ButtonVariants as _;
+    gpui_kit::component::button::Button::new(id).primary().small().compact()
 }
 
 /// 行内档（幽灵、紧凑高度）：表格行、筛选条里的类型 / 列 / 运算符选择。

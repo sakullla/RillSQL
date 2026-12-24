@@ -647,7 +647,7 @@ async fn sql_selection(
             let label = crate::i18n::text(cell.locale_enum(), "query.run.selection");
             ensure!(run.label() == Some(label.as_str()), "{stem}: 未切换为运行选中");
             let target = window.find("context-bar-target");
-            ensure!(run.bounds().right() <= target.bounds().left(), "{stem}: 执行和目标顺序不符或重叠");
+            ensure!(run.bounds().left() >= target.bounds().right(), "{stem}: 执行和目标顺序不符或重叠");
             let count = window.find("status-sql-selection");
             ensure!(count.visible() && inside_bounds(count.bounds(), window.find("status").bounds()), "{stem}: 选区统计不可见");
             ensure!(view.read(cx).query_editor_text(cx) == sql, "{stem}: 选区改变了草稿");
@@ -690,7 +690,7 @@ async fn render_query_surface(
             let statements = window.try_find("query-act-statement-0").is_some() && window.try_find("query-act-statement-1").is_some();
             let grid = window.find("query-grid").visible();
             let cell_value = view.read(cx).query_cell(0, 1, cx);
-            check_english_labels(window, cell, &["query-act-pin"], stem)?;
+            check_english_labels(window, cell, &["query-results-more"], stem)?;
             Ok::<_, String>((quiet, statements, grid, cell_value))
         })
         .map_err(|error| error.to_string())??;
@@ -729,7 +729,7 @@ async fn query_results_messages(
             window.render_frame(cx);
             ensure!(window.find("query-grid").visible(), "{stem}: 结果网格不可见");
             ensure!(view.read(cx).query_cell(0, 1, cx) == "ada", "{stem}: 第一个结果集内容不对");
-            check_english_labels(window, cell, &["query-act-pin"], stem)?;
+            check_english_labels(window, cell, &["query-results-more"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -1740,18 +1740,18 @@ async fn focus_result_actions(
             let load_more = window
                 .try_find("query-load-more")
                 .ok_or_else(|| format!("{stem}: 结果区缺少加载更多动作"))?;
-            let pin = window
-                .try_find("query-act-pin")
-                .ok_or_else(|| format!("{stem}: 结果区缺少固定动作"))?;
+            let more = window
+                .try_find("query-results-more")
+                .ok_or_else(|| format!("{stem}: 结果区缺少更多操作"))?;
             ensure!(load_more.visible() && load_more.role() == Some(gpui_kit::Role::Button), "{stem}: 加载更多不是可达按钮");
-            ensure!(pin.visible() && pin.role() == Some(gpui_kit::Role::Button), "{stem}: 固定动作不是可达按钮");
-            ensure!(pin.label().is_some_and(|label| !label.is_empty()), "{stem}: 固定动作缺少可访问名称");
+            ensure!(more.visible() && more.role() == Some(gpui_kit::Role::Button), "{stem}: 更多结果操作不是可达按钮");
+            ensure!(more.label().is_some_and(|label| !label.is_empty()), "{stem}: 更多结果操作缺少可访问名称");
             ensure!(view.read(cx).query_editor_focused(window, cx), "{stem}: 初始焦点不在编辑器");
             window.focus_next(cx);
             window.render_frame(cx);
             ensure!(window.focused(cx).is_some(), "{stem}: 结果区 Tab 后焦点丢失");
             ensure!(!view.read(cx).query_editor_focused(window, cx), "{stem}: Tab 没有从编辑器进入其它控件");
-            check_english_labels(window, cell, &["query-load-more", "query-act-pin"], stem)?;
+            check_english_labels(window, cell, &["query-load-more", "query-results-more"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -2288,6 +2288,8 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("query-results-rich", &["context-bar", "query-grid"]),
     ("query-error", &["context-bar", "query-diagnostic-card"]),
     ("query-plan", &["context-bar"]),
+    ("query-collapsed", &["context-bar", "query-editor", "query-results-collapsed"]),
+    ("query-transaction", &["context-bar", "transaction-bar", "tx-commit", "tx-rollback", "query-grid"]),
     ("table-rich", &["context-bar", "grid-footer"]),
     ("table-record", &["context-bar", "grid-footer"]),
     ("table-staged", &["context-bar", "grid-staged-summary"]),
@@ -3245,12 +3247,27 @@ async fn scene(
             stage.open_table(cx, ORDERS_SPEC).await?;
             stage.open_table(cx, CUSTOMERS_SPEC).await?;
             stage.run_query(cx, CITY_SQL).await?;
-            stage.edit(cx, |view, cx| view.query.update(cx, |pane, cx| pane.select_grid_cell(2, 2, cx)));
+            stage.edit(cx, |view, cx| {
+                view.query.update(cx, |pane, cx| {
+                    pane.place_caret(CITY_SQL.len(), cx);
+                    pane.select_grid_cell(2, 2, cx);
+                });
+            });
             let mut cities = cx.update(|cx| (0..9).map(|row| view.read(cx).query_cell(row, 0, cx)).collect::<Vec<_>>());
             cities.sort();
             let mut expected = CITIES.to_vec();
             expected.sort_unstable();
             ensure!(cities == expected, "结果应有 9 个城市，实际 {cities:?}");
+        }
+        "query-collapsed" | "query-transaction" => {
+            stage.run_query(cx, "SELECT id, name, city FROM customers ORDER BY id;\n\nSELECT id, order_no, amount FROM orders WHERE status = 'paid';").await?;
+            stage.edit(cx, |view, cx| view.query.update(cx, |pane, cx| pane.place_caret(60, cx)));
+            if name == "query-collapsed" {
+                stage.act(cx, &["result-collapse"]);
+            } else {
+                stage.act(cx, &["tx-begin"]);
+                stage.until_visible(cx, "tx-commit").await?;
+            }
         }
         "query-error" => stage.run_query(cx, "SELECT order_no, amount\nFROM missing_orders\nWHERE amount > 100;").await?,
         "query-plan" => stage.edit(cx, |view, cx| {
@@ -3350,6 +3367,11 @@ async fn scene(
     if name == "redis-pubsub" {
         // 订阅线程握着连接服务：拍完就停，隔离目录才删得掉。
         stage.act(cx, &["redis-sub-stop"]);
+    }
+    if name == "query-transaction" {
+        // 各场景共用一条连接：拍完就回滚，不把事务带进下一张图。
+        stage.act(cx, &["tx-rollback"]);
+        stage.until_visible(cx, "transaction-mode").await?;
     }
     shot
 }

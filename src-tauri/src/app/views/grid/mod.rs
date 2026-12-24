@@ -1273,7 +1273,6 @@ impl GridPane {
         self.refocus = true;
     }
 
-    #[cfg(test)]
     pub fn focus_handle(&self) -> FocusHandle {
         self.grid_focus.clone()
     }
