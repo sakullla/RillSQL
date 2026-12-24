@@ -714,7 +714,9 @@ fn brand(theme: &mut Theme, p: &Palette) {
     c.table_active = p.selection;
     c.table_active_border = p.accent;
     c.table_even = p.zebra;
-    c.table_row_border = p.line_soft;
+    // 组件用同一个颜色画行线和表头里的列线。表格只要行线：这里留空，行线由各表格的 `render_tr` 上色，
+    // 列线只在悬停调宽时出现。
+    c.table_row_border = gpui_kit::transparent_black();
     c.popover = p.raised;
     c.popover_foreground = p.text;
     c.link = p.accent_text;

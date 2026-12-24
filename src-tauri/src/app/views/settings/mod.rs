@@ -414,6 +414,8 @@ pub struct SettingsForm {
     pub object_hints: String,
     /// 补全表名时自动添加别名。
     pub completion_alias: bool,
+    /// 表格右侧记录详情的开合；在表格上改，设置页只原样带着。
+    pub record_panel: Option<bool>,
 }
 
 /// 设置“编辑器 → 对象提示”：紧凑（默认）时补全附一行对象摘要、悬停显示紧凑对象卡；
@@ -477,6 +479,7 @@ impl SettingsForm {
             transaction_advanced: settings.transaction_advanced,
             object_hints: normalize_object_hints(&settings.object_hints).to_owned(),
             completion_alias: settings.completion_alias,
+            record_panel: settings.record_panel,
         }
     }
 
@@ -500,6 +503,7 @@ impl SettingsForm {
             transaction_advanced: self.transaction_advanced,
             object_hints: normalize_object_hints(&self.object_hints).to_owned(),
             completion_alias: self.completion_alias,
+            record_panel: self.record_panel,
         }
     }
 
@@ -523,6 +527,7 @@ impl SettingsForm {
             transaction_advanced: form.transaction_advanced,
             object_hints: form.object_hints,
             completion_alias: form.completion_alias,
+            record_panel: form.record_panel,
         }
     }
 
@@ -819,6 +824,7 @@ mod tests {
             transaction_advanced: false,
             object_hints: "loud".into(),
             completion_alias: true,
+            record_panel: None,
         };
         let mut form = SettingsForm::from_settings(&illegal);
         assert_eq!(form.theme, "system");

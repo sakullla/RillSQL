@@ -220,45 +220,16 @@ impl Workbench {
                 }
                 WorkItemKind::Table => {
                     if let Some(pane) = self.active_table_pane(cx) {
-                        let (committing, uncommitted, fetching, writable) = {
-                            let pane = pane.read(cx);
-                            (pane.committing(), pane.uncommitted(), pane.fetching(), pane.writable())
-                        };
-                        let refresh_label = self.t("grid.menu.refresh");
-                        let refresh: AnyElement = if compact || uncommitted {
-                            kit::icon_button("context-act-refresh", gpui_kit::assets::IconName::RefreshCw, refresh_label, act("grid-refresh", cx))
-                                .disabled(fetching)
-                                .into_any_element()
+                        // 放弃与预览提交在表格下沿的改动栏里，这里只留刷新。
+                        let fetching = pane.read(cx).fetching();
+                        let label = self.t("grid.menu.refresh");
+                        let icon = gpui_kit::assets::IconName::RefreshCw;
+                        let refresh = if compact {
+                            kit::icon_button("context-act-refresh", icon, label, act("grid-refresh", cx)).disabled(fetching).into_any_element()
                         } else {
-                            kit::tool_button("context-act-refresh", Some(gpui_kit::assets::IconName::RefreshCw), refresh_label, act("grid-refresh", cx))
-                                .disabled(fetching)
-                                .into_any_element()
+                            kit::tool_button("context-act-refresh", Some(icon), label, act("grid-refresh", cx)).disabled(fetching).into_any_element()
                         };
                         actions = actions.child(refresh);
-                        if uncommitted {
-                            let in_transaction = self
-                                .services
-                                .connections
-                                .transaction_snapshot(&context.connection_id)
-                                .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Active);
-                            let label = if committing {
-                                self.t("grid.preview.committing")
-                            } else {
-                                self.t(crate::app::views::grid::review_label_key(in_transaction))
-                            };
-                            actions = actions.child(
-                                kit::tool_button("context-act-discard", None, self.t("grid.changes.discard"), act("grid-discard", cx))
-                                    .disabled(committing || !writable),
-                            );
-                            let preview = kit::primary_button(
-                                "context-act-preview",
-                                Some(gpui_kit::assets::IconName::Check),
-                                label,
-                                act("grid-preview", cx),
-                            )
-                            .disabled(committing);
-                            actions = actions.child(if in_transaction { preview.tooltip(self.t("grid.changes.applyHint")) } else { preview });
-                        }
                     }
                 }
                 _ => {}

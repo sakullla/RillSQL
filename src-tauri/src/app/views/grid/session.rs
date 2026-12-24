@@ -460,6 +460,28 @@ pub struct FilterDraft {
     pub values: String,
 }
 
+/// 表数据此刻是怎么读的：条件、排序、第几页，以及当前格。外键跳转借用一张开着的表之前记下，返回时放回去。
+#[derive(Clone, Debug)]
+pub struct ReadView {
+    filters: Vec<FilterDraft>,
+    applied_filters: Vec<FilterDraft>,
+    filter_mode: FilterMode,
+    filter_sql: String,
+    generated_sql: String,
+    applied: FilterSource,
+    applied_sql: String,
+    find_scope: FindScope,
+    offset: u64,
+    /// 当前格的行 id 与列名；没有选择时为空。
+    spot: Option<(String, String)>,
+}
+
+/// 引用键的一列换成相等条件；空字符串没有可写的值，用“为空字符串”。
+fn key_filter(column: &str, value: &str) -> FilterDraft {
+    let op = if value.is_empty() { "empty" } else { "eq" };
+    FilterDraft { column: column.to_owned(), op: op.to_owned(), value: value.to_owned(), ..FilterDraft::default() }
+}
+
 /// 一个矩形选区（行起、列起、行止、列止），始终归一化成 起 <= 止。
 pub type Rect = (usize, usize, usize, usize);
 
@@ -652,6 +674,11 @@ pub struct SharedGrid {
     problems_shown: bool,
     /// 最近一次确认写入失败的原因：预览保持打开，失败语句与数据库错误显示在顶部。
     commit_error: Option<CommitFailure>,
+    /// 有一次写入结果未知、用户还没核对或刷新：这期间不给出提交请求，免得同一批修改写两次。
+    unverified: Option<CommitFailure>,
+    /// 查询结果里算出来的列（表达式、改名、常量）：名字和来源表的列相同也不是那一列，
+    /// 不能用来定位、编辑或跳转。
+    derived: HashSet<String>,
 }
 
 /// 一份查询结果/表格网格的呈现与编辑上下文快照（R4/ADR-3）。
@@ -790,6 +817,7 @@ pub struct GridContextSnapshot {
     problems: Vec<SubmitProblem>,
     problems_shown: bool,
     commit_error: Option<CommitFailure>,
+    unverified: Option<CommitFailure>,
     preview_open: bool,
     preview_sql: Vec<String>,
     preview_ids: Vec<String>,
@@ -801,6 +829,43 @@ impl GridContextSnapshot {
     /// 这份上下文是否包含尚未提交的暂存覆盖层。
     pub fn has_uncommitted(&self) -> bool {
         !self.overlays.is_empty()
+    }
+
+    /// 写入途中切走了结果，回执回来时这份上下文不在网格上：写成功的暂存在这里移除，
+    /// 失败的留下原因，结果未知的上锁。否则切回来还能把已经写过的修改再提交一次。
+    pub fn settle_commit(&mut self, outcome: Result<&CommitDto, &CommitFailure>) {
+        self.preview_open = false;
+        self.preview_sql.clear();
+        self.preview_ids.clear();
+        self.commit_error = None;
+        let report = match outcome {
+            Ok(report) => report,
+            Err(failure) => {
+                if !failure.nothing_written() {
+                    self.unverified = Some(failure.clone());
+                }
+                return;
+            }
+        };
+        let applied = |id: &Option<String>| id.as_deref().is_some_and(|id| report.applied.iter().any(|step| step.id == id));
+        let inserted: Vec<String> = self.overlays.iter().filter(|item| item.kind == "insert" && applied(&item.change_id)).map(|item| item.row_id.clone()).collect();
+        self.overlays.retain(|item| !applied(&item.change_id) && !inserted.contains(&item.row_id));
+        self.inserted_rows.retain(|(_, row)| !inserted.contains(&row.id));
+        if !report.applied.is_empty() {
+            self.batches.clear();
+            for item in &mut self.overlays {
+                item.batch = None;
+            }
+        }
+        if let Some(failed) = &report.failed {
+            if let Some(item) = self.overlays.iter_mut().find(|item| item.change_id.as_deref() == Some(failed.id.as_str())) {
+                item.gate = Gate::Execution;
+                item.message = failed.message.clone();
+            }
+        }
+        if WrittenScope::outcome_unknown(report) {
+            self.unverified = Some(CommitFailure::of_report(report));
+        }
     }
 }
 
@@ -847,6 +912,33 @@ impl CommitFailure {
     pub fn nothing_written(&self) -> bool {
         self.written == WrittenScope::Nothing
     }
+
+    /// 写入任务没交回结果就结束：语句可能已经执行，也可能没有。
+    pub fn interrupted(locale: Locale) -> Self {
+        let mut error = crate::grid::local_failure_info("");
+        error.source = crate::error_info::FailureSource::Unknown;
+        error.write_outcome = crate::error_info::WriteOutcome::Unknown;
+        Self {
+            statement: None,
+            message: i18n::text(locale, "grid.commit.interrupted"),
+            written: WrittenScope::Unconfirmed(0),
+            error: Some(error),
+            row_id: None,
+            column: None,
+        }
+    }
+
+    fn of_report(report: &CommitDto) -> Self {
+        let failed = report.failed.as_ref();
+        Self {
+            statement: failed.map(|failed| failed.sql.clone()).filter(|sql| !sql.trim().is_empty()),
+            message: failed.map(|failed| failed.message.clone()).unwrap_or_default(),
+            written: WrittenScope::of(report),
+            error: failed.map(|failed| failed.error.clone()),
+            row_id: None,
+            column: None,
+        }
+    }
 }
 
 /// 部分失败时，失败之前已执行的语句按事务模式落到了哪里（R2：说明哪些已写入、哪些未写入）。
@@ -865,10 +957,7 @@ pub enum WrittenScope {
 impl WrittenScope {
     pub fn of(report: &CommitDto) -> Self {
         let count = report.applied.len();
-        let unknown = report.failed.as_ref().is_some_and(|failed| failed.error.write_outcome == crate::error_info::WriteOutcome::Unknown)
-            || report.transaction.as_ref().is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Unknown)
-            || report.effect == crate::transaction::TransactionEffect::Unknown;
-        if unknown {
+        if Self::outcome_unknown(report) {
             // 首条失败也要进入未知：不能用 applied 为空推断“未写入”。
             return Self::Unconfirmed(count);
         }
@@ -881,6 +970,13 @@ impl WrittenScope {
         } else {
             Self::Unconfirmed(count)
         }
+    }
+
+    /// 有语句写没写进去无从得知。已知被中止或回滚的不算：那是确定的结果。
+    pub fn outcome_unknown(report: &CommitDto) -> bool {
+        report.failed.as_ref().is_some_and(|failed| failed.error.write_outcome == crate::error_info::WriteOutcome::Unknown)
+            || report.transaction.as_ref().is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Unknown)
+            || report.effect == crate::transaction::TransactionEffect::Unknown
     }
 
     /// 这一种落点的说明文案键与已执行条数。
@@ -993,6 +1089,8 @@ impl SharedGrid {
             problems: Vec::new(),
             problems_shown: false,
             commit_error: None,
+            unverified: None,
+            derived: HashSet::new(),
         }
     }
 
@@ -1042,6 +1140,8 @@ impl SharedGrid {
         self.keys.clear();
         self.read_failure = None;
         self.target_changed = false;
+        self.unverified = None;
+        self.derived.clear();
         self.close_preview();
         self.refresh_readonly_reason();
         self.recompute();
@@ -1182,6 +1282,8 @@ impl SharedGrid {
         self.read_failure = None;
         self.target_changed = false;
         self.find_scope = FindScope::Loaded;
+        self.unverified = None;
+        self.derived = derived_columns(&self.target.engine, sql, &columns);
         // 新的结果集不是上一份结果的行：条件草稿和已应用来源一起清空，
         // 否则旧表达式会被当成这份结果的筛选条件。
         self.reset_filter_state();
@@ -1216,6 +1318,12 @@ impl SharedGrid {
             return false;
         }
         let names: Vec<String> = self.columns.iter().map(|column| column.name.clone()).collect();
+        // 唯一键是算出来的值时，按它定位会指到别的行：当成没有唯一键。
+        if schema.key.iter().any(|key| self.derived.contains(key)) {
+            self.readonly_reason = "grid.status.unlocated".to_owned();
+            self.schema = Some(schema);
+            return false;
+        }
         let located = locate_sheet(&schema, &names, self.source.iter().map(|row| &row.values));
         if !self.source.is_empty() && located.iter().all(|row| !row.located) {
             self.readonly_reason = "grid.status.unlocated".to_owned();
@@ -1229,7 +1337,8 @@ impl SharedGrid {
             self.rows = self.source.clone();
             return false;
         }
-        let editable = editable_names(&schema, &names, &proof);
+        let mut editable = editable_names(&schema, &names, &proof);
+        editable.retain(|name| !self.derived.contains(name));
         let missing_key = schema.key.iter().any(|key| !names.iter().any(|name| name == key));
         if missing_key {
             self.readonly_reason = "grid.status.unlocated".to_owned();
@@ -1425,6 +1534,8 @@ impl SharedGrid {
             self.keys.clear();
             self.anchor_id.clear();
             self.focus_id.clear();
+            self.unverified = None;
+            self.derived.clear();
             self.close_preview();
         }
         self.target_changed = !same;
@@ -1918,6 +2029,27 @@ impl SharedGrid {
         self.filters.iter().filter(|draft| self.normalize_draft(draft).is_none()).count()
     }
 
+    /// 已应用的可视化条件。
+    pub fn applied_filters(&self) -> &[FilterDraft] {
+        &self.applied_filters
+    }
+
+    /// 第 `index` 条草稿就是这条已应用的条件。
+    pub fn draft_matches(&self, index: usize, applied: &FilterDraft) -> bool {
+        self.filters.get(index).is_some_and(|draft| matches!(self.normalize_draft(draft), Some(Ok(normal)) if normal == *applied))
+    }
+
+    /// 一条条件写成一句话：列、运算、值。
+    pub fn condition_text(&self, draft: &FilterDraft) -> String {
+        let value = match draft.op.as_str() {
+            "null" | "notnull" | "empty" => String::new(),
+            "between" => format!(" {} ~ {}", draft.value, draft.second),
+            "in" => format!(" {}", draft.values),
+            _ => format!(" {}", draft.value),
+        };
+        format!("{} {}{value}", draft.column, self.op_label(&draft.op))
+    }
+
     /// 已应用的可视化条件数（记录面板、状态文字用）。
     pub fn applied_filter_count(&self) -> usize {
         self.applied_filters.len()
@@ -2165,6 +2297,63 @@ impl SharedGrid {
         self.pending_filter = None;
         self.filter_error = None;
         self.filter_hint = None;
+    }
+
+    /// 当前的条件、页和当前格。
+    pub fn read_view(&self) -> ReadView {
+        let spot = self.focus_cell().and_then(|(row, column)| Some((self.rows.get(row)?.id.clone(), self.columns.get(column)?.name.clone())));
+        ReadView {
+            filters: self.filters.clone(),
+            applied_filters: self.applied_filters.clone(),
+            filter_mode: self.filter_mode,
+            filter_sql: self.filter_sql.clone(),
+            generated_sql: self.generated_sql.clone(),
+            applied: self.applied,
+            applied_sql: self.applied_sql.clone(),
+            find_scope: self.find_scope,
+            offset: self.offset,
+            spot,
+        }
+    }
+
+    /// 放回记下的条件和页；行由调用方重读，读回来再用 `select_spot` 停到原来那一格。
+    pub fn adopt_read_view(&mut self, view: &ReadView) {
+        self.reset_filter_state();
+        self.filters = view.filters.clone();
+        self.applied_filters = view.applied_filters.clone();
+        self.filter_mode = view.filter_mode;
+        self.filter_sql = view.filter_sql.clone();
+        self.generated_sql = view.generated_sql.clone();
+        self.applied = view.applied;
+        self.applied_sql = view.applied_sql.clone();
+        self.find_scope = view.find_scope;
+        self.offset = view.offset;
+        self.recompute();
+    }
+
+    /// 停到记下的那一格；那一行已经不在这一页时不动。
+    pub fn select_spot(&mut self, view: &ReadView) -> bool {
+        let Some((row_id, column)) = &view.spot else { return false };
+        let (Some(row), Some(column)) = (self.row_index(row_id), self.columns.iter().position(|item| item.name == *column)) else {
+            return false;
+        };
+        self.select(row, column, false);
+        true
+    }
+
+    /// 只看引用键指向的记录：原来的条件全部换掉，直接算已应用，读取失败后重试的仍是这组条件。
+    pub fn restrict_to_key(&mut self, keys: &[(String, String)]) {
+        self.reset_filter_state();
+        self.find_scope = FindScope::Loaded;
+        self.offset = 0;
+        self.filters = keys.iter().map(|(column, value)| key_filter(column, value)).collect();
+        self.applied_filters = self.effective_filters().unwrap_or_default();
+        self.recompute();
+    }
+
+    /// 条件仍然是这组引用键，用户没有再改过。
+    pub fn restricted_to(&self, keys: &[(String, String)]) -> bool {
+        self.applied == FilterSource::Visual && self.filters.len() == keys.len() && self.filters.iter().zip(keys).all(|(draft, (column, value))| *draft == key_filter(column, value))
     }
 
     fn compile_draft(&self, draft: &FilterDraft) -> Result<crate::grid::commands::FilterArg, String> {
@@ -3272,15 +3461,31 @@ impl SharedGrid {
         None
     }
 
-    /// 当前焦点格是否适用外键导航：这一列有真实外键，行也定位到具体一行。
+    /// 当前焦点格是否适用外键导航。
     pub fn has_reference(&self) -> bool {
-        let Some((row, column)) = self.focus_cell() else {
-            return false;
-        };
-        let Some(name) = self.columns.get(column).map(|item| item.name.clone()) else {
-            return false;
-        };
-        self.foreign_key_for(&name).is_some() && !self.cell_locator(row).is_empty() && self.rows.get(row).is_some_and(|item| item.located)
+        self.focus_cell().is_some_and(|(row, column)| self.can_jump(row, column))
+    }
+
+    /// 这一列能不能作为外键跳转的起点：有真实外键，外键的每一列都在结果里、都是来源表的原列。
+    /// 只看列，不看行：每次同步算一次，格子绘制时直接用。
+    pub fn jump_key(&self, column: usize) -> Option<&ForeignKeyInfo> {
+        self.schema.as_ref()?;
+        let key = self.foreign_key_for(&self.columns.get(column)?.name)?;
+        let complete = !key.columns.is_empty()
+            && key.ref_columns.len() == key.columns.len()
+            && !key.ref_table.is_empty()
+            && key.columns.iter().all(|name| !self.derived.contains(name) && self.columns.iter().any(|item| item.name == *name));
+        complete.then_some(key)
+    }
+
+    /// 这一格显示跳转入口：外键各列都有值，还是预览的也能按定位读到原值。
+    pub fn can_jump(&self, row: usize, column: usize) -> bool {
+        let Some(key) = self.jump_key(column) else { return false };
+        let Some(item) = self.rows.get(row).filter(|item| !item.inserted) else { return false };
+        key.columns.iter().all(|name| {
+            let Some(index) = self.columns.iter().position(|column| column.name == *name) else { return false };
+            matches!(self.value_in_row(item, index), Some(Some(_))) && (!self.row_needs_full(item, index) || (item.located && !item.locator.is_empty()))
+        })
     }
 
     /// 一次动作会读到哪些格子：查看、复制、编辑、WHERE、导出和外键导航共用这张表。
@@ -3381,11 +3586,14 @@ impl SharedGrid {
 
     /// 按外键算出引用目标与条件：复合外键必须列齐，NULL、缺列和预览都拒绝。
     pub fn reference(&self, row: usize, column: usize) -> Result<Reference, &'static str> {
-        if self.mode != GridMode::Table || self.schema.is_none() {
+        if self.schema.is_none() {
             return Err("grid.fk.needTable");
         }
         let name = self.columns.get(column).map(|item| item.name.clone()).ok_or("grid.fk.none")?;
         let key = self.foreign_key_for(&name).ok_or("grid.fk.none")?.clone();
+        if key.columns.iter().any(|name| self.derived.contains(name)) {
+            return Err("grid.fk.derived");
+        }
         let mut values = Vec::new();
         let mut origins: Vec<Option<&GridColumn>> = Vec::new();
         for fk_column in &key.columns {
@@ -3402,6 +3610,10 @@ impl SharedGrid {
         }
         if key.ref_columns.len() != key.columns.len() || key.ref_table.is_empty() {
             return Err("grid.fk.missingColumn");
+        }
+        // 只有空白的值写不成筛选条件：不去打开一张没筛过的表冒充找到了。
+        if values.iter().flatten().any(|text| !text.is_empty() && text.trim().is_empty()) {
+            return Err("grid.fk.blank");
         }
         let engine = crate::adapters::registry::grid_engine(&self.target.engine);
         // 与网格读取同样的限定方式：会话已经绑定库，引用部分只带模式（模式为空就只带表）。
@@ -3762,7 +3974,8 @@ impl SharedGrid {
     }
 
     pub fn open_preview(&mut self) -> Result<Vec<String>, String> {
-        self.commit_error = None;
+        // 结果未知还没核对：再打开预览仍然先说这件事。
+        self.commit_error = self.unverified.clone();
         let schema = self.schema.clone().ok_or_else(|| i18n::text(self.locale, "grid.status.readonly"))?;
         let staged = self.overlays.clone();
         let planned = staged
@@ -3854,6 +4067,30 @@ impl SharedGrid {
         self.commit_error = Some(failure);
     }
 
+    /// 写入任务中断：写没写进去无从得知，修改保留并上锁，等用户核对或刷新。
+    pub fn keep_interrupted(&mut self) {
+        let failure = CommitFailure::interrupted(self.locale);
+        self.unverified = Some(failure.clone());
+        if self.preview_open {
+            let _ = self.open_preview();
+        }
+        self.commit_error = Some(failure);
+    }
+
+    /// 上一次写入结果未知，用户还没核对或刷新：这期间不能再次提交。
+    pub fn outcome_unverified(&self) -> bool {
+        self.unverified.is_some()
+    }
+
+    /// 用户核对过数据库，或已重新读取：可以再次提交。返回之前是否锁着。
+    pub fn mark_verified(&mut self) -> bool {
+        let locked = self.unverified.take().is_some();
+        if locked {
+            self.commit_error = None;
+        }
+        locked
+    }
+
     /// 最近一次确认写入失败的说明；重新修改、取消或成功后清除。
     pub fn commit_error(&self) -> Option<&CommitFailure> {
         self.commit_error.as_ref()
@@ -3884,6 +4121,9 @@ impl SharedGrid {
 
     /// 只有预览仍打开时才给出提交请求。调用方还必须把 confirmed 传给 application::grid::commit。
     pub fn confirm_request(&self) -> Result<crate::grid::commands::CommitRequest, String> {
+        if self.outcome_unverified() {
+            return Err(i18n::text(self.locale, "grid.commit.unverified"));
+        }
         if !self.preview_open || self.preview_ids.is_empty() {
             return Err(i18n::text(self.locale, "grid.commit.needPreview"));
         }
@@ -3939,6 +4179,12 @@ impl SharedGrid {
             row_id: failed_row,
             column: failed_column,
         });
+        if WrittenScope::outcome_unknown(report) {
+            self.unverified = Some(failure.clone().unwrap_or_else(|| CommitFailure {
+                message: i18n::text(self.locale, "grid.commit.unknown"),
+                ..CommitFailure::of_report(report)
+            }));
+        }
         self.prune_retained();
         // 提交之后剩下的暂存逐条撤销：批次里已有一部分写库，不能再按整批放回旧值。
         if !report.applied.is_empty() {
@@ -4041,6 +4287,7 @@ impl SharedGrid {
             problems: self.problems.clone(),
             problems_shown: self.problems_shown,
             commit_error: self.commit_error.clone(),
+            unverified: self.unverified.clone(),
             preview_open: self.preview_open,
             preview_sql: self.preview_sql.clone(),
             preview_ids: self.preview_ids.clone(),
@@ -4134,6 +4381,7 @@ impl SharedGrid {
         self.batches = snapshot.batches.clone();
         self.seq = snapshot.seq;
         self.commit_error = snapshot.commit_error.clone();
+        self.unverified = snapshot.unverified.clone();
         self.preview_open = snapshot.preview_open;
         self.preview_sql = snapshot.preview_sql.clone();
         self.preview_ids = snapshot.preview_ids.clone();
@@ -4159,6 +4407,23 @@ impl SharedGrid {
 
     pub fn column_names(&self) -> Vec<String> {
         self.columns.iter().map(|column| column.name.clone()).collect()
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub fn column_name(&self, column: usize) -> Option<&str> {
+        self.columns.get(column).map(|item| item.name.as_str())
+    }
+
+    /// 这一格现在的文字：暂存的新值优先，其次是读到的原值；只有预览、NULL 或占位时为空。
+    pub fn current_text(&self, row: usize, column: usize) -> Option<String> {
+        let item = self.rows.get(row)?;
+        if self.row_needs_full(item, column) {
+            return self.full_text_at(row, column).flatten();
+        }
+        self.value_in_row(item, column).flatten().map(str::to_owned)
     }
 
     /// 列的声明类型；记录视图把它写在列名旁边。
@@ -5959,6 +6224,18 @@ impl SharedGrid {
         if self.problems_shown { &self.problems } else { &[] }
     }
 
+    /// 数据库拒绝的那一处修改：把当前格移过去。整行的新增、删除停在当前列。
+    /// 行不在这一页时不动，原因仍写在预览里。
+    pub fn select_failed(&mut self) -> bool {
+        let Some(failure) = self.commit_error.as_ref() else { return false };
+        let Some(row) = failure.row_id.as_deref().and_then(|id| self.row_index(id)) else { return false };
+        let named = failure.column.as_deref().and_then(|name| self.columns.iter().position(|column| column.name == name));
+        let column = named.or_else(|| self.focus_cell().map(|(_, column)| column)).or_else(|| self.visible_columns().first().copied());
+        let Some(column) = column else { return false };
+        self.select(row, column, false);
+        true
+    }
+
     /// 焦点之后的下一处校验问题（显示行、逻辑列）；到末尾回到第一处。
     pub fn next_problem_cell(&self) -> Option<(usize, usize)> {
         let cells: Vec<(usize, usize)> = self.problems().iter().filter_map(|item| Some((self.row_index(&item.row_id)?, item.column))).collect();
@@ -6777,6 +7054,129 @@ pub fn classify_with_limit(
 fn large_label(text: &str) -> String {
     let flat: String = text.chars().take(120).map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
     format!("{}…", flat.trim_end())
+}
+
+/// 结果里哪些列名不能证明就是来源表的同名原列。`names` 是结果的列名，按出现顺序。
+/// 只认 `*`、`表.*`、`列`、`表.列`，以及别名与原名相同的写法；其余一律当成算出来的。
+fn derived_columns(engine: &str, sql: &str, names: &[String]) -> HashSet<String> {
+    let all = || names.iter().cloned().collect::<HashSet<_>>();
+    if prove_single_table(engine, sql).is_err() {
+        return all();
+    }
+    let code = crate::query::normalize_sql_code(engine, sql);
+    let Some(items) = select_items(&code) else { return all() };
+    let stars = items.iter().filter(|item| item.is_star()).count();
+    let plain = items.len() - stars;
+    if stars > 1 || (stars == 0 && plain != names.len()) || plain > names.len() {
+        return all();
+    }
+    let starred = names.len() - plain;
+    let mut derived = HashSet::new();
+    let mut index = 0;
+    for item in &items {
+        if item.is_star() {
+            index += starred;
+            continue;
+        }
+        if !item.is_column(&names[index]) {
+            derived.insert(names[index].clone());
+        }
+        index += 1;
+    }
+    derived
+}
+
+/// SELECT 列表里的一项，切成标识符与符号；引号标识符记下是否带引号。
+#[derive(Debug, Default)]
+struct SelectItem(Vec<SelectToken>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum SelectToken {
+    Name { text: String, quoted: bool },
+    Dot,
+    Star,
+    Other,
+}
+
+impl SelectItem {
+    fn is_star(&self) -> bool {
+        use SelectToken::*;
+        matches!(self.0.as_slice(), [Star] | [Name { .. }, Dot, Star] | [Name { .. }, Dot, Name { .. }, Dot, Star])
+    }
+
+    /// 这一项就是名为 `name` 的原列，没有计算也没有改名。
+    fn is_column(&self, name: &str) -> bool {
+        use SelectToken::*;
+        let mut rest = self.0.as_slice();
+        while let [Name { .. }, Dot, tail @ ..] = rest {
+            rest = tail;
+        }
+        let same = |token: &SelectToken| match token {
+            Name { text, quoted: true } => text == name,
+            Name { text, quoted: false } => text.eq_ignore_ascii_case(name),
+            _ => false,
+        };
+        match rest {
+            [column] => same(column),
+            [column, alias] => same(column) && same(alias),
+            [column, Name { text, quoted: false }, alias] => text.eq_ignore_ascii_case("AS") && same(column) && same(alias),
+            _ => false,
+        }
+    }
+}
+
+/// 切开已规整的单表 SELECT 的列表部分；引号没配对或找不到 FROM 时返回 None。
+fn select_items(code: &str) -> Option<Vec<SelectItem>> {
+    let mut items = vec![SelectItem::default()];
+    let mut chars = code.trim().get("SELECT".len()..)?.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let token = if ch.is_whitespace() {
+            continue;
+        } else if ch == ',' {
+            items.push(SelectItem::default());
+            continue;
+        } else if ch == '.' {
+            SelectToken::Dot
+        } else if ch == '*' {
+            SelectToken::Star
+        } else if ch == '\'' {
+            // 字符串常量：整体跳过，里面的逗号不分项。
+            loop {
+                if chars.next()? == '\'' && chars.next_if_eq(&'\'').is_none() {
+                    break;
+                }
+            }
+            SelectToken::Other
+        } else if crate::adapters::query::is_identifier_quote(ch) {
+            let close = if ch == '[' { ']' } else { ch };
+            let mut text = String::new();
+            loop {
+                let inner = chars.next()?;
+                if inner == close && chars.next_if_eq(&close).is_none() {
+                    break;
+                }
+                text.push(inner);
+            }
+            SelectToken::Name { text, quoted: true }
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#') {
+            let mut text = String::from(ch);
+            while let Some(next) = chars.next_if(|next| next.is_alphanumeric() || matches!(next, '_' | '$' | '#')) {
+                text.push(next);
+            }
+            if text.eq_ignore_ascii_case("FROM") {
+                return Some(items);
+            }
+            let first = items.len() == 1 && items[0].0.is_empty();
+            if first && (text.eq_ignore_ascii_case("DISTINCT") || text.eq_ignore_ascii_case("ALL")) {
+                continue;
+            }
+            SelectToken::Name { text, quoted: false }
+        } else {
+            SelectToken::Other
+        };
+        items.last_mut()?.0.push(token);
+    }
+    None
 }
 
 fn editable_names(schema: &TableSchema, columns: &[String], proof: &TableProof) -> Vec<String> {

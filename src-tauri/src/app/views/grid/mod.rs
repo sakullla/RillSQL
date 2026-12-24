@@ -1,6 +1,8 @@
 //! 共享虚拟网格。DataTable 只画可见窗口；选择和已读取/全量范围留在 session。
 
 mod column_pick;
+mod jump;
+mod keyboard;
 mod record;
 mod session;
 pub(crate) mod temporal;
@@ -29,8 +31,6 @@ use crate::ui::kit::{self, ControlSize, Palette, Tip as _, Radius, Space, TypeSc
 const TOOLBAR_BADGE_SIZE: f32 = 14.;
 /// 状态胶囊高度（选区统计 / 只读锁徽标）。
 const STATUS_PILL_H: f32 = 20.;
-/// 暂存变更条左侧语义强调色带宽度。
-const STAGED_ACCENT_W: f32 = 3.;
 /// 工具栏单行提示消息最大宽度（超出截断并在悬停提示展示全文）。
 const NOTICE_MAX_W: f32 = 360.;
 /// SQL WHERE 筛选输入框的补全弹层最大宽度。
@@ -278,21 +278,22 @@ gpui_kit::actions!(rillsql_grid, [GridNextCell, GridPrevCell, GridFind, GridEdit
 /// 原位编辑格子的 key context：输入框在文字两端交还的 ←/→ 在这里停住，不落到表格的“上一列/下一列”。
 const GRID_EDIT_CONTEXT: &str = "GridEdit";
 
-/// 外键跳转要打开的引用表工作项：目标身份和定位查询一起交给外壳，由它真正打开并定位。
-/// 网格只算出目标，不自己开工作项，也不把这段 SQL 当作"已经跳过去"。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GridNavigation {
-    pub connection_id: String,
-    pub connection_name: String,
-    pub database: String,
-    pub schema: String,
-    pub table: String,
-    pub engine: String,
-    pub sql: String,
+/// 标题条给网格工具留了多少地方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadRoom {
+    /// 图标带文字。
+    Full,
+    /// 只放图标。
+    Icons,
+    /// 放不下：收进宿主的菜单。
+    Menu,
 }
 
-/// 外键跳转的出口签名：外壳注入，网格只调用。
-pub type NavigationSink = Arc<dyn Fn(GridNavigation, &mut App)>;
+/// 用户在宽窗口里开合了详情：外壳记下来，其他网格照做。
+pub type RecordChoiceSink = Arc<dyn Fn(bool, &mut App)>;
+
+pub use keyboard::KeyboardWatch;
+pub use jump::{GridJump, GridNavigation, JumpOrigin, NavigationSink};
 
 /// 网格右键时的现场事实：外壳据此只给这一格、这一行、这张表此刻真正可做的事。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -483,19 +484,18 @@ fn truncation_for_open_cell(phase: CellPhase, truncated: bool, total_bytes: u64,
 #[cfg(test)]
 pub type GridStateSnapshot = (Option<(String, String)>, usize, bool, Option<(String, String)>);
 
-const RECORD_SIDE_DEFAULT: f32 = 340.;
-const RECORD_SIDE_MIN: f32 = 260.;
+const RECORD_SIDE_DEFAULT: f32 = 280.;
+const RECORD_SIDE_MIN: f32 = 240.;
 const RECORD_SIDE_MAX: f32 = 640.;
-
-impl GridNavigation {
-    /// 工作项里的对象规格：连接|连接名|库|模式||表|引擎|环境。
-    pub fn spec(&self, environment: &str) -> String {
-        format!(
-            "{}|{}|{}|{}||{}|{}|{}",
-            self.connection_id, self.connection_name, self.database, self.schema, self.table, self.engine, environment
-        )
-    }
-}
+/// 网格不窄于它时详情停靠在右侧并默认打开；更窄时按需浮在表格上面，不挤压列。
+const RECORD_DOCK_ABOVE: f32 = 860.;
+/// 浮在表格上的详情至少让出这么宽的表格，看得见自己在哪一行。
+const RECORD_OVERLAY_GAP: f32 = 96.;
+/// 折叠筛选栏后条件标签的高度与最大宽度；更长的在悬停提示里看全。
+const CONDITION_CHIP_H: f32 = 22.;
+const CONDITION_CHIP_MAX_W: f32 = 320.;
+/// 返回入口的最大宽度：来处的名字再长也不把查找和筛选挤走。
+const RETURN_MAX_W: f32 = 220.;
 
 /// 左键按下时的意图。拖拽沿用按下时的意图：Shift 拉大主矩形，Ctrl/Cmd 长出新区域。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,16 +606,48 @@ pub struct GridPane {
     pending_full: Option<PendingFull>,
     /// 外键跳转的出口：由外壳（直接消费者）注入，网格只负责生成目标和定位查询。
     navigation: Option<NavigationSink>,
+    /// 外键跳过来的回路，最近的在最后；工具条据此画返回入口。
+    trail: Vec<jump::TrailStep>,
+    /// 跳转或返回在等的那次整页读取落地后停在哪儿。
+    landing: Option<jump::Landing>,
     menu_sink: Option<MenuSink>,
     /// 最近一次右键的落点（单元格或行头）；外壳取菜单事实时读它。
     menu_area: GridMenuArea,
     structure_sink: Option<ActionSink>,
+    /// 表数据页键盘的核对，见 `keep_keyboard_on_screen`；查询结果由查询页自己核对。
+    keyboard: KeyboardWatch,
+    /// 工具画在宿主的标题条里（查询结果），自己不再占一行。
+    tools_in_head: bool,
+    /// “导出到文件”的出口：外壳打开导出面板。
+    export_sink: Option<ActionSink>,
     /// 事务控件动作的出口：外壳执行同一条命令，页面不自己驱动事务状态。
     /// 行头双击等表格事件里不能重入，绘制前再打开完整值查看。
     pending_viewer: bool,
     /// 右侧纵向记录视图是否打开；它始终显示网格的焦点行。
     record_open: bool,
-    /// 记录面板宽度。默认 340，拖拽限制在 260..=640，双击复位。
+    /// 用户在宽窗口里开合详情的选择，由外壳保存并在各网格间共用；没选过时宽窗口默认打开。
+    record_choice: Option<bool>,
+    /// 外壳接管了详情的默认开合（表数据页与查询结果）；单独使用的网格保持关闭。
+    record_auto: bool,
+    /// 上一帧是不是宽到能停靠详情；跨过这条线时按选择重新决定开合。
+    record_docked: Option<bool>,
+    record_sink: Option<RecordChoiceSink>,
+    /// 详情的字段列表：看得见的逻辑列、滚动状态，以及上次对齐时的行与列。
+    record_columns: Rc<Vec<usize>>,
+    record_list: gpui_kit::ListState,
+    record_seen: Option<(String, Option<usize>)>,
+    record_reveal_waiting: bool,
+    record_reveal: Option<(usize, u8)>,
+    /// 展开着的长值（列名）；换行后仍展开。
+    record_expanded: std::collections::HashSet<String>,
+    /// 展开的字段已经为哪一行、哪份数据安排过读取原值。
+    record_reading: Option<(String, u64)>,
+    record_search: Entity<InputState>,
+    clear_record_search: bool,
+    /// 搜索框的占位文字是按哪种语言写的。
+    record_search_locale: Option<Locale>,
+    _record_search_subscription: gpui_kit::Subscription,
+    /// 详情宽度：拖拽限制在上下限之间，双击复位。
     side_width: f32,
     record_dragging: bool,
     /// 记录面板里正在就地暂存的格：稳定行 id + 逻辑列。行 id 才是唯一键——排序、筛选、翻页
@@ -657,6 +689,10 @@ pub struct GridPane {
     prod_target: bool,
     /// 确认写入正在执行：按钮显示进行中并禁用，Esc / 点背景不关预览，重复确认不重复发送。
     committing: bool,
+    /// 发起这次写入的查询结果上下文；写入期间可能切到别的结果。
+    commit_context: Option<String>,
+    /// 用户在结果未知之后点了刷新：读回来就算核对过。写入后自动发起的重读不算。
+    verify_refresh: bool,
     /// 生产库预览里按过回车：提示行改为说明“回车不会写入，请点按确认”。
     prod_enter: bool,
     /// 预览模态自己的焦点：打开时把键盘交给它，Enter / Esc 不会被编辑框或表格吞掉。
@@ -733,6 +769,9 @@ struct ExpandEditor {
 /// 编辑框提交后同一次 Enter 冒泡到网格的时间窗：回声在同一轮事件里到达，人再按一次远比这慢。
 const ENTER_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// 详情跟随当前格时，焦点停稳多久才按定位读原值。
+const FOLLOW_READ_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// 等回填时要重跑的命令，以及发起时的快照代次。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingFull {
@@ -801,6 +840,8 @@ fn settles_edit(id: &str) -> bool {
             | "grid-selection-null"
             | "grid-selection-set"
             | "grid-paste"
+            | "grid-fk-jump"
+            | "grid-fk-return"
     )
 }
 
@@ -827,6 +868,9 @@ fn full_action(id: &str) -> Option<GridAction> {
         _ => return None,
     })
 }
+
+/// 写入任务交回结果的通道；任务没交回就结束时，写没写进去无从得知。
+type CommitReceiver = tokio::sync::oneshot::Receiver<Result<crate::grid::commands::CommitDto, String>>;
 
 impl GridPane {
     pub fn new(services: Arc<AppServices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -862,6 +906,15 @@ impl GridPane {
             InputEvent::Change if this.record_error.take().is_some() => {
                 cx.notify();
             }
+            _ => {}
+        });
+        let record_search = cx.new(|cx| InputState::new(window, cx));
+        let record_search_subscription = cx.subscribe(&record_search, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                this.suppress_enter = Some(std::time::Instant::now());
+                this.pick_searched_field(cx);
+            }
+            InputEvent::Change => cx.notify(),
             _ => {}
         });
         let grid_focus = cx.focus_handle().tab_stop(true);
@@ -954,11 +1007,31 @@ impl GridPane {
             clear_search: false,
             pending_full: None,
             navigation: None,
+            trail: Vec::new(),
+            landing: None,
             menu_sink: None,
             menu_area: GridMenuArea::Cell,
             structure_sink: None,
+            keyboard: KeyboardWatch::default(),
+            tools_in_head: false,
+            export_sink: None,
             pending_viewer: false,
             record_open: false,
+            record_choice: None,
+            record_auto: false,
+            record_docked: None,
+            record_sink: None,
+            record_columns: Rc::new(Vec::new()),
+            record_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(200.)),
+            record_seen: None,
+            record_reveal_waiting: false,
+            record_reveal: None,
+            record_expanded: Default::default(),
+            record_reading: None,
+            record_search,
+            clear_record_search: false,
+            record_search_locale: None,
+            _record_search_subscription: record_search_subscription,
             side_width: RECORD_SIDE_DEFAULT,
             record_dragging: false,
             record_edit: None,
@@ -979,6 +1052,8 @@ impl GridPane {
             focus_find: false,
             edit_error: None,
             committing: false,
+            commit_context: None,
+            verify_refresh: false,
             prod_enter: false,
             preview_focus: cx.focus_handle(),
             focus_preview: false,
@@ -1037,7 +1112,9 @@ impl GridPane {
     }
 
     fn preview_hint_key(&self) -> &'static str {
-        if self.prod_target && self.prod_enter {
+        if self.session.outcome_unverified() {
+            "grid.preview.unverifiedHint"
+        } else if self.prod_target && self.prod_enter {
             "grid.preview.prodEnter"
         } else if self.prod_target {
             "grid.preview.prodHint"
@@ -1048,7 +1125,7 @@ impl GridPane {
 
     /// 变更预览里按回车：非生产库直接确认写入；生产库只能点按确认，回车留在预览上并说明原因。
     fn preview_enter(&mut self, cx: &mut Context<Self>) {
-        if self.committing {
+        if self.committing || self.session.outcome_unverified() {
             return;
         }
         if self.prod_target {
@@ -1065,12 +1142,6 @@ impl GridPane {
         changed
     }
 
-    /// 外键跳转的出口由外壳注入：网格不知道工作项，只把目标和定位查询交出去。
-    pub fn set_navigation_sink(&mut self, sink: NavigationSink) {
-        self.navigation = Some(sink);
-    }
-
-    /// 单元格右键菜单的出口由外壳注入。
     pub fn set_menu_sink(&mut self, sink: MenuSink) {
         self.menu_sink = Some(sink);
     }
@@ -1284,6 +1355,25 @@ impl GridPane {
         self.request_focus();
         cx.notify();
         true
+    }
+
+    /// 表数据页的键盘校正，与查询页同一条规则：外壳每帧画完后调用，`drawn` 是焦点所在的控件这一帧有没有画出来。
+    /// 详情、筛选条、改动栏或预览收起后没有落点时回到表格；没有行时停在网格容器上，Tab 从那里继续。
+    pub fn keep_keyboard_on_screen(&mut self, drawn: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if drawn {
+            self.keyboard.settled();
+            return;
+        }
+        if self.keyboard.lost(window, cx).is_none() {
+            return;
+        }
+        if self.session.preview_open() {
+            window.focus(&self.preview_focus, cx);
+        } else {
+            // 只还键盘，不替用户选中哪一格：选区、筛选与排序保持原样。
+            window.focus(&self.grid_focus, cx);
+        }
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -1731,7 +1821,9 @@ impl GridPane {
         self.apply_connection_read_only();
         self.session.locale = self.locale;
         self.session.set_page(0, limit);
+        self.landing = None;
         if switched {
+            self.trail.clear();
             self.restore_column_layout();
             // 所有表标签共用这一个网格：换了表要从左上角开始，不能沿用上一张表的滚动位置。
             self.session.reset_page_view();
@@ -1843,7 +1935,7 @@ impl GridPane {
                         self.connect_request = Some(self.session.target.connection_id.clone());
                         self.set_notice(i18n::text(self.locale, "ui.conn.connecting"));
                     } else {
-                        self.fetch_current(true, cx);
+                        self.refresh(cx);
                     }
                 }
                 None
@@ -1988,8 +2080,18 @@ impl GridPane {
                 None
             }
             "grid-refresh" => {
-                if self.session.mode == GridMode::Table && !self.fetching {
-                    self.fetch_current(true, cx);
+                if self.session.mode == GridMode::Table && !self.fetching && !self.committing {
+                    self.refresh(cx);
+                }
+                None
+            }
+            // 用户已经在数据库里核对过上一次未知的写入：解除锁定，预览按现有修改重新打开。
+            "grid-outcome-verified" => {
+                if self.session.mark_verified() {
+                    self.set_notice(i18n::text(self.locale, "grid.commit.verified"));
+                    if self.session.preview_open() {
+                        self.focus_preview = true;
+                    }
                 }
                 None
             }
@@ -2178,6 +2280,20 @@ impl GridPane {
                     }
                 }
             }
+            "grid-export" => {
+                if let Some(sink) = self.export_sink.clone() {
+                    cx.defer(move |cx| sink(cx));
+                }
+                None
+            }
+            "grid-columns-open" => {
+                self.manager_request = true;
+                None
+            }
+            "grid-fk-return" => {
+                self.jump_back(cx);
+                None
+            }
             // 多格式复制：原值已在 prepare_full 里读好；读不到或没有选区时剪贴板保持原样。
             other if CopyFormat::from_command(other).is_some() => {
                 let format = CopyFormat::from_command(other).unwrap_or(CopyFormat::TsvHeader);
@@ -2243,6 +2359,7 @@ impl GridPane {
             }
             "grid-record-toggle" => {
                 self.record_open = !self.record_open;
+                self.choose_record(self.record_open, cx);
                 // 关上面板就等于离开这次就地暂存：输入框跟着面板走，不能留到下次打开。
                 if !self.record_open {
                     self.record_row_changed();
@@ -2252,6 +2369,7 @@ impl GridPane {
             }
             "grid-record-close" => {
                 self.record_open = false;
+                self.choose_record(false, cx);
                 // 关上之前丢掉这次就地暂存：焦点和输入框都跟着面板一起走，留着会在下次打开时冒出来。
                 self.record_row_changed();
                 self.refocus = true;
@@ -2301,6 +2419,8 @@ impl GridPane {
             "grid-discard" => {
                 self.abandon_edit();
                 self.session.discard_all_staged();
+                // 改动栏随之消失：键盘不能留在已经不在的按钮上。
+                self.refocus = true;
                 None
             }
             "grid-jump-staged" => {
@@ -2332,7 +2452,7 @@ impl GridPane {
         }
         cx.notify();
         if let Some(navigation) = navigation {
-            self.open_navigation(navigation, cx);
+            self.send_jump(GridJump::Open(navigation), cx);
         }
         copied
     }
@@ -2372,6 +2492,56 @@ impl GridPane {
         }
     }
 
+    /// 外壳接上详情的开合记忆。`choice` 是用户上次在宽窗口里的选择。
+    pub fn set_record_choice(&mut self, choice: Option<bool>, sink: RecordChoiceSink) {
+        self.record_choice = choice;
+        self.record_auto = true;
+        self.record_sink = Some(sink);
+    }
+
+    /// 别的网格里改了选择：停靠着的详情跟着开合，浮着的不受影响。
+    pub fn follow_record_choice(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
+        if self.record_choice == choice {
+            return;
+        }
+        self.record_choice = choice;
+        if self.record_docked == Some(true) {
+            self.record_open = choice.unwrap_or(true);
+            self.record_row_changed();
+        }
+        cx.notify();
+    }
+
+    /// 详情此刻开着。
+    pub fn record_shown(&self) -> bool {
+        self.record_open
+    }
+
+    /// 只有停靠时的开合算用户的长期选择；窄窗口里打开看一眼不改变它。
+    fn choose_record(&mut self, open: bool, cx: &mut Context<Self>) {
+        if !self.record_auto || self.record_docked != Some(true) {
+            return;
+        }
+        self.record_choice = Some(open);
+        if let Some(sink) = self.record_sink.clone() {
+            sink(open, cx);
+        }
+    }
+
+    /// 按上一帧量到的宽度决定详情停靠还是浮着；跨过界线时重新按用户的选择开合。
+    fn sync_record_dock(&mut self) {
+        let Some(width) = self.tools_width.get() else { return };
+        let docked = width >= RECORD_DOCK_ABOVE;
+        if self.record_docked.replace(docked) == Some(docked) || !self.record_auto {
+            return;
+        }
+        let open = docked && self.record_choice.unwrap_or(true);
+        if self.record_open != open {
+            self.record_open = open;
+            self.record_row_changed();
+        }
+    }
+
     /// 记录面板标题旁的排序/筛选状态：当前结果是按哪一列排的、有多少条已应用的条件。
     fn record_scope_text(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -2392,6 +2562,11 @@ impl GridPane {
             self.record_row_changed();
             return;
         };
+        // 表格里还有没确认的输入：先写进待提交修改；不合法就停在那里。
+        if !self.settle_edit(cx) {
+            cx.notify();
+            return;
+        }
         // 目标格在按下这一刻就定下来：行身份（稳定行 id）跟着这次暂存走完整个生命周期。
         let Some(row_id) = self.session.row_id(row).map(str::to_owned) else {
             self.record_row_changed();
@@ -2430,6 +2605,7 @@ impl GridPane {
         self.clear_notice();
         self.record_error = None;
         self.record_edit_deferred = None;
+        self.picker_cursor = Default::default();
         self.record_edit = Some((row_id.clone(), column));
         self.pending_record = Some((row_id, column));
         self.sync_table(cx);
@@ -2506,23 +2682,15 @@ impl GridPane {
             return;
         }
         let text = self.record_input.read(cx).value().to_string();
-        // 数字列本地校验：不是数字就地报错，输入框保持打开、值不暂存。
-        let family = self.session.column_type(column).map(crate::grid::value_family);
-        let integer = family == Some(crate::grid::ValueFamily::Integer);
-        let numeric = integer || matches!(family, Some(crate::grid::ValueFamily::Decimal | crate::grid::ValueFamily::Float));
-        let text = if numeric && !text.trim().is_empty() {
-            let trimmed = text.trim().to_owned();
-            let valid = if integer { crate::grid::integer_text(&trimmed) } else { crate::grid::decimal_text(&trimmed) };
-            if !valid {
-                let kind = i18n::text(self.locale, if integer { "grid.numeric.integer" } else { "grid.numeric.number" });
-                self.record_error = Some(i18n::fill(&i18n::text(self.locale, "grid.numeric.invalid"), &[("value", &trimmed), ("kind", &kind)]));
+        // 与原位编辑同一套规整：不合法就地报错，输入框保持打开、值不暂存。
+        let text = match self.settle_text(column, text) {
+            Ok(text) => text,
+            Err(problem) => {
+                self.record_error = Some(problem);
                 self.record_edit = Some((row_id, column));
                 cx.notify();
                 return;
             }
-            trimmed
-        } else {
-            text
         };
         // 原来就是 NULL 且没有输入任何文字时保持 NULL；输入空字符串才是空字符串。
         let original = self.session.raw_value_of(&row_id, column);
@@ -2623,29 +2791,6 @@ impl GridPane {
         window.focus(&handle, cx);
         self.clear_notice();
         cx.notify();
-    }
-
-    /// 把外键跳转交给外壳：打开引用表的工作项，选择、滚动、暂存和查看都留在原来那一项上。
-    /// 没有接线时如实说明，而不是只把 SQL 放到剪贴板冒充已跳转。
-    fn reference_navigation(&self, reference: Reference) -> GridNavigation {
-        GridNavigation {
-            connection_id: reference.connection_id,
-            connection_name: self.session.target.connection_name.clone(),
-            database: reference.database,
-            schema: reference.schema,
-            table: reference.table,
-            engine: self.session.target.engine.clone(),
-            sql: reference.sql,
-        }
-    }
-
-    fn open_navigation(&mut self, navigation: GridNavigation, cx: &mut Context<Self>) {
-        let Some(sink) = self.navigation.clone() else {
-            self.set_error_notice(i18n::text(self.locale, "grid.fk.noShell"));
-            cx.notify();
-            return;
-        };
-        sink(navigation, cx);
     }
 
     /// 需要原值的动作先读同一定位结果。全部读完才返回 true，调用方随后才执行动作。
@@ -2813,6 +2958,8 @@ impl GridPane {
     /// 条件、排序或查找范围改变后：表数据从第一页重读，查询结果只在本地重排。
     fn reload_after_condition_change(&mut self, cx: &mut Context<Self>) {
         self.sync_find_scope();
+        // 条件由用户改了：不再等着停到跳转的那条记录上。
+        self.landing = None;
         // 排序/筛选换了行序与行集合：记录面板的就地暂存不再属于任何一行，先作废。
         self.record_row_changed();
         if self.session.mode == GridMode::Table && self.live_target() {
@@ -3382,6 +3529,41 @@ impl GridPane {
         self.finish_edit_with(target, text, cx);
     }
 
+    /// 按列类型规整一段输入；不能保存的给出原因。表格原位编辑与详情就地编辑共用。
+    fn settle_text(&self, column: usize, text: String) -> Result<String, String> {
+        // 日期 / 时间列：宽松输入（2023/7/4 9:05、20230704、带 T 的 ISO）规整成数据库写法。
+        if let Some(kind) = self.edit_temporal_kind(column).filter(|_| !text.trim().is_empty()) {
+            return match temporal::normalize(kind, &text) {
+                // 列声明了精度（DATETIME(3)）：按声明补齐或截断小数秒，保存后显示与库里一致。
+                Ok(Some(normalized)) => {
+                    let declared = self.session.column_type(column).and_then(temporal::declared_precision);
+                    Ok(match (declared, temporal::split(kind, &normalized)) {
+                        (Some(digits), Some(parts)) => temporal::compose(kind, &parts, digits),
+                        _ => normalized,
+                    })
+                }
+                Ok(None) => Ok(text),
+                // 零日期、无穷值数据库接受，原样保存。
+                Err(()) if temporal::special_value(&text) => Ok(text.trim().to_owned()),
+                Err(()) => Err(i18n::fill(&i18n::text(self.locale, "grid.temporal.invalid"), &[("format", kind.format_hint())])),
+            };
+        }
+        // 数字列：两端空白去掉；不是数字就报错（R7）。
+        let family = self.session.column_type(column).map(crate::grid::value_family);
+        let integer = family == Some(crate::grid::ValueFamily::Integer);
+        let numeric = integer || matches!(family, Some(crate::grid::ValueFamily::Decimal | crate::grid::ValueFamily::Float));
+        if !numeric || text.trim().is_empty() {
+            return Ok(text);
+        }
+        let trimmed = text.trim().to_owned();
+        let valid = if integer { crate::grid::integer_text(&trimmed) } else { crate::grid::decimal_text(&trimmed) };
+        if valid {
+            return Ok(trimmed);
+        }
+        let kind = i18n::text(self.locale, if integer { "grid.numeric.integer" } else { "grid.numeric.number" });
+        Err(i18n::fill(&i18n::text(self.locale, "grid.numeric.invalid"), &[("value", &trimmed), ("kind", &kind)]))
+    }
+
     /// 按 Enter 的语义暂存一段文本：规整、类型检查、暂存。不合法时编辑目标留着并就地报错。
     /// 展开编辑弹窗也走这里：多行文本不经过单行输入框，换行原样保留。
     fn finish_edit_with(&mut self, target: EditTarget, text: String, cx: &mut Context<Self>) {
@@ -3395,48 +3577,14 @@ impl GridPane {
             cx.notify();
             return;
         }
-        // 日期 / 时间列：宽松输入（2023/7/4 9:05、20230704、带 T 的 ISO）规整成数据库写法。
-        // 认不出来的文本不拦着——交给数据库判断——但先说一声。
-        let text = match self.edit_temporal_kind(target.column) {
-            Some(kind) if !text.trim().is_empty() => match temporal::normalize(kind, &text) {
-                // 列声明了精度（DATETIME(3)）：按声明补齐或截断小数秒，保存后显示与库里一致。
-                Ok(Some(normalized)) => {
-                    let declared = self.session.column_type(target.column).and_then(temporal::declared_precision);
-                    match (declared, temporal::split(kind, &normalized)) {
-                        (Some(digits), Some(parts)) => temporal::compose(kind, &parts, digits),
-                        _ => normalized,
-                    }
-                }
-                Ok(None) => text,
-                // 零日期、无穷值数据库接受，原样保存。
-                Err(()) if temporal::special_value(&text) => text.trim().to_owned(),
-                // 认不出来的日期时间不能保存：编辑框留着并就地说明格式。
-                Err(()) => {
-                    self.edit_error = Some(i18n::fill(&i18n::text(self.locale, "grid.temporal.invalid"), &[("format", kind.format_hint())]));
-                    self.edit_target = Some(target);
-                    cx.notify();
-                    return;
-                }
-            },
-            _ => {
-                // 数字列：两端空白去掉；不是数字就地报错，编辑框不关、值不暂存（R7）。
-                let family = self.session.column_type(target.column).map(crate::grid::value_family);
-                let integer = family == Some(crate::grid::ValueFamily::Integer);
-                let numeric = integer || matches!(family, Some(crate::grid::ValueFamily::Decimal | crate::grid::ValueFamily::Float));
-                if numeric && !text.trim().is_empty() {
-                    let trimmed = text.trim().to_owned();
-                    let valid = if integer { crate::grid::integer_text(&trimmed) } else { crate::grid::decimal_text(&trimmed) };
-                    if !valid {
-                        let kind = i18n::text(self.locale, if integer { "grid.numeric.integer" } else { "grid.numeric.number" });
-                        self.edit_error = Some(i18n::fill(&i18n::text(self.locale, "grid.numeric.invalid"), &[("value", &trimmed), ("kind", &kind)]));
-                        self.edit_target = Some(target);
-                        cx.notify();
-                        return;
-                    }
-                    trimmed
-                } else {
-                    text
-                }
+        let text = match self.settle_text(target.column, text) {
+            Ok(text) => text,
+            // 编辑框留着并就地说明，不关、不暂存。
+            Err(problem) => {
+                self.edit_error = Some(problem);
+                self.edit_target = Some(target);
+                cx.notify();
+                return;
             }
         };
         // 新增行里交给默认值的格子：什么都没输入就保持“默认 / 自动生成”，不写一个 NULL 进去。
@@ -3486,33 +3634,48 @@ impl GridPane {
         self.session.column_type(column).and_then(temporal::TemporalKind::of)
     }
 
+    /// 正在输入的那一格：表格里原位编辑的，或者详情里就地改的。选区设值不算。
+    fn edit_spot(&self) -> Option<EditTarget> {
+        if let Some(target) = &self.edit_target {
+            return target.cells.is_empty().then(|| target.clone());
+        }
+        let (row_id, column) = self.record_edit.clone()?;
+        let original = self.session.raw_value_of(&row_id, column);
+        Some(EditTarget { row_id, column, original, cells: Vec::new() })
+    }
+
+    /// 正在输入的那一格用的输入框。
+    fn spot_input(&self) -> &Entity<InputState> {
+        if self.edit_target.is_none() && self.record_edit.is_some() { &self.record_input } else { &self.edit_input }
+    }
+
     /// 单格编辑中的日期 / 时间列（选区设值不出辅助条）。
     fn temporal_edit(&self) -> Option<temporal::TemporalKind> {
-        let target = self.edit_target.as_ref().filter(|target| target.cells.is_empty())?;
-        self.edit_temporal_kind(target.column)
+        self.edit_temporal_kind(self.edit_spot()?.column)
     }
 
     /// 辅助条上的快捷操作：改写输入框内容并把焦点还给输入框，Enter 仍是唯一的提交方式。
     fn set_edit_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit_input.update(cx, |state, cx| state.set_value(text, window, cx));
-        let handle = self.edit_input.read(cx).focus_handle(cx);
+        let input = self.spot_input().clone();
+        input.update(cx, |state, cx| state.set_value(text, window, cx));
+        let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
     }
 
     /// 选择器使用的小数秒位数：列声明优先，其次是进入编辑时的原值。
     fn edit_precision(&self, cx: &App) -> usize {
-        let Some(target) = self.edit_target.as_ref() else { return 0 };
+        let Some(target) = self.edit_spot() else { return 0 };
         let sample = match &target.original {
             Some(Some(text)) => text.clone(),
-            _ => self.edit_input.read(cx).value().to_string(),
+            _ => self.spot_input().read(cx).value().to_string(),
         };
         temporal::precision(self.session.column_type(target.column).unwrap_or(""), &sample)
     }
 
     /// 当前输入拆成的几段；认不出来时用“今天 00:00:00”（日期列）或“00:00:00”起步。
     fn edit_parts(&self, kind: temporal::TemporalKind, cx: &App) -> temporal::Parts {
-        let current = self.edit_input.read(cx).value().to_string();
+        let current = self.spot_input().read(cx).value().to_string();
         temporal::split(kind, &current).unwrap_or_else(|| temporal::Parts {
             date: (kind != temporal::TemporalKind::Time).then(|| chrono::Local::now().date_naive()),
             time: chrono::NaiveTime::MIN,
@@ -3538,7 +3701,7 @@ impl GridPane {
                 parts.time = temporal::step_time_field(parts.time, field, delta, digits);
                 let text = temporal::compose(kind, &parts, digits);
                 // 焦点留在时间段里：只改主输入框的文字，同时把这一段的显示对齐。
-                self.edit_input.update(cx, |state, cx| state.set_value(text, window, cx));
+                self.spot_input().clone().update(cx, |state, cx| state.set_value(text, window, cx));
                 let value = temporal::field_text(parts.time, field, digits);
                 if let Some((_, input)) = self.time_inputs.iter().find(|(item, _)| *item == field) {
                     input.update(cx, |state, cx| state.set_value(value, window, cx));
@@ -3559,12 +3722,12 @@ impl GridPane {
                 self.pick_edit_value(None, cx);
                 return;
             }
-            PickerAction::Restore => match self.edit_target.as_ref().map(|target| target.original.clone()) {
+            PickerAction::Restore => match self.edit_spot().map(|target| target.original) {
                 Some(Some(Some(text))) => text,
                 _ => String::new(),
             },
             navigation => {
-                let selected = temporal::date_of(kind, self.edit_input.read(cx).value().as_ref());
+                let selected = temporal::date_of(kind, self.spot_input().read(cx).value().as_ref());
                 let (year, month) = datetime::resolve_month(self.picker_cursor, selected, now.date());
                 self.picker_cursor = datetime::navigate(self.picker_cursor, year, month, navigation);
                 cx.notify();
@@ -3592,12 +3755,16 @@ impl GridPane {
                     let Some(time) = temporal::set_time_field(parts.time, field, value, digits) else { return };
                     parts.time = time;
                     let text = temporal::compose(kind, &parts, digits);
-                    this.edit_input.update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.spot_input().clone().update(cx, |state, cx| state.set_value(text, window, cx));
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
                     this.suppress_enter = Some(std::time::Instant::now());
-                    this.finish_edit(cx);
+                    if this.edit_target.is_some() {
+                        this.finish_edit(cx);
+                    } else {
+                        this.finish_record_edit(cx);
+                    }
                 }
                 _ => {}
             });
@@ -3774,9 +3941,11 @@ impl GridPane {
     }
 
     fn pick_edit_value(&mut self, value: Option<String>, cx: &mut Context<Self>) {
-        let Some(target) = self.edit_target.take().filter(|target| target.cells.is_empty()) else {
+        let Some(target) = self.edit_spot() else {
             return;
         };
+        self.edit_target = None;
+        self.discard_record_edit();
         let gate = self.session.stage_text_by_id(&target.row_id, target.column, value);
         self.set_gate_notice(gate);
         self.edit_error = None;
@@ -4084,6 +4253,12 @@ impl GridPane {
             cx.notify();
             return Err(self.edit_error.clone().unwrap_or_default());
         }
+        // 详情里正在写的字段同样先落定：不合规则就地报错、不开预览，不能悄悄漏在这次提交外面。
+        self.finish_record_edit(cx);
+        if self.record_edit.is_some() {
+            cx.notify();
+            return Err(self.record_error.clone().unwrap_or_default());
+        }
         let problems = self.session.check_submit();
         if problems > 0 {
             let message = i18n::fill(&i18n::text(self.locale, "grid.check.blocked"), &[("count", &problems.to_string())]);
@@ -4151,20 +4326,24 @@ impl GridPane {
             }
         };
         self.committing = true;
+        self.commit_context = self.current_context_key.clone();
         cx.notify();
         let services = Arc::clone(&self.services);
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            runtime().spawn(async move {
-                let result = crate::application::grid::commit(&services.connections, &request, true).await;
-                let _ = tx.send(result);
-            });
-            let result = rx.await.unwrap_or_else(|_| Err("commit task dropped".to_owned()));
-            cx.update(|cx| {
-                if let Some(view) = view.upgrade() {
-                    view.update(cx, |this, cx| this.finish_commit(result, cx));
-                }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime().spawn(async move {
+            let result = crate::application::grid::commit(&services.connections, &request, true).await;
+            let _ = tx.send(result);
+        });
+        self.await_commit(rx, cx);
+    }
+
+    /// 等写入任务交回结果；任务中断时按结果未知处理，不能当成没写入。
+    fn await_commit(&mut self, rx: CommitReceiver, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            let result = rx.await;
+            let _ = view.update(cx, |this, cx| match result {
+                Ok(result) => this.finish_commit(result, cx),
+                Err(_) => this.commit_interrupted(cx),
             });
         })
         .detach();
@@ -4175,6 +4354,16 @@ impl GridPane {
     /// 最后 notify：外壳观察这个实体，标签上的待提交标记靠它刷新。
     pub fn finish_commit(&mut self, result: Result<crate::grid::commands::CommitDto, String>, cx: &mut Context<Self>) {
         self.committing = false;
+        if let Ok(report) = &result {
+            if self.settle_elsewhere(Ok(report)) {
+                cx.notify();
+                return;
+            }
+        } else if self.commit_context.take_if(|key| self.current_context_key.as_ref() != Some(key)).is_some() {
+            // 一条都没写进去，那份结果的修改原样留着。
+            cx.notify();
+            return;
+        }
         let mut refetch = false;
         match result {
             Ok(report) => {
@@ -4190,6 +4379,11 @@ impl GridPane {
                         format!("{} {}", reason, written_scope_text(scope, self.session.preview_sql().len(), self.locale))
                     };
                     self.set_error_notice(notice);
+                    // 关掉预览就停在出错的那一格上，不用再去找。
+                    if self.session.select_failed() {
+                        self.record_row_changed();
+                        self.scroll_focus_into_view(cx);
+                    }
                 } else {
                     self.set_notice(commit_notice(&report, self.locale));
                 }
@@ -4216,9 +4410,53 @@ impl GridPane {
         cx.notify();
     }
 
+    /// 写入期间切到了别的查询结果：回执记到发起写入的那份上下文里，不落到眼前这份。
+    fn settle_elsewhere(&mut self, outcome: Result<&crate::grid::commands::CommitDto, &session::CommitFailure>) -> bool {
+        let Some(key) = self.commit_context.take() else { return false };
+        if self.current_context_key.as_ref() == Some(&key) {
+            return false;
+        }
+        if let Some(snapshot) = self.grid_contexts.get_mut(&key) {
+            snapshot.settle_commit(outcome);
+        }
+        true
+    }
+
+    /// 写入任务没交回结果就结束：语句可能已经执行。修改保留，核对或刷新之前不能再次提交。
+    fn commit_interrupted(&mut self, cx: &mut Context<Self>) {
+        self.committing = false;
+        let failure = session::CommitFailure::interrupted(self.locale);
+        if !self.settle_elsewhere(Err(&failure)) {
+            self.session.keep_interrupted();
+            self.set_error_notice(failure.message);
+            if self.session.preview_open() {
+                self.focus_preview = true;
+            } else {
+                self.refocus = true;
+            }
+            self.sync_table(cx);
+        }
+        cx.notify();
+    }
+
+    /// 正在写入的那份查询结果的上下文键；表数据没有。
+    pub fn committing_context(&self) -> Option<&str> {
+        self.commit_context.as_deref().filter(|_| self.committing)
+    }
+
     #[cfg(test)]
     pub fn refetch_after_commit_pending(&self) -> bool {
         self.after_commit.is_some()
+    }
+
+    /// 用户主动刷新。结果未知时先收起预览，读回来的数据就在眼前，再决定要不要提交。
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.verify_refresh = self.session.outcome_unverified();
+        if self.session.preview_open() {
+            self.session.cancel_preview();
+            self.refocus = true;
+        }
+        self.fetch_current(true, cx);
     }
 
     fn fetch_current(&mut self, replace: bool, cx: &mut Context<Self>) {
@@ -4373,9 +4611,15 @@ impl GridPane {
         } else {
             self.clear_notice();
         }
+        if replace && std::mem::take(&mut self.verify_refresh) && self.session.mark_verified() {
+            self.set_notice(i18n::text(self.locale, "grid.commit.refreshed"));
+        }
         self.loading_more = false;
         self.fetching = false;
         self.sync_table(cx);
+        if replace {
+            self.settle_landing(cx);
+        }
         true
     }
 
@@ -4384,6 +4628,7 @@ impl GridPane {
     fn keep_sheet_after_failure(&mut self, message: String, stale: bool) {
         // 写入后的重读失败：预览（若仍打开）和暂存都没动，只是不再等这次重读。
         self.after_commit = None;
+        self.verify_refresh = false;
         self.loading_more = false;
         self.fetching = false;
         self.pending_page = None;
@@ -4549,6 +4794,7 @@ impl GridPane {
         let has_selection = self.session.has_selection();
         let logical_count = names.len();
         let headers = (0..names.len()).filter_map(|column| self.session.column_header(column)).collect::<Vec<_>>();
+        let jumps = (0..names.len()).map(|column| self.session.jump_key(column).is_some()).collect::<Vec<_>>();
         let temporal_columns = (0..names.len()).map(|column| self.session.column_type(column).and_then(temporal::TemporalKind::of)).collect::<Vec<_>>();
         let (cell_dirty, row_dirty) = self
             .session
@@ -4586,6 +4832,7 @@ impl GridPane {
             state.delegate_mut().has_selection = has_selection;
             state.delegate_mut().headers = headers;
             state.delegate_mut().temporal = temporal_columns;
+            state.delegate_mut().jumps = jumps;
             state.delegate_mut().cell_dirty = cell_dirty;
             state.delegate_mut().row_dirty = row_dirty;
             state.delegate_mut().write_reason = write_reason;
@@ -4663,6 +4910,39 @@ impl GridPane {
             });
         }
     }
+}
+
+/// 复制菜单与导出菜单里的格式。
+const COPY_FORMATS: [(session::CopyFormat, IconName); 5] = [
+    (session::CopyFormat::TsvHeader, IconName::Table),
+    (session::CopyFormat::Csv, IconName::FileText),
+    (session::CopyFormat::Json, IconName::Braces),
+    (session::CopyFormat::Insert, IconName::Code),
+    (session::CopyFormat::Markdown, IconName::FileCode),
+];
+
+/// 工具栏按钮右上角的小徽标：计数或短标记。
+fn corner_badge(id: &'static str, text: SharedString, tip: Option<SharedString>, p: &Palette) -> gpui_kit::AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .test_support()
+        .absolute()
+        .top(px(-Space::XXS))
+        .right(px(-Space::XXS))
+        .min_w(px(TOOLBAR_BADGE_SIZE))
+        .h(px(TOOLBAR_BADGE_SIZE))
+        .px(px(Space::XXS))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(p.accent)
+        .text_color(p.on_accent)
+        .text_size(px(TypeScale::XS))
+        .when_some(tip, |this, tip| this.tooltip_text(tip))
+        .child(text)
+        .into_any_element()
 }
 
 /// 工具条窄于它时，新增行与表结构只留图标。
@@ -4909,6 +5189,13 @@ impl Render for GridPane {
                 cx.notify();
             });
         }
+        let current = self.session.focus_cell();
+        if self.table.read(cx).delegate().current != current {
+            self.table.update(cx, |state, cx| {
+                state.delegate_mut().current = current;
+                cx.notify();
+            });
+        }
         let start = self.table.read(cx).delegate().visible_start;
         if self.table.read(cx).delegate().visible_seen {
             // 先把屏幕上真实放得下的行数交给会话：翻页步长、可见窗口和滚动钳制都用这一份，
@@ -4933,8 +5220,25 @@ impl Render for GridPane {
         let loading = self.loading_more || self.fetching;
         // 各区域在各自不内联的函数里搭建：未优化构建不复用栈槽，整块写在一个函数里时单帧约 700 KB，
         // 网格又画在查询页/表数据页的布局递归深处，叠上记录视图会撑爆 Windows 主线程默认 1 MB 栈。
+        self.sync_record_dock();
+        if std::mem::take(&mut self.clear_record_search) {
+            self.record_search.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if self.record_search_locale.replace(self.locale) != Some(self.locale) {
+            let hint = i18n::text(self.locale, "grid.record.search");
+            self.record_search.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
+        }
+        self.sync_record_list(window, cx);
+        self.follow_expanded_values(cx);
+        self.follow_focused_value(cx);
         self.sync_format_viewer(window, cx);
-        let tools = self.render_tools(loading, &p, m, &entity, window, cx);
+        let in_head = self.tools_in_head && self.session.mode == GridMode::Query;
+        let tools = if in_head {
+            self.sync_search(window, cx);
+            None
+        } else {
+            Some(self.render_tools(loading, &p, m, &entity, window, cx))
+        };
         let find_bar = self.render_find_bar(&p, m, &entity, window, cx);
         if std::mem::take(&mut self.focus_find) {
             // ⌘F / 工具栏按钮：查找栏一出现，光标就在输入框里。
@@ -4990,6 +5294,16 @@ impl Render for GridPane {
                     }
                     return;
                 }
+                // 详情的字段搜索：Esc 清掉关键字并把键盘还给表格，其他键归输入框。
+                if this.record_open && this.record_search.read(cx).focus_handle(cx).is_focused(window) {
+                    if key == "escape" {
+                        cx.stop_propagation();
+                        this.clear_record_search = true;
+                        this.refocus = true;
+                        cx.notify();
+                    }
+                    return;
+                }
                 // 字段选择器开着：按键归它的搜索框（Delete 等不能落到网格命令上）。
                 if this.column_picker.is_some() {
                     return;
@@ -5022,7 +5336,20 @@ impl Render for GridPane {
                     if key == "escape" {
                         cx.stop_propagation();
                         this.cancel_record_edit(cx);
+                        return;
                     }
+                    if !this.grid_focus.is_focused(window) {
+                        return;
+                    }
+                    // 键盘已经回到表格：方向键、Enter 归表格，没写完的字段与换行时一样放下；复制、保存等组合键不动它。
+                    if !event.keystroke.modifiers.modified() {
+                        this.cancel_record_edit(cx);
+                    }
+                }
+                // 键盘在工具栏、详情、改动栏或预览的按钮与输入框上：不带组合键的按键归那个控件。
+                // 否则回车变成编辑单元格，停在预览的“取消”上按回车会变成确认写入。
+                let on_sheet = this.grid_focus.is_focused(window) || this.table.read(cx).focus_handle(cx).is_focused(window) || this.preview_focus.is_focused(window);
+                if !on_sheet && key != "escape" && !event.keystroke.modifiers.secondary(cx) && !event.keystroke.modifiers.alt {
                     return;
                 }
                 if key == "enter" && this.session.preview_open() {
@@ -5043,6 +5370,10 @@ impl Render for GridPane {
                         this.session.close_value();
                         this.refocus = true;
                         cx.notify();
+                    } else if this.record_open && this.record_docked == Some(false) {
+                        // 浮着的详情盖住了右边几列：Esc 先收起它。
+                        cx.stop_propagation();
+                        let _ = this.command("grid-record-close", cx);
                     } else if this.escape_to_host {
                         // 宿主接手：选区保持不变，Esc 冒泡出去。
                     } else {
@@ -5078,14 +5409,14 @@ impl Render for GridPane {
                     cx.notify();
                 }
             }))
-            .child(tools)
+            .child(self.tools_width_probe(&entity))
+            .children(tools)
             .children(find_bar)
-            .children(self.render_changes_bar(&p, m, &entity))
             .children(self.render_read_error(&p, m, &entity))
             .children(filters_strip)
             .child(div().id("grid-range").hidden().child(range))
             .child(div().id("grid-banner").hidden().child(banner));
-        column = column.child(self.render_grid_body(loading, &p, m, &entity, cx));
+        column = column.child(self.render_grid_body(loading, &p, m, &entity, cx)).children(self.render_changes_bar(&p, m, &entity)).children(self.render_query_strip(loading, &p, m, &entity));
         if self.has_page_controls() {
             column = column.child(self.render_page_footer(loading, &p, m, &entity));
         }
@@ -5106,6 +5437,37 @@ impl Render for GridPane {
 }
 
 impl GridPane {
+    /// 详情里打开的完整值跟着当前格走：换行、排序、翻页之后不能还停在旧格子上。
+    /// 只有预览的格子等焦点停稳才去读原值，按住方向键不会逐行发读取。
+    fn follow_focused_value(&mut self, cx: &mut Context<Self>) {
+        if !self.record_open || self.session.viewer_state().is_none() {
+            return;
+        }
+        let Some((row, column)) = self.session.focus_cell().filter(|cell| self.session.viewer_cell() != Some(*cell)) else {
+            return;
+        };
+        self.session.open_value(row, column);
+        if !self.session.needs_full(row, column) || self.session.full_text_at(row, column).is_some() {
+            return;
+        }
+        let opened = self.session.viewer_state().map(|state| (state.row_id.clone(), state.column_name.clone()));
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(FOLLOW_READ_DELAY).await;
+            let _ = view.update(cx, |this, cx| {
+                let current = this.session.viewer_state().map(|state| (state.row_id.clone(), state.column_name.clone()));
+                if current != opened {
+                    return;
+                }
+                if let Some(cell) = this.session.viewer_cell() {
+                    let reads = this.session.begin_full_cells(&[cell]);
+                    this.start_full_reads(reads, None, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 把当前查看格交给 FormatViewer。同一格的草稿保留；完整值到达后才替换。
     #[inline(never)]
     fn sync_format_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5198,6 +5560,15 @@ impl GridPane {
         }
     }
 
+    /// 换了结果要清掉的查找文字，以及每帧对齐连接状态：失去连接的整表筛选退回已读取行，查找栏收起时同样要对齐。
+    fn sync_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search = self.search_input(window, cx);
+        if std::mem::take(&mut self.clear_search) {
+            search.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        let _ = self.sync_find_scope();
+    }
+
     /// 工具条（一行）：左边是“找什么”——查找、筛选、当前排序；右边是“在哪儿、能做什么”——
     /// 只读标记、行范围与翻页、新增/删除行、刷新、记录视图。
     /// 复制、设为 NULL、复制为新行、外键跳转这些按格子发生的动作放在右键菜单与快捷键里，
@@ -5206,140 +5577,22 @@ impl GridPane {
     fn render_tools(&mut self, loading: bool, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let search = self.search_input(window, cx);
-        if std::mem::take(&mut self.clear_search) {
-            search.update(cx, |state, cx| state.set_value("", window, cx));
-        }
+        self.sync_search(window, cx);
         let table_mode = self.session.mode == GridMode::Table;
-        // 每帧对齐连接状态：失去连接的整表筛选退回已读取行（查找栏收起时同样要对齐）。
-        let _ = self.sync_find_scope();
-        // 查找栏默认收起（R10）：工具栏只放一个紧凑查找图标按钮。展开时按钮高亮；收起但仍有生效的关键字或筛选时
-        // 按钮带计数徽标并说明“显示的不是全部行”，免得把筛过的结果当成全部数据。
-        // 查找按钮的徽标只计整表关键字；筛选条件由筛选按钮自己的徽标说明，同一个数不在两处重复（R14）。
-        let active = self.find_badge_count();
-        let find_tip = SharedString::from(match crate::app::keymap::shortcut("grid-find") {
-            Some(shortcut) => format!("{}  {}", i18n::text(locale, "grid.find.toggle"), crate::app::keymap::display_chord(shortcut.chord())),
-            None => i18n::text(locale, "grid.find.toggle"),
-        });
-        let find_button = kit::icon_button("grid-find-toggle", IconName::Search, t("grid.action.search"), pane_click(entity, "grid-find-toggle"))
-            .tooltip(find_tip)
-            .selected(self.find_open);
-        let mut find_slot = div().id("grid-find-slot").debug_selector(|| "grid-find-slot".to_owned()).relative().flex_none().child(find_button);
-        if active > 0 {
-            find_slot = find_slot.child(
+        let mut left = div().id("grid-tools-left").flex().flex_wrap().items_center().gap(px(Space::XS)).min_w(px(0.));
+        // 从别的记录跳过来的：回去的入口排在最前面，不靠快捷键也找得到。
+        if let Some(name) = self.return_label() {
+            let label = i18n::fill(&i18n::text(locale, "grid.fk.back"), &[("name", name)]);
+            left = left.child(
                 div()
-                    .id("grid-find-badge")
-                    .debug_selector(|| "grid-find-badge".to_owned())
-                    .test_support()
-                    .absolute()
-                    .top(px(-Space::XXS))
-                    .right(px(-Space::XXS))
-                    .min_w(px(TOOLBAR_BADGE_SIZE))
-                    .h(px(TOOLBAR_BADGE_SIZE))
-                    .px(px(Space::XXS))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(p.accent)
-                    .text_color(p.on_accent)
-                    .text_size(px(TypeScale::XS))
-                    .tooltip_text(t("grid.find.active"))
-                    .child(SharedString::from(active.to_string())),
+                    .id("grid-return-slot")
+                    .flex_none()
+                    .max_w(px(RETURN_MAX_W))
+                    .child(kit::tool_button("grid-fk-return", Some(IconName::ArrowLeft), SharedString::from(label.clone()), pane_click(entity, "grid-fk-return")).tooltip(SharedString::from(label))),
             );
         }
-        let mut left = div().id("grid-tools-left").flex().flex_wrap().items_center().gap(px(Space::XS)).min_w(px(0.)).child(find_slot);
-        let visual_filters = self.session.filters().len();
-        let sql_filter = self.has_sql_filter();
-        let has_filter = visual_filters > 0 || sql_filter;
-        // 按钮文字固定为“筛选”：生效时按钮高亮，折叠时右上角徽标写条件数或 SQL，展开时筛选栏本身列出条件。
-        // 文字里再带计数会和徽标重叠成“筛选 1①”。
-        let filter_button = kit::tool_button("grid-filter-add", Some(IconName::ListFilter), t("grid.action.filter"), pane_click(entity, "grid-filter-toggle"))
-            .tooltip(t("grid.action.filterHint"));
-        let mut filter_slot = div()
-            .id("grid-filter-slot")
-            .debug_selector(|| "grid-filter-slot".to_owned())
-            .relative()
-            .flex_none()
-            .child(if has_filter || self.filters_shown() { filter_button.selected(true) } else { filter_button });
-        if has_filter && !self.filters_shown() {
-            let badge = if visual_filters > 0 && self.session.applied_source() != session::FilterSource::Sql {
-                SharedString::from(visual_filters.to_string())
-            } else {
-                SharedString::from("SQL")
-            };
-            filter_slot = filter_slot.child(
-                div()
-                    .id("grid-filter-collapsed-badge")
-                    .debug_selector(|| "grid-filter-collapsed-badge".to_owned())
-                    .test_support()
-                    .absolute()
-                    .top(px(-Space::XXS))
-                    .right(px(-Space::XXS))
-                    .min_w(px(TOOLBAR_BADGE_SIZE))
-                    .h(px(TOOLBAR_BADGE_SIZE))
-                    .px(px(Space::XXS))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(p.accent)
-                    .text_color(p.on_accent)
-                    .text_size(px(TypeScale::XS))
-                    .child(badge),
-            );
-        }
-        left = left.child(filter_slot);
-        // 列（R3）：工具栏唯一的列入口。面板里搜索、显隐、拖动排序、固定、恢复默认，点列名跳到该列；
-        // 隐藏了列时按钮保持激活并在角上显示隐藏数。
-        if !self.session.column_names().is_empty() {
-            let hidden_count = self.session.hidden_columns().len();
-            let managing = self.column_manager.is_some();
-            let manage_label = t("grid.column.manage");
-            let manage_tip = column_manage_tooltip(locale, managing, hidden_count);
-            let manage = {
-                let entity = entity.clone();
-                move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
-                    entity.update(cx, |pane, cx| pane.toggle_column_manager(window, cx));
-                }
-            };
-            let mut manage_button = kit::tool_button("grid-columns-manage", Some(IconName::Columns3), manage_label, manage);
-            if let Some(tip) = manage_tip {
-                manage_button = manage_button.tooltip(tip);
-            }
-            if managing || hidden_count > 0 {
-                manage_button = manage_button.selected(true);
-            }
-            let mut manage_slot = div()
-                .id("grid-columns-manage-slot")
-                .relative()
-                .flex_none()
-                .child(manage_button)
-                .child(column_pick::anchor_probe(&self.picker_anchors, column_pick::ColumnPickTarget::Manage));
-            if hidden_count > 0 {
-                manage_slot = manage_slot.child(
-                    div()
-                        .id("grid-hidden-columns-badge")
-                        .debug_selector(|| "grid-hidden-columns-badge".to_owned())
-                        .test_support()
-                        .absolute()
-                        .top(px(-Space::XXS))
-                        .right(px(-Space::XXS))
-                        .min_w(px(TOOLBAR_BADGE_SIZE))
-                        .h(px(TOOLBAR_BADGE_SIZE))
-                        .px(px(Space::XXS))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(p.accent)
-                        .text_color(p.on_accent)
-                        .text_size(px(TypeScale::XS))
-                        .child(SharedString::from(hidden_count.to_string())),
-                );
-            }
-            left = left.child(manage_slot);
-        }
+        left = left.child(self.render_find_slot(p, entity));
+        left = left.child(self.render_filter_slot(true, entity)).children(self.render_columns_slot(true, p, entity));
         // 整表筛选（服务器范围的关键字）是筛选，不是查找：单独一枚筛选标签，点 × 退回只在已读取行里查找。
         if self.session.find_scope() == FindScope::Server && !self.session.find_text().trim().is_empty() {
             let label = i18n::fill(&i18n::text(locale, "grid.find.serverChip"), &[("text", self.session.find_text().trim())]);
@@ -5371,9 +5624,114 @@ impl GridPane {
                     }).xsmall()),
             );
         }
+        left = left.children(self.render_sort_chip(p, entity));
+
+        let tools = div()
+            .id("grid-tools")
+            .relative()
+            .flex_none()
+            .min_h(px(if table_mode { m.tools_h() } else { m.bar_h() }))
+            .py(px(if table_mode { Space::XS } else { Space::XXS }))
+            .px(px(Space::MD))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(Space::SM))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.line_soft)
+            .child(left)
+            .when(!self.has_page_controls(), |this| this.child(self.render_tools_status(loading, p, entity)))
+            .child(self.render_tools_actions(p, entity));
+        tools.into_any_element()
+    }
+
+    /// 查找按钮：展开时高亮；整表关键字仍生效时带计数徽标，免得把筛过的结果当成全部数据。
+    #[inline(never)]
+    fn render_find_slot(&self, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        // 查找栏默认收起（R10）：工具栏只放一个紧凑查找图标按钮。展开时按钮高亮；收起但仍有生效的关键字或筛选时
+        // 按钮带计数徽标并说明“显示的不是全部行”，免得把筛过的结果当成全部数据。
+        // 查找按钮的徽标只计整表关键字；筛选条件由筛选按钮自己的徽标说明，同一个数不在两处重复（R14）。
+        let active = self.find_badge_count();
+        let find_tip = SharedString::from(match crate::app::keymap::shortcut("grid-find") {
+            Some(shortcut) => format!("{}  {}", i18n::text(locale, "grid.find.toggle"), crate::app::keymap::display_chord(shortcut.chord())),
+            None => i18n::text(locale, "grid.find.toggle"),
+        });
+        let find_button = kit::icon_button("grid-find-toggle", IconName::Search, t("grid.action.search"), pane_click(entity, "grid-find-toggle"))
+            .tooltip(find_tip)
+            .selected(self.find_open);
+        let mut find_slot = div().id("grid-find-slot").debug_selector(|| "grid-find-slot".to_owned()).relative().flex_none().child(find_button);
+        if active > 0 {
+            find_slot = find_slot.child(corner_badge("grid-find-badge", SharedString::from(active.to_string()), Some(t("grid.find.active")), p));
+        }
+        find_slot.into_any_element()
+    }
+
+    /// 筛选按钮：有条件或展开着时高亮。
+    #[inline(never)]
+    fn render_filter_slot(&self, labeled: bool, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let visual_filters = self.session.filters().len();
+        let sql_filter = self.has_sql_filter();
+        let has_filter = visual_filters > 0 || sql_filter;
+        // 按钮只用高亮表示有条件；是哪些条件，展开时看筛选栏，折叠时看下面那一行标签，不再另外计数。
+        let on = has_filter || self.filters_shown();
+        let click = pane_click(entity, "grid-filter-toggle");
+        let filter_button = if labeled {
+            kit::tool_button("grid-filter-add", Some(IconName::ListFilter), t("grid.action.filter"), click).tooltip(t("grid.action.filterHint")).selected(on).into_any_element()
+        } else {
+            kit::icon_button("grid-filter-add", IconName::ListFilter, t("grid.action.filter"), click).tooltip(t("grid.action.filterHint")).selected(on).into_any_element()
+        };
+        div().id("grid-filter-slot").debug_selector(|| "grid-filter-slot".to_owned()).flex_none().child(filter_button).into_any_element()
+    }
+
+    /// 列按钮（R3）：面板里搜索、显隐、拖动排序、固定、恢复默认，点列名跳到该列。还没有列时没有它。
+    #[inline(never)]
+    fn render_columns_slot(&self, labeled: bool, p: &Palette, entity: &Entity<GridPane>) -> Option<gpui_kit::AnyElement> {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let hidden_count = self.session.hidden_columns().len();
+        if self.session.column_names().is_empty() {
+            return None;
+        }
+        let managing = self.column_manager.is_some();
+        let on = managing || hidden_count > 0;
+        let label = t("grid.column.manage");
+        let tip = column_manage_tooltip(locale, managing, hidden_count);
+        let manage = {
+            let entity = entity.clone();
+            move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                entity.update(cx, |pane, cx| pane.toggle_column_manager(window, cx));
+            }
+        };
+        let button = if labeled {
+            let button = kit::tool_button("grid-columns-manage", Some(IconName::Columns3), label, manage).selected(on);
+            match tip {
+                Some(tip) => button.tooltip(tip).into_any_element(),
+                None => button.into_any_element(),
+            }
+        } else {
+            kit::icon_button("grid-columns-manage", IconName::Columns3, label.clone(), manage).selected(on).tooltip(tip.unwrap_or(label)).into_any_element()
+        };
+        let slot = div()
+            .id("grid-columns-manage-slot")
+            .relative()
+            .flex_none()
+            .child(button)
+            .child(column_pick::anchor_probe(&self.picker_anchors, column_pick::ColumnPickTarget::Manage))
+            // 隐藏了列时在角上写隐藏数。
+            .when(hidden_count > 0, |this| this.child(corner_badge("grid-hidden-columns-badge", SharedString::from(hidden_count.to_string()), None, p)));
+        Some(slot.into_any_element())
+    }
+
+    fn render_sort_chip(&self, p: &Palette, entity: &Entity<GridPane>) -> Option<gpui_kit::AnyElement> {
+        let t = |key: &str| SharedString::from(i18n::text(self.locale, key));
         // 当前排序是一枚可清除的标签：看得出按哪列哪个方向排，点 × 回到原始顺序。
-        if let Some(sorted) = self.session.sort_text() {
-            left = left.child(
+        let sorted = self.session.sort_text()?;
+        Some(
                 div()
                     .id("grid-sort-chip")
                     .debug_selector(|| "grid-sort-chip".to_owned())
@@ -5397,29 +5755,200 @@ impl GridPane {
                                 }
                             });
                         }
-                    }).xsmall()),
+                    }).xsmall())
+                .into_any_element(),
+        )
+    }
+
+    /// 宿主（查询页）把工具画进自己的标题条：网格不再单独占一行工具条。
+    pub fn set_tools_in_head(&mut self, export: ActionSink) {
+        self.tools_in_head = true;
+        self.export_sink = Some(export);
+    }
+
+    /// 标题条里的工具。`room` 决定带不带文字；放不下时只留锁，其余由宿主收进菜单（见 `head_menu`）。
+    pub fn render_head_tools(&self, room: HeadRoom, p: &Palette, entity: &Entity<GridPane>) -> Vec<gpui_kit::AnyElement> {
+        let labeled = room == HeadRoom::Full;
+        let mut items = Vec::new();
+        if room != HeadRoom::Menu {
+            items.push(self.render_find_slot(p, entity));
+            items.push(self.render_filter_slot(labeled, entity));
+            items.extend(self.render_columns_slot(false, p, entity));
+            items.push(self.render_export_menu(labeled, entity));
+        }
+        items.extend(self.render_lock(!labeled, p, entity));
+        if room != HeadRoom::Menu {
+            let record = grid_icon("grid-record-toggle", IconName::PanelRight, SharedString::from(i18n::text(self.locale, "grid.record.open")), entity.clone());
+            items.push(record.selected(self.record_open).into_any_element());
+        }
+        items
+    }
+
+    /// 标题条放不下工具时，宿主菜单里的同一组动作：命令、图标与文案。
+    pub fn head_menu(&self) -> [(&'static str, IconName, &'static str); 5] {
+        [
+            ("grid-find-toggle", IconName::Search, "grid.action.search"),
+            ("grid-filter-toggle", IconName::ListFilter, "grid.action.filter"),
+            ("grid-columns-open", IconName::Columns3, "grid.column.manage"),
+            ("grid-record-toggle", IconName::PanelRight, "grid.record.open"),
+            ("grid-export", IconName::ArrowDownUp, "grid.export.file"),
+        ]
+    }
+
+    /// 列面板在标题条收起时没有自己的按钮：宿主把锚点放在菜单按钮上。
+    pub fn columns_anchor(&self) -> gpui_kit::AnyElement {
+        column_pick::anchor_probe(&self.picker_anchors, column_pick::ColumnPickTarget::Manage)
+    }
+
+    /// 导出：复制成各种格式，或者打开导出到文件。
+    #[inline(never)]
+    fn render_export_menu(&self, labeled: bool, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let owner = entity.clone();
+        let button = kit::menu_button("grid-export-menu").tooltip(t("grid.export.hint")).accessibility_label(t("grid.export.action")).disabled(self.session.loaded_len() == 0);
+        let button = if labeled { button.label(t("grid.export.action")) } else { button.icon(IconName::Download) };
+        button
+            .dropdown_menu(move |menu, _, _| {
+                let item = |command: &'static str, icon: IconName, key: &str| {
+                    let entity = owner.clone();
+                    let label = SharedString::from(i18n::text(locale, key));
+                    PopupMenuItem::element(move |_, cx| kit::popup_menu_row(Some(icon), label.clone(), None, false, &Palette::of(cx))).on_click(move |_, _, cx| {
+                        entity.update(cx, |pane, cx| {
+                            let _ = pane.command(command, cx);
+                        });
+                    })
+                };
+                COPY_FORMATS.iter().fold(menu.item(item("grid-export", IconName::ArrowDownUp, "grid.export.file")).separator(), |menu, (format, icon)| {
+                    menu.item(item(format.command(), *icon, format.menu_label_key()))
+                })
+            })
+            .into_any_element()
+    }
+
+    /// 查询结果下沿的一行说明：只有排着序、正在读取或有话要说时才出现，不常驻。
+    #[inline(never)]
+    fn render_query_strip(&self, loading: bool, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>) -> Option<gpui_kit::AnyElement> {
+        let sort = self.render_sort_chip(p, entity);
+        let notices = self.render_notices(loading, p);
+        if !self.tools_in_head || self.session.mode != GridMode::Query || (sort.is_none() && notices.is_empty()) {
+            return None;
+        }
+        Some(
+            div()
+                .id("grid-query-strip")
+                .test_support()
+                .flex_none()
+                .h(px(m.strip_h()))
+                .px(px(Space::MD))
+                .flex()
+                .items_center()
+                .gap(px(Space::SM))
+                .border_t_1()
+                .border_color(p.line_soft)
+                .children(sort)
+                .children(notices)
+                .into_any_element(),
+        )
+    }
+
+    /// 读取中的转圈、编辑提示和一句当前操作的反馈。
+    fn render_notices(&self, loading: bool, p: &Palette) -> Vec<gpui_kit::AnyElement> {
+        let t = |key: &str| SharedString::from(i18n::text(self.locale, key));
+        let mut items = Vec::new();
+        if loading {
+            items.push(gpui_kit::component::spinner::Spinner::new().xsmall().color(p.accent).into_any_element());
+        }
+        // R1：编辑中的快捷键提示放在状态区，不再浮在格子下方挡住其它行；编辑结束即消失。
+        // 有提示（校验失败等）时让位给那句话。
+        if self.notice.is_empty() && self.edit_target.as_ref().is_some_and(|target| target.cells.is_empty()) {
+            items.push(
+                div()
+                    .id("grid-edit-hint")
+                    .debug_selector(|| "grid-edit-hint".to_owned())
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(TypeScale::XS))
+                    .text_color(p.text_faint)
+                    .child(t("grid.edit.statusHint"))
+                    .into_any_element(),
             );
         }
+        // 读取失败的原因已经由工具条下方的错误条说一次；这里不再重复同一段话。
+        // 写入失败且预览仍打开时，预览里已有完整错误与失败语句，工具条不再挤一条截断的副本。
+        if !self.notice.is_empty() && self.session.read_failure().is_none() && !self.commit_failure_in_preview() {
+            let text = SharedString::from(self.notice.clone());
+            let color = match self.notice_tone {
+                NoticeTone::Info => p.text_muted,
+                NoticeTone::Error => p.danger,
+            };
+            items.push(
+                div()
+                    .id("grid-notice")
+                    .debug_selector(|| "grid-notice".to_owned())
+                    .test_support()
+                    .min_w_0()
+                    .max_w(px(NOTICE_MAX_W))
+                    .truncate()
+                    .text_size(px(TypeScale::SM))
+                    .text_color(color)
+                    .tooltip_text(text.clone())
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        items
+    }
 
-        let tools = div()
-            .id("grid-tools")
-            .relative()
-            .flex_none()
-            .min_h(px(if table_mode { m.tools_h() } else { m.bar_h() }))
-            .py(px(if table_mode { Space::XS } else { Space::XXS }))
-            .px(px(Space::MD))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(Space::SM))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line_soft)
-            .child(left)
-            .when(!self.has_page_controls(), |this| this.child(self.render_tools_status(loading, p, entity)))
-            .child(self.render_tools_actions(p, entity))
-            .child(self.tools_width_probe(entity));
-        tools.into_any_element()
+    /// 能不能改：可解锁时给入口，只读时给带原因的锁；可编辑是默认状态，不挂标签。
+    fn render_lock(&self, compact: bool, p: &Palette, entity: &Entity<GridPane>) -> Option<gpui_kit::AnyElement> {
+        let t = |key: &str| SharedString::from(i18n::text(self.locale, key));
+        // 查询结果（R17）：结构上是单表 SELECT 的给一个可点的“解锁编辑”，代替只读标签；
+        // 其余（联接、聚合、无主键…）统一收敛为紧凑只读锁徽标 + 悬停完整原因提示，不再占用大段工具栏宽度。
+        if self.session.unlockable() {
+            let click = pane_click(entity, "grid-unlock");
+            let button = if compact {
+                kit::icon_button("grid-unlock", IconName::LockOpen, t("grid.unlock.action"), click).tooltip(t("grid.unlock.hint")).into_any_element()
+            } else {
+                kit::tool_button("grid-unlock", Some(IconName::LockOpen), t("grid.unlock.action"), click).tooltip(t("grid.unlock.hint")).into_any_element()
+            };
+            return Some(div().id("grid-unlock-slot").debug_selector(|| "grid-unlock-slot".to_owned()).flex_none().child(button).into_any_element());
+        }
+        // 可编辑是默认状态，不挂标签；只读时给一个带锁的紧凑徽标，完整原因放在悬停提示里。
+        if self.session.writable() {
+            return None;
+        }
+            let key = self.session.readonly_reason().to_owned();
+            let checking = key == "grid.readonly.locatePending";
+            let label = if checking { t("grid.unlock.checking") } else { t("grid.status.readonly") };
+            let reason = if key.is_empty() {
+                t("grid.status.readonly")
+            } else if checking {
+                t("grid.unlock.checking")
+            } else {
+                t(&key)
+            };
+            Some(
+                div()
+                    .id("grid-readonly-reason")
+                    .debug_selector(|| "grid-readonly-reason".to_owned())
+                    .test_support()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::XS))
+                    .px(px(Space::SM))
+                    .h(px(STATUS_PILL_H))
+                    .rounded(px(Radius::TAG))
+                    .bg(p.badge)
+                    .text_size(px(TypeScale::XS))
+                    .text_color(p.text_muted)
+                    .tooltip_text(reason)
+                    .child(kit::icon(IconName::Lock, 11., p.text_muted))
+                    .when(!compact || checking, |this| this.child(label))
+                    .into_any_element(),
+            )
     }
 
     /// 查找栏（R10）：展开时在工具条下面占一条固定高度的横条，结果区只整体下移一次、不随输入跳动。
@@ -5532,7 +6061,6 @@ impl GridPane {
     #[inline(never)]
     fn render_tools_status(&self, loading: bool, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
         let locale = self.locale;
-        let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let mut status = div()
             .id("grid-tools-status")
             .flex_1()
@@ -5541,46 +6069,7 @@ impl GridPane {
             .items_center()
             .justify_end()
             .gap(px(6.));
-        if loading {
-            status = status.child(gpui_kit::component::spinner::Spinner::new().xsmall().color(p.accent));
-        }
-        // R1：编辑中的快捷键提示放在状态区，不再浮在格子下方挡住其它行；编辑结束即消失。
-        // 有提示（校验失败等）时让位给那句话。
-        if self.notice.is_empty() && self.edit_target.as_ref().is_some_and(|target| target.cells.is_empty()) {
-            status = status.child(
-                div()
-                    .id("grid-edit-hint")
-                    .debug_selector(|| "grid-edit-hint".to_owned())
-                    .test_support()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(TypeScale::XS))
-                    .text_color(p.text_faint)
-                    .child(t("grid.edit.statusHint")),
-            );
-        }
-        // 读取失败的原因已经由工具条下方的错误条说一次；这里不再重复同一段话。
-        // 写入失败且预览仍打开时，预览里已有完整错误与失败语句，工具条不再挤一条截断的副本。
-        if !self.notice.is_empty() && self.session.read_failure().is_none() && !self.commit_failure_in_preview() {
-            let text = SharedString::from(self.notice.clone());
-            let color = match self.notice_tone {
-                NoticeTone::Info => p.text_muted,
-                NoticeTone::Error => p.danger,
-            };
-            status = status.child(
-                div()
-                    .id("grid-notice")
-                    .debug_selector(|| "grid-notice".to_owned())
-                    .test_support()
-                    .min_w_0()
-                    .max_w(px(NOTICE_MAX_W))
-                    .truncate()
-                    .text_size(px(TypeScale::SM))
-                    .text_color(color)
-                    .tooltip_text(text.clone())
-                    .child(text),
-            );
-        }
+        status = status.children(self.render_notices(loading, p));
         if let Some(stats) = self.session.selection_stats() {
             let cells_txt = i18n::fill(&i18n::text(locale, "grid.selection.summary"), &[("count", &stats.cells.to_string())]);
             let mut parts = vec![cells_txt];
@@ -5623,49 +6112,7 @@ impl GridPane {
                     .child(div().min_w_0().truncate().child(SharedString::from(summary_txt))),
             );
         }
-        // 查询结果（R17）：结构上是单表 SELECT 的给一个可点的“解锁编辑”，代替只读标签；
-        // 其余（联接、聚合、无主键…）统一收敛为紧凑只读锁徽标 + 悬停完整原因提示，不再占用大段工具栏宽度。
-        if self.session.unlockable() {
-            return status
-                .child(
-                    div().id("grid-unlock-slot").debug_selector(|| "grid-unlock-slot".to_owned()).child(
-                        kit::tool_button("grid-unlock", Some(IconName::LockOpen), t("grid.unlock.action"), pane_click(entity, "grid-unlock")).tooltip(t("grid.unlock.hint")),
-                    ),
-                )
-                .into_any_element();
-        }
-        // 可编辑是默认状态，不挂标签；只读时给一个带锁的紧凑徽标，完整原因放在悬停提示里。
-        if !self.session.writable() {
-            let key = self.session.readonly_reason().to_owned();
-            let checking = key == "grid.readonly.locatePending";
-            let label = if checking { t("grid.unlock.checking") } else { t("grid.status.readonly") };
-            let reason = if key.is_empty() {
-                t("grid.status.readonly")
-            } else if checking {
-                t("grid.unlock.checking")
-            } else {
-                t(&key)
-            };
-            status = status.child(
-                div()
-                    .id("grid-readonly-reason")
-                    .debug_selector(|| "grid-readonly-reason".to_owned())
-                    .test_support()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .px(px(Space::SM))
-                    .h(px(STATUS_PILL_H))
-                    .rounded(px(Radius::TAG))
-                    .bg(p.badge)
-                    .text_size(px(TypeScale::XS))
-                    .text_color(p.text_muted)
-                    .tooltip_text(reason)
-                    .child(kit::icon(IconName::Lock, 11., p.text_muted))
-                    .child(label),
-            );
-        }
+        status = status.children(self.render_lock(false, p, entity));
         status.into_any_element()
     }
 
@@ -5681,9 +6128,9 @@ impl GridPane {
         gpui_kit::canvas(
             move |area, window, _| {
                 let width = f32::from(area.size.width);
-                let compact = |width: Option<f32>| width.is_some_and(|width| width < TOOLS_COMPACT_BELOW);
+                let class = |width: Option<f32>| width.map(|width| (width < TOOLS_COMPACT_BELOW, width >= RECORD_DOCK_ABOVE));
                 let before = cell.replace(Some(width));
-                if compact(before) != compact(Some(width)) {
+                if class(before) != class(Some(width)) {
                     window.on_next_frame(move |_, cx| {
                         let _ = entity.update(cx, |_, cx| cx.notify());
                     });
@@ -5708,25 +6155,16 @@ impl GridPane {
             .accessibility_label(t("grid.copy.menu"))
             .disabled(empty)
             .dropdown_menu(move |menu, _, _| {
-                let item = |format: session::CopyFormat, icon_name: IconName| {
+                COPY_FORMATS.iter().fold(menu, |menu, (format, icon)| {
                     let entity = owner.clone();
                     let label = SharedString::from(i18n::text(locale, format.menu_label_key()));
-                    let cmd = format.command();
-                    PopupMenuItem::element(move |_, cx| {
-                        let p = Palette::of(cx);
-                        kit::popup_menu_row(Some(icon_name), label.clone(), None, false, &p)
-                    })
-                    .on_click(move |_, _, cx| {
+                    let (command, icon) = (format.command(), *icon);
+                    menu.item(PopupMenuItem::element(move |_, cx| kit::popup_menu_row(Some(icon), label.clone(), None, false, &Palette::of(cx))).on_click(move |_, _, cx| {
                         entity.update(cx, |pane, cx| {
-                            let _ = pane.command(cmd, cx);
+                            let _ = pane.command(command, cx);
                         });
-                    })
-                };
-                menu.item(item(session::CopyFormat::TsvHeader, IconName::Table))
-                    .item(item(session::CopyFormat::Csv, IconName::FileText))
-                    .item(item(session::CopyFormat::Json, IconName::Braces))
-                    .item(item(session::CopyFormat::Insert, IconName::Code))
-                    .item(item(session::CopyFormat::Markdown, IconName::FileCode))
+                    }))
+                })
             })
             .into_any_element()
     }
@@ -5842,7 +6280,7 @@ impl GridPane {
         actions.child(if self.record_open { record.selected(true) } else { record }).into_any_element()
     }
 
-    /// 未提交修改条：只在真有暂存修改时出现，压在工具条下面、整行醒目。
+    /// 改动栏：只在真有暂存修改时出现，贴着表格下沿；表数据与已解锁的查询结果共用，别处没有第二个提交入口。
     /// 说清楚改了多少（新增/修改/删除），给出定位、撤销、全部放弃，以及唯一的主操作“预览并提交”。
     #[inline(never)]
     fn render_changes_bar(&self, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>) -> Option<gpui_kit::AnyElement> {
@@ -5864,6 +6302,27 @@ impl GridPane {
             })
             .unwrap_or((false, false));
         let bar_accent = if summary.failed > 0 || summary.invalid > 0 { p.danger } else { p.warn };
+        let compact = self.tools_compact();
+        let committing = self.committing();
+        // 事务里这一步只是应用到事务，还没有提交：文案跟着变，免得以为已经写定。
+        let in_transaction = self
+            .services
+            .connections
+            .transaction_snapshot(&self.session.target.connection_id)
+            .is_some_and(|snapshot| snapshot.state == crate::transaction::TransactionState::Active);
+        let review = kit::primary_button(
+            "grid-preview-open",
+            Some(IconName::Check),
+            if committing { t("grid.preview.committing") } else { t(review_label_key(in_transaction)) },
+            pane_click(entity, "grid-preview"),
+        )
+        .disabled(committing);
+        let review = if in_transaction { review.tooltip(t("grid.changes.applyHint")) } else { review };
+        let locate = if compact {
+            kit::icon_button("grid-jump-staged", IconName::LocateFixed, t("grid.changes.locate"), pane_click(entity, "grid-jump-staged")).into_any_element()
+        } else {
+            kit::tool_button("grid-jump-staged", Some(IconName::LocateFixed), t("grid.changes.locate"), pane_click(entity, "grid-jump-staged")).into_any_element()
+        };
         Some(
             div()
                 .id("grid-staged-summary")
@@ -5872,10 +6331,9 @@ impl GridPane {
                 .flex_none()
                 .flex()
                 .items_stretch()
-                .bg(if summary.failed > 0 || summary.invalid > 0 { p.danger_soft } else { p.warn_soft })
-                .border_b_1()
+                .bg(p.surface)
+                .border_t_1()
                 .border_color(p.line_soft)
-                .child(div().flex_none().w(px(STAGED_ACCENT_W)).bg(bar_accent))
                 .child(
                     div()
                         .flex_1()
@@ -5907,9 +6365,11 @@ impl GridPane {
                             )
                         })
                         .child(div().flex_1())
-                        .child(kit::tool_button("grid-jump-staged", Some(IconName::LocateFixed), t("grid.changes.locate"), pane_click(entity, "grid-jump-staged")))
-                        .child(kit::icon_button("grid-undo-cell", IconName::Undo2, t("grid.write.undoCell"), pane_click(entity, "grid-undo-cell")).disabled(!can_undo_cell))
-                        .child(kit::icon_button("grid-undo-row", IconName::RotateCcw, t("grid.write.undoRow"), pane_click(entity, "grid-undo-row")).disabled(!can_undo_row)),
+                        .child(locate)
+                        .child(kit::icon_button("grid-undo-cell", IconName::Undo2, t("grid.write.undoCell"), pane_click(entity, "grid-undo-cell")).disabled(!can_undo_cell || committing))
+                        .child(kit::icon_button("grid-undo-row", IconName::RotateCcw, t("grid.write.undoRow"), pane_click(entity, "grid-undo-row")).disabled(!can_undo_row || committing))
+                        .child(kit::tool_button("grid-discard", None, t("grid.changes.discard"), pane_click(entity, "grid-discard")).disabled(committing))
+                        .child(review),
                 )
                 .into_any_element(),
         )
@@ -5922,9 +6382,12 @@ impl GridPane {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         // 没有列就没有可筛选的东西；没有条件、没有说明也没被展开时收起，
-        // 入口是工具栏的“筛选”。
-        if self.session.column_names().is_empty() || !self.filters_shown() {
+        // 入口是工具栏的“筛选”。折叠着而条件仍在生效时留一行标签，免得把筛过的结果当成全部数据。
+        if self.session.column_names().is_empty() {
             return None;
+        }
+        if !self.filters_shown() {
+            return self.render_condition_chips(p, entity);
         }
         let mode = self.session.filter_mode();
         let unapplied = self.session.unapplied_filters();
@@ -6147,6 +6610,81 @@ impl GridPane {
         Some(strip.into_any_element())
     }
 
+    /// 筛选栏折叠时的一行标签：每条生效的可视化条件可以单独去掉；SQL 条件是一整条，点它展开编辑，或整条去掉。
+    #[inline(never)]
+    fn render_condition_chips(&self, p: &Palette, entity: &Entity<GridPane>) -> Option<gpui_kit::AnyElement> {
+        let mut chips = Vec::new();
+        if let Some(sql) = self.session.applied_expression() {
+            let clear = entity.clone();
+            chips.push(self.condition_chip(0, SharedString::from(format!("WHERE {sql}")), Some(Box::new(move |_, _, cx| clear.update(cx, |pane, cx| pane.clear_filter_panel(cx)))), p, entity));
+        } else {
+            let mut taken = std::collections::HashSet::new();
+            for (at, applied) in self.session.applied_filters().iter().enumerate() {
+                // 草稿改过而没应用的条件找不到对应的一格：照样列出来，只能展开后处理。
+                let slot = (0..self.session.filters().len()).find(|index| !taken.contains(index) && self.session.draft_matches(*index, applied));
+                taken.extend(slot);
+                let remove: Option<kit::Click> = slot.map(|index| {
+                    let owner = entity.clone();
+                    kit::click(move |_, _, cx| owner.update(cx, |pane, cx| pane.remove_filter(index, cx)))
+                });
+                chips.push(self.condition_chip(at, SharedString::from(self.session.condition_text(applied)), remove, p, entity));
+            }
+        }
+        if chips.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("grid-condition-chips")
+                .debug_selector(|| "grid-condition-chips".to_owned())
+                .test_support()
+                .flex_none()
+                .px(px(Space::MD))
+                .py(px(Space::XS))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(Space::SM))
+                .border_b_1()
+                .border_color(p.line_soft)
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
+    fn condition_chip(&self, at: usize, text: SharedString, remove: Option<kit::Click>, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
+        div()
+            .id(("grid-condition-chip", at))
+            .flex()
+            .items_center()
+            .max_w(px(CONDITION_CHIP_MAX_W))
+            .h(px(CONDITION_CHIP_H))
+            .pl(px(Space::MD))
+            .pr(px(Space::XXS))
+            .gap(px(Space::XXS))
+            .rounded(px(Radius::CONTROL))
+            .bg(p.accent_soft)
+            .text_size(px(TypeScale::XS))
+            .text_color(p.accent_text)
+            .child(
+                div()
+                    .id(SharedString::from(format!("grid-condition-edit-{at}")))
+                    .test_support()
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(text.clone())
+                    .tooltip_text(text.clone())
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .child(text)
+                    .on_click(pane_click(entity, "grid-filter-toggle")),
+            )
+            .children(remove.map(|remove| {
+                kit::icon_button(SharedString::from(format!("grid-condition-remove-{at}")), IconName::X, SharedString::from(i18n::text(self.locale, "grid.filter.remove")), remove).xsmall()
+            }))
+            .into_any_element()
+    }
+
     #[inline(never)]
     fn render_filter_row(&self, index: usize, draft: &session::FilterDraft, p: &Palette, entity: &Entity<GridPane>) -> gpui_kit::AnyElement {
         let locale = self.locale;
@@ -6261,6 +6799,47 @@ impl GridPane {
     }
 
     /// 网格主体：表格（可带右侧记录视图）、加载中或空结果。
+    /// 表格加右侧详情：够宽时并排，左缘可拖宽、双击复位；窄时浮在表格右侧。
+    #[inline(never)]
+    fn render_with_record(&self, sheet: gpui_kit::Div, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let mut width = self.side_width.clamp(RECORD_SIDE_MIN, RECORD_SIDE_MAX);
+        if self.record_docked == Some(false) {
+            if let Some(pane) = self.tools_width.get() {
+                width = width.min((pane - RECORD_OVERLAY_GAP).max(RECORD_SIDE_MIN));
+            }
+            let panel = div().absolute().top_0().right_0().bottom_0().occlude().shadow_lg().child(self.render_record(p, m, entity, width));
+            return div().relative().flex_1().min_h(px(0.)).flex().child(sheet).child(panel);
+        }
+        let reset = entity.clone();
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<kit::ResizeDrag>, _, cx| {
+                if event.drag(cx).key.as_ref() != "grid-record-resize" {
+                    return;
+                }
+                let width = f32::from(event.bounds.right() - event.event.position.x);
+                this.side_width = width.clamp(RECORD_SIDE_MIN, RECORD_SIDE_MAX);
+                this.record_dragging = true;
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.record_dragging {
+                    this.record_dragging = false;
+                    cx.notify();
+                }
+            }))
+            .child(sheet)
+            .child(kit::resize_handle("grid-record-resize", SharedString::from(i18n::text(self.locale, "grid.record.open")), self.record_dragging, p, move |_, _, cx| {
+                reset.update(cx, |pane, cx| {
+                    pane.side_width = RECORD_SIDE_DEFAULT;
+                    cx.notify();
+                });
+            }))
+            .child(self.render_record(p, m, entity, width))
+    }
+
     #[inline(never)]
     fn render_grid_body(&self, loading: bool, p: &Palette, m: kit::Metrics, entity: &Entity<GridPane>, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let locale = self.locale;
@@ -6276,71 +6855,18 @@ impl GridPane {
                 .stripe(false)
                 // 网格贴着工具条与面板边缘铺满，不再套一层圆角框。
                 .bordered(false)
+                // 行号列后面不画竖线；用户冻结了数据列时才标出冻结的边界。
+                .fixed_cols_border(self.session.frozen_count() > 0)
                 // 横向滚动条不叠在表格上：放到表格下面单独的一条里（见 grid_hscroll_band），
                 // 滚到最底时最后一行不被它压住（ADR-8）。纵向条仍浮在右侧，末列后的留白给它让位。
                 .scrollbar_visible(true, false)
                 .accessibility_label("shared-grid");
             let hbar = grid_hscroll_band(&table, cx);
+            let sheet = div().flex_1().min_w(px(0.)).min_h(px(0.)).h_full().flex().flex_col().child(div().flex_1().min_h(px(0.)).child(data_table)).child(hbar);
             let content = if self.record_open {
-                let width = self.side_width.clamp(RECORD_SIDE_MIN, RECORD_SIDE_MAX);
-                let dragging = self.record_dragging;
-                let reset = entity.clone();
-                // 只有面板正在显示的那一行才是这次暂存的目标：行换了就不再摆输入框，
-                // 免得把上一行留下的文字当成这一行的值来显示。
-                let editing_column = self
-                    .record_edit
-                    .as_ref()
-                    .filter(|(row_id, _)| record::record_row(&self.session).and_then(|row| self.session.row_id(row)) == Some(row_id.as_str()))
-                    .map(|(_, column)| *column);
-                // 纵向记录视图靠右，和网格共用同一个焦点行。左缘拖拽调宽，双击回到 340。
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<kit::ResizeDrag>, _, cx| {
-                        if event.drag(cx).key.as_ref() != "grid-record-resize" {
-                            return;
-                        }
-                        let width = f32::from(event.bounds.right() - event.event.position.x);
-                        this.side_width = width.clamp(RECORD_SIDE_MIN, RECORD_SIDE_MAX);
-                        this.record_dragging = true;
-                        cx.notify();
-                    }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        if this.record_dragging {
-                            this.record_dragging = false;
-                            cx.notify();
-                        }
-                    }))
-                    .child(div().flex_1().min_w(px(0.)).h_full().flex().flex_col().child(div().flex_1().min_h(px(0.)).child(data_table)).child(hbar))
-                    .child(kit::resize_handle("grid-record-resize", t("grid.record.open"), dragging, p, move |_, _, cx| {
-                        reset.update(cx, |pane, cx| {
-                            pane.side_width = RECORD_SIDE_DEFAULT;
-                            cx.notify();
-                        });
-                    }))
-                    .child(record::render_record(
-                        record::record_view(&self.session),
-                        locale,
-                        p,
-                        m,
-                        cx.theme().mono_font_family.clone(),
-                        entity,
-                        width,
-                        record::RecordEdit {
-                            column: editing_column,
-                            input: Some(self.record_input.clone()),
-                            error: self.record_error.clone(),
-                            can_null: editing_column.is_some_and(|col| self.session.column_nullable(col)),
-                            can_default: editing_column.is_some_and(|col| self.session.column_has_default(col)),
-                            writable: self.session.writable(),
-                            selected: self.selection_size(),
-                            scope: self.record_scope_text(),
-                        },
-                        self.format_viewer.clone(),
-                    ))
+                self.render_with_record(sheet, p, m, entity, cx)
             } else {
-                div().flex_1().min_h(px(0.)).flex().flex_col().child(div().flex_1().min_h(px(0.)).child(data_table)).child(hbar)
+                sheet
             };
             // 横向滚动只发生在网格正文里：容器收窄到可用宽度并裁掉溢出，
             // 列再宽也只是表格自己的横向滚动条，不会把查询页/表数据页撑宽。
@@ -6502,9 +7028,14 @@ impl GridPane {
 
     /// 网格自己的 Tab / Shift+Tab：逐格移动选择并让滚动跟过去；
     /// 走到首格或末格时不再拦截，把 Tab 交还给外壳的焦点遍历，键盘用户不会被关在网格里。
-    fn step_cell(&mut self, forward: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    fn step_cell(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         // 编辑中按 Tab / Shift+Tab：先像 Enter 一样提交这一格，再移到下一格；类型不符时留在原格报错。
         let was_editing = self.edit_target.as_ref().is_some_and(|target| target.cells.is_empty());
+        // 键盘在查找框、筛选条、详情或按钮上：Tab 是走到下一个控件，不是下一格。
+        if !was_editing && !self.grid_focus.is_focused(window) && !self.table.read(cx).focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
         if was_editing {
             self.finish_edit(cx);
             if self.edit_target.is_some() {
@@ -6588,7 +7119,9 @@ impl GridPane {
     /// 面板上的动作只改输入框或直接暂存这一格；Enter/Tab 提交、Esc 取消的语义不变。
     #[inline(never)]
     fn build_edit_panel(&mut self, p: &Palette, entity: &Entity<GridPane>, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let target = self.edit_target.as_ref().filter(|target| target.cells.is_empty())?.clone();
+        let target = self.edit_spot()?;
+        // 详情里的面板嵌在字段下面，不浮起来；报错由字段自己写在输入框下。
+        let docked = self.edit_target.is_none();
         let column = target.column;
         let family = self.session.column_type(column).map(crate::grid::value_family);
         let temporal_kind = self.edit_temporal_kind(column);
@@ -6597,7 +7130,7 @@ impl GridPane {
         let flag = self.edit_flag_column(column);
         let boolean = family == Some(crate::grid::ValueFamily::Bool) || flag;
         let (on_value, off_value) = if flag && family != Some(crate::grid::ValueFamily::Bool) { ("1", "0") } else { ("true", "false") };
-        let error = self.edit_error.clone();
+        let error = self.edit_error.clone().filter(|_| !docked);
         // 普通列没有选择器也没有报错：不浮出面板，NULL / 默认 / 放大收在格子右侧的图标组里，
         // 快捷键提示在状态栏，下方各行不被挡住（R1）。
         if error.is_none() && choices.is_empty() && !boolean && temporal_kind.is_none() {
@@ -6605,7 +7138,7 @@ impl GridPane {
         }
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let current = self.edit_input.read(cx).value().to_string();
+        let current = self.spot_input().read(cx).value().to_string();
         let pick = |id: SharedString, label: SharedString, value: Option<String>, selected: bool| {
             let owner = entity.clone();
             let button = kit::tool_button(id, None, label, move |_, _, cx| {
@@ -6629,7 +7162,7 @@ impl GridPane {
                         let mut current = geometry.get();
                         current.panel_h = f32::from(area.size.height);
                         geometry.set(current);
-                        if edit_panel_above(current) != current.above {
+                        if !docked && edit_panel_above(current) != current.above {
                             window.refresh();
                         }
                     },
@@ -6640,17 +7173,15 @@ impl GridPane {
                 .left_0()
                 .size_full(),
             )
-            .min_w(px(220.))
-            .max_w(px(360.))
-            .p(px(Space::MD))
             .flex()
             .flex_col()
             .gap(px(Space::SM))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.line_soft)
-            .rounded(px(Radius::PANEL))
-            .shadow_lg();
+            .map(|this| {
+                if docked {
+                    return this.w_full().pt(px(Space::XS));
+                }
+                this.min_w(px(220.)).max_w(px(360.)).p(px(Space::MD)).bg(p.raised).border_1().border_color(p.line_soft).rounded(px(Radius::PANEL)).shadow_lg()
+            });
         if let Some(error) = error {
             panel = panel.child(
                 div()
@@ -6937,6 +7468,7 @@ impl GridPane {
         let copy_owner = entity.clone();
         let copy_sql = sql.clone();
         let busy = self.committing;
+        let unverified = self.session.outcome_unverified();
         let confirm_label = if busy { t("grid.preview.committing") } else { t("grid.preview.confirm") };
         let failure = self.session.commit_error().cloned().map(|failure| self.render_commit_failure(&failure, p, cx));
         Some(
@@ -7010,8 +7542,14 @@ impl GridPane {
                                         .min_w_0()
                                         .child(kit::muted(t(self.preview_hint_key()), p)),
                                 )
-                                .child(grid_button("grid-preview-cancel", false, t("grid.preview.cancel"), busy, entity.clone()))
-                                .child(grid_button("grid-preview-confirm", true, confirm_label, busy, entity.clone())),
+                                .when(unverified, |this| {
+                                    this.when(self.session.mode == GridMode::Table, |this| {
+                                        this.child(kit::secondary_button("grid-outcome-refresh", Some(IconName::RefreshCw), t("grid.commit.refreshCheck"), pane_click(entity, "grid-refresh")))
+                                    })
+                                    .child(kit::secondary_button("grid-outcome-verified", None, t("grid.commit.markVerified"), pane_click(entity, "grid-outcome-verified")))
+                                })
+                                .child(grid_button("grid-preview-cancel", false, t("grid.preview.cancel"), busy, false, entity.clone()))
+                                .child(grid_button("grid-preview-confirm", true, confirm_label, busy, unverified, entity.clone())),
                         ),
                 )
                 .into_any_element(),
@@ -7074,7 +7612,7 @@ impl GridPane {
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(p.danger)
                     .child(kit::icon(IconName::CircleAlert, 13., p.danger))
-                    .child(t("grid.preview.failedTitle"))
+                    .child(t(if self.session.outcome_unverified() { "grid.preview.unknownTitle" } else { "grid.preview.failedTitle" }))
                     .child(div().flex_1())
                     .child(kit::tool_button("grid-failure-copy", Some(IconName::Copy), t("query.error.copy"), move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
@@ -7149,7 +7687,7 @@ fn grid_icon(id: &'static str, icon: IconName, label: SharedString, entity: Enti
     })
 }
 
-fn grid_button(id: &'static str, primary: bool, label: SharedString, busy: bool, entity: Entity<GridPane>) -> impl IntoElement {
+fn grid_button(id: &'static str, primary: bool, label: SharedString, busy: bool, blocked: bool, entity: Entity<GridPane>) -> impl IntoElement {
     let click = move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
         entity.update(cx, |pane, cx| {
             if id.ends_with("confirm") {
@@ -7161,7 +7699,7 @@ fn grid_button(id: &'static str, primary: bool, label: SharedString, busy: bool,
     };
     // 写入执行中两个按钮都禁用：确认显示进行中，取消不能丢掉还在路上的结果。
     if primary {
-        kit::primary_button(id, Some(IconName::Check), label, click).loading(busy).disabled(busy)
+        kit::primary_button(id, Some(IconName::Check), label, click).loading(busy).disabled(busy || blocked)
     } else {
         kit::secondary_button(id, None, label, click).disabled(busy)
     }
@@ -7221,6 +7759,10 @@ struct SheetDelegate {
     cell_pad: gpui_kit::Edges<Pixels>,
     /// 键盘焦点所在的格子（已读取行下标、逻辑列）：只有键盘刚动过、焦点还在网格里时才画焦点环。
     focus_ring: Option<(usize, usize)>,
+    /// 当前单元格（已读取行下标、逻辑列）：键盘不在网格里时也留着，当前行浅底和当前格边框按它画。
+    current: Option<(usize, usize)>,
+    /// 每个逻辑列能不能作为外键跳转的起点；格子有没有值再逐格判断。
+    jumps: Vec<bool>,
     /// 与 GridPane 共用的编辑几何：格子测量自己的位置，面板测量自己的高度，下一帧据此决定上翻。
     edit_geometry: Rc<std::cell::Cell<EditGeometry>>,
     /// 最近一帧屏幕上真实放得下的行数；会话据此更新翻页步长和可见窗口。
@@ -7236,6 +7778,12 @@ impl SheetDelegate {
     /// 表格列号（含行号列）→ 逻辑数据列。
     fn logical(&self, col_ix: usize) -> Option<usize> {
         col_ix.checked_sub(1).and_then(|display| self.visible.get(display).copied())
+    }
+
+    /// 这一格画不画跳转箭头：先看列级标志，再看这一行的外键值齐不齐。
+    fn can_jump(&self, row_ix: usize, column: usize, cx: &App) -> bool {
+        self.jumps.get(column).copied().unwrap_or(false)
+            && self.owner.as_ref().and_then(|owner| owner.upgrade()).is_some_and(|owner| owner.read(cx).session.can_jump(row_ix, column))
     }
 
     /// DataTable 只请求可见格；文字与暂存标记直接来自会话，不保留全量显示副本。
@@ -7331,6 +7879,13 @@ fn cell_selected(
 struct SelectionPaint {
     regions: Vec<(usize, usize, usize, usize)>,
     holes: Vec<(usize, usize, usize, usize)>,
+}
+
+impl SelectionPaint {
+    /// 选区就是一格。
+    fn single(&self) -> bool {
+        self.holes.is_empty() && matches!(self.regions.as_slice(), [(row, column, row_end, column_end)] if row == row_end && column == column_end)
+    }
 }
 
 /// 行内编辑中打开展开多行编辑的组合键（R1）。由编辑框的 `InputEvent::PressEnter { shift: true }`
@@ -7715,6 +8270,8 @@ impl TableDelegate for SheetDelegate {
         // 选中的每一格自己画底色，不是只让焦点那格亮：矩形里没有画的格子会让高亮和
         // 复制/统计说的范围对不上。行号列（col 0）只在整行被选中时亮，单格选择不点亮它。
         let selected = cell_selected(&self.selected, row_ix, logical, self.logical_count);
+        // 只选中一格时它已经有边框和当前行的浅底，不再叠一层选区色；暂存的底色因此仍看得见。
+        let filled = selected && !(self.selected.single() && logical.is_some());
         // 元素 id 绑定稳定行而不是显示序号：查找/排序/筛选让序号换了人时，悬停提示不会漂到别的行。
         let row_key = self.row_ids.get(row_ix).copied().unwrap_or(row_ix as u64);
         let cell_id = cell_key_id(row_key, col_ix);
@@ -7925,6 +8482,44 @@ impl TableDelegate for SheetDelegate {
                 })
                 .child(SharedString::from("{ }"))
         });
+        // 外键格右端的箭头：点它打开被引用的表并停在那条记录上。跳不过去的格子不画。
+        let jump = logical.filter(|column| self.can_jump(row_ix, *column, cx)).map(|column| {
+            let owner = self.owner.clone();
+            let tip = SharedString::from(i18n::text(self.locale, "grid.fk.open"));
+            div()
+                .id(SharedString::from(format!("grid-cell-jump-{row_ix}-{col_ix}")))
+                .test_support()
+                .role(gpui_kit::Role::Button)
+                .aria_label(tip.clone())
+                .tooltip_text(tip)
+                .flex_none()
+                .ml(px(Space::XS))
+                .size(px(16.))
+                .rounded(px(Radius::TAG))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(p.accent_soft))
+                .child(kit::icon(IconName::ArrowUpRight, 12., p.text_faint))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(pane) = owner.as_ref().and_then(|owner| owner.upgrade()) {
+                        pane.update(cx, |pane, cx| pane.jump_from(row_ix, column, cx));
+                    }
+                })
+        });
+        let current = logical.is_some() && self.current == Some((row_ix, column));
+        let outline = if issue.is_some() {
+            Some((p.danger, 2.))
+        } else if find_current {
+            Some((p.warn, 2.))
+        } else if current {
+            Some((p.accent, if self.focus_ring.is_some() { 2. } else { 1. }))
+        } else {
+            None
+        };
         div()
             .id(cell_id)
             // 测试按住真实坐标点击/拖拽时用它找到格子；只在测试/debug+test-support 记录。
@@ -7932,9 +8527,6 @@ impl TableDelegate for SheetDelegate {
             .size_full()
             .pl(self.cell_pad.left)
             .pr(self.cell_pad.right)
-            // 列之间一条极淡的竖线：宽表里视线不串列。
-            .border_r_1()
-            .border_color(p.line_soft)
             // 文字在行内垂直居中：标准/宽松密度下行更高，顶对齐时文字贴着上沿，
             // 双击进入原位编辑（输入框居中）时还会往下跳一截。
             .flex()
@@ -7945,37 +8537,28 @@ impl TableDelegate for SheetDelegate {
                     .text_right()
                     .font_features(kit::tabular_figures())
             })
-            .when(row_number, |this| this.bg(p.chrome).text_size(px(TypeScale::SM)).text_color(if selected { p.accent_text } else { p.text_muted }).cursor_pointer())
+            .when(row_number, |this| this.text_size(px(TypeScale::XS)).text_color(if selected { p.accent_text } else { p.text_faint }).cursor_pointer())
+            // 时间列退一步：一眼扫过去先看到业务值。
+            .when(temporal_kind.is_some() && !placeholder, |this| this.text_color(p.text_muted))
             .when(empty, |this| this.text_color(p.text_muted).italic().text_size(px(TypeScale::XS)))
             .when(mark == 3, |this| this.line_through())
             .when_some(tone_line, |this, color| {
                 this.child(div().absolute().left_0().top_0().bottom_0().w(px(Space::XXS)).bg(color))
             })
             .when_some(tooltip, |this, tip| this.tooltip_text(tip))
-            // 键盘焦点环：只有键盘刚动过、焦点还在网格里时才画（和 kit 的 focus-visible 同一条判据），
-            // 宽度取设计 token 的 2px，颜色取强调色，深浅两套主题都够清楚。
-            .when(self.focus_ring == Some((row_ix, column)) && logical.is_some(), |this| {
-                this.border_2().border_color(p.accent)
-            })
-            // 选中时保留选择色；未选中的暂存格用新增/修改/删除底色。
-            .when(!selected, |this| this.when_some(tone_bg, |this, color| this.bg(color)))
-            .when(find_hit && !selected, |this| this.bg(if find_current { p.warn.opacity(0.35) } else { p.warn_soft }))
-            .when(selected, |this| this.bg(if row_number { p.accent_soft } else { p.selection }))
-            .when(find_current, |this| this.border_2().border_color(p.warn))
-            .when(issue.is_some(), |this| this.border_2().border_color(p.danger))
+            // 选区保留选择色；其余暂存格用新增/修改/删除底色。
+            .when(!filled, |this| this.when_some(tone_bg, |this, color| this.bg(color)))
+            .when(find_hit && !filled, |this| this.bg(if find_current { p.warn.opacity(0.35) } else { p.warn_soft }))
+            .when(filled, |this| this.bg(if row_number { p.accent_soft } else { p.selection }))
+            // 边框浮在格子上面画，不占排版宽度：焦点移过来时文字不跟着挪。
+            // 键盘在网格里时当前格是 2px 强调色，离开后收成 1px，位置仍看得出。
+            .when_some(outline, |this, (color, width)| this.child(div().absolute().inset_0().border(px(width)).border_color(color)))
             .children(json_badge)
             .child(
                 div()
                     .min_w(px(0.))
                     .truncate()
-                    .when(null, |this| {
-                        this.px(px(Space::XS))
-                            .rounded(px(Radius::TAG))
-                            .bg(p.badge)
-                            .text_size(px(TypeScale::XS))
-                            .italic()
-                            .text_color(p.text_muted)
-                    })
+                    .when(null, |this| this.text_size(px(TypeScale::XS)).italic().text_color(p.text_faint))
                     .when(pending, |this| {
                         // 新增行里交给数据库的格子（默认值 / 自动生成）：灰色斜体，和用户已填的值一眼分开（R2）。
                         this.px(px(Space::XS))
@@ -7989,6 +8572,7 @@ impl TableDelegate for SheetDelegate {
                     })
                     .child(SharedString::from(text)),
             )
+            .children(jump)
             // 行号格就是行头：单击选整行，Shift 连选，按住拖过多行也行。
             .when_some(self.owner.clone().filter(|_| row_number), |this, owner| {
                 let drag = owner.clone();
@@ -8114,8 +8698,6 @@ impl TableDelegate for SheetDelegate {
                 .items_center()
                 .justify_end()
                 .overflow_hidden()
-                .border_r_1()
-                .border_color(p.line_soft)
                 .text_color(p.text_faint)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .child(div().min_w(px(0.)).truncate().child(SharedString::from(name)))
@@ -8136,8 +8718,8 @@ impl TableDelegate for SheetDelegate {
             .items_center()
             .gap(px(Space::XS))
             .overflow_hidden()
-            .border_r_1()
-            .border_color(p.line_soft)
+            // 数字列的列名跟着数字靠右。
+            .when(self.headers.get(logical).is_some_and(|header| header.numeric), |this| this.justify_end())
             // 列窄时先让出类型缩写（收缩权重大），列名最后才省略。
             .child(
                 div()
@@ -8246,8 +8828,11 @@ impl TableDelegate for SheetDelegate {
 
     /// 行上不在格子里的右键（行尾空白）：与行号格一样是整行菜单，同样交给外壳弹出。
     /// 网格只有外壳这一套右键菜单，表格组件自己的行菜单不再使用。
-    fn render_tr(&mut self, row_ix: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let row = div().id(("row", row_ix));
+    fn render_tr(&mut self, row_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        // 当前行整行浅底，横向滚动后也看得出正在看哪一行；格子自己的底色（选中、暂存、查找）叠在上面。
+        let current = self.current.is_some_and(|(row, _)| row == row_ix) && row_ix < self.row_count;
+        let p = Palette::of(cx);
+        let row = div().id(("row", row_ix)).border_color(p.line_soft).when(current, |this| this.bg(p.accent_soft));
         let Some(owner) = self.owner.clone() else { return row };
         row.on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _, cx| {
             let Some(pane) = owner.upgrade() else { return };
@@ -8490,6 +9075,10 @@ impl GridPane {
     }
 
     /// 测试用：一次跳转前后应当完全一致的来源状态（选择、滚动、暂存、查看目标）。
+    pub fn notice_text(&self) -> &str {
+        &self.notice
+    }
+
     pub fn state_snapshot(&self) -> GridStateSnapshot {
         (
             self.session.selection_ids().map(|(anchor, focus)| (anchor.to_owned(), focus.to_owned())),
@@ -8653,6 +9242,10 @@ fn column_manage_tooltip(locale: Locale, managing: bool, hidden_count: usize) ->
     }))
 }
 
+#[cfg(test)]
+mod commit_safety_tests;
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod tests;
 
@@ -9327,8 +9920,7 @@ mod pane_tests {
         }).unwrap();
     }
 
-    /// 640 宽的窗口里网格只有约 560 宽：工具条换行，暂存事实条右端动作完整可见、不被裁掉；
-    /// 预览/放弃/刷新动作唯一归外壳上下文栏，网格内部不再重复按钮。
+    /// 640 宽的窗口里网格只有约 560 宽：工具条换行，改动栏右端的动作完整可见、不被裁掉。
     #[gpui_kit::test]
     fn narrow_toolbar_wraps_instead_of_clipping_staged_summary_controls(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt;
@@ -9347,9 +9939,9 @@ mod pane_tests {
         cx.update_window(window, |_, window, cx| {
             plant(&pane, cx);
             window.render_frame(cx);
-            // 网格内部不再重复预览/刷新/放弃按钮：预览、放弃、刷新唯一归外壳上下文栏。
-            for id in ["grid-preview", "grid-refresh", "grid-discard"] {
-                assert!(window.try_find(id).is_none(), "干净的网格不显示重复入口 {id}");
+            // 没有改动就没有改动栏；刷新归外壳上下文栏。
+            for id in ["grid-staged-summary", "grid-preview-open", "grid-discard", "grid-refresh"] {
+                assert!(window.try_find(id).is_none(), "干净的网格不显示 {id}");
             }
             for id in ["grid-record-toggle", "grid-insert", "grid-range-label"] {
                 let el = window.find(id);
@@ -9364,7 +9956,7 @@ mod pane_tests {
             assert!(f32::from(find.origin.x) >= -0.5 && f32::from(find.origin.x + find.size.width) <= width + 0.5, "查找按钮被裁切：{find:?}");
         })
         .unwrap();
-        // 暂存一处修改后出现未提交修改事实条：摘要与定位/撤销动作完整可见，预览按钮仍只归外壳。
+        // 暂存一处修改后出现未提交修改事实条：摘要、定位、撤销、放弃与预览提交都完整可见。
         cx.update(|cx| pane.update(cx, |pane, cx| { let _ = pane.command("grid-insert", cx); }));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -9372,14 +9964,11 @@ mod pane_tests {
             assert!(summary.visible(), "暂存修改条可见");
             let b = summary.bounds();
             assert!(f32::from(b.origin.x) >= -0.5 && f32::from(b.origin.x + b.size.width) <= width + 0.5, "暂存修改条被裁切：{b:?}");
-            for id in ["grid-jump-staged", "grid-undo-cell", "grid-undo-row"] {
+            for id in ["grid-jump-staged", "grid-undo-cell", "grid-undo-row", "grid-discard", "grid-preview-open"] {
                 let el = window.find(id);
                 assert!(el.visible(), "{id} 应可见");
                 let bounds = el.bounds();
                 assert!(f32::from(bounds.origin.x) >= -0.5 && f32::from(bounds.origin.x + bounds.size.width) <= width + 0.5, "{id} 被裁切：{bounds:?}");
-            }
-            for id in ["grid-preview", "grid-discard", "grid-commit-transaction"] {
-                assert!(window.try_find(id).is_none(), "网格内部不再重复 {id}");
             }
         })
         .unwrap();
@@ -11915,6 +12504,12 @@ mod workbench_tests {
         assert_eq!(cx.update(|cx| pane.read(cx).session.column_width(2)), 640.0);
     }
 
+    /// 详情正在显示的行号与各字段。
+    fn shown_record(grid: &SharedGrid) -> (usize, Vec<record::RecordField>) {
+        let row = record::record_row(grid).unwrap();
+        (row, record::record_columns(grid, "").into_iter().map(|column| record::record_field(grid, row, column)).collect())
+    }
+
     #[gpui_kit::test]
     fn record_view_shows_the_focused_row_and_disables_the_ends(cx: &mut TestAppContext) {
         let (window, pane) = open(cx);
@@ -11934,14 +12529,13 @@ mod workbench_tests {
                 assert!(visual.debug_bounds(selector).is_some(), "列出每一列：{selector}");
             }
         }
-        let view = cx.update(|cx| record::record_view(&pane.read(cx).session).unwrap());
-        assert_eq!(view.fields[1].label, "乙");
+        let view = cx.update(|cx| shown_record(&pane.read(cx).session));
+        assert_eq!(view.1[1].label, "乙");
         cx.update(|cx| pane.update(cx, |pane, cx| {
             let _ = pane.command("grid-record-next", cx);
         }));
-        let view = cx.update(|cx| record::record_view(&pane.read(cx).session).unwrap());
-        assert_eq!(view.fields[1].label, "丙");
-        assert!(!view.can_next, "最后一行时下一行禁用");
+        let view = cx.update(|cx| shown_record(&pane.read(cx).session));
+        assert_eq!((view.0, view.1[1].label.as_str()), (2, "丙"));
         // 网格的焦点跟着走：高亮和记录视图是同一行。
         assert_eq!(cx.update(|cx| pane.read(cx).session.focus_cell()), Some((2, 1)));
         cx.update(|cx| pane.update(cx, |pane, cx| {
@@ -14053,7 +14647,7 @@ mod filter_ui_tests {
             assert!(!pane.read(cx).filters_shown(), "SQL 筛选栏已折叠");
             assert_eq!(pane.read(cx).session.applied_sql(), "id > 2", "折叠后保留已应用 SQL 筛选");
             assert_eq!(pane.read(cx).active_conditions(), 1, "折叠后活动条件数仍为 1");
-            assert!(window.try_find("grid-filter-collapsed-badge").is_some(), "SQL 筛选折叠时工具栏显示激活指示徽标");
+            assert_eq!(window.find("grid-condition-edit-0").label(), Some("WHERE id > 2"), "折叠后仍看得见生效的 SQL 条件");
             assert!(window.try_find("grid-find-badge").is_none(), "筛选只在筛选按钮上标示，查找按钮不重复计数");
             assert_eq!(pane.read(cx).find_badge_count(), 0);
 
@@ -14064,7 +14658,54 @@ mod filter_ui_tests {
             window.render_frame(cx);
             assert!(pane.read(cx).filters_shown());
             assert_eq!(pane.read(cx).session.filter_sql(), "id > 2");
-            assert!(window.try_find("grid-filter-collapsed-badge").is_none(), "展开后隐藏折叠徽标");
+            assert!(window.try_find("grid-condition-chips").is_none(), "展开后不重复列一遍");
+        })
+        .unwrap();
+        // 折叠着直接去掉整条 SQL 条件：回到全部行。
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.command("grid-filter-toggle", cx);
+            });
+            window.render_frame(cx);
+            window.click("grid-condition-remove-0", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, std::time::Duration::from_secs(5), |_, cx| pane.read(cx).loaded_len() == 4 && pane.read(cx).active_conditions() == 0).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 折叠筛选栏后，两条可视化条件各有一枚标签；去掉一条就重读，另一条保留。
+    #[gpui_kit::test]
+    async fn collapsed_conditions_stay_visible_and_go_one_by_one(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestAppContextExt as _;
+        cx.executor().allow_parking();
+        let (dir, services) = items_fixture("collapsed-conditions");
+        let (window, pane) = open_with(cx, services);
+        cx.update_window(window, |_, _, cx| pane.update(cx, |pane, cx| pane.open_table(target_of("items"), 100, cx))).unwrap();
+        cx.wait_for(window, std::time::Duration::from_secs(5), |_, cx| pane.read(cx).loaded_len() == 4).await;
+        cx.update_window(window, |_, _, cx| {
+            pane.update(cx, |pane, cx| {
+                let name = pane.session.column_names()[1].clone();
+                pane.session.set_filter("id", "gt", "2");
+                pane.session.set_filter(&name, "notnull", "");
+                pane.apply_filters(cx).unwrap();
+                pane.filters_collapsed = true;
+            });
+        })
+        .unwrap();
+        cx.wait_for(window, std::time::Duration::from_secs(5), |_, cx| !pane.read(cx).fetching() && pane.read(cx).loaded_len() == 2).await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("grid-condition-edit-0").label().is_some_and(|label| label.starts_with("id ") && label.ends_with(" 2")));
+            assert!(window.try_find("grid-condition-edit-1").is_some());
+            window.click("grid-condition-remove-0", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, std::time::Duration::from_secs(5), |_, cx| !pane.read(cx).fetching() && pane.read(cx).loaded_len() == 4).await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).session.filters().len(), 1, "另一条条件保留");
+            assert!(window.try_find("grid-condition-edit-0").is_some() && window.try_find("grid-condition-edit-1").is_none());
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(dir);

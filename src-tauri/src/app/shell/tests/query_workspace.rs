@@ -625,9 +625,15 @@ fn the_more_menus_leave_the_keyboard_somewhere_visible(cx: &mut gpui_kit::TestAp
         click(cx, window, item);
         assert_typing_lands_in_the_editor(cx, window, &view, &format!("鼠标 {item}"));
         tab_to(cx, window, trigger);
+        // 左右分栏时标题条变窄，表格工具收在菜单最前面。
+        let packed = cx.update_window(window, |_, window, _| window.try_find("grid-find-toggle").is_none()).unwrap();
         press(cx, window, "enter");
-        press(cx, window, "down");
-        if trigger == "query-results-more" {
+        let steps = match trigger {
+            "query-results-more" if packed => 7,
+            "query-results-more" => 2,
+            _ => 1,
+        };
+        for _ in 0..steps {
             press(cx, window, "down");
         }
         press(cx, window, "enter");

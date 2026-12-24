@@ -436,6 +436,10 @@ impl TableDelegate for ReadDelegate {
         self.rows.len()
     }
 
+    fn render_tr(&mut self, row_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        div().id(("row", row_ix)).border_color(Palette::of(cx).line_soft)
+    }
+
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let spec = &self.columns[col_ix];
         let column = Column::new(SharedString::from(format!("c{col_ix}")), spec.title.clone()).width(px(spec.width)).p_0();

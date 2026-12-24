@@ -75,6 +75,9 @@ pub struct ShellSettings {
     /// 补全表名时自动添加别名（R10），默认开启。旧文件没有这一项时取默认。
     #[serde(default = "default_completion_alias")]
     pub completion_alias: bool,
+    /// 宽窗口里表格右侧的记录详情是开是合。没有选过时不写出，按默认打开；窄窗口里的临时开合不写进来。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_panel: Option<bool>,
 }
 
 fn default_completion_alias() -> bool {
@@ -109,6 +112,7 @@ impl Default for ShellSettings {
             transaction_advanced: false,
             object_hints: default_object_hints(),
             completion_alias: default_completion_alias(),
+            record_panel: None,
         }
     }
 }

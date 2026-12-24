@@ -41,12 +41,17 @@ enum ExchangeStamp {
     Table(Option<String>, bool, (GridTarget, (u64, usize, u64, bool), bool)),
 }
 
+/// 等新开的表标签建好网格再读：标签、引用键的列与值、来处。
+type PendingReference = (String, Vec<(String, String)>, crate::app::views::grid::JumpOrigin);
+
 pub struct Workbench {
     pub model: WorkbenchModel,
     pub(super) query: Entity<QueryPane>,
     /// 每个表数据工作项各自持有独立网格：切换页签不再共享/重置同一份选择、筛选、滚动与暂存；
     /// 关闭表页签时从表里移除并释放实体。
     pub(super) table_panes: std::collections::HashMap<String, Entity<GridPane>>,
+    /// 外键跳转新开的表标签：网格实体创建后要直接读的引用键与来处。
+    pending_reference: Option<PendingReference>,
     /// 网格右键请求交回外壳的统一出口，所有表网格与查询页结果共用。
     grid_menu_sink: crate::app::views::grid::MenuSink,
     pub(super) structure: Entity<StructurePane>,
@@ -296,6 +301,19 @@ impl Workbench {
             }
         });
         query.update(cx, |pane, cx| pane.set_grid_menu_sink(grid_menu_sink.clone(), cx));
+        let grid_jump_sink = jump_sink(cx.entity().downgrade());
+        let record_sink = record_choice_sink(cx.entity().downgrade());
+        let export_owner = cx.entity().downgrade();
+        let export_sink: crate::app::views::grid::ActionSink = Arc::new(move |cx: &mut App| {
+            if let Some(owner) = export_owner.upgrade() {
+                owner.update(cx, |view, cx| view.perform("open-exchange", cx));
+            }
+        });
+        query.update(cx, |pane, cx| {
+            pane.set_grid_jump_sink(grid_jump_sink, cx);
+            pane.set_record_choice(None, record_sink, cx);
+            pane.set_grid_export_sink(export_sink, cx);
+        });
         // 编辑器里 Ctrl/⌘+点击对象的出口：查询页只解析出对象，树定位和结构页由外壳负责。
         let definition_owner = cx.entity().downgrade();
         query.update(cx, |pane, _| {
@@ -460,6 +478,7 @@ impl Workbench {
             model,
             query,
             table_panes: std::collections::HashMap::new(),
+            pending_reference: None,
             grid_menu_sink,
             structure,
             admin,
@@ -1105,25 +1124,44 @@ impl Workbench {
             .or_else(|| self.model.active_scope())
     }
 
-    /// 外键跳转：真的打开引用表的工作项，并带上复合/单键的定位查询。
-    /// 打开的是新的查询工作项，所以原来那张表的选择、滚动、暂存和查看目标都还在原处。
-    pub(super) fn open_reference(&mut self, navigation: crate::app::views::grid::GridNavigation, cx: &mut Context<Self>) {
-        self.model.open_bound_query(
-            navigation.sql.clone(),
-            Some(navigation.connection_id.clone()),
-            Some(navigation.connection_name.clone()),
-            Some(navigation.database.clone()),
-            Some(navigation.engine.clone()),
-        );
-        let live = self.services.connections.catalog_session(&navigation.connection_id).is_some();
-        if live {
-            // 只读定位 SELECT：直接执行，界面落到引用行；执行结果走查询页自己的失败说明。
-            self.forward_query("execute-query", cx);
-        } else {
-            // 连接没打开时不假装跳到行：语句留在编辑器里，原因写清楚。
-            self.model.notice_detail = crate::i18n::text(self.model.locale(), "grid.fk.prepared");
+    /// 外键跳转：打开被引用的表，只看那条记录；返回时激活来处的标签。
+    /// 来处的选择、滚动、暂存和查看目标都不动。
+    pub(super) fn follow_jump(&mut self, jump: crate::app::views::grid::GridJump, cx: &mut Context<Self>) {
+        use crate::app::views::grid::{GridJump, JumpOrigin};
+        match jump {
+            GridJump::Open(navigation) => {
+                let Some(origin) = self.model.active_tab().map(|tab| JumpOrigin { tab: tab.id.clone(), label: tab.title.clone() }) else { return };
+                self.model.open_item(WorkItemKind::Table, navigation.spec());
+                let Some(tab) = self.model.active_tab.clone() else { return };
+                match self.table_panes.get(&tab).cloned() {
+                    Some(pane) => pane.update(cx, |pane, cx| pane.show_reference(navigation.keys, origin, cx)),
+                    // 网格实体要等绘制时才能创建：先记下，创建后直接按引用键读，不先读一遍整表。
+                    None => self.pending_reference = Some((tab, navigation.keys, origin)),
+                }
+            }
+            GridJump::Back(tab) => {
+                let _ = self.model.activate_item(&tab);
+                if let Some(pane) = self.active_table_pane(cx) {
+                    pane.update(cx, |pane, _| pane.request_focus());
+                }
+            }
         }
+        self.persist_if_needed(cx);
         cx.notify();
+    }
+
+    fn keep_record_choice(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.model.settings.record_panel = Some(open);
+        self.follow_record_choice(cx);
+        self.persist_if_needed(cx);
+    }
+
+    fn follow_record_choice(&mut self, cx: &mut Context<Self>) {
+        let choice = self.model.settings.record_panel;
+        for pane in self.table_panes.values() {
+            pane.update(cx, |pane, cx| pane.follow_record_choice(choice, cx));
+        }
+        self.query.update(cx, |pane, cx| pane.follow_record_choice(choice, cx));
     }
 
     /// 跳转定义：在对象树里定位并选中对象，表和视图再打开结构页。
@@ -1319,6 +1357,7 @@ impl Workbench {
         let preview_kb = u64::try_from(settings.preview_kb.max(1)).unwrap_or(1);
         let null_copy = settings.null_copy.clone();
         let locale = self.model.locale();
+        self.follow_record_choice(cx);
         for pane in self.table_panes.values() {
             let locale_changed = pane.update(cx, |pane, _| pane.set_locale(locale));
             pane.update(cx, |pane, cx| {
@@ -1454,8 +1493,17 @@ impl Workbench {
             .map(|tab| tab.id.clone())
             .collect();
         self.table_panes.retain(|id, _| table_ids.contains(id));
+        let open_tabs: std::collections::HashSet<String> = self.model.tabs.iter().map(|tab| tab.id.clone()).collect();
+        for pane in self.table_panes.values() {
+            pane.update(cx, |pane, cx| {
+                if pane.retain_trail(|tab| open_tabs.contains(tab)) {
+                    cx.notify();
+                }
+            });
+        }
         let table_dirty = self.table_panes.values().any(|pane| pane.read(cx).uncommitted());
         let query_dirty_tabs = self.query.update(cx, |pane, cx| pane.grid_uncommitted_tabs(cx));
+        let query_submitting = self.query.read(cx).committing_tab(cx);
         let structure_dirty = self.structure.read(cx).pending_changes() > 0;
         let structure_target = self.structure.read(cx).session.target.clone();
         let active_table_writable = self.active_table_pane(cx).is_some_and(|pane| pane.read(cx).writable());
@@ -1475,7 +1523,7 @@ impl Workbench {
                     }
                 }
                 WorkItemKind::Query => {
-                    tab.submitting_cells = false;
+                    tab.submitting_cells = query_submitting.as_deref() == Some(tab.id.as_str());
                     // 按查询页签汇总结果上下文未提交：非活动页签的暂存也会触发关闭确认。
                     tab.uncommitted_cells = query_dirty_tabs.contains(&tab.id);
                 }
@@ -1530,18 +1578,18 @@ impl Workbench {
         if self.table_panes.contains_key(&tab_id) {
             return;
         }
+        let reference = self.pending_reference.take().filter(|(tab, ..)| *tab == tab_id).map(|(_, keys, origin)| (keys, origin));
         let owner = cx.entity().downgrade();
         let services = Arc::clone(&self.services);
         let menu_sink = self.grid_menu_sink.clone();
         let pane = cx.new(|cx| GridPane::new(Arc::clone(&services), window, cx));
-        let nav_owner = owner.clone();
+        let jump_sink = jump_sink(owner.clone());
+        let record_sink = record_choice_sink(owner.clone());
+        let record_choice = self.model.settings.record_panel;
         let struct_owner = owner.clone();
         pane.update(cx, |pane, _| {
-            pane.set_navigation_sink(Arc::new(move |navigation: crate::app::views::grid::GridNavigation, cx: &mut App| {
-                if let Some(owner) = nav_owner.upgrade() {
-                    owner.update(cx, |view, cx| view.open_reference(navigation, cx));
-                }
-            }));
+            pane.set_navigation_sink(jump_sink);
+            pane.set_record_choice(record_choice, record_sink);
             pane.set_structure_sink(Arc::new(move |cx: &mut App| {
                 if let Some(owner) = struct_owner.upgrade() {
                     owner.update(cx, |view, cx| view.perform("switch-to-structure", cx));
@@ -1565,7 +1613,10 @@ impl Workbench {
             pane.set_null_copy(&null_copy);
             pane.set_empty_hint(empty_hint, cx);
             pane.set_prod_target(prod);
-            pane.open_table(target, page_size, cx);
+            match reference {
+                Some((keys, origin)) => pane.open_reference(target, page_size, keys, origin, cx),
+                None => pane.open_table(target, page_size, cx),
+            }
         });
         self.applied_tool = Some(format!("Table:{tab_id}"));
     }
@@ -3635,10 +3686,12 @@ impl Workbench {
         window.context_stack().iter().any(|context| context.contains("Workbench"))
     }
 
-    /// 每帧画完后核对一次查询页的键盘：焦点必须在画出来的控件上，规则见 `QueryPane::keep_keyboard_on_screen`。
+    /// 每帧画完后核对一次键盘：焦点必须在画出来的控件上，规则见 `QueryPane::keep_keyboard_on_screen`
+    /// 与 `GridPane::keep_keyboard_on_screen`。
     /// 弹层、模态与覆盖式侧栏自己管键盘，开着时不插手。
-    fn keep_query_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.active_query_context()
+    fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let table = (self.model.shell.page == AppPage::Workspace).then(|| self.active_table_pane(cx)).flatten();
+        if (!self.active_query_context() && table.is_none())
             || self.has_transient_overlay(cx)
             || self.model.sidebar_overlay_open()
             || self.object_editor.read(cx).is_open()
@@ -3646,7 +3699,10 @@ impl Workbench {
             return;
         }
         let drawn = self.keyboard_on_screen(window);
-        self.query.update(cx, |pane, cx| pane.keep_keyboard_on_screen(drawn, window, cx));
+        match table {
+            Some(pane) => pane.update(cx, |pane, cx| pane.keep_keyboard_on_screen(drawn, window, cx)),
+            None => self.query.update(cx, |pane, cx| pane.keep_keyboard_on_screen(drawn, window, cx)),
+        }
     }
 
     /// 从侧栏打开表、查询等工作项之后，真实键盘焦点跟过去：方向键与 Delete 随即作用于打开的内容。
@@ -4571,10 +4627,8 @@ impl Render for Workbench {
         // 下一帧仍能拿到交接，关闭窗口的判断也不会读到旧的运行标记。
         self.refresh_compare(cx);
         let root = self.render_root(window, cx);
-        if self.active_query_context() {
-            // 焦点画没画出来要等这一帧画完才知道。
-            cx.defer_in(window, Self::keep_query_keyboard);
-        }
+        // 焦点画没画出来要等这一帧画完才知道；查询页与表数据页之外的页面在里面跳过。
+        cx.defer_in(window, Self::keep_keyboard);
         // 对象编辑器覆盖在当前页面上：它自己是一层模态，不替换下面的工作项。
         if self.object_editor.read(cx).is_open() {
             let editor = self.object_editor.clone();
@@ -4804,6 +4858,31 @@ pub(crate) fn spec_matches_table(spec: &str, table: &crate::grid::commands::Tabl
             &table.schema,
             &table.table,
         )
+    })
+}
+
+/// 网格的外键跳转出口：表数据页与查询结果共用。
+fn jump_sink(owner: gpui_kit::WeakEntity<Workbench>) -> crate::app::views::grid::NavigationSink {
+    Arc::new(move |jump, cx: &mut App| {
+        // 网格此刻多半还在自己的更新里：等它结束再去动它或别的网格。
+        let owner = owner.clone();
+        cx.defer(move |cx| {
+            if let Some(owner) = owner.upgrade() {
+                owner.update(cx, |view, cx| view.follow_jump(jump, cx));
+            }
+        });
+    })
+}
+
+/// 表格详情的开合出口：记住选择，并让其他网格照做。
+fn record_choice_sink(owner: gpui_kit::WeakEntity<Workbench>) -> crate::app::views::grid::RecordChoiceSink {
+    Arc::new(move |open, cx: &mut App| {
+        let owner = owner.clone();
+        cx.defer(move |cx| {
+            if let Some(owner) = owner.upgrade() {
+                owner.update(cx, |view, cx| view.keep_record_choice(open, cx));
+            }
+        });
     })
 }
 

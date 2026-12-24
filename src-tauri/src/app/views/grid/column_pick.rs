@@ -196,6 +196,15 @@ impl GridPane {
 
     /// 绘制阶段：落地等着打开的选择器，并把弹层（连同点击即关闭的遮罩）挂在触发按钮旁。
     pub(crate) fn render_column_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // 条件所在的那一行已经不在了（筛选条收起、条件删掉）：选择器跟着关，否则它看不见却仍接着按键。
+        if let Some(target @ ColumnPickTarget::Filter(index)) = self.column_picker_target() {
+            if !self.filters_shown() || index >= self.session.filters().len() {
+                self.picker_request = None;
+                if self.column_picker.as_ref().is_some_and(|open| open.target == target) {
+                    self.close_column_picker(window, cx);
+                }
+            }
+        }
         if let Some(target) = self.picker_request.take() {
             // 新条件这一帧才第一次画出来：旧位置作废，用回退锚点先弹出，下一帧贴回按钮。
             self.picker_anchors.borrow_mut().remove(&target);

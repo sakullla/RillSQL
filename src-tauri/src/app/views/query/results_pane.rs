@@ -5,10 +5,15 @@
 //! `reveal_results` 撤销“收起”，尺寸不变。
 
 use super::*;
+use crate::app::views::grid::{HeadRoom, KeyboardWatch};
 
 /// 用户没拖过分隔条时编辑器占的比例：上下分栏时多留给结果，左右分栏各半。
 pub(super) const DEFAULT_SPLIT_RATIO: f32 = 0.4;
 pub(super) const DEFAULT_SIDE_BY_SIDE_RATIO: f32 = 0.5;
+/// 结果标题条不窄于它时，表格工具带文字。
+const HEAD_FULL_ABOVE: f32 = 960.;
+/// 窄于它时表格工具收进“更多”菜单。
+const HEAD_MENU_BELOW: f32 = 680.;
 /// 收起细栏里状态说明的最大宽度。
 const BAR_LABEL_MAX_W: f32 = 720.;
 
@@ -26,19 +31,15 @@ pub enum ResultLayout {
     Collapsed,
 }
 
-/// 键盘有没有画在界面上的记录，见 `keep_keyboard_on_screen`。
+/// 查询页键盘的记录，见 `keep_keyboard_on_screen`。
 #[derive(Default)]
-pub(super) struct KeyboardWatch {
+pub(super) struct ResultsKeyboard {
     /// 键盘最近一次画在界面上时，是不是在结果区里（含收起后的细栏）。
     in_results: bool,
-    /// 上一帧没画出来的焦点。连续两帧都是它才算丢了：焦点可能刚交给下一帧才画的控件。
-    missing: Option<Option<gpui_kit::WeakFocusHandle>>,
-    /// 这次丢失之后已经安排过几次。
-    tries: u8,
+    /// 执行期间原来的表格、计划或诊断暂时不画，键盘停在结果区容器上，等结果落定再送进内容。
+    parked: bool,
+    watch: KeyboardWatch,
 }
-
-/// 键盘丢了最多安排几次：先按结果内容，再给编辑器；仍画不出来就停手，不逐帧重试。
-const KEYBOARD_TRIES: u8 = 3;
 
 impl QueryPane {
     /// 活动标签的结果区布局。用户的选择优先；没选过、或没有内容可收起与全屏时按内容决定。
@@ -86,39 +87,39 @@ impl QueryPane {
 
     /// 查询页键盘的唯一校正，外壳在每帧画完、没有弹层时调用；`drawn` 是焦点所在的控件这一帧有没有画出来。
     ///
-    /// 不变量：查询页空闲时，焦点一定在画出来的控件上。执行结束、切换结果或标签、关闭结果、开合结果区
+    /// 不变量：焦点一定在画出来的控件上，执行期间也是。执行结束、切换结果或标签、关闭结果、开合结果区
     /// 都不各自搬动键盘，只在这里补救：原来在结果区里的落到现在的结果内容，没有合适的内容或结果区已收起，
     /// 以及其他情况，都回到编辑器。
     pub fn keep_keyboard_on_screen(&mut self, drawn: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if drawn {
-            let in_results = self.results_focus.contains_focused(window, cx) || self.results_bar_focus.is_focused(window);
-            self.keyboard = KeyboardWatch { in_results, ..Default::default() };
-            return;
-        }
-        let focused = window.focused(cx);
-        // 执行中表格、计划与诊断暂时不画，执行完多半还会回来：句柄还在就等结果落定。
         // 批次暂停要用户做决定，不算执行中。
         let in_flight = self.running() && self.desk.batch_state() != BatchState::AwaitingDecision;
-        if focused.is_some() && in_flight && self.results_open() {
-            self.keyboard.missing = None;
-            self.keyboard.tries = 0;
+        if drawn {
+            let in_results = self.results_focus.contains_focused(window, cx) || self.results_bar_focus.is_focused(window);
+            let waiting = self.keyboard.parked && self.results_focus.is_focused(window);
+            self.keyboard = ResultsKeyboard { in_results, parked: waiting && in_flight, ..Default::default() };
+            if waiting && !in_flight {
+                if !self.land_in_results(window, cx) {
+                    self.focus_editor = true;
+                }
+                cx.notify();
+            }
             return;
         }
-        let missing = Some(focused.map(|focus| focus.downgrade()));
-        if self.keyboard.missing != missing {
-            self.keyboard.missing = missing;
-            window.refresh();
-            return;
-        }
-        if self.keyboard.tries >= KEYBOARD_TRIES {
-            return;
-        }
+        let Some(tries) = self.keyboard.watch.lost(window, cx) else { return };
         let was_in_results = self.keyboard.in_results || self.owns_result_focus(window, cx);
-        let first = self.keyboard.tries == 0;
-        self.keyboard.tries += 1;
-        if !(first && was_in_results && self.results_open() && self.land_in_results(window, cx)) {
-            self.focus_editor = true;
+        if tries == 0 && was_in_results && self.results_open() {
+            if in_flight {
+                self.keyboard.parked = true;
+                window.focus(&self.results_focus, cx);
+                cx.notify();
+                return;
+            }
+            if self.land_in_results(window, cx) {
+                cx.notify();
+                return;
+            }
         }
+        self.focus_editor = true;
         cx.notify();
     }
 
@@ -417,7 +418,7 @@ impl QueryPane {
 
     /// 结果头右端：全屏与收起直接可点，固定、分栏方向与复制收在菜单里。
     #[inline(never)]
-    pub(super) fn render_view_actions(&self, entity: &Entity<QueryPane>) -> [AnyElement; 3] {
+    pub(super) fn render_view_actions(&self, entity: &Entity<QueryPane>, cx: &App) -> [AnyElement; 3] {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         // 全屏 / 退出全屏：没有结果时禁用，悬停说明原因。
@@ -437,15 +438,58 @@ impl QueryPane {
             .track_focus(&self.collapse_focus)
             .tooltip(SharedString::from([i18n::text(locale, "query.results.menu.collapse"), chord].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")))
             .into_any_element();
-        [maximize, collapse, self.render_results_more(entity)]
+        [maximize, collapse, self.render_results_more(entity, cx)]
+    }
+
+    /// 结果区此刻画的是表格：不是消息、计划图，也不是没有结果集的语句。
+    pub(super) fn grid_on_screen(&self) -> bool {
+        if self.desk.result_view() == ResultView::Messages {
+            return false;
+        }
+        let Some(result) = self.desk.shown_result().filter(|result| !result.columns.is_empty()) else { return false };
+        let sent = result.sent_sql.as_deref().unwrap_or(&result.sql);
+        crate::query::plan::parse(&self.diagnostic_engine(), sent, &result.columns, &result.rows).is_none() || self.plan_mode_now() == plan_view::PlanMode::Raw
+    }
+
+    /// 标题条给表格工具留了多少地方。
+    pub(super) fn head_room(&self) -> HeadRoom {
+        match self.head_width.get() {
+            Some(width) if width < HEAD_MENU_BELOW => HeadRoom::Menu,
+            Some(width) if width < HEAD_FULL_ABOVE => HeadRoom::Icons,
+            _ => HeadRoom::Full,
+        }
+    }
+
+    /// 量标题条宽度；档位变了才多画一帧。
+    pub(super) fn head_width_probe(&self, entity: &Entity<QueryPane>) -> AnyElement {
+        let cell = self.head_width.clone();
+        let entity = entity.downgrade();
+        gpui_kit::canvas(
+            move |area, window, _| {
+                let class = |width: f32| (width < HEAD_MENU_BELOW, width >= HEAD_FULL_ABOVE);
+                let width = f32::from(area.size.width);
+                if cell.replace(Some(width)).map(class) != Some(class(width)) {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = entity.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     #[inline(never)]
-    fn render_results_more(&self, entity: &Entity<QueryPane>) -> AnyElement {
+    fn render_results_more(&self, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let menu_entity = entity.clone();
-        kit::inline_menu_button("query-results-more")
+        // 标题条放不下的表格工具排在菜单最前面；列面板也从这个按钮下面展开。
+        let packed = self.grid_on_screen() && self.head_room() == HeadRoom::Menu;
+        let anchor = packed.then(|| self.grid.read(cx).columns_anchor());
+        let button = kit::inline_menu_button("query-results-more")
             .icon(IconName::Ellipsis)
             .tooltip(t("query.results.more"))
             .accessibility_label(t("query.results.more"))
@@ -475,12 +519,31 @@ impl QueryPane {
                     .disabled(disabled)
                     .on_click(move |_, _, cx| entity.update(cx, |pane, cx| pane.command(command, cx)))
                 };
+                let menu = if packed {
+                    pane.grid.read(cx).head_menu().into_iter().fold(menu, |menu, (command, icon, key)| {
+                        let grid = pane.grid.clone();
+                        let label = SharedString::from(i18n::text(locale, key));
+                        menu.item(
+                            PopupMenuItem::element(move |_, cx| {
+                                let p = Palette::of(cx);
+                                kit::popup_menu_row(Some(icon), label.clone(), None, false, &p).id(command).test_support().aria_label(label.clone())
+                            })
+                            .on_click(move |_, _, cx| {
+                                grid.update(cx, |grid, cx| {
+                                    let _ = grid.command(command, cx);
+                                });
+                            }),
+                        )
+                    }).separator()
+                } else {
+                    menu
+                };
                 menu.item(item("query-act-pin", "pin-result", IconName::Bookmark, "query.results.pinShort", pin_blocked))
                     .item(item("query-act-split-axis", "toggle-split-axis", split_icon, split_key, split_blocked))
                     .separator()
                     .item(item("query-act-copy-sql", "result-copy-sql", IconName::Copy, "query.results.menu.copySql", no_sql))
                     .item(item("query-act-copy-messages", "result-copy-messages", IconName::ClipboardList, "query.results.menu.copyMessages", no_messages))
-            })
-            .into_any_element()
+            });
+        div().relative().flex_none().child(button).children(anchor).into_any_element()
     }
 }

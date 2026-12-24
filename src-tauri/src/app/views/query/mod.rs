@@ -246,12 +246,14 @@ pub struct QueryPane {
     grid_menu_requested: bool,
     /// 结果区（页签头、消息页、语句状态）收到右键：外壳据此打开结果区菜单而不是编辑器菜单。
     results_menu_requested: bool,
+    /// 上一帧结果标题条的宽度：决定表格工具带文字、只放图标还是收进菜单。
+    head_width: Rc<std::cell::Cell<Option<f32>>>,
     /// 用户给每个查询标签选过的结果区开合（展开 / 全屏 / 收起）；没选过的按内容自动决定。
     result_layout: HashMap<String, ResultLayout>,
     /// 用户刚从细栏展开结果区：下一帧键盘进结果内容。
     enter_results: bool,
     /// 键盘有没有画在界面上。
-    keyboard: results_pane::KeyboardWatch,
+    keyboard: results_pane::ResultsKeyboard,
     /// 整个结果区、收起细栏与收起按钮的焦点。
     results_focus: gpui_kit::FocusHandle,
     results_bar_focus: gpui_kit::FocusHandle,
@@ -763,6 +765,10 @@ impl QueryPane {
                 if pane.read(cx).diagnostic_focus.contains_focused(window, cx) {
                     cx.stop_propagation();
                     pane.update(cx, |pane, cx| {
+                        // 全屏时编辑器不在界面上：先退出全屏，键盘留在诊断里，再按一次才回编辑器。
+                        if pane.handle_escape(cx) {
+                            return;
+                        }
                         pane.focus_diagnostic = false;
                         pane.focus_editor = true;
                         cx.notify();
@@ -844,6 +850,7 @@ impl QueryPane {
             variable_inputs: HashMap::new(),
             grid_menu_requested: false,
             results_menu_requested: false,
+            head_width: Default::default(),
             result_layout: HashMap::new(),
             enter_results: false,
             keyboard: Default::default(),
@@ -1357,6 +1364,18 @@ impl QueryPane {
             }
         }
         tabs
+    }
+
+    /// 正在把结果里的修改写进数据库的查询页签；写入期间可能已经切到别的页签。
+    pub fn committing_tab(&self, cx: &App) -> Option<String> {
+        let grid = self.grid.read(cx);
+        if !grid.committing() {
+            return None;
+        }
+        match grid.committing_context() {
+            Some(key) => self.desk.tab_ids().into_iter().find(|id| key.starts_with(&Desk::tab_context_prefix(id))),
+            None => self.desk.active_id().map(str::to_owned),
+        }
     }
 
     /// 一个查询页签当前批次的结果上下文前缀（新批次/草稿替换时清理旧当前快照）。
@@ -5104,13 +5123,18 @@ impl QueryPane {
     /// 页签本身来自 ui::tabs：几何、状态、横向滚动和“当前项入视口”只在那里实现一次。
     #[inline(never)]
     fn render_results_head(&mut self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
+        let room = self.head_room();
+        // 看的是表格时，查找、筛选、列与导出就在这一行的右侧，不单独占一行。
+        let tools = if self.grid_on_screen() { self.grid.read(cx).render_head_tools(room, p, &self.grid) } else { Vec::new() };
         let notices = self.render_result_notices(p, cx);
         let tabs = self.render_result_tabs(p, metrics, entity);
         let log_tab = self.render_log_tab(p, entity);
-        let view_actions = self.render_view_actions(entity);
+        let view_actions = self.render_view_actions(entity, cx);
         div()
             .id("query-results-head")
             .test_support()
+            .relative()
+            .child(self.head_width_probe(entity))
             .flex_none()
             .h(px(metrics.tabs_h))
             .flex()
@@ -5128,6 +5152,7 @@ impl QueryPane {
             .child(div().flex_1())
             .children(notices)
             .children(self.render_head_status(running, p, metrics, entity))
+            .children(tools)
             .children(view_actions)
             .into_any_element()
     }
@@ -5539,6 +5564,8 @@ impl QueryPane {
                     .into_any_element()
             }
             // 结果没有被截断：明确告诉用户已经读完，而不是看起来没有分页入口。
+            // 地方不够时让给结果页签和工具：行数已经说明读了多少。
+            None if self.head_room() != crate::app::views::grid::HeadRoom::Full => return None,
             None => div()
                 .id("query-load-more-done")
                 .h(px(metrics.control_h))
@@ -6464,6 +6491,25 @@ impl QueryPane {
     /// 结果网格的单元格右键出口（与表数据页同一个外壳菜单）。
     pub fn set_grid_menu_sink(&mut self, sink: crate::app::views::grid::MenuSink, cx: &mut Context<Self>) {
         self.grid.update(cx, |grid, _| grid.set_menu_sink(sink));
+    }
+
+    /// 结果网格的“导出到文件”出口；同时把网格的工具收进结果标题条。
+    pub fn set_grid_export_sink(&mut self, sink: crate::app::views::grid::ActionSink, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, _| grid.set_tools_in_head(sink));
+    }
+
+    /// 结果网格的外键跳转出口（与表数据页同一个）。
+    pub fn set_grid_jump_sink(&mut self, sink: crate::app::views::grid::NavigationSink, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, _| grid.set_navigation_sink(sink));
+    }
+
+    /// 结果网格的右侧详情与表数据页共用同一个开合选择。
+    pub fn set_record_choice(&mut self, choice: Option<bool>, sink: crate::app::views::grid::RecordChoiceSink, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, _| grid.set_record_choice(choice, sink));
+    }
+
+    pub fn follow_record_choice(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| grid.follow_record_choice(choice, cx));
     }
 
     pub fn take_grid_menu_request(&mut self) -> bool {

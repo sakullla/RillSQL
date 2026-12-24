@@ -1029,12 +1029,11 @@ async fn table_surface(
                 view.read(cx).model.active_tab().is_some_and(|tab| tab.uncommitted_cells),
                 "{stem}: 页签没有标记未提交"
             );
-            for id in ["context-act-preview", "context-act-discard", "context-act-refresh"] {
-                let el = window.find(id);
-                ensure!(el.visible(), "{stem}: 上下文栏缺少 {id}");
-                ensure!(inside_bounds(el.bounds(), window.find("context-bar").bounds()), "{stem}: {id} 不在上下文栏内");
+            ensure!(inside_bounds(window.find("context-act-refresh").bounds(), window.find("context-bar").bounds()), "{stem}: 刷新不在上下文栏内");
+            for id in ["grid-preview-open", "grid-discard"] {
+                ensure!(inside_bounds(window.find(id).bounds(), window.find("grid-staged-summary").bounds()), "{stem}: {id} 不在改动栏内");
             }
-            check_english_labels(window, cell, &["context-act-preview", "context-act-discard", "context-act-refresh"], stem)?;
+            check_english_labels(window, cell, &["grid-preview-open", "grid-discard", "context-act-refresh"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -1100,7 +1099,7 @@ async fn table_staged_commit_close(
             ensure!(window.find("grid-staged-summary").visible(), "{stem}: 表数据暂存摘要不可见");
             ensure!(pane.read(cx).uncommitted(), "{stem}: 网格未标记暂存");
             ensure!(view.read(cx).model.active_tab().is_some_and(|tab| tab.uncommitted_cells), "{stem}: 页签未标记未提交");
-            check_english_labels(window, cell, &["context-act-preview", "context-act-discard", "context-act-refresh"], stem)?;
+            check_english_labels(window, cell, &["grid-preview-open", "grid-discard", "context-act-refresh"], stem)?;
             Ok::<_, String>(())
         })
         .map_err(|error| error.to_string())??;
@@ -3285,7 +3284,8 @@ async fn scene(
                 })
             });
             ensure!(staged, "{stem}: 表数据暂存失败");
-            if name == "table-record" {
+            // 宽窗口里详情默认就开着，窄窗口要用户自己打开。
+            if name == "table-record" && !cx.update(|cx| pane.read(cx).record_shown()) {
                 stage.act(cx, &["grid-record-toggle"]);
             }
             if name == "table-filtered" {
