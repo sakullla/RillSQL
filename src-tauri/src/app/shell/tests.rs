@@ -22,6 +22,7 @@ use crate::app::Shell;
 use gpui_kit::AppContext as _;
 use gpui_kit::test::TestWindowExt;
 
+mod query_focus;
 mod query_workspace;
 
 fn services_at(dir: &std::path::Path) -> Arc<AppServices> {

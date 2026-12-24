@@ -26,14 +26,19 @@ pub enum ResultLayout {
     Collapsed,
 }
 
-/// 结果区开合之后，下一帧键盘该去哪。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ResultFocus {
-    /// 结果区刚收起：键盘若还在里面，交回编辑器。
-    Leave,
-    /// 用户展开了结果区：键盘落进内容。
-    Enter,
+/// 键盘有没有画在界面上的记录，见 `keep_keyboard_on_screen`。
+#[derive(Default)]
+pub(super) struct KeyboardWatch {
+    /// 键盘最近一次画在界面上时，是不是在结果区里（含收起后的细栏）。
+    in_results: bool,
+    /// 上一帧没画出来的焦点。连续两帧都是它才算丢了：焦点可能刚交给下一帧才画的控件。
+    missing: Option<Option<gpui_kit::WeakFocusHandle>>,
+    /// 这次丢失之后已经安排过几次。
+    tries: u8,
 }
+
+/// 键盘丢了最多安排几次：先按结果内容，再给编辑器；仍画不出来就停手，不逐帧重试。
+const KEYBOARD_TRIES: u8 = 3;
 
 impl QueryPane {
     /// 活动标签的结果区布局。用户的选择优先；没选过、或没有内容可收起与全屏时按内容决定。
@@ -61,15 +66,9 @@ impl QueryPane {
     /// 记下用户对活动标签的选择；`None` 交回自动。
     pub(super) fn choose_layout(&mut self, layout: Option<ResultLayout>, cx: &mut Context<Self>) {
         let Some(id) = self.desk.active_id().map(str::to_owned) else { return };
-        let was_open = self.results_open();
         match layout {
             Some(layout) => self.result_layout.insert(id, layout),
             None => self.result_layout.remove(&id),
-        };
-        self.result_focus = match (was_open, self.results_open()) {
-            (_, false) => Some(ResultFocus::Leave),
-            (false, true) => Some(ResultFocus::Enter),
-            (true, true) => self.result_focus,
         };
         self.save_results_pane(cx);
         cx.notify();
@@ -79,65 +78,94 @@ impl QueryPane {
         matches!(self.result_layout(), ResultLayout::Normal | ResultLayout::Maximized)
     }
 
-    /// 整个结果区的焦点容器：键盘在不在结果区里只看它。
+    /// 整个结果区的焦点容器：键盘在不在画出来的结果区里只看它。
+    #[cfg(test)]
     pub fn results_focus_handle(&self) -> gpui_kit::FocusHandle {
         self.results_focus.clone()
     }
 
-    /// 结果区里原来的控件没了：下一帧把键盘落到结果内容上。
-    pub fn request_results_focus(&mut self, cx: &mut Context<Self>) {
-        self.result_focus = Some(ResultFocus::Enter);
+    /// 查询页键盘的唯一校正，外壳在每帧画完、没有弹层时调用；`drawn` 是焦点所在的控件这一帧有没有画出来。
+    ///
+    /// 不变量：查询页空闲时，焦点一定在画出来的控件上。执行结束、切换结果或标签、关闭结果、开合结果区
+    /// 都不各自搬动键盘，只在这里补救：原来在结果区里的落到现在的结果内容，没有合适的内容或结果区已收起，
+    /// 以及其他情况，都回到编辑器。
+    pub fn keep_keyboard_on_screen(&mut self, drawn: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if drawn {
+            let in_results = self.results_focus.contains_focused(window, cx) || self.results_bar_focus.is_focused(window);
+            self.keyboard = KeyboardWatch { in_results, ..Default::default() };
+            return;
+        }
+        let focused = window.focused(cx);
+        // 执行中表格、计划与诊断暂时不画，执行完多半还会回来：句柄还在就等结果落定。
+        // 批次暂停要用户做决定，不算执行中。
+        let in_flight = self.running() && self.desk.batch_state() != BatchState::AwaitingDecision;
+        if focused.is_some() && in_flight && self.results_open() {
+            self.keyboard.missing = None;
+            self.keyboard.tries = 0;
+            return;
+        }
+        let missing = Some(focused.map(|focus| focus.downgrade()));
+        if self.keyboard.missing != missing {
+            self.keyboard.missing = missing;
+            window.refresh();
+            return;
+        }
+        if self.keyboard.tries >= KEYBOARD_TRIES {
+            return;
+        }
+        let was_in_results = self.keyboard.in_results || self.owns_result_focus(window, cx);
+        let first = self.keyboard.tries == 0;
+        self.keyboard.tries += 1;
+        if !(first && was_in_results && self.results_open() && self.land_in_results(window, cx)) {
+            self.focus_editor = true;
+        }
         cx.notify();
     }
 
-    /// 开合之后安排键盘，在绘制前调用；这时上一帧的焦点位置还查得到。
-    pub(super) fn settle_result_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.results_open();
-        let pending = self.result_focus.take();
-        // 程序展开结果区时键盘可能正停在细栏上：细栏没了，跟着进结果区。
-        let bar_gone = self.results_bar_focus.is_focused(window) && self.result_layout() != ResultLayout::Collapsed;
-        if self.desk.pending_risks().is_some() {
+    /// 焦点记在结果区自己保管的控件上，不管它这一帧有没有画出来。
+    fn owns_result_focus(&self, window: &Window, cx: &App) -> bool {
+        [&self.plan_focus, &self.diagnostic_focus, &self.collapse_focus, &self.results_bar_focus].into_iter().any(|focus| focus.is_focused(window))
+            || self.grid_focus_handle(cx).is_focused(window)
+            || self.variable_inputs.values().any(|(input, ..)| gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window))
+    }
+
+    /// 用户从细栏展开了结果区：键盘进内容。里面没有可操作的东西时，编辑器里的键盘原地不动，
+    /// 否则落在收起按钮上，再按一次就收回去。
+    pub(super) fn enter_opened_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.enter_results) || !self.results_open() || self.desk.pending_risks().is_some() {
             return;
         }
-        if open && (pending == Some(ResultFocus::Enter) || bar_gone) {
-            self.focus_editor = false;
-            self.land_in_results(window, cx);
-        } else if !open && (bar_gone || (pending == Some(ResultFocus::Leave) && self.results_focus.contains_focused(window, cx))) {
-            self.focus_editor = true;
+        self.focus_editor = false;
+        let in_editor = self.result_layout() == ResultLayout::Normal
+            && self.desk.active_id().and_then(|id| self.editors.get(id)).is_some_and(|editor| editor.read(cx).is_focused(window, cx));
+        if !self.land_in_results(window, cx) && !in_editor {
+            window.focus(&self.collapse_focus, cx);
         }
     }
 
-    /// 键盘落进结果区：要填的变量、诊断或消息、执行计划、表格依次优先。里面没有可操作的内容时，
-    /// 编辑器里的键盘原地不动，否则落在收起按钮上。
-    pub(super) fn land_in_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 键盘落进结果区：要填的变量、诊断或消息、执行计划、表格依次优先。
+    /// 里面没有可操作的内容时不动键盘，返回 false。
+    pub(super) fn land_in_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.focus_first_variable(window, cx) {
-            return;
+            return true;
         }
         if self.desk.result_view() == ResultView::Messages {
             window.focus(&self.diagnostic_focus, cx);
-            return;
+            return true;
         }
         let engine = self.diagnostic_engine();
-        if let Some(result) = self.desk.shown_result() {
-            if diagnostic::derive_info(result, self.shown_statement_index(), &engine).is_some() {
-                window.focus(&self.diagnostic_focus, cx);
-                return;
-            }
-            let sent = result.sent_sql.as_deref().unwrap_or(&result.sql);
-            let plan = crate::query::plan::parse(&engine, sent, &result.columns, &result.rows).is_some();
-            if plan && self.plan_mode_now() != plan_view::PlanMode::Raw {
-                window.focus(&self.plan_focus, cx);
-                return;
-            }
-            if !result.columns.is_empty() && self.grid.update(cx, |grid, cx| grid.land_focus(cx)) {
-                return;
-            }
+        let Some(result) = self.desk.shown_result() else { return false };
+        if diagnostic::derive_info(result, self.shown_statement_index(), &engine).is_some() {
+            window.focus(&self.diagnostic_focus, cx);
+            return true;
         }
-        let in_editor = self.result_layout() == ResultLayout::Normal
-            && self.desk.active_id().and_then(|id| self.editors.get(id)).is_some_and(|editor| editor.read(cx).is_focused(window, cx));
-        if !in_editor {
-            window.focus(&self.collapse_focus, cx);
+        let sent = result.sent_sql.as_deref().unwrap_or(&result.sql);
+        let plan = crate::query::plan::parse(&engine, sent, &result.columns, &result.rows).is_some();
+        if plan && self.plan_mode_now() != plan_view::PlanMode::Raw {
+            window.focus(&self.plan_focus, cx);
+            return true;
         }
+        !result.columns.is_empty() && self.grid.update(cx, |grid, cx| grid.land_focus(cx))
     }
 
     /// 键盘给第一个要填的变量；没有变量时返回 false。

@@ -374,7 +374,6 @@ impl Workbench {
         let keyboard_owner = palette_owner.clone();
         let focus = cx.focus_handle().tab_stop(true);
         let child_subscriptions = vec![
-            cx.on_focus_lost(window, Self::recover_lost_focus),
             cx.observe(&query, |_, _, cx| cx.notify()),
             cx.observe(&admin, |_, _, cx| cx.notify()),
             cx.observe(&object_editor, |_, _, cx| cx.notify()),
@@ -3630,31 +3629,24 @@ impl Workbench {
         });
     }
 
-    /// 查询页上持有键盘的控件从界面上消失或变成不可用（运行换成停止、事务条收走、全屏切换重建结果头）：
-    /// 在结果区里的落到结果内容，其余回到编辑器。
-    fn recover_lost_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.active_query_context() {
+    /// 焦点所在的控件最近一帧画在工作台里。焦点没画出来时按键落到窗口根上，那里没有工作台的按键环境。
+    /// 内容区根节点本身是一个 Tab 停靠点，键盘停在上面也算。
+    pub(super) fn keyboard_on_screen(&self, window: &Window) -> bool {
+        window.context_stack().iter().any(|context| context.contains("Workbench"))
+    }
+
+    /// 每帧画完后核对一次查询页的键盘：焦点必须在画出来的控件上，规则见 `QueryPane::keep_keyboard_on_screen`。
+    /// 弹层、模态与覆盖式侧栏自己管键盘，开着时不插手。
+    fn keep_query_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_query_context()
+            || self.has_transient_overlay(cx)
+            || self.model.sidebar_overlay_open()
+            || self.object_editor.read(cx).is_open()
+        {
             return;
         }
-        let Some(container) = window.focus_lost_restore_target(cx) else { return };
-        let in_results = container == self.query.read(cx).results_focus_handle();
-        if !in_results && container != self.focus {
-            return;
-        }
-        // 等这一帧的控件真正释放再看。结果表格、计划与变量输入框自己保管焦点，执行时暂时不画，
-        // 重新画出来键盘还在：句柄活着就不动它。
-        let lost = window.focused(cx).map(|focus| focus.downgrade());
-        cx.defer_in(window, move |this, window, cx| {
-            let moved = window.focused(cx).is_some_and(|now| in_results || lost.and_then(|lost| lost.upgrade()) != Some(now));
-            if moved || !this.active_query_context() || this.has_transient_overlay(cx) {
-                return;
-            }
-            if in_results {
-                this.query.update(cx, |pane, cx| pane.request_results_focus(cx));
-            } else {
-                this.focus_query_editor(cx);
-            }
-        });
+        let drawn = self.keyboard_on_screen(window);
+        self.query.update(cx, |pane, cx| pane.keep_keyboard_on_screen(drawn, window, cx));
     }
 
     /// 从侧栏打开表、查询等工作项之后，真实键盘焦点跟过去：方向键与 Delete 随即作用于打开的内容。
@@ -4579,6 +4571,10 @@ impl Render for Workbench {
         // 下一帧仍能拿到交接，关闭窗口的判断也不会读到旧的运行标记。
         self.refresh_compare(cx);
         let root = self.render_root(window, cx);
+        if self.active_query_context() {
+            // 焦点画没画出来要等这一帧画完才知道。
+            cx.defer_in(window, Self::keep_query_keyboard);
+        }
         // 对象编辑器覆盖在当前页面上：它自己是一层模态，不替换下面的工作项。
         if self.object_editor.read(cx).is_open() {
             let editor = self.object_editor.clone();

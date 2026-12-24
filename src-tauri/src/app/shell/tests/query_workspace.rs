@@ -4,7 +4,7 @@ use super::*;
 use crate::app::views::query::ResultLayout;
 use crate::app::FocusTarget;
 
-fn layout(view: &gpui_kit::Entity<super::super::view::Workbench>, cx: &gpui_kit::App) -> ResultLayout {
+pub(super) fn layout(view: &gpui_kit::Entity<super::super::view::Workbench>, cx: &gpui_kit::App) -> ResultLayout {
     view.read(cx).query.read(cx).result_layout()
 }
 
@@ -348,10 +348,10 @@ fn an_open_context_menu_takes_the_keys_before_the_focused_grid(cx: &mut gpui_kit
     let _ = std::fs::remove_dir_all(dir);
 }
 
-type Shell = gpui_kit::Entity<super::super::view::Workbench>;
+pub(super) type Shell = gpui_kit::Entity<super::super::view::Workbench>;
 
 /// 键盘可用的工作台，打开一条绑定到 SQLite 夹具的查询，键盘在编辑器里。
-fn keyboard_query(cx: &mut gpui_kit::TestAppContext, sql: &str) -> (gpui_kit::AnyWindowHandle, Shell, std::path::PathBuf) {
+pub(super) fn keyboard_query(cx: &mut gpui_kit::TestAppContext, sql: &str) -> (gpui_kit::AnyWindowHandle, Shell, std::path::PathBuf) {
     let (window, view, dir) = sqlite_notes_workbench(cx, false);
     cx.update(crate::app::bind_keys);
     cx.update(|cx| crate::app::install_workbench_actions(cx, &view));
@@ -368,26 +368,26 @@ fn keyboard_query(cx: &mut gpui_kit::TestAppContext, sql: &str) -> (gpui_kit::An
 }
 
 /// 像真实窗口那样：事件的后续效果先跑完，再画一帧，焦点变化也跑完。
-fn frame(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) {
+pub(super) fn frame(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
     cx.run_until_parked();
 }
 
-fn press(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
+pub(super) fn press(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
     cx.update_window(window, |_, window, cx| window.press(key, cx)).unwrap();
     frame(cx, window);
     frame(cx, window);
 }
 
-fn click(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
+pub(super) fn click(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
     cx.update_window(window, |_, window, cx| window.click(id, cx)).unwrap();
     frame(cx, window);
     frame(cx, window);
 }
 
 /// 只用 Tab 走到某个控件。
-fn tab_to(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
+pub(super) fn tab_to(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
     for _ in 0..120 {
         if has_keyboard(cx, window, id) {
             return;
@@ -399,23 +399,23 @@ fn tab_to(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, 
 }
 
 /// 从当前位置往回走几个停靠点。共享按钮自己持有焦点，测试看不到它们的焦点绑定，只能按相邻位置走到。
-fn step_back(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, steps: usize) {
+pub(super) fn step_back(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, steps: usize) {
     for _ in 0..steps {
         cx.update_window(window, |_, window, cx| window.focus_prev(cx)).unwrap();
         frame(cx, window);
     }
 }
 
-fn has_keyboard(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) -> bool {
+pub(super) fn has_keyboard(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) -> bool {
     cx.update_window(window, |_, window, _| window.try_find(id).is_some_and(|element| element.focused() == Some(true))).unwrap()
 }
 
-fn editor_has_keyboard(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell) -> bool {
+pub(super) fn editor_has_keyboard(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell) -> bool {
     cx.update_window(window, |_, window, cx| view.read(cx).query_editor_focused(window, cx)).unwrap()
 }
 
 /// 键盘真的在编辑器里：焦点在，打的字也进了草稿。
-fn assert_typing_lands_in_the_editor(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, what: &str) {
+pub(super) fn assert_typing_lands_in_the_editor(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, what: &str) {
     assert!(editor_has_keyboard(cx, window, view), "{what}: 键盘回到编辑器");
     let before = cx.update(|cx| view.read(cx).query_editor_text(cx));
     cx.update_window(window, |_, window, cx| window.input(" ", cx)).unwrap();
@@ -428,7 +428,7 @@ fn idle_with_results(view: &super::super::view::Workbench, cx: &gpui_kit::App) -
     !pane.busy() && !pane.cell(0, 0, cx).is_empty() && pane.cell(0, 0, cx) != "未设置"
 }
 
-const SLOW_SQL: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 36000) SELECT count(*) FROM c a, c b";
+pub(super) const SLOW_SQL: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 36000) SELECT count(*) FROM c a, c b";
 
 /// 从运行下拉选“当前”“全部”：鼠标与键盘选完，键盘都回到编辑器；原来在侧栏也一样，被拒绝执行也一样。
 #[gpui_kit::test]
@@ -699,7 +699,7 @@ fn collapsing_the_results_returns_the_keyboard_from_any_control_inside(cx: &mut 
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 用户展开结果区：键盘落进内容，表格里有看得见的当前格；程序自动展开时留在编辑器。
+/// 从细栏展开结果区：键盘落进内容，表格里有看得见的当前格；在编辑器里按 Mod+J 或程序自动展开时留在编辑器。
 #[gpui_kit::test]
 fn opening_the_results_by_hand_lands_on_the_content(cx: &mut gpui_kit::TestAppContext) {
     let (window, view, dir) = keyboard_query(cx, "SELECT 1");
@@ -720,10 +720,15 @@ fn opening_the_results_by_hand_lands_on_the_content(cx: &mut gpui_kit::TestAppCo
         }
         cx.update_window(window, |_, window, cx| {
             assert_eq!(layout(&view, cx), ResultLayout::Normal, "{path}");
-            assert!(grid.contains_focused(window, cx), "{path}: 键盘在结果表格里");
-            assert_eq!(view.read(cx).query.read(cx).grid_focus_cell(cx), Some((0, 0)), "{path}: 有看得见的当前格");
+            if path != "mod-j" {
+                assert!(grid.contains_focused(window, cx), "{path}: 键盘在结果表格里");
+                assert_eq!(view.read(cx).query.read(cx).grid_focus_cell(cx), Some((0, 0)), "{path}: 有看得见的当前格");
+            }
         })
         .unwrap();
+        if path == "mod-j" {
+            assert_typing_lands_in_the_editor(cx, window, &view, "Mod+J 展开");
+        }
     }
     // 收起后再执行：结果区自动展开，键盘不离开编辑器。
     press(cx, window, "secondary-j");
