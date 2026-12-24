@@ -1,5 +1,6 @@
 //! PostgreSQL 的 SQL 语法：标识符引号、保留字、网格投影、语句超时与执行计划。
 
+use crate::adapters::query::{skip_group, skip_word, skip_words};
 use crate::adapters::{Lexis, SqlSyntax};
 use crate::query::functions::FunctionSig;
 use crate::query::plan::PlanNode;
@@ -13,6 +14,12 @@ impl SqlSyntax for PostgresSyntax {
 
     fn reserved_words(&self) -> &'static [&'static str] {
         RESERVED
+    }
+
+    /// 另有 `DISTINCT ON (表达式, …)`。
+    fn skip_select_modifiers<'a>(&self, list: &'a str) -> &'a str {
+        let rest = skip_words(list, &["ALL", "DISTINCT"]);
+        skip_word(list, "DISTINCT").and_then(|_| skip_word(rest, "ON")).and_then(skip_group).unwrap_or(rest)
     }
 
     /// 普通字符串不转义反斜杠（standard_conforming_strings 默认开），

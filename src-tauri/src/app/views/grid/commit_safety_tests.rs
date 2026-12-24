@@ -449,3 +449,19 @@ fn computed_columns_are_never_taken_for_the_source_columns() {
     assert!(grid.row_unlocated(0));
     assert_eq!(grid.readonly_reason(), "grid.status.unlocated");
 }
+
+/// 认得行数上限和修饰词，不等于把后面算出来的列当成原列；别的方言里同一个词是列名。
+#[test]
+fn modifiers_do_not_hide_a_computed_column() {
+    use super::unlock_parity_tests::editable_after_unlock;
+    for (engine, sql, editable) in [
+        ("sqlserver", "SELECT TOP 5 id, id AS label FROM orders", Some(vec!["id"])),
+        ("sqlserver", "SELECT DISTINCT TOP 5 PERCENT label AS id, label FROM orders", None),
+        ("mysql", "SELECT SQL_NO_CACHE id, 'x' AS label FROM orders", Some(vec!["id"])),
+        ("mysql", "SELECT HIGH_PRIORITY id, label FROM orders", Some(vec!["id", "label"])),
+        ("postgres", "SELECT high_priority id, label FROM orders", None),
+        ("sqlite", "SELECT top id, label FROM orders", None),
+    ] {
+        assert_eq!(editable_after_unlock(engine, sql), editable, "{engine}: {sql}");
+    }
+}

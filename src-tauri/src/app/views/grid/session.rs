@@ -576,6 +576,10 @@ pub struct SharedGrid {
     filters: Vec<FilterDraft>,
     /// 已应用的可视化条件（规范化后）：请求、本地筛选和"未应用"判定都以它为准。
     applied_filters: Vec<FilterDraft>,
+    /// 已读到的行是数据库按哪些可视化条件筛出来的：本地不再重筛，相等、大小比较以数据库的排序规则和类型为准。
+    served_filters: Vec<FilterDraft>,
+    /// 正在进行的读取带着的可视化条件；读取落地时转成 `served_filters`。
+    reading_filters: Vec<FilterDraft>,
     /// 当前正在编辑的筛选形态；切换它本身不读取。
     filter_mode: FilterMode,
     /// 直接 SQL 条件的草稿文本；与可视化草稿分开保存，互不覆盖。
@@ -1031,6 +1035,8 @@ impl SharedGrid {
             target_live: true,
             filters: Vec::new(),
             applied_filters: Vec::new(),
+            served_filters: Vec::new(),
+            reading_filters: Vec::new(),
             filter_mode: FilterMode::Visual,
             filter_sql: String::new(),
             generated_sql: String::new(),
@@ -1111,6 +1117,7 @@ impl SharedGrid {
         self.apply_pending_layout();
         self.source = rows.into_iter().map(Arc::new).collect();
         self.source.shrink_to_fit();
+        self.served_filters.clear();
         // 清理已离开当前页且未被暂存引用的大字段完整值缓存，避免翻页后内存持续上涨。
         if !self.full.is_empty() {
             let live_ids: HashSet<&str> = self
@@ -1157,6 +1164,7 @@ impl SharedGrid {
         self.apply_pending_layout();
         self.source = rows.into_iter().map(Arc::new).collect();
         self.source.shrink_to_fit();
+        self.served_filters = std::mem::take(&mut self.reading_filters);
         // 清理已离开当前页且未被暂存引用的大字段完整值缓存，避免翻页后内存持续上涨。
         if !self.full.is_empty() {
             let live_ids: HashSet<&str> = self
@@ -1284,6 +1292,7 @@ impl SharedGrid {
         self.find_scope = FindScope::Loaded;
         self.unverified = None;
         self.derived = derived_columns(&self.target.engine, sql, &columns);
+        self.served_filters.clear();
         // 新的结果集不是上一份结果的行：条件草稿和已应用来源一起清空，
         // 否则旧表达式会被当成这份结果的筛选条件。
         self.reset_filter_state();
@@ -1929,6 +1938,10 @@ impl SharedGrid {
                 // 生成结果与已应用表达式一致时，来源等价地回到可视化条件。
                 if self.applied == FilterSource::Sql && self.applied_sql.trim() == self.filter_sql.trim() {
                     self.applied = FilterSource::Visual;
+                    // 数据库执行的就是由这些条件生成的表达式。
+                    if !self.applied_sql.trim().is_empty() {
+                        self.served_filters = self.applied_filters.clone();
+                    }
                 }
                 self.filter_mode = FilterMode::Visual;
                 self.filter_hint = None;
@@ -2612,6 +2625,15 @@ impl SharedGrid {
         }
         // 没有 pending 时就是已应用来源：与导出、计数取的是同一个函数。
         self.applied_condition()
+    }
+
+    /// 一次读取发出去了：记下它带着的可视化条件，与 `page_request` 取的是同一份。
+    pub fn note_read(&mut self) {
+        self.reading_filters = match &self.pending_filter {
+            Some(pending) if pending.mode == FilterMode::Visual => pending.drafts.clone(),
+            None if self.applied == FilterSource::Visual => self.applied_filters.clone(),
+            _ => Vec::new(),
+        };
     }
 
     /// 读取请求。条件非法时返回原因：调用方不能发出这条查询，也不能清掉旧结果。
@@ -4541,6 +4563,9 @@ impl SharedGrid {
         if self.mode != GridMode::Table {
             return 0;
         }
+        // 新旧两批行都由数据库按它筛过的条件，才不用本地再筛。
+        let reading = std::mem::take(&mut self.reading_filters);
+        self.served_filters.retain(|draft| reading.contains(draft));
         let mut added = 0;
         let mut ids: HashSet<String> = self.source.iter().map(|row| row.id.clone()).collect();
         for row in rows {
@@ -4893,7 +4918,7 @@ impl SharedGrid {
         // 还在编辑、没有应用的草稿不改变可见行；非法条件也不改变可见行，
         // 否则一个漏填的上界会让整张表突然变空。
         let drafts: Vec<FilterDraft> = if visual {
-            self.applied_filters.iter().filter(|draft| self.compile_draft(draft).is_ok()).cloned().collect()
+            self.applied_filters.iter().filter(|draft| !self.served_filters.contains(draft) && self.compile_draft(draft).is_ok()).cloned().collect()
         } else {
             Vec::new()
         };
@@ -7064,7 +7089,7 @@ fn derived_columns(engine: &str, sql: &str, names: &[String]) -> HashSet<String>
         return all();
     }
     let code = crate::query::normalize_sql_code(engine, sql);
-    let Some(items) = select_items(&code) else { return all() };
+    let Some(items) = select_items(engine, &code) else { return all() };
     let stars = items.iter().filter(|item| item.is_star()).count();
     let plain = items.len() - stars;
     if stars > 1 || (stars == 0 && plain != names.len()) || plain > names.len() {
@@ -7126,9 +7151,11 @@ impl SelectItem {
 }
 
 /// 切开已规整的单表 SELECT 的列表部分；引号没配对或找不到 FROM 时返回 None。
-fn select_items(code: &str) -> Option<Vec<SelectItem>> {
+fn select_items(engine: &str, code: &str) -> Option<Vec<SelectItem>> {
     let mut items = vec![SelectItem::default()];
-    let mut chars = code.trim().get("SELECT".len()..)?.chars().peekable();
+    // DISTINCT、行数上限和修饰词不是列项的一部分，写法随方言不同。
+    let list = crate::adapters::query::select_items_text(engine, code.trim().get("SELECT".len()..)?);
+    let mut chars = list.chars().peekable();
     while let Some(ch) = chars.next() {
         let token = if ch.is_whitespace() {
             continue;
@@ -7166,10 +7193,6 @@ fn select_items(code: &str) -> Option<Vec<SelectItem>> {
             if text.eq_ignore_ascii_case("FROM") {
                 return Some(items);
             }
-            let first = items.len() == 1 && items[0].0.is_empty();
-            if first && (text.eq_ignore_ascii_case("DISTINCT") || text.eq_ignore_ascii_case("ALL")) {
-                continue;
-            }
             SelectToken::Name { text, quoted: false }
         } else {
             SelectToken::Other
@@ -7184,7 +7207,7 @@ fn editable_names(schema: &TableSchema, columns: &[String], proof: &TableProof) 
     columns.iter().filter(|name| schema.columns.iter().any(|column| column.name == name.as_str())).cloned().collect()
 }
 
-/// 本地在已读取行上复算同一条条件；NULL 不参与相等、范围和集合的命中，与 SQL 语义一致。
+/// 本地在已读取行上复算同一条条件（查询结果，或连接断开后新加的条件）；NULL 不参与相等、范围和集合的命中，与 SQL 语义一致。
 fn draft_matches(value: Option<&str>, column: Option<&GridColumn>, draft: &FilterDraft) -> bool {
     let numeric = column.is_some_and(|item| matches!(value_family(&item.type_name), ValueFamily::Integer | ValueFamily::Decimal | ValueFamily::Float));
     match draft.op.as_str() {
@@ -10656,6 +10679,44 @@ mod filter_model_tests {
         assert!(grid.applied_expression().is_none());
         assert_eq!(grid.filter_sql(), "");
         assert_eq!(grid.loaded_len(), 3);
+    }
+
+    /// 只有读取真的带着的条件才免去本地筛选：读取途中新加的、断开后新加的、续读时才带上的都不算。
+    #[test]
+    fn only_conditions_the_read_carried_skip_the_local_filter() {
+        let ids = |grid: &SharedGrid| grid.rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+        let land = |grid: &mut SharedGrid| {
+            let rows = vec![row_of("1", vec![Some("1"), Some("Ann")]), row_of("2", vec![Some("2"), Some("ANN")])];
+            let (columns, schema) = (grid.columns.clone(), grid.schema.clone());
+            grid.commit_applied_filter();
+            grid.replace_fetched(columns, rows, 0, None, true, schema);
+        };
+        let mut grid = customers();
+        grid.set_filter("name", "eq", "ann");
+        grid.apply_filters(true).unwrap();
+        grid.note_read();
+        land(&mut grid);
+        assert_eq!(ids(&grid), ["1", "2"], "数据库认定相等的行都在");
+        // 断开后再加一条：只能本地筛，且只筛这一条。
+        grid.set_filter("id", "eq", "2");
+        grid.apply_filters(false).unwrap();
+        assert_eq!(ids(&grid), ["2"]);
+        // 重新连上后续读带着两条，先前那批行仍没按第二条筛过。
+        grid.note_read();
+        grid.append_page(vec![row_of("5", vec![Some("5"), Some("ann")])], None, false);
+        assert_eq!(ids(&grid), ["2"]);
+
+        // 读取发出以后、落地之前条件变了：落地的行没有按新条件筛过。
+        let mut grid = customers();
+        grid.note_read();
+        grid.set_filter("name", "eq", "ANN");
+        land(&mut grid);
+        assert_eq!(ids(&grid), ["2"]);
+        // 查询结果只在本地筛：规则不变。
+        grid.show_query_sheet("SELECT name FROM customers", vec!["name".into()], vec![vec![Some("Ann".into())], vec![Some("ANN".into())]], false, None);
+        grid.set_filter("name", "eq", "ANN");
+        grid.apply_filters(false).unwrap();
+        assert_eq!(grid.loaded_len(), 1);
     }
 
     #[test]

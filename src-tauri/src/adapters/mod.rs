@@ -298,6 +298,12 @@ pub trait SqlSyntax: Sync {
         format!("SELECT * FROM {table} LIMIT {limit};")
     }
 
+    /// 跳过 SELECT 与第一个列项之间的限定写法（DISTINCT、行数上限、优化修饰词），返回列项部分。
+    /// `list` 是 SELECT 之后的文本，注释已去掉。写法认不全时停在认得的地方，不猜。
+    fn skip_select_modifiers<'a>(&self, list: &'a str) -> &'a str {
+        query::skip_words(list, &["ALL", "DISTINCT"])
+    }
+
     /// 该方言的保留字（大小写不敏感）。
     fn is_reserved(&self, name: &str) -> bool {
         let upper = name.to_ascii_uppercase();

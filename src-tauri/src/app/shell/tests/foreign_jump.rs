@@ -32,6 +32,13 @@ fn library(cx: &mut gpui_kit::TestAppContext) -> (std::path::PathBuf, gpui_kit::
                         "CREATE TABLE lines (id INTEGER PRIMARY KEY, region TEXT, order_id INTEGER, FOREIGN KEY (region, order_id) REFERENCES orders(region, id))",
                         "INSERT INTO orders VALUES ('eu', 1, 10), ('eu', 2, 20), ('us', 1, 30)",
                         "INSERT INTO lines VALUES (1, 'us', 1), (2, 'eu', NULL)",
+                        // 相等由列的排序规则决定：大小写、尾随空格不同的值也是同一个。
+                        "CREATE TABLE regions (code TEXT COLLATE NOCASE PRIMARY KEY, name TEXT COLLATE RTRIM UNIQUE)",
+                        "INSERT INTO regions VALUES ('eu', 'Europe'), ('us', 'America')",
+                        "CREATE TABLE shops (id INTEGER PRIMARY KEY, code TEXT REFERENCES regions(code), region_name TEXT REFERENCES regions(name))",
+                        "INSERT INTO shops VALUES (1, 'EU', 'Europe  '), (2, 'zz', NULL)",
+                        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE, label TEXT COLLATE RTRIM, price REAL)",
+                        "INSERT INTO items VALUES (1, 'eu', 'box  ', 10), (2, 'EU', 'box', 10.5), (3, 'us', 'bag', 20), (4, NULL, NULL, NULL)",
                     ] {
                         sqlx::query(sql).execute(&pool).await.unwrap();
                     }
@@ -276,4 +283,122 @@ fn a_closed_connection_leaves_a_next_step(cx: &mut gpui_kit::TestAppContext) {
     assert!(on_screen(cx, window, "grid-fk-return"), "仍能回去");
     assert!(on_screen(cx, window, "grid-retry") || on_screen(cx, window, "grid-read-error"), "失败有下一步");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 数据库按列的排序规则认定的引用，本地不能再逐字节比一遍，把读回来的记录滤掉。
+#[gpui_kit::test]
+fn a_reference_the_database_accepts_is_found_whatever_its_spelling(cx: &mut gpui_kit::TestAppContext) {
+    for (arrow, landed) in [("grid-cell-jump-0-2", (0, 0)), ("grid-cell-jump-0-3", (0, 1))] {
+        let cx = &mut cx.new_app();
+        let (dir, window, view) = library(cx);
+        let _shops = open_table(cx, window, &view, "shops");
+        click(cx, window, arrow);
+        let regions = settle(cx, window, &view);
+        assert_eq!(sheet(cx, &regions), ("regions".to_owned(), vec!["eu".to_owned()], Some(landed)), "{arrow}");
+        let missing = i18n::text(cx.update(|cx| view.read(cx).model.locale()), "grid.fk.notFound");
+        assert!(!cx.update(|cx| regions.read(cx).notice_text().contains(&missing)), "{arrow}: 记录在，不能说它没了");
+        click(cx, window, "grid-fk-return");
+        settle(cx, window, &view);
+        // 服务器真的没有这条记录时才这么说。
+        click(cx, window, "grid-cell-jump-1-2");
+        let regions = settle(cx, window, &view);
+        assert!(sheet(cx, &regions).1.is_empty());
+        assert!(cx.update(|cx| regions.read(cx).notice_text().contains(&missing)));
+        super::close_window(cx, window);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn ids(cx: &mut gpui_kit::TestAppContext, pane: &gpui_kit::Entity<GridPane>) -> Vec<String> {
+    sheet(cx, pane).1
+}
+
+/// 表数据的条件由数据库执行：读回来的行原样显示，之后的重排、暂存也不再按字节重筛。
+#[gpui_kit::test]
+fn conditions_the_database_ran_are_not_run_again_on_the_rows(cx: &mut gpui_kit::TestAppContext) {
+    let (dir, window, view) = library(cx);
+    let items = open_table(cx, window, &view, "items");
+    for (column, op, value, second, values, expected) in [
+        ("code", "eq", "Eu", "", "", vec!["1", "2"]),
+        ("code", "ne", "EU", "", "", vec!["3"]),
+        ("code", "in", "", "", "Eu", vec!["1", "2"]),
+        ("code", "gt", "EU", "", "", vec!["3"]),
+        ("code", "between", "EA", "EZ", "", vec!["1", "2"]),
+        ("label", "eq", "box", "", "", vec!["1", "2"]),
+        ("price", "eq", "10", "", "", vec!["1"]),
+        ("price", "in", "", "", "10, 20", vec!["1", "3"]),
+    ] {
+        let what = format!("{column} {op} {value}{values}");
+        cx.update(|cx| {
+            items.update(cx, |pane, cx| {
+                pane.with_session(|grid| {
+                    grid.clear_filters();
+                    grid.set_filter_full(column, op, value, second, values);
+                });
+                pane.apply_filters(cx).unwrap();
+            });
+        });
+        settle(cx, window, &view);
+        assert_eq!(ids(cx, &items), expected, "{what}");
+        cx.update(|cx| items.update(cx, |pane, _| pane.with_session(|grid| grid.set_sort("id", false))));
+        assert_eq!(ids(cx, &items), expected, "{what}: 本地重排之后");
+        cx.update(|cx| items.update(cx, |pane, _| pane.with_session(|grid| grid.clear_sort())));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 条件写成 SQL 应用，再换回等价的可视化条件：行还是数据库筛出来的那些。
+#[gpui_kit::test]
+fn the_same_condition_as_sql_and_back_keeps_the_rows(cx: &mut gpui_kit::TestAppContext) {
+    let (dir, window, view) = library(cx);
+    let items = open_table(cx, window, &view, "items");
+    filter(cx, &items, "code", "Eu");
+    settle(cx, window, &view);
+    click(cx, window, "grid-filter-mode-sql");
+    cx.update(|cx| items.update(cx, |pane, cx| pane.apply_filters(cx).unwrap()));
+    settle(cx, window, &view);
+    assert_eq!(ids(cx, &items), ["1", "2"]);
+    click(cx, window, "grid-filter-mode-visual");
+    cx.update(|cx| items.update(cx, |pane, _| pane.with_session(|grid| grid.set_sort("id", false))));
+    assert_eq!(ids(cx, &items), ["1", "2"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 筛选与重读都不丢未提交的修改和新增行；连接断开后新加的条件只能在本地筛，数据库筛过的那条不重来。
+#[gpui_kit::test]
+fn staged_work_survives_filtered_reads_and_offline_conditions_stay_local(cx: &mut gpui_kit::TestAppContext) {
+    let (dir, window, view) = library(cx);
+    let items = open_table(cx, window, &view, "items");
+    cx.update(|cx| {
+        items.update(cx, |pane, cx| {
+            assert!(pane.stage_cell(2, 2, "改名"), "us 那一行随后被筛掉");
+            let _ = pane.command("grid-insert", cx);
+        });
+    });
+    let staged = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| items.update(cx, |pane, _| pane.with_session(|grid| grid.staged_count())));
+    assert_eq!(staged(cx), 2);
+    filter(cx, &items, "code", "Eu");
+    settle(cx, window, &view);
+    assert_eq!((ids(cx, &items), staged(cx)), (vec!["1".to_owned(), "2".to_owned()], 2));
+    cx.update(|cx| items.update(cx, |pane, cx| {
+        assert!(pane.stage_cell(0, 1, "uk"), "改成不再符合条件的值");
+        let _ = pane.command("grid-refresh", cx);
+    }));
+    settle(cx, window, &view);
+    assert_eq!((ids(cx, &items), staged(cx)), (vec!["1".to_owned(), "2".to_owned()], 3));
+
+    cx.update(|cx| view.read(cx).services.connections.disconnect("notes"));
+    filter(cx, &items, "label", "box");
+    frame(cx, window);
+    assert_eq!((ids(cx, &items), staged(cx)), (vec!["2".to_owned()], 3), "新条件按已读到的文字筛，原来那条不重筛");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn filter(cx: &mut gpui_kit::TestAppContext, pane: &gpui_kit::Entity<GridPane>, column: &str, value: &str) {
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| {
+            pane.with_session(|grid| grid.set_filter(column, "eq", value));
+            pane.apply_filters(cx).unwrap();
+        });
+    });
 }

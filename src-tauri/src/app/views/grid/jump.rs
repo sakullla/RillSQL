@@ -148,7 +148,8 @@ impl GridPane {
     pub(super) fn settle_landing(&mut self, cx: &mut Context<Self>) {
         match self.landing.take() {
             Some(Landing::Key(column)) => {
-                if self.session.loaded_len() == 0 {
+                // 只有数据库确实没有返回行，才能说这条记录不在了。
+                if self.session.source_len() == 0 {
                     self.set_error_notice(i18n::text(self.locale, "grid.fk.notFound"));
                     return;
                 }

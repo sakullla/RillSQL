@@ -1,6 +1,7 @@
 //! MySQL 家族（MySQL 与 MariaDB 共用）的 SQL 语法：标识符引号、保留字、网格投影、
 //! 词法、库切换、语句超时与执行计划。两者只在超时变量与计划格式上不同。
 
+use crate::adapters::query::skip_words;
 use crate::adapters::{Lexis, SqlSyntax};
 use crate::query::exec::DatabaseGate;
 use crate::query::functions::FunctionSig;
@@ -12,6 +13,12 @@ pub(in crate::adapters) struct MysqlSyntax {
 
 pub(in crate::adapters) const MYSQL_SYNTAX: MysqlSyntax = MysqlSyntax { mariadb: false };
 pub(in crate::adapters) const MARIADB_SYNTAX: MysqlSyntax = MysqlSyntax { mariadb: true };
+
+/// SELECT 与列项之间允许出现的修饰词。
+const SELECT_MODIFIERS: &[&str] = &[
+    "ALL", "DISTINCT", "DISTINCTROW", "HIGH_PRIORITY", "STRAIGHT_JOIN", "SQL_SMALL_RESULT", "SQL_BIG_RESULT", "SQL_BUFFER_RESULT",
+    "SQL_CACHE", "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS",
+];
 
 impl SqlSyntax for MysqlSyntax {
     /// MySQL/MariaDB 用反引号，内部反引号加倍。
@@ -25,6 +32,11 @@ impl SqlSyntax for MysqlSyntax {
 
     fn allows_dollar(&self) -> bool {
         true
+    }
+
+    /// 除 DISTINCT 外还有一组可任意组合的优化与缓存修饰词。
+    fn skip_select_modifiers<'a>(&self, list: &'a str) -> &'a str {
+        skip_words(list, SELECT_MODIFIERS)
     }
 
     /// MySQL 词法把 `_binary`、`_utf8mb4` 等读作字符集引导符；下划线开头一律加引号。

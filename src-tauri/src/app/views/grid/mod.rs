@@ -4496,6 +4496,7 @@ impl GridPane {
             self.count_scope = None;
         }
         self.session.token = self.session.token.saturating_add(1);
+        self.session.note_read();
         let token = self.session.token;
         self.scheduled = token;
         let services = Arc::clone(&self.services);
@@ -9248,6 +9249,8 @@ mod commit_safety_tests;
 mod record_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unlock_parity_tests;
 
 #[cfg(test)]
 mod pane_tests {

@@ -3,6 +3,7 @@
 
 use std::sync::OnceLock;
 
+use crate::adapters::query::{skip_group, skip_word, skip_words};
 use crate::adapters::{Lexis, SqlSyntax};
 use crate::query::exec::CappedSql;
 use crate::query::functions::FunctionSig;
@@ -23,6 +24,19 @@ impl SqlSyntax for SqlserverSyntax {
     /// T-SQL 没有 LIMIT，取前几行用 TOP。
     fn select_first_rows(&self, table: &str, limit: usize) -> String {
         format!("SELECT TOP {limit} * FROM {table};")
+    }
+
+    /// `[ALL | DISTINCT] [TOP n | TOP (表达式) [PERCENT] [WITH TIES]]`。
+    fn skip_select_modifiers<'a>(&self, list: &'a str) -> &'a str {
+        let rest = skip_words(list, &["ALL", "DISTINCT"]);
+        let Some(count) = skip_word(rest, "TOP") else { return rest };
+        let after = skip_group(count).or_else(|| {
+            let after = count.trim_start().trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+            (after.len() < count.trim_start().len()).then_some(after)
+        });
+        let Some(after) = after else { return rest };
+        let after = skip_word(after, "PERCENT").unwrap_or(after);
+        skip_word(after, "WITH").and_then(|with| skip_word(with, "TIES")).unwrap_or(after)
     }
 
     fn national_prefix(&self) -> &'static str {

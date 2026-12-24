@@ -66,6 +66,60 @@ pub fn lexis_named(engine: &str) -> Lexis {
     syntax_named(engine).map(|syntax| syntax.lexis()).unwrap_or(Lexis::UNKNOWN)
 }
 
+/// SELECT 列表去掉开头的限定写法（见 [`SqlSyntax::skip_select_modifiers`]）；未知引擎按标准 SQL。
+pub fn select_items_text<'a>(engine: &str, list: &'a str) -> &'a str {
+    syntax_named(engine).unwrap_or(&NoSqlSyntax).skip_select_modifiers(list)
+}
+
+/// 去掉开头的一个词（大小写不敏感，须是完整的词）。
+pub(in crate::adapters) fn skip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let text = text.trim_start();
+    let rest = text.get(word.len()..)?;
+    let whole = !rest.starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#'));
+    (whole && text[..word.len()].eq_ignore_ascii_case(word)).then_some(rest)
+}
+
+/// 去掉开头连续出现的这些词。后面紧跟逗号、点、AS 或 FROM 的是同名的列，不去。
+pub(in crate::adapters) fn skip_words<'a>(mut text: &'a str, words: &[&str]) -> &'a str {
+    while let Some(rest) = words.iter().find_map(|word| skip_word(text, word)) {
+        if rest.trim_start().starts_with([',', '.']) || skip_word(rest, "AS").is_some() || skip_word(rest, "FROM").is_some() {
+            break;
+        }
+        text = rest;
+    }
+    text
+}
+
+/// 去掉开头的一对括号及其内容；引号里的括号不算。没有括号或没配对时为 None。
+pub(in crate::adapters) fn skip_group(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let close = if ch == '\'' { Some(ch) } else { super::identifier_quote_close(ch) };
+        if let Some(close) = close {
+            loop {
+                if chars.next()?.1 == close && chars.next_if(|(_, next)| *next == close).is_none() {
+                    break;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(&text[at + 1..]);
+        }
+    }
+    None
+}
+
 /// 引擎 id 的方言副作用词（见 [`SqlSyntax::side_effect_words`]）。
 /// 未知引擎保守地取所有方言的并集。
 pub fn side_effect_words_named(engine: &str) -> Vec<&'static str> {
@@ -232,6 +286,42 @@ pub fn error_code(message: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod select_modifier_tests {
+    use super::select_items_text;
+
+    #[test]
+    fn each_dialect_skips_only_its_own_modifiers() {
+        for (engine, list, items) in [
+            ("sqlserver", " TOP 10 id FROM t", "id FROM t"),
+            ("sqlserver", " TOP 10* FROM t", "* FROM t"),
+            ("sqlserver", " TOP (10) id FROM t", "id FROM t"),
+            ("sqlserver", " TOP(@n * (2 + 1)) PERCENT WITH TIES id FROM t", "id FROM t"),
+            ("sqlserver", " DISTINCT TOP (SELECT COUNT(*) FROM [a)]]b]) id FROM t", "id FROM t"),
+            ("sqlserver", " DISTINCT TOP 5 PERCENT id FROM t", "id FROM t"),
+            ("sqlserver", " TOP 5 WITH TIES id FROM t", "id FROM t"),
+            // 数量认不出来或括号没配对：原样留下，不猜。
+            ("sqlserver", " TOP id FROM t", "TOP id FROM t"),
+            ("sqlserver", " TOP (5 id FROM t", "TOP (5 id FROM t"),
+            ("sqlserver", " topic FROM t", "topic FROM t"),
+            ("mysql", " DISTINCT SQL_CALC_FOUND_ROWS STRAIGHT_JOIN id FROM t", "id FROM t"),
+            ("mariadb", " HIGH_PRIORITY SQL_CACHE id FROM t", "id FROM t"),
+            ("mysql", " sql_no_cache, id FROM t", "sql_no_cache, id FROM t"),
+            ("mysql", " SQL_NO_CACHE sql_cache AS id FROM t", "sql_cache AS id FROM t"),
+            ("mysql", " sql_buffer_result.id FROM t", "sql_buffer_result.id FROM t"),
+            ("postgres", " DISTINCT ON (a, lower(b || ')')) id FROM t", "id FROM t"),
+            ("postgres", " ALL id FROM t", "id FROM t"),
+            // 别的方言里这些是列名加别名。
+            ("postgres", " high_priority id FROM t", "high_priority id FROM t"),
+            ("sqlite", " top id FROM t", "top id FROM t"),
+            ("sqlite", " DISTINCT id FROM t", "id FROM t"),
+            ("unknown", " DISTINCT id FROM t", "id FROM t"),
+        ] {
+            assert_eq!(select_items_text(engine, list).trim_start(), items, "{engine}: {list}");
+        }
+    }
 }
 
 #[cfg(test)]
