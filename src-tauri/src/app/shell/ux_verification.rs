@@ -10,6 +10,7 @@
 //!   多语句结果/消息、错误诊断、取消摘要、表数据暂存/提交失败/关闭确认、结果来源/草稿变化；
 //! - 主题：四套预设 × 1360/760 × 中英文代表性单元，浅/深模式都覆盖，逐项检查五个代表面；
 //! - 密度：Compact/Standard/Relaxed × 1360/760 × 中英文代表性单元；
+//! - 页面基线：其余页面与接近样稿的查询、表数据，1360 中文深浅色两格，另有 760 英文与 640 中文各一格；
 //! - 焦点/键盘：中英文与标准/紧凑档的四个基础格，合成事件验目标选择器、页签、搜索、错误详情、
 //!   密码框陷阱、覆盖侧栏关闭、二级页返回和结果动作可达。
 //!
@@ -123,11 +124,15 @@ enum Scenario {
     FocusResultActions,
     FocusSecondaryReturn,
     FocusOverlaySidebar,
+    Page(&'static str),
 }
 
 struct UxFixture {
     services: Arc<AppServices>,
     rows: Vec<ConnectionRecord>,
+    /// 夹具里真实打开着的连接。
+    connected: &'static [&'static str],
+    history_file: PathBuf,
 }
 
 fn ux_fixture(data: &Path) -> UxFixture {
@@ -237,7 +242,7 @@ fn ux_fixture(data: &Path) -> UxFixture {
         let _ = tx.send((services, rows));
     });
     let (services, rows) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("ux fixture");
-    UxFixture { services, rows }
+    UxFixture { services, rows, connected: &["shop-main", "demo-uat"], history_file: data.join("query-history.sqlite") }
 }
 
 fn base_cells() -> Vec<UxCell> {
@@ -312,8 +317,9 @@ fn seed_model(view: &mut Workbench, fixture: &UxFixture) {
     view.model.welcome.has_connections = true;
     view.model.connections.status.clear();
     view.model.connections.failure_kinds.clear();
-    view.model.connections.status.insert("shop-main".into(), LinkStatus::Connected);
-    view.model.connections.status.insert("demo-uat".into(), LinkStatus::Connected);
+    for id in fixture.connected {
+        view.model.connections.status.insert((*id).to_owned(), LinkStatus::Connected);
+    }
 }
 
 fn has_cjk(text: &str) -> bool {
@@ -1887,6 +1893,7 @@ async fn run_scenario(
         Scenario::FocusResultActions => focus_result_actions(cx, window, view, out, stem, cell).await,
         Scenario::FocusSecondaryReturn => focus_secondary_return(cx, window, view, out, stem, cell).await,
         Scenario::FocusOverlaySidebar => focus_overlay_sidebar(cx, window, view, out, stem, cell).await,
+        Scenario::Page(name) => pages::run(name, cx, window, view, fixture, out, stem, cell).await,
     }
 }
 
@@ -1989,7 +1996,9 @@ fn workspace_core_ux_offscreen_matrix() {
     let only = std::env::var("RILLSQL_UX_ONLY").ok();
 
     let fixture = ux_fixture(&data);
-    let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+    let page_fixture = pages::fixture(&data);
+    // None 表示矩阵没有跑到结尾：事件循环提前结束也算失败，不会当成零失败通过。
+    let failures = Arc::new(Mutex::new(None::<Vec<String>>));
     let failures_sink = Arc::clone(&failures);
     let out_for_run = out.clone();
     let only_for_run = only.clone();
@@ -2084,11 +2093,27 @@ fn workspace_core_ux_offscreen_matrix() {
                 }
             }
 
+            for cell in pages::cells() {
+                for (name, _) in pages::SCENES {
+                    let stem = format!("ux-page-{name}_{}", cell.tag());
+                    if skip(&stem) {
+                        continue;
+                    }
+                    println!("UX RUN {stem}");
+                    let result = run_case(cx, &page_fixture, &out_for_run, &stem, cell, Scenario::Page(name)).await;
+                    let _ = record(stem, 1, result, &mut report_lines);
+                }
+            }
+
             let files = UX_FILES.load(Ordering::Relaxed);
+            let page_runs = (pages::cells().len() * pages::SCENES.len()) as u32;
             let base_count = base_scenario_list().len();
             let base_shots: u32 = base_scenario_list().iter().map(|(_, _, count)| count).sum();
-            let expected_scenarios = (base_cells().len() * base_count) as u32 + 32 + 24 + 26;
-            let expected_shots = base_cells().len() as u32 * base_shots + 32 + 24 + 30;
+            let expected_scenarios = (base_cells().len() * base_count) as u32 + 32 + 24 + 26 + page_runs;
+            let expected_shots = base_cells().len() as u32 * base_shots + 32 + 24 + 30 + page_runs;
+            if let Some(filter) = only_for_run.as_deref().filter(|_| scenarios == 0) {
+                failures.push(format!("RILLSQL_UX_ONLY={filter} 没有匹配任何场景"));
+            }
             if only_for_run.is_none() {
                 if scenarios != expected_scenarios {
                     failures.push(format!("场景运行次数不对：{scenarios}，期望 {expected_scenarios}"));
@@ -2120,7 +2145,7 @@ fn workspace_core_ux_offscreen_matrix() {
             report.push_str("# Native UX verification matrix report\n\n");
             report.push_str("Evidence kind: real Windows GPUI renderer, hidden window (`show: false`, `focus: false`), synthetic in-window events, offscreen `render_to_image` pixels written as PNG and read back for parity. No desktop focus, system keyboard/mouse, or real screen capture.\n\n");
             report.push_str("Fixture: isolated SQLite files + synthetic data with generic names only (`shop-main`, `demo-uat`, `pg-demo`, `customers`, `orders`, `order-1`...).\n\n");
-            report.push_str(&format!("Matrix: base 4 widths (640/760/900/1360) x 2 locales (zh/en) = 8 cells x {base_count} scenarios; 4 themes x 4 representative cells (1360/760 zh/en, light/dark) x 5 representative surfaces; 3 densities x 4 representative cells x 5 representative surfaces; focus/keyboard matrix in 4 cells (zh/en, compact/standard).\n\n"));
+            report.push_str(&format!("Matrix: base 4 widths (640/760/900/1360) x 2 locales (zh/en) = 8 cells x {base_count} scenarios; 4 themes x 4 representative cells (1360/760 zh/en, light/dark) x 5 representative surfaces; 3 densities x 4 representative cells x 5 representative surfaces; focus/keyboard matrix in 4 cells (zh/en, compact/standard); page baseline {} scenes x {} cells (1360 zh light/dark, 760 en dark, 640 zh light) on in-process SQLite files and loopback Redis/MongoDB stand-ins.\n\n", pages::SCENES.len(), pages::cells().len()));
             report.push_str(&format!(
                 "Counts: scenarios={scenarios} passed={passed} shots={shots} files={files} failures={}\n\n",
                 failures.len()
@@ -2139,24 +2164,33 @@ fn workspace_core_ux_offscreen_matrix() {
                 eprintln!("UX FAIL 无法写入报告：{error}");
                 failures.push(format!("无法写入报告：{error}"));
             }
-            // 关闭合成连接、查询历史连接与保活窗口，让隔离数据文件的句柄释放后再清理目录。
-            fixture.services.connections.disconnect("shop-main");
-            fixture.services.connections.disconnect("demo-uat");
-            let old_history = {
-                let mut guard = fixture.services.query.lock_history_for_test().await;
-                guard.take()
-            };
-            drop(old_history);
-            let _ = keepalive_window.update(cx, |_, window, _| window.remove_window());
-            drop(keepalive_view);
+            // 保活窗口一关事件循环就可能结束，结果必须先交出去。
+            *failures_sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(failures);
+            // 关闭合成连接与查询历史连接，让隔离数据文件的句柄释放后再清理目录；保活窗口最后关。
+            for fixture in [&fixture, &page_fixture] {
+                for id in fixture.connected {
+                    fixture.services.connections.disconnect(id);
+                }
+                let old_history = {
+                    let mut guard = fixture.services.query.lock_history_for_test().await;
+                    guard.take()
+                };
+                drop(old_history);
+            }
             drop(fixture);
+            drop(page_fixture);
             crate::app::shell::tests::t9_wait(cx, 80).await;
-            failures_sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(failures);
+            drop(keepalive_view);
+            let _ = keepalive_window.update(cx, |_, window, _| window.remove_window());
             cx.update(|cx| cx.quit());
         })
         .detach();
     });
-    let failures = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let failures = failures
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .unwrap_or_else(|| vec!["矩阵没有跑到结尾，事件循环提前结束".to_owned()]);
     if marker.exists() {
         for _ in 0..40 {
             if !data.exists() {
@@ -2178,5 +2212,1119 @@ fn workspace_core_ux_offscreen_matrix() {
         failures.len(),
         failures.join(" | ")
     );
+}
+
+/// 其余页面的离屏场景：欢迎、连接、概览、结构、对象编辑、关系图、对比、历史、管理、Redis、MongoDB、
+/// 命令面板、快捷键面板与设置各分区，另有接近样稿的多列多行查询与表数据。
+///
+/// 数据全部来自隔离目录里的 SQLite 文件，以及本进程在 127.0.0.1 随机端口上应答的 Redis / MongoDB 替身，
+/// 不需要真实服务器。MySQL、PostgreSQL 专有的内容（例程、事件、序列）直接装进会话状态。
+mod pages {
+use std::collections::BTreeMap;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+
+use mongodb::bson::{doc, Bson, Document};
+
+use super::*;
+use crate::app::shell::model::DraftField;
+use crate::app::shell::tests::{t9_plan_statement, t9_wait};
+use crate::app::views::admin::{EventChoice, SequenceChoice};
+use crate::app::views::object_editor::EditorRequest;
+use crate::app::views::overview::OverviewLoad;
+use crate::app::views::structure::Section;
+use crate::catalog::hierarchy::{connection_node_id, database_node_id, group_node_id};
+use crate::catalog::model::ObjectKind;
+use crate::catalog::objects::ObjectDetail;
+use crate::connections::model::TlsMode;
+
+const ORDERS_SPEC: &str = "shop-main|shop-main|main||orders|sqlite|dev";
+const CUSTOMERS_SPEC: &str = "shop-main|shop-main|main||customers|sqlite|dev";
+const SHOP_SCOPE: &str = "shop-main|shop-main|main||main|sqlite|dev";
+const CITY_SQL: &str = "-- 近 30 天各城市的成交额\nSELECT c.city, COUNT(*) AS orders, ROUND(SUM(o.amount), 2) AS total,\n       MAX(o.note) AS last_note, MAX(o.created_at) AS last_order_at\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nWHERE o.created_at >= '2026-11-24'\nGROUP BY c.city\nORDER BY total DESC;";
+
+/// 场景名与必须出现在画面里的控件；每个场景恰好一张图。
+pub(super) const SCENES: &[(&str, &[&str])] = &[
+    ("welcome-first-run", &["welcome-page", "welcome-card-new-conn"]),
+    ("welcome-recent", &["welcome-page", "wide:welcome-work-tabs"]),
+    ("connections-list", &["connections-page", "conn-layout-board"]),
+    ("connections-detail", &["connections-page", "wide:conn-detail"]),
+    ("connections-form", &["conn-modal"]),
+    ("overview-objects", &["overview-page", "overview-header"]),
+    ("structure-columns", &["structure-pane", "structure-table-head"]),
+    ("structure-indexes", &["structure-pane", "structure-table-head"]),
+    ("structure-foreign-keys", &["structure-pane", "structure-incoming-fks"]),
+    ("structure-ddl", &["structure-pane", "structure-copy-ddl"]),
+    ("structure-create", &["structure-pane"]),
+    ("object-editor-procedure", &["object-editor-header", "object-editor-body"]),
+    ("object-editor-event", &["object-editor-header"]),
+    ("object-editor-trigger", &["object-editor-header", "object-editor-body"]),
+    ("object-editor-load-failed", &["object-editor-header", "object-editor-detail-error"]),
+    ("diagram", &["diagram-board"]),
+    ("compare-pick", &["compare-back", "compare-sources"]),
+    ("compare-structure", &["compare-back", "compare-structure"]),
+    ("compare-data", &["compare-back", "compare-data-rows-table"]),
+    ("history-runs", &["history-runs", "history-saved"]),
+    ("history-saved", &["history-runs", "history-saved"]),
+    ("admin-sqlite", &["admin-refresh", "admin-vacuum"]),
+    ("admin-postgres", &["admin-refresh", "admin-sequence"]),
+    ("redis-keys", &["redis-pane", "wide:redis-keys", "redis-value"]),
+    ("redis-console", &["redis-pane", "redis-console"]),
+    ("redis-slowlog", &["redis-pane", "redis-diag-slowlog"]),
+    ("redis-info", &["redis-pane", "redis-diag-info"]),
+    ("redis-bigkeys", &["redis-pane", "redis-diag-bigkeys"]),
+    ("redis-clients", &["redis-pane", "redis-diag-clients"]),
+    ("redis-pubsub", &["redis-pane", "redis-pubsub-messages"]),
+    ("mongo-documents", &["mongo-pane", "mongo-doc-table"]),
+    ("mongo-insert", &["mongo-pane"]),
+    ("palette-all", &["palette", "palette-list"]),
+    ("palette-objects", &["palette", "palette-list"]),
+    ("shortcuts", &["palette"]),
+    ("settings-appearance", &["settings-page", "settings-group-appearance"]),
+    ("settings-data", &["settings-page", "settings-group-data"]),
+    ("settings-editor", &["settings-page", "settings-group-snippets"]),
+    ("settings-local", &["settings-page"]),
+    ("query-blank", &["context-bar", "query-editor"]),
+    ("query-results-rich", &["context-bar", "query-grid"]),
+    ("query-error", &["context-bar", "query-diagnostic-card"]),
+    ("query-plan", &["context-bar"]),
+    ("table-rich", &["context-bar", "grid-footer"]),
+    ("table-record", &["context-bar", "grid-footer"]),
+    ("table-staged", &["context-bar", "grid-staged-summary"]),
+    ("table-filtered", &["context-bar", "grid-footer"]),
+    ("table-no-match", &["context-bar", "grid-search"]),
+    ("exchange-export", &["exchange-export-card"]),
+];
+
+/// 页面基线格：1360 宽中文深浅色是改造前后的对照图，另两格守住窄窗与英文。
+pub(super) fn cells() -> [UxCell; 4] {
+    let preset = ThemePreset::Studio;
+    [
+        UxCell { locale: "zh", width: 1360., height: 900., density: "standard", preset, dark: false },
+        UxCell { locale: "zh", width: 1360., height: 900., density: "standard", preset, dark: true },
+        UxCell { locale: "en", width: 760., height: 860., density: "standard", preset, dark: true },
+        UxCell { locale: "zh", width: 640., height: 820., density: "standard", preset, dark: false },
+    ]
+}
+
+// ---------------------------------------------------------------- SQLite 夹具
+
+const CITIES: [&str; 9] = ["berlin", "oslo", "york", "lisbon", "kyoto", "austin", "quito", "turin", "ghent"];
+const NAMES: [&str; 12] = ["ada", "linus", "grace", "alan", "edsger", "barbara", "donald", "margaret", "ken", "radia", "tim", "frances"];
+const PRODUCTS: [(&str, &str, f64); 10] = [
+    ("desk lamp", "home", 39.9),
+    ("notebook", "office", 6.5),
+    ("water bottle", "outdoor", 18.0),
+    ("headphones", "audio", 129.0),
+    ("backpack", "outdoor", 74.25),
+    ("keyboard", "office", 89.0),
+    ("coffee mug", "home", 12.75),
+    ("wall clock", "home", 45.0),
+    ("speaker", "audio", 210.5),
+    ("pen set", "office", 15.2),
+];
+
+/// 两个库用同一套表；`uat` 少一列、少一张表、多一张表并改了几行，供对比页显示差异。
+fn shop_statements(uat: bool) -> Vec<String> {
+    let mut sql = vec![
+        format!(
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, city TEXT NOT NULL{}, is_active BOOLEAN NOT NULL DEFAULT 1, created_at DATETIME NOT NULL)",
+            if uat { "" } else { ", tier TEXT" }
+        ),
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, category TEXT NOT NULL, price DECIMAL(10,2) NOT NULL, stock INTEGER NOT NULL DEFAULT 0)".to_owned(),
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, order_no TEXT NOT NULL UNIQUE, customer_id INTEGER NOT NULL REFERENCES customers(id), status TEXT NOT NULL DEFAULT 'pending', channel TEXT NOT NULL, amount DECIMAL(10,2) NOT NULL, discount DECIMAL(10,2), is_paid BOOLEAN NOT NULL DEFAULT 0, note TEXT, shipped_at DATETIME, created_at DATETIME NOT NULL)".to_owned(),
+        "CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, product_id INTEGER NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL, unit_price DECIMAL(10,2) NOT NULL)".to_owned(),
+        format!("CREATE INDEX idx_orders_customer ON orders(customer_id{})", if uat { "" } else { ", created_at" }),
+        "CREATE INDEX idx_orders_status ON orders(status)".to_owned(),
+        "CREATE INDEX idx_items_order ON order_items(order_id)".to_owned(),
+        "CREATE VIEW v_daily_sales AS SELECT date(created_at) AS day, COUNT(*) AS orders, SUM(amount) AS total FROM orders GROUP BY date(created_at)".to_owned(),
+        "CREATE TRIGGER trg_orders_paid AFTER UPDATE OF is_paid ON orders WHEN NEW.is_paid = 1 BEGIN UPDATE orders SET status = 'paid' WHERE id = NEW.id; END".to_owned(),
+    ];
+    sql.push(if uat {
+        "CREATE TABLE coupons (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, percent INTEGER NOT NULL)".to_owned()
+    } else {
+        "CREATE TABLE payments (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), method TEXT NOT NULL, amount DECIMAL(10,2) NOT NULL, paid_at DATETIME)".to_owned()
+    });
+    for index in 0..36usize {
+        let (name, city) = (NAMES[index % NAMES.len()], CITIES[index % CITIES.len()]);
+        let id = index + 1;
+        // uat 库里第 4、9 位客户换了城市：数据对比要有内容可看。
+        let city = if uat && matches!(id, 4 | 9) { "porto" } else { city };
+        let tier = match (uat, index % 4) {
+            (true, _) => String::new(),
+            (false, 0) => ", NULL".to_owned(),
+            (false, 1) => ", 'gold'".to_owned(),
+            (false, _) => ", 'basic'".to_owned(),
+        };
+        sql.push(format!(
+            "INSERT INTO customers VALUES ({id}, '{name}', '{name}{id}@example.test', '{city}'{tier}, {}, '2026-0{}-1{} 09:{:02}:00')",
+            i32::from(index % 7 != 0),
+            1 + index % 9,
+            index % 9,
+            index % 60
+        ));
+    }
+    for (index, (name, category, price)) in PRODUCTS.iter().enumerate() {
+        sql.push(format!("INSERT INTO products VALUES ({}, 'SKU-{:04}', '{name}', '{category}', {price}, {})", index + 1, index + 1, (index * 37) % 120));
+    }
+    for index in 0..240usize {
+        let id = index + 1;
+        let day = 23 - (index / 11) % 23;
+        let status = ["paid", "shipped", "pending", "refund", "paid"][index % 5];
+        // 客户按非线性步长分配，城市之间的成交额才有高低。
+        let customer = (index * 7 + (index % 3) * (index % 4)) % 36 + 1;
+        let amount = 24.5 + ((index * 7919) % 48000) as f64 / 100.;
+        let note = match index % 6 {
+            0 => "'leave at the front desk'",
+            3 => "''",
+            _ => "NULL",
+        };
+        let shipped = if index % 5 == 1 { format!("'2026-12-{day:02} 18:{:02}:00'", index % 60) } else { "NULL".to_owned() };
+        sql.push(format!(
+            "INSERT INTO orders VALUES ({id}, 'SO-2026-{id:05}', {customer}, '{status}', '{}', {amount:.2}, {}, {}, {note}, {shipped}, '2026-12-{day:02} {:02}:{:02}:07')",
+            ["web", "app", "store"][index % 3],
+            if index % 4 == 0 { "5.00" } else { "NULL" },
+            i32::from(index % 5 != 2),
+            8 + index % 12,
+            (index * 13) % 60
+        ));
+        sql.push(format!("INSERT INTO order_items VALUES ({id}, {id}, {}, {}, {})", index % 10 + 1, index % 3 + 1, PRODUCTS[index % 10].2));
+        if !uat {
+            sql.push(format!("INSERT INTO payments VALUES ({id}, {id}, '{}', {amount:.2}, NULL)", ["card", "transfer"][index % 2]));
+        }
+    }
+    sql
+}
+
+async fn write_sqlite(path: &Path, statements: Vec<String>) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path).create_if_missing(true))
+        .await
+        .expect("page fixture pool");
+    let mut transaction = pool.begin().await.expect("page fixture transaction");
+    for sql in statements {
+        // 夹具语句由用例自己拼出，不接收外部输入。
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut *transaction).await.expect("page fixture statement");
+    }
+    transaction.commit().await.expect("page fixture commit");
+    pool.close().await;
+}
+
+pub(super) fn fixture(data: &Path) -> UxFixture {
+    let redis_port = serve(serve_redis);
+    let mongo_port = serve(serve_mongo);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let directory = data.join("pages");
+    crate::app::views::grid::runtime_for_views().spawn(async move {
+        std::fs::create_dir_all(&directory).expect("page fixture dir");
+        let shop_file = directory.join("shop-main.sqlite");
+        let demo_file = directory.join("demo-uat.sqlite");
+        write_sqlite(&shop_file, shop_statements(false)).await;
+        write_sqlite(&demo_file, shop_statements(true)).await;
+        let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(directory.join("connections.sqlite")))));
+        let mut rows = Vec::new();
+        for (id, engine, env) in [
+            ("shop-main", Engine::Sqlite, "dev"),
+            ("demo-uat", Engine::Sqlite, "test"),
+            ("cache", Engine::Redis, "dev"),
+            ("docs", Engine::Mongodb, "dev"),
+            ("pg-demo", Engine::Postgres, "prod"),
+            ("mysql-demo", Engine::Mysql, "dev"),
+        ] {
+            let mut draft = ConnectionDraft::blank(engine);
+            draft.id = Some(id.to_owned());
+            draft.name = id.to_owned();
+            draft.env = env.to_owned();
+            draft.save_password = false;
+            draft.read_only = id == "demo-uat";
+            draft.host = "127.0.0.1".to_owned();
+            match engine {
+                Engine::Sqlite => {
+                    draft.host.clear();
+                    draft.file_path = if id == "shop-main" { &shop_file } else { &demo_file }.display().to_string();
+                }
+                Engine::Redis | Engine::Mongodb => {
+                    draft.tls_mode = TlsMode::Off;
+                    draft.port = if engine == Engine::Redis { redis_port } else { mongo_port }.to_string();
+                }
+                _ => {
+                    draft.host = format!("{id}.example.test");
+                    draft.database = "shop".to_owned();
+                    draft.username = "demo_user".to_owned();
+                }
+            }
+            // 画面里的连接行不带随机端口，截图才能前后对照。
+            let mut shown = draft.clone();
+            shown.port = engine.default_port().map(|port| port.to_string()).unwrap_or_default();
+            rows.push(ConnectionRecord {
+                saved: crate::connections::model::normalize(&shown, id.to_owned()).expect("page fixture row"),
+                ssh_host_key: None,
+            });
+            services.connections.save(draft, SecretInput::default()).await.map_err(|error| error.message()).expect("save page connection");
+            if matches!(engine, Engine::Sqlite | Engine::Redis | Engine::Mongodb) {
+                let outcome = services.connections.open(id, SecretInput::default()).await.expect("open page connection");
+                assert!(outcome.connected, "{id} 没有连上夹具");
+            }
+        }
+        let _ = tx.send((services, rows));
+    });
+    let (services, rows) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("page fixture");
+    UxFixture { services, rows, connected: &["shop-main", "demo-uat", "cache", "docs"], history_file: data.join("pages").join("query-history.sqlite") }
+}
+
+/// 历史与已存查询每个场景重写一遍：前面场景真实执行过的语句不会混进画面，时间也固定。
+async fn reset_history(fixture: &UxFixture) -> Result<(), String> {
+    const RUNS: [(&str, &str, &str, i64, &str); 7] = [
+        (CITY_SQL, "shop-main", "ok", 42, "9 行"),
+        ("SELECT * FROM orders WHERE status = 'refund' ORDER BY created_at DESC LIMIT 100;", "shop-main", "ok", 11, "48 行"),
+        ("SELECT * FROM missing_orders;", "shop-main", "error", 2, "no such table: missing_orders"),
+        ("UPDATE products SET stock = stock + 10 WHERE sku = 'SKU-0004';", "shop-main", "ok", 6, "1 行受影响"),
+        ("SELECT name, email FROM customers WHERE city = 'york';", "demo-uat", "ok", 5, "4 行"),
+        ("SELECT COUNT(*) FROM order_items;", "demo-uat", "cancelled", 1800, "已取消"),
+        ("SELECT category, AVG(price) FROM products GROUP BY category;", "shop-main", "ok", 4, "4 行"),
+    ];
+    const SAVED: [(&str, &str); 3] = [
+        ("城市成交额", CITY_SQL),
+        ("待发货订单", "SELECT order_no, amount FROM orders WHERE status = 'pending' ORDER BY created_at;"),
+        ("库存预警", "SELECT sku, name, stock FROM products WHERE stock < 20;"),
+    ];
+    let services = Arc::clone(&fixture.services);
+    let path = fixture.history_file.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    crate::app::views::grid::runtime_for_views().spawn(async move {
+        let work = async {
+            // 先经应用入口打开一次，表结构由产品代码建立。
+            crate::app::views::history::load_runs(&services).await?;
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).busy_timeout(std::time::Duration::from_secs(10)))
+                .await
+                .map_err(|error| error.to_string())?;
+            for sql in ["DELETE FROM query_history", "DELETE FROM saved_queries"] {
+                sqlx::query(sql).execute(&pool).await.map_err(|error| error.to_string())?;
+            }
+            for (index, (sql, connection, status, elapsed, summary)) in RUNS.into_iter().enumerate() {
+                let started = format!("2026-12-23T{:02}:20:00Z", 18 - index);
+                sqlx::query("INSERT INTO query_history (id, sql, connection_id, connection_name, database_name, engine, started_at, finished_at, status, elapsed_ms, summary) VALUES (?1, ?2, ?3, ?3, 'main', 'sqlite', ?4, ?4, ?5, ?6, ?7)")
+                    .bind(format!("run-{index}"))
+                    .bind(sql)
+                    .bind(connection)
+                    .bind(started)
+                    .bind(status)
+                    .bind(elapsed)
+                    .bind(summary)
+                    .execute(&pool)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            for (index, (name, sql)) in SAVED.into_iter().enumerate() {
+                sqlx::query("INSERT INTO saved_queries (id, name, sql, connection_id, connection_name, database_name, engine, updated_at) VALUES (?1, ?2, ?3, 'shop-main', 'shop-main', 'main', 'sqlite', ?4)")
+                    .bind(format!("saved-{index}"))
+                    .bind(name)
+                    .bind(sql)
+                    .bind(format!("2026-12-2{}T09:00:00Z", 2 - index))
+                    .execute(&pool)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            pool.close().await;
+            Ok::<_, String>(())
+        };
+        let _ = tx.send(work.await);
+    });
+    rx.await.map_err(|error| error.to_string())?
+}
+
+// ---------------------------------------------------------------- Redis / MongoDB 替身
+
+/// 在回环地址的随机端口上应答；线程随测试进程结束。
+fn serve(handle: fn(TcpStream) -> std::io::Result<()>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().expect("loopback address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                // 客户端断开时读写会报错，这个连接到此结束。
+                let _ = handle(stream);
+            });
+        }
+    });
+    port
+}
+
+enum Reply {
+    Simple(&'static str),
+    Text(String),
+    Int(i64),
+    Nil,
+    List(Vec<Reply>),
+    Error(String),
+}
+
+impl Reply {
+    fn texts<T: ToString>(items: impl IntoIterator<Item = T>) -> Self {
+        Self::List(items.into_iter().map(|item| Self::Text(item.to_string())).collect())
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Simple(text) => out.extend(format!("+{text}\r\n").bytes()),
+            Self::Text(text) => out.extend(format!("${}\r\n{text}\r\n", text.len()).bytes()),
+            Self::Int(number) => out.extend(format!(":{number}\r\n").bytes()),
+            Self::Nil => out.extend(b"$-1\r\n"),
+            Self::Error(text) => out.extend(format!("-ERR {text}\r\n").bytes()),
+            Self::List(items) => {
+                out.extend(format!("*{}\r\n", items.len()).bytes());
+                items.iter().for_each(|item| item.write(out));
+            }
+        }
+    }
+}
+
+enum Stored {
+    Text(String),
+    Hash(Vec<(String, String)>),
+    List(Vec<String>),
+    Set(Vec<String>),
+    Ranked(Vec<(String, i64)>),
+    Stream(Vec<(String, Vec<String>)>),
+}
+
+impl Stored {
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "string",
+            Self::Hash(_) => "hash",
+            Self::List(_) => "list",
+            Self::Set(_) => "set",
+            Self::Ranked(_) => "zset",
+            Self::Stream(_) => "stream",
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Hash(items) => items.len(),
+            Self::List(items) | Self::Set(items) => items.len(),
+            Self::Ranked(items) => items.len(),
+            Self::Stream(items) => items.len(),
+        }
+    }
+}
+
+/// 键 → (剩余毫秒，-1 为不过期；值)。
+fn redis_keys() -> BTreeMap<String, (i64, Stored)> {
+    let mut keys = BTreeMap::new();
+    for id in 1001..1009 {
+        let name = NAMES[id % NAMES.len()];
+        let fields = [("user_id", id.to_string()), ("name", name.to_owned()), ("city", CITIES[id % 9].to_owned()), ("items", (id % 5 + 1).to_string()), ("total", format!("{}.50", id % 90 + 10)), ("updated_at", "2026-12-23 18:20:07".to_owned())];
+        keys.insert(format!("cart:{id}"), (3_600_000, Stored::Hash(fields.into_iter().map(|(field, value)| (field.to_owned(), value)).collect())));
+        keys.insert(
+            format!("session:{id}"),
+            (1_800_000, Stored::Text(format!("{{\"user\":\"{name}\",\"role\":\"member\",\"cart\":\"cart:{id}\",\"active\":true}}"))),
+        );
+    }
+    for (index, (name, _, _)) in PRODUCTS.iter().enumerate() {
+        keys.insert(format!("product:{}:name", index + 1), (-1, Stored::Text((*name).to_owned())));
+    }
+    keys.insert("queue:emails".into(), (-1, Stored::List((1..=12).map(|id| format!("welcome:{}", 1000 + id)).collect())));
+    keys.insert("tags:featured".into(), (-1, Stored::Set(["home", "audio", "office", "outdoor"].map(str::to_owned).to_vec())));
+    keys.insert("ranking:weekly".into(), (86_400_000, Stored::Ranked(CITIES.iter().enumerate().map(|(index, city)| ((*city).to_owned(), 40 + index as i64 * 13)).collect())));
+    keys.insert(
+        "events:orders".into(),
+        (-1, Stored::Stream((0..6).map(|index| (format!("17668{index}0000000-0"), vec!["order_no".into(), format!("SO-2026-{:05}", index + 1), "status".into(), "paid".into()])).collect())),
+    );
+    keys.insert("config:site".into(), (-1, Stored::Text("maintenance=off".into())));
+    keys
+}
+
+const REDIS_INFO: &str = "# Server\r\nredis_version:7.4.1\r\nredis_mode:standalone\r\nos:Linux\r\nuptime_in_days:18\r\n\r\n# Clients\r\nconnected_clients:4\r\nmaxclients:10000\r\n\r\n# Memory\r\nused_memory_human:12.40M\r\nused_memory_peak_human:18.90M\r\nmaxmemory_human:256.00M\r\nmem_fragmentation_ratio:1.21\r\n\r\n# Stats\r\ntotal_commands_processed:184220\r\ninstantaneous_ops_per_sec:36\r\nkeyspace_hits:91200\r\nkeyspace_misses:4800\r\nexpired_keys:312\r\nevicted_keys:0\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Cluster\r\ncluster_enabled:0\r\n\r\n# Keyspace\r\ndb0:keys=31,expires=17,avg_ttl=2700000\r\ndb1:keys=4,expires=0,avg_ttl=0\r\n";
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, rest)) => text.strip_prefix(head).is_some_and(|tail| rest.is_empty() || (0..=tail.len()).any(|at| tail.is_char_boundary(at) && glob_matches(rest, &tail[at..]))),
+    }
+}
+
+fn redis_reply(keys: &BTreeMap<String, (i64, Stored)>, args: &[String]) -> Reply {
+    let word = args[0].to_ascii_uppercase();
+    let arg = |index: usize| args.get(index).map(String::as_str).unwrap_or_default();
+    let stored = keys.get(arg(1));
+    let page = |items: Vec<String>| Reply::List(vec![Reply::Text("0".into()), Reply::texts(items)]);
+    // ZRANGE / LRANGE 的闭区间；负数从末尾数。
+    let window = |len: usize| {
+        let at = |index: usize| arg(index).parse::<i64>().map(|value| if value < 0 { value + len as i64 } else { value }).unwrap_or(0).max(0) as usize;
+        let start = at(2).min(len);
+        start..(at(3) + 1).clamp(start, len)
+    };
+    match (word.as_str(), stored.map(|(_, value)| value)) {
+        ("PING", _) => Reply::Simple("PONG"),
+        ("SELECT" | "CLIENT", _) if word == "SELECT" || arg(1).eq_ignore_ascii_case("SETINFO") || arg(1).eq_ignore_ascii_case("SETNAME") => Reply::Simple("OK"),
+        ("CLIENT", _) => Reply::Text(
+            (0..4)
+                .map(|index| format!("id={} addr=10.0.0.{}:5{index}120 name=shop-{} age={} idle={index} flags=N db=0 cmd={}\n", 11 + index, 21 + index, ["web", "worker", "cron", "admin"][index], 5400 - index * 700, ["get", "xadd", "scan", "client|list"][index]))
+                .collect(),
+        ),
+        ("INFO", _) => Reply::Text(REDIS_INFO.into()),
+        ("DBSIZE", _) => Reply::Int(keys.len() as i64),
+        ("SCAN", _) => {
+            let pattern = args.iter().position(|item| item.eq_ignore_ascii_case("MATCH")).map(|at| arg(at + 1)).unwrap_or("*");
+            page(keys.keys().filter(|key| glob_matches(pattern, key)).cloned().collect())
+        }
+        ("SLOWLOG", _) => Reply::List(
+            [("SCAN 0 MATCH cart:* COUNT 500", 48_200), ("HGETALL cart:1004", 21_700), ("XRANGE events:orders - + COUNT 200", 15_900), ("ZRANGE ranking:weekly 0 -1 WITHSCORES", 11_300)]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (command, micros))| {
+                    Reply::List(vec![
+                        Reply::Int(9 - index as i64),
+                        Reply::Int(1_798_050_000 - index as i64 * 640),
+                        Reply::Int(micros),
+                        Reply::texts(command.split(' ')),
+                        Reply::Text(format!("10.0.0.2{index}:50120")),
+                        Reply::Text("shop-web".into()),
+                    ])
+                })
+                .collect(),
+        ),
+        ("MEMORY", _) if arg(1).eq_ignore_ascii_case("USAGE") => keys.get(arg(2)).map_or(Reply::Nil, |(_, value)| Reply::Int(72 + value.len() as i64 * 24)),
+        ("MEMORY", _) => Reply::List(vec![Reply::Text("keys.count".into()), Reply::Int(keys.len() as i64), Reply::Text("dataset.bytes".into()), Reply::Int(842_112)]),
+        ("OBJECT", _) => keys.get(arg(2)).map_or(Reply::Nil, |(_, value)| Reply::Text(if matches!(value, Stored::Text(_)) { "embstr" } else { "listpack" }.into())),
+        ("TYPE", value) => Reply::Simple(value.map_or("none", Stored::type_name)),
+        ("PTTL", _) => Reply::Int(stored.map_or(-2, |(ttl, _)| *ttl)),
+        ("EXISTS", value) => Reply::Int(i64::from(value.is_some())),
+        ("STRLEN" | "HLEN" | "LLEN" | "SCARD" | "ZCARD" | "XLEN", value) => Reply::Int(value.map_or(0, Stored::len) as i64),
+        ("GET", Some(Stored::Text(text))) => Reply::Text(text.clone()),
+        ("HSCAN", Some(Stored::Hash(fields))) => page(fields.iter().flat_map(|(field, value)| [field.clone(), value.clone()]).collect()),
+        ("HGETALL", Some(Stored::Hash(fields))) => Reply::texts(fields.iter().flat_map(|(field, value)| [field.clone(), value.clone()])),
+        ("SSCAN", Some(Stored::Set(items))) => page(items.clone()),
+        ("LRANGE", Some(Stored::List(items))) => Reply::texts(items[window(items.len())].iter().cloned()),
+        ("ZRANGE", Some(Stored::Ranked(items))) => Reply::texts(items[window(items.len())].iter().flat_map(|(member, score)| [member.clone(), score.to_string()])),
+        ("XRANGE", Some(Stored::Stream(items))) => Reply::List(items.iter().map(|(id, fields)| Reply::List(vec![Reply::Text(id.clone()), Reply::texts(fields)])).collect()),
+        ("GET" | "HSCAN" | "SSCAN" | "LRANGE" | "ZRANGE" | "XRANGE", None) => Reply::Nil,
+        _ => Reply::Error(format!("unsupported in fixture: {word}")),
+    }
+}
+
+fn serve_redis(stream: TcpStream) -> std::io::Result<()> {
+    let keys = redis_keys();
+    let mut output = stream.try_clone()?;
+    let mut input = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let count = line.trim().trim_start_matches('*').parse::<usize>().unwrap_or(0);
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            line.clear();
+            input.read_line(&mut line)?;
+            let size = line.trim().trim_start_matches('$').parse::<usize>().unwrap_or(0);
+            let mut bytes = vec![0; size + 2];
+            input.read_exact(&mut bytes)?;
+            bytes.truncate(size);
+            args.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        if args.is_empty() {
+            continue;
+        }
+        let mut out = Vec::new();
+        if args[0].to_ascii_uppercase().ends_with("SUBSCRIBE") {
+            for (index, channel) in args[1..].iter().enumerate() {
+                Reply::List(vec![Reply::Text(args[0].to_ascii_lowercase()), Reply::Text(channel.clone()), Reply::Int(index as i64 + 1)]).write(&mut out);
+            }
+            for id in 1..=4 {
+                Reply::List(vec![Reply::Text("message".into()), Reply::Text(args[1].clone()), Reply::Text(format!("{{\"order_no\":\"SO-2026-{id:05}\",\"status\":\"paid\"}}"))]).write(&mut out);
+            }
+        } else {
+            redis_reply(&keys, &args).write(&mut out);
+        }
+        output.write_all(&out)?;
+    }
+}
+
+fn mongo_collection(database: &str, name: &str) -> Vec<Document> {
+    match (database, name) {
+        ("shop", "customers") => (1..=24i32)
+            .map(|id| {
+                let at = id as usize;
+                let level = ["gold", "basic"][at % 2];
+                doc! { "_id": id, "name": NAMES[at % 12], "email": format!("{}{id}@example.test", NAMES[at % 12]), "address": { "city": CITIES[at % 9], "zip": format!("{:05}", 10_000 + id * 7) }, "tags": [level, "web"], "active": !at.is_multiple_of(5), "balance": f64::from(id) * 12.5 }
+            })
+            .collect(),
+        ("shop", "orders") => (1..=30i32).map(|id| doc! { "_id": id, "order_no": format!("SO-2026-{id:05}"), "customer_id": id % 24 + 1, "status": "paid", "amount": f64::from(id) * 9.9 }).collect(),
+        ("shop", "products") => PRODUCTS.iter().enumerate().map(|(index, (name, category, price))| doc! { "_id": index as i32 + 1, "name": *name, "category": *category, "price": *price }).collect(),
+        ("archive", "orders_2025") => (1..=8i32).map(|id| doc! { "_id": id, "order_no": format!("SO-2025-{id:05}") }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn mongo_reply(command: &Document) -> Document {
+    let database = command.get_str("$db").unwrap_or("admin");
+    let Some((word, target)) = command.iter().next() else { return doc! { "ok": 0.0 } };
+    let target = target.as_str().unwrap_or_default();
+    let number = |key: &str| match command.get(key) {
+        Some(Bson::Int32(value)) => usize::try_from(*value).unwrap_or(0),
+        Some(Bson::Int64(value)) => usize::try_from(*value).unwrap_or(0),
+        _ => 0,
+    };
+    match word.as_str() {
+        "hello" | "isMaster" | "ismaster" => doc! {
+            "ismaster": true, "isWritablePrimary": true, "helloOk": true, "maxBsonObjectSize": 16_777_216i32, "maxMessageSizeBytes": 48_000_000i32,
+            "maxWriteBatchSize": 100_000i32, "logicalSessionTimeoutMinutes": 30i32, "connectionId": 1i32, "minWireVersion": 0i32, "maxWireVersion": 21i32, "ok": 1.0,
+        },
+        "buildInfo" => doc! { "version": "7.0.14", "ok": 1.0 },
+        "listDatabases" => {
+            let databases: Vec<Document> = ["admin", "archive", "shop"].map(|name| doc! { "name": name, "sizeOnDisk": 81_920i64, "empty": false }).to_vec();
+            doc! { "databases": databases, "totalSize": 245_760i64, "ok": 1.0 }
+        }
+        "listCollections" => {
+            let names: &[&str] = match database {
+                "shop" => &["customers", "orders", "products"],
+                "archive" => &["orders_2025"],
+                _ => &[],
+            };
+            let batch: Vec<Document> = names.iter().map(|name| doc! { "name": *name, "type": "collection", "options": {}, "info": { "readOnly": false } }).collect();
+            doc! { "cursor": { "id": 0i64, "ns": format!("{database}.$cmd.listCollections"), "firstBatch": batch }, "ok": 1.0 }
+        }
+        "count" => doc! { "n": mongo_collection(database, target).len() as i32, "ok": 1.0 },
+        "find" => {
+            let limit = match number("limit") {
+                0 => usize::MAX,
+                limit => limit,
+            };
+            let batch: Vec<Document> = mongo_collection(database, target).into_iter().skip(number("skip")).take(limit).collect();
+            doc! { "cursor": { "id": 0i64, "ns": format!("{database}.{target}"), "firstBatch": batch }, "ok": 1.0 }
+        }
+        "ping" | "endSessions" => doc! { "ok": 1.0 },
+        other => doc! { "ok": 0.0, "code": 59i32, "codeName": "CommandNotFound", "errmsg": format!("unsupported in fixture: {other}") },
+    }
+}
+
+/// 只认 OP_MSG（2013）与握手用的 OP_QUERY（2004）。
+fn serve_mongo(mut stream: TcpStream) -> std::io::Result<()> {
+    loop {
+        let mut header = [0u8; 16];
+        stream.read_exact(&mut header)?;
+        let word = |at: usize| i32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+        let (length, request, opcode) = (word(0), word(4), word(12));
+        let mut body = vec![0; usize::try_from(length).unwrap_or(16).saturating_sub(16)];
+        stream.read_exact(&mut body)?;
+        // OP_MSG：4 字节标志 + 1 字节段类型；OP_QUERY：4 字节标志 + 以 0 结尾的集合名 + 8 字节分页。
+        let start = if opcode == 2013 { 5 } else { 4 + body[4..].iter().position(|byte| *byte == 0).unwrap_or(0) + 1 + 8 };
+        let command = Document::from_reader(&body[start..]).map_err(std::io::Error::other)?;
+        let mut reply = Vec::new();
+        mongo_reply(&command).to_writer(&mut reply).map_err(std::io::Error::other)?;
+        let (opcode, prefix) = if opcode == 2013 {
+            (2013i32, vec![0u8; 5])
+        } else {
+            // OP_REPLY：标志、游标、起点为 0，返回 1 份文档。
+            (1i32, [0u8; 16].into_iter().chain(1i32.to_le_bytes()).collect())
+        };
+        let size = i32::try_from(16 + prefix.len() + reply.len()).map_err(std::io::Error::other)?;
+        let mut out = Vec::new();
+        for number in [size, request, request, opcode] {
+            out.extend(number.to_le_bytes());
+        }
+        out.extend(prefix);
+        out.extend(reply);
+        stream.write_all(&out)?;
+    }
+}
+
+// ---------------------------------------------------------------- 场景
+
+struct Stage<'a> {
+    window: gpui_kit::AnyWindowHandle,
+    view: &'a gpui_kit::Entity<Workbench>,
+    stem: &'a str,
+}
+
+impl Stage<'_> {
+    fn act(&self, cx: &mut gpui_kit::AsyncApp, commands: &[&str]) {
+        cx.update(|cx| {
+            self.view.update(cx, |view, cx| {
+                for command in commands {
+                    view.perform(command, cx);
+                }
+                cx.notify();
+            })
+        });
+    }
+
+    fn edit<T>(&self, cx: &mut gpui_kit::AsyncApp, change: impl FnOnce(&mut Workbench, &mut gpui_kit::Context<Workbench>) -> T) -> T {
+        cx.update(|cx| {
+            self.view.update(cx, |view, cx| {
+                let value = change(view, cx);
+                view.settle(cx);
+                cx.notify();
+                value
+            })
+        })
+    }
+
+    /// 隐藏窗口不会自己出帧：等待时主动绘制，直到条件成立或超过墙钟时限。
+    async fn poll(&self, cx: &mut gpui_kit::AsyncApp, seconds: u64, mut ready: impl FnMut(&mut gpui_kit::Window, &mut gpui_kit::App) -> bool) -> Result<bool, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        loop {
+            let done = self
+                .window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    ready(window, cx)
+                })
+                .map_err(|error| error.to_string())?;
+            if done || std::time::Instant::now() >= deadline {
+                return Ok(done);
+            }
+            t9_wait(cx, 40).await;
+        }
+    }
+
+    async fn until(&self, cx: &mut gpui_kit::AsyncApp, what: &str, ready: impl Fn(&Workbench, &gpui_kit::App) -> bool) -> Result<(), String> {
+        let done = self.poll(cx, 20, |_, cx| ready(self.view.read(cx), cx)).await?;
+        ensure!(done, "20 秒内没有等到{what}");
+        Ok(())
+    }
+
+    async fn until_visible(&self, cx: &mut gpui_kit::AsyncApp, id: &'static str) -> Result<(), String> {
+        let done = self.poll(cx, 5, |window, _| window.try_find(id).is_some_and(|element| element.visible())).await?;
+        ensure!(done, "画面里没有 {id}");
+        Ok(())
+    }
+
+    /// 在 `over` 上滚动，直到 `id` 露出来；`over` 与 `id` 在同一个滚动区里。
+    async fn scroll_to(&self, cx: &mut gpui_kit::AsyncApp, over: &'static str, id: &'static str) -> Result<(), String> {
+        ux_render(self.window, cx, 2).await?;
+        self.window
+            .update(cx, |_, window, cx| {
+                let target = window.try_find(id).ok_or_else(|| format!("没有 {id}"))?.bounds();
+                let down = f32::from(target.origin.y) - f32::from(window.viewport_size().height) * 0.4;
+                window.scroll(over, gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-down))), cx);
+                Ok::<_, String>(())
+            })
+            .map_err(|error| error.to_string())?
+    }
+
+    async fn open_table(&self, cx: &mut gpui_kit::AsyncApp, spec: &str) -> Result<gpui_kit::Entity<crate::app::views::grid::GridPane>, String> {
+        self.act(cx, &[&format!("open-table:{spec}")]);
+        // 只认当前页签自己的网格：已打开的另一张表有数据不算。
+        self.until(cx, "表数据", |view, cx| view.active_table_pane(cx).is_some_and(|pane| pane.read(cx).loaded_len() > 0)).await?;
+        cx.update(|cx| self.view.read(cx).active_table_pane(cx)).ok_or_else(|| format!("{}: 没有活动表网格", self.stem))
+    }
+
+    async fn run_query(&self, cx: &mut gpui_kit::AsyncApp, sql: &str) -> Result<(), String> {
+        self.edit(cx, |view, cx| {
+            open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
+        });
+        self.until(cx, "编辑器文本", |view, cx| view.query_editor_text(cx) == sql).await?;
+        self.act(cx, &["run-script"]);
+        self.until(cx, "查询结束", |view, cx| view.query_executed(cx) && !view.query.read(cx).running()).await
+    }
+
+    async fn open_redis(&self, cx: &mut gpui_kit::AsyncApp, page: &str) -> Result<(), String> {
+        self.act(cx, &["open-redis:cache|cache|0"]);
+        self.until(cx, "键扫描结束", |view, cx| {
+            let pane = view.redis.read(cx);
+            pane.scan_done() && !pane.scan_running() && !pane.keys().is_empty()
+        })
+        .await?;
+        self.act(cx, &[&format!("redis-page:{page}")]);
+        Ok(())
+    }
+
+    /// MySQL 对象编辑器：连接没有打开，先等读取失败落定，再装入通用对象的定义。
+    async fn object_editor(&self, cx: &mut gpui_kit::AsyncApp, kind: ObjectKind, name: &str, detail: Option<ObjectDetail>) -> Result<(), String> {
+        let request = EditorRequest {
+            connection_id: "mysql-demo".into(),
+            database: "shop".into(),
+            schema: String::new(),
+            engine: "mysql".into(),
+            kind,
+            name: name.into(),
+        };
+        self.edit(cx, |view, cx| view.object_editor.update(cx, |pane, cx| pane.open_request(request, cx)));
+        self.until(cx, "对象读取结束", |view, cx| !view.object_editor.read(cx).session.detail_error.is_empty()).await?;
+        if let Some(detail) = detail {
+            self.edit(cx, |view, cx| view.object_editor.update(cx, |pane, _| pane.session.seed(&detail)));
+        }
+        Ok(())
+    }
+
+    async fn structure(&self, cx: &mut gpui_kit::AsyncApp, section: Section) -> Result<(), String> {
+        self.act(cx, &[&format!("open-structure-for:{ORDERS_SPEC}")]);
+        self.until_visible(cx, "structure-table-head").await?;
+        self.edit(cx, |view, cx| {
+            view.structure.update(cx, |pane, cx| {
+                pane.session.section = section;
+                cx.notify();
+            })
+        });
+        Ok(())
+    }
+
+    async fn compare(&self, cx: &mut gpui_kit::AsyncApp) -> Result<(), String> {
+        self.act(cx, &["compare", "compare-refresh"]);
+        self.until_visible(cx, "compare-sources").await?;
+        t9_wait(cx, 400).await;
+        self.act(cx, &["compare-baseline:shop-main", "compare-target:demo-uat"]);
+        t9_wait(cx, 200).await;
+        Ok(())
+    }
+}
+
+/// 跑一个页面场景；失败时把当时的画面留在 `failed/` 子目录，不计入截图数量。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run(
+    name: &str,
+    cx: &mut gpui_kit::AsyncApp,
+    window: gpui_kit::AnyWindowHandle,
+    view: &gpui_kit::Entity<Workbench>,
+    fixture: &UxFixture,
+    out: &Path,
+    stem: &str,
+    cell: UxCell,
+) -> Result<(), String> {
+    let result = scene(name, cx, window, view, fixture, out, stem, cell).await;
+    if result.is_err() {
+        let image = window.update(cx, |_, window, _| window.render_to_image());
+        if let Ok(Ok(image)) = image {
+            let folder = out.join("failed");
+            let png = crate::app::shell::tests::t9_png(image.as_raw(), image.width(), image.height());
+            let _ = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join(format!("{stem}.png")), png));
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scene(
+    name: &str,
+    cx: &mut gpui_kit::AsyncApp,
+    window: gpui_kit::AnyWindowHandle,
+    view: &gpui_kit::Entity<Workbench>,
+    fixture: &UxFixture,
+    out: &Path,
+    stem: &str,
+    cell: UxCell,
+) -> Result<(), String> {
+    let stage = Stage { window, view, stem };
+    reset_history(fixture).await?;
+    // 宽窗显示对象树：展开到表清单，与用户平时看到的一致；窄窗里侧栏是覆盖层，收起。
+    let wide = cell.width > 960.;
+    stage.edit(cx, |view, _| view.model.shell.sidebar_open = wide);
+    if wide && name != "welcome-first-run" {
+        let tables = group_node_id("shop-main", "main", "", ObjectKind::Table);
+        stage
+            .until(cx, "对象树", |view, _| view.model.nav.node(&database_node_id("shop-main", "main")).is_some() || view.model.nav.node(&tables).is_some())
+            .await?;
+        stage.edit(cx, |view, _| {
+            for node in [connection_node_id("shop-main"), database_node_id("shop-main", "main"), tables] {
+                view.model.nav.expand(&node);
+            }
+        });
+    }
+    match name {
+        "welcome-first-run" => stage.edit(cx, |view, _| {
+            view.model.connections.rows.clear();
+            view.model.connections.status.clear();
+            view.model.nav = Default::default();
+            view.model.welcome.has_connections = false;
+        }),
+        "welcome-recent" => {
+            // 历史页与欢迎页共用一份清单：进出一次历史页即读到。
+            stage.act(cx, &["history"]);
+            stage.until(cx, "历史清单", |view, _| view.model.history.runs.len() == 7).await?;
+            stage.act(cx, &["back-workspace"]);
+        }
+        "connections-list" => stage.act(cx, &["connections"]),
+        "connections-detail" => {
+            stage.act(cx, &["connections"]);
+            stage.edit(cx, |view, _| {
+                view.model.connections.selected = Some("pg-demo".into());
+                view.model.connections.status.insert("pg-demo".into(), LinkStatus::Failed);
+                view.model.connections.failures.insert("pg-demo".into(), "connection refused: pg-demo.example.test:5432".into());
+            });
+        }
+        "connections-form" => {
+            stage.act(cx, &["connections"]);
+            stage.edit(cx, |view, _| view.model.connections.selected = Some("pg-demo".into()));
+            stage.act(cx, &["conn-edit"]);
+        }
+        "overview-objects" => {
+            stage.edit(cx, |view, _| view.model.overview_click_connection("shop-main", true));
+            stage.until(cx, "概览读取", |view, _| view.model.active_overview().is_some_and(|state| state.load == OverviewLoad::Ready && !state.visible().is_empty())).await?;
+        }
+        "structure-columns" => stage.structure(cx, Section::Columns).await?,
+        "structure-indexes" => stage.structure(cx, Section::Indexes).await?,
+        "structure-foreign-keys" => stage.structure(cx, Section::ForeignKeys).await?,
+        "structure-ddl" => stage.structure(cx, Section::Ddl).await?,
+        "structure-create" => {
+            stage.structure(cx, Section::Columns).await?;
+            stage.edit(cx, |view, cx| {
+                view.structure.update(cx, |pane, cx| {
+                    let target = GridTarget { table: String::new(), ..pane.session.target.clone() };
+                    pane.begin_create(target);
+                    pane.session.table_name = "coupons".into();
+                    cx.notify();
+                })
+            });
+        }
+        "object-editor-procedure" => {
+            use crate::ddl::model::{ParamMode, RoutineKind, RoutineParamState, RoutineState};
+            let param = |position, mode, name: &str, type_name: &str| RoutineParamState { position, mode, name: name.into(), type_name: type_name.into() };
+            let state = RoutineState {
+                kind: RoutineKind::Procedure,
+                name: "close_order".into(),
+                params: vec![param(1, ParamMode::In, "p_order_id", "bigint"), param(2, ParamMode::Out, "p_total", "decimal(10,2)")],
+                body: "BEGIN\n  UPDATE orders SET status = 'closed' WHERE id = p_order_id;\n  SELECT SUM(quantity * unit_price) INTO p_total\n  FROM order_items\n  WHERE order_id = p_order_id;\nEND".into(),
+                definer: "demo_user@%".into(),
+                comment: "close one order".into(),
+                create_sql: "CREATE PROCEDURE close_order".into(),
+                ..RoutineState::default()
+            };
+            stage.object_editor(cx, ObjectKind::Procedure, "close_order", Some(ObjectDetail::Routine(state))).await?;
+        }
+        "object-editor-event" => {
+            use crate::ddl::model::{EventSchedule, EventState};
+            let state = EventState {
+                name: "purge_carts".into(),
+                enabled: true,
+                schedule: EventSchedule::Recurring { every: "1".into(), unit: "DAY".into(), starts: "2026-12-01 03:00:00".into(), ends: String::new() },
+                body: "DELETE FROM carts WHERE updated_at < NOW() - INTERVAL 30 DAY".into(),
+                comment: "nightly cleanup".into(),
+                scheduler_running: Some(false),
+                ..EventState::default()
+            };
+            stage.object_editor(cx, ObjectKind::Event, "purge_carts", Some(ObjectDetail::Event(state))).await?;
+        }
+        "object-editor-trigger" => {
+            use crate::ddl::model::{TriggerEvent, TriggerState, TriggerTiming};
+            let state = TriggerState {
+                name: "trg_orders_paid".into(),
+                table: "orders".into(),
+                timing: TriggerTiming::After,
+                event: TriggerEvent::Update,
+                body: "BEGIN\n  INSERT INTO order_events (order_id, status) VALUES (NEW.id, NEW.status);\nEND".into(),
+                definer: "demo_user@%".into(),
+                create_sql: "CREATE TRIGGER trg_orders_paid".into(),
+            };
+            stage.object_editor(cx, ObjectKind::Trigger, "trg_orders_paid", Some(ObjectDetail::Trigger(state))).await?;
+        }
+        "object-editor-load-failed" => stage.object_editor(cx, ObjectKind::Function, "order_total", None).await?,
+        "diagram" => {
+            stage.act(cx, &["open-diagram:shop-main|main||shop-main"]);
+            stage.until(cx, "关系图", |view, cx| view.diagram_text(cx).contains("order_items")).await?;
+        }
+        "compare-pick" => stage.compare(cx).await?,
+        "compare-structure" | "compare-data" => {
+            stage.compare(cx).await?;
+            stage.act(cx, &["compare-structure"]);
+            stage.until(cx, "结构对比", |view, cx| view.compare_structure_ready(cx)).await?;
+            if name == "compare-data" {
+                stage.act(cx, &["compare-data"]);
+                stage.until(cx, "数据对比", |view, cx| view.compare_data_ready(cx)).await?;
+                stage.act(cx, &["compare-data-table:customers"]);
+                stage.scroll_to(cx, "compare-sources", "compare-data-rows-table").await?;
+            }
+        }
+        "history-runs" | "history-saved" => {
+            stage.act(cx, &[if name == "history-runs" { "history" } else { "saved-queries" }]);
+            stage.until(cx, "历史清单", |view, _| view.model.history.runs.len() == 7 && view.model.history.saved.len() == 3).await?;
+        }
+        "admin-sqlite" => {
+            stage.edit(cx, |view, _| view.model.open_item(WorkItemKind::Admin, SHOP_SCOPE.into()));
+            stage.until(cx, "管理清单", |view, cx| view.admin.read(cx).session.inventory.connected).await?;
+        }
+        "admin-postgres" => {
+            stage.edit(cx, |view, _| view.model.open_item(WorkItemKind::Admin, "pg-demo|pg-demo|shop|public|shop|postgres|prod".into()));
+            stage.until(cx, "离线清单", |view, cx| view.admin.read(cx).session.inventory.probed).await?;
+            stage.edit(cx, |view, cx| {
+                view.admin.update(cx, |pane, cx| {
+                    let sequence = |name: &str| SequenceChoice { name: name.into(), start: 1, increment: 1, min_value: 1, max_value: 9_999_999, cycle: false };
+                    let inventory = &mut pane.session.inventory;
+                    inventory.connected = true;
+                    inventory.note_key = None;
+                    inventory.sequence_choices = vec![sequence("orders_id_seq"), sequence("customers_id_seq")];
+                    inventory.sequences = vec!["orders_id_seq".into(), "customers_id_seq".into()];
+                    inventory.event_choices = Vec::<EventChoice>::new();
+                    inventory.extensions = vec!["pg_trgm 1.6".into(), "pgcrypto 1.3".into()];
+                    inventory.partitions = vec!["orders_2026_12".into()];
+                    inventory.enums = vec!["order_status".into()];
+                    inventory.domains = vec!["email_address".into()];
+                    cx.notify();
+                })
+            });
+        }
+        "redis-keys" => {
+            stage.open_redis(cx, "keys").await?;
+            let index = cx.update(|cx| view.read(cx).redis.read(cx).keys().iter().position(|key| key.name == "cart:1003")).ok_or_else(|| format!("{stem}: 没有扫描到 cart:1003"))?;
+            stage.act(cx, &[&format!("redis-select:{index}")]);
+            stage.until(cx, "键值", |view, cx| view.redis.read(cx).detail_text().contains("updated_at")).await?;
+        }
+        "redis-console" => {
+            stage.open_redis(cx, "console").await?;
+            for line in ["PING", "HGETALL cart:1003", "GET config:site"] {
+                stage.edit(cx, |view, cx| view.redis.update(cx, |pane, _| pane.set_command(line)));
+                let before = cx.update(|cx| view.read(cx).redis.read(cx).console_log().len());
+                stage.act(cx, &["redis-exec"]);
+                stage.until(cx, "控制台回复", |view, cx| view.redis.read(cx).console_log().len() > before && !view.redis.read(cx).running()).await?;
+            }
+        }
+        "redis-slowlog" | "redis-info" | "redis-clients" => {
+            stage.open_redis(cx, &name["redis-".len()..]).await?;
+            t9_wait(cx, 600).await;
+        }
+        "redis-bigkeys" => {
+            stage.open_redis(cx, "bigkeys").await?;
+            stage.act(cx, &["redis-big-memory", "redis-big-start"]);
+            t9_wait(cx, 900).await;
+        }
+        "redis-pubsub" => {
+            stage.open_redis(cx, "pubsub").await?;
+            // 刚打开时面板还会重置一次诊断页状态，落定后再输入。
+            ux_render(window, cx, 2).await?;
+            t9_wait(cx, 400).await;
+            window
+                .update(cx, |_, window, cx| {
+                    window.click("redis-sub-channels", cx);
+                    window.render_frame(cx);
+                    window.input("orders", cx);
+                    window.render_frame(cx);
+                })
+                .map_err(|error| error.to_string())?;
+            stage.act(cx, &["redis-sub-start"]);
+            // 复制按钮悬停才显示，认消息行上的频道按钮。
+            stage.until_visible(cx, "redis-pubsub-fill-channel:3").await?;
+        }
+        "mongo-documents" | "mongo-insert" => {
+            stage.act(cx, &["open-mongo:docs|docs|shop|customers"]);
+            stage.until(cx, "集合清单", |view, cx| view.mongo.read(cx).collections().len() == 3 && !view.mongo.read(cx).running()).await?;
+            if cx.update(|cx| view.read(cx).mongo.read(cx).documents().is_empty()) {
+                stage.act(cx, &["mongo-refresh"]);
+            }
+            stage.until(cx, "文档", |view, cx| view.mongo.read(cx).documents().len() == 20).await?;
+            if name == "mongo-insert" {
+                stage.act(cx, &["mongo-insert"]);
+            }
+        }
+        "palette-all" => {
+            stage.act(cx, &["command-palette"]);
+            stage.until(cx, "已存查询", |view, _| view.model.history.saved.len() == 3).await?;
+        }
+        "palette-objects" => {
+            stage.act(cx, &["command-palette", "palette-scope:objects"]);
+            stage.edit(cx, |view, _| view.model.set_field(DraftField::PaletteQuery, "ord".into()));
+            stage.until(cx, "对象搜索", |view, _| view.model.object_search.palette.report().is_some_and(|report| !report.hits.is_empty())).await?;
+        }
+        "shortcuts" => stage.act(cx, &["help"]),
+        "settings-appearance" | "settings-data" | "settings-local" => {
+            stage.act(cx, &["settings", &name.replace("settings-", "settings-section-")]);
+        }
+        "settings-editor" => {
+            let store = crate::state::snippets::global().ok_or_else(|| "片段表没有安装".to_owned())?;
+            for (label, prefix, body) in [("demo-orders", "dord", "SELECT id, order_no\nFROM orders\nORDER BY id;"), ("demo-customers", "dcus", "SELECT id, name FROM customers;")] {
+                store.remove(label).ok();
+                store.upsert(None, label, prefix, body).map_err(|error| format!("{stem}: 片段写入失败：{error:?}"))?;
+            }
+            stage.act(cx, &["settings", "settings-section-editor"]);
+        }
+        "query-blank" => stage.edit(cx, |view, cx| {
+            open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", "");
+        }),
+        "query-results-rich" => {
+            stage.open_table(cx, ORDERS_SPEC).await?;
+            stage.open_table(cx, CUSTOMERS_SPEC).await?;
+            stage.run_query(cx, CITY_SQL).await?;
+            stage.edit(cx, |view, cx| view.query.update(cx, |pane, cx| pane.select_grid_cell(2, 2, cx)));
+            let mut cities = cx.update(|cx| (0..9).map(|row| view.read(cx).query_cell(row, 0, cx)).collect::<Vec<_>>());
+            cities.sort();
+            let mut expected = CITIES.to_vec();
+            expected.sort_unstable();
+            ensure!(cities == expected, "结果应有 9 个城市，实际 {cities:?}");
+        }
+        "query-error" => stage.run_query(cx, "SELECT order_no, amount\nFROM missing_orders\nWHERE amount > 100;").await?,
+        "query-plan" => stage.edit(cx, |view, cx| {
+            open_query(view, cx, "pg-demo", "pg-demo", "shop", "postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id");
+            view.query.update(cx, |pane, cx| pane.plant_run(vec![t9_plan_statement()], cx));
+        }),
+        "table-rich" | "table-record" | "table-staged" | "table-filtered" | "table-no-match" => {
+            stage.open_table(cx, CUSTOMERS_SPEC).await?;
+            let pane = stage.open_table(cx, ORDERS_SPEC).await?;
+            let staged = stage.edit(cx, |_, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.choose_cell(2, 5);
+                    cx.notify();
+                    name != "table-staged" || (pane.stage_cell(2, 3, "refund") && pane.stage_cell(4, 8, "call before delivery"))
+                })
+            });
+            ensure!(staged, "{stem}: 表数据暂存失败");
+            if name == "table-record" {
+                stage.act(cx, &["grid-record-toggle"]);
+            }
+            if name == "table-filtered" {
+                let before = cx.update(|cx| view.read(cx).table_cell(2, 3, cx));
+                stage.edit(cx, |_, cx| pane.update(cx, |pane, _| pane.choose_cell(2, 3)));
+                stage.act(cx, &["grid-filter-value"]);
+                stage.until(cx, "筛选结果", |_, cx| {
+                    let pane = pane.read(cx);
+                    pane.loaded_len() > 0 && (0..5).all(|row| pane.cell(row, 3) == before)
+                })
+                .await?;
+            }
+            if name == "table-no-match" {
+                stage.act(cx, &["grid-find-toggle"]);
+                stage.until_visible(cx, "grid-search").await?;
+                t9_wait(cx, 400).await;
+                window
+                    .update(cx, |_, window, cx| {
+                        window.click("grid-search", cx);
+                        window.render_frame(cx);
+                        window.input("no-such-order", cx);
+                        window.render_frame(cx);
+                    })
+                    .map_err(|error| error.to_string())?;
+                // 已读取的行里没有命中，再扩大到整表：结果为空。
+                stage.until_visible(cx, "grid-find-count").await?;
+                stage.act(cx, &["grid-find-scope"]);
+                stage.until(cx, "无匹配", |_, cx| pane.read(cx).loaded_len() == 0).await?;
+            }
+        }
+        "exchange-export" => {
+            stage.open_table(cx, ORDERS_SPEC).await?;
+            stage.act(cx, &["open-exchange"]);
+        }
+        other => return Err(format!("未知页面场景：{other}")),
+    }
+    let ids = SCENES.iter().find(|(scene, _)| *scene == name).map(|(_, ids)| *ids).unwrap_or_default();
+    for id in ids {
+        // `wide:` 的区域在窄窗里按设计收起或排到首屏之外，只在宽窗核对。
+        match id.strip_prefix("wide:") {
+            Some(id) if wide => stage.until_visible(cx, id).await?,
+            Some(_) => {}
+            None => stage.until_visible(cx, id).await?,
+        }
+    }
+    t9_wait(cx, 300).await;
+    ux_render(window, cx, 2).await?;
+    // 新窗口沿用真实指针的位置，悬停高亮会随机落在某一行：把窗口内的指针停到左上角，前后截图才可比。
+    window
+        .update(cx, |_, window, cx| {
+            let corner = gpui_kit::MouseMoveEvent { position: gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(1.)), pressed_button: None, modifiers: Default::default() };
+            window.dispatch_event(gpui_kit::InputEvent::to_platform_input(corner), cx);
+        })
+        .map_err(|error| error.to_string())?;
+    let shot = ux_shot(window, cx, out, stem, cell).await;
+    if name == "redis-pubsub" {
+        // 订阅线程握着连接服务：拍完就停，隔离目录才删得掉。
+        stage.act(cx, &["redis-sub-stop"]);
+    }
+    shot
+}
 }
 }

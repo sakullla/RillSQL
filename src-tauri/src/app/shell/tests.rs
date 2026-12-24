@@ -20431,7 +20431,7 @@ fn t9_statement(sql: &str, sent: Option<&str>, columns: &[&str], rows: Vec<Vec<&
     }
 }
 
-fn t9_plan_statement() -> crate::query::desk::StatementView {
+pub(super) fn t9_plan_statement() -> crate::query::desk::StatementView {
     let json = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1800,
         "Actual Total Time": 12.5, "Actual Rows": 1700, "Actual Loops": 3,
         "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 55.0, "Plan Rows": 5000,
