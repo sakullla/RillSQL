@@ -205,6 +205,20 @@ pub struct SessionState {
     /// 固定标签的 id（排在左侧、批量关闭时跳过）。旧会话没有这一项时按都未固定读取；没有固定时不写出。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<String>,
+    /// 左右分屏。旧会话没有这一项，按单栏读取；没有分屏时不写出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitSession>,
+}
+
+/// 分屏里右侧的标签、另一侧正在显示的标签与左侧所占比例。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SplitSession {
+    pub right: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_active: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f32>,
 }
 
 
@@ -393,7 +407,8 @@ pub fn session_from_legacy(value: &Value) -> Result<SessionState, String> {
         .and_then(Value::as_array)
         .map(|ids| ids.iter().filter_map(Value::as_str).filter(|id| tabs.iter().any(|tab| tab.id == *id)).map(str::to_owned).collect())
         .unwrap_or_default();
-    Ok(SessionState { tabs, active_id, pinned })
+    let split = object.get("split").and_then(|split| serde_json::from_value(split.clone()).ok());
+    Ok(SessionState { tabs, active_id, pinned, split })
 }
 
 fn tab_from_legacy(value: &Value) -> Result<SessionTab, String> {
@@ -590,7 +605,7 @@ mod pinned_tests {
     /// 固定标签随会话保存；旧会话没有 pinned 时按都未固定读取，不判为损坏；没有固定时不写出这一项。
     #[test]
     fn pinned_tabs_round_trip_and_old_sessions_still_parse() {
-        let session = SessionState { tabs: vec![tab("a"), tab("b")], active_id: Some("a".into()), pinned: vec!["b".into()] };
+        let session = SessionState { tabs: vec![tab("a"), tab("b")], active_id: Some("a".into()), pinned: vec!["b".into()], split: None };
         let state = AppState::new(ShellSettings::default(), session);
         let bytes = to_bytes(&state).unwrap();
         let parsed = parse_stored(&bytes).unwrap();

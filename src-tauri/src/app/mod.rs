@@ -70,6 +70,8 @@ actions!(
         ExplainSql,
         LeaveEditor,
         SwitchPaneFocus,
+        MoveTabToOtherSide,
+        FocusOtherSide,
         SelectAllCells,
         EditCell,
         CancelEdit,
@@ -270,6 +272,8 @@ pub fn install_actions(cx: &mut App, root: &gpui_kit::Entity<Foundation>) {
     bind!(ToggleComment, "toggle-comment");
     bind!(ToggleBlockComment, "toggle-block-comment");
     bind!(ToggleResults, "toggle-results");
+    bind!(MoveTabToOtherSide, "split-move-tab");
+    bind!(FocusOtherSide, "split-focus-other");
     bind!(FormatSql, "format");
     bind!(ExplainSql, "explain");
     bind!(LeaveEditor, "leave-editor");
@@ -366,6 +370,8 @@ pub fn install_workbench_actions(cx: &mut App, root: &gpui_kit::Entity<Workbench
     bind!(ToggleComment, "toggle-comment");
     bind!(ToggleBlockComment, "toggle-block-comment");
     bind!(ToggleResults, "toggle-results");
+    bind!(MoveTabToOtherSide, "split-move-tab");
+    bind!(FocusOtherSide, "split-focus-other");
     bind!(FormatSql, "format");
     bind!(ExplainSql, "explain");
     bind!(LeaveEditor, "leave-editor");
@@ -440,6 +446,8 @@ pub fn install_menus(cx: &mut App, shell: &Shell) {
         ]),
         Menu::new(label("shell.menu.view")).items([
             MenuItem::action(label("shell.command.toggleSidebar"), ToggleSidebar),
+            MenuItem::action(label("shell.command.splitMoveTab"), MoveTabToOtherSide),
+            MenuItem::action(label("shell.command.splitFocusOther"), FocusOtherSide),
             MenuItem::action(label("shell.command.themeLight"), ThemeLight),
             MenuItem::action(label("shell.command.themeDark"), ThemeDark),
             MenuItem::action(label("shell.command.themeSystem"), ThemeSystem),

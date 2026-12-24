@@ -750,6 +750,11 @@ impl RedisPane {
         &self.pattern
     }
 
+    #[cfg(test)]
+    pub fn ttl_open_for_test(&self) -> bool {
+        self.ttl_open
+    }
+
     pub fn command_input(&self) -> &str {
         &self.command_input
     }

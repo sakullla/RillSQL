@@ -417,6 +417,9 @@ struct TabState {
     pin_seq: u64,
 }
 
+/// 从一个查询台取出、准备放进另一个的标签：草稿、选区、结果、固定结果与消息都在里面。
+pub struct DetachedTab(TabState);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenLink {
     pub id: String,
@@ -724,6 +727,24 @@ impl Desk {
         if self.active.is_none() {
             self.active = Some(id.to_owned());
         }
+    }
+
+    /// 取出一个标签，状态原样带走；执行中的不能取。
+    pub fn detach_tab(&mut self, id: &str) -> Option<DetachedTab> {
+        let index = self.tabs.iter().position(|tab| tab.id == id && !tab.running)?;
+        let tab = self.tabs.remove(index);
+        if self.active.as_deref() == Some(id) {
+            self.active = self.tabs.last().map(|tab| tab.id.clone());
+        }
+        self.view_gen = self.view_gen.saturating_add(1);
+        Some(DetachedTab(tab))
+    }
+
+    /// 放进从另一个查询台取出的标签。
+    pub fn attach_tab(&mut self, tab: DetachedTab) {
+        self.tabs.retain(|own| own.id != tab.0.id);
+        self.tabs.push(tab.0);
+        self.view_gen = self.view_gen.saturating_add(1);
     }
 
     pub fn focus_tab(&mut self, id: Option<&str>) {

@@ -393,6 +393,8 @@ fn parse_i64(text: &str) -> Option<i64> {
 }
 
 pub struct AdminPane {
+    /// 分屏时外壳下发的这一侧宽度；为空时按整个窗口排版。
+    side_w: Option<f32>,
     pub session: AdminSession,
     services: Arc<AppServices>,
     fields: Fields<&'static str>,
@@ -408,8 +410,14 @@ pub struct AdminPane {
 }
 
 impl AdminPane {
+    /// 分屏时按这一侧的宽度收紧边距；变了返回 true。
+    pub fn set_side_width(&mut self, width: Option<f32>) -> bool {
+        std::mem::replace(&mut self.side_w, width) != width
+    }
+
     pub fn new(services: Arc<AppServices>) -> Self {
         Self {
+            side_w: None,
             session: AdminSession::new(GridTarget::default()),
             services,
             fields: Fields::default(),
@@ -443,6 +451,11 @@ impl AdminPane {
     /// 兼容调用：不区分工作项实例，只按目标绑定。
     pub fn bind(&mut self, target: GridTarget) {
         self.bind_item(target, "");
+    }
+
+    /// 绑着的工作项（`标签#代次`）；没有时为空。
+    pub fn bound_item(&self) -> &str {
+        &self.item_id
     }
 
     /// 同一工作项切工具不丢草稿；关闭后重开（新 item id）或换目标才重建。
@@ -832,7 +845,7 @@ impl Render for AdminPane {
             self.request_inventory(cx);
         }
         let p = Palette::of(cx);
-        let metrics = kit::Metrics::of(cx).for_viewport(f32::from(window.viewport_size().width));
+        let metrics = kit::Metrics::of(cx).for_viewport(self.side_w.unwrap_or_else(|| f32::from(window.viewport_size().width)));
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let sections = self.session.sections();

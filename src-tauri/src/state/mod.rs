@@ -16,7 +16,7 @@ pub use compat::{
     keyring_service, password_account_for, read_connection_export, read_connections, read_env_tags, read_history, read_secret, ssh_password_account_for,
 };
 pub use column_layout::{ColumnLayout, ColumnLayoutKey, ColumnLayoutStore};
-pub use document::{parse_stored, to_bytes, AppState, ResultPaneState, SessionState, SessionTab, ShellSettings, SidebarState, StateError, StoredObject, APP_STATE_FILE};
+pub use document::{parse_stored, to_bytes, AppState, ResultPaneState, SessionState, SessionTab, ShellSettings, SidebarState, SplitSession, StateError, StoredObject, APP_STATE_FILE};
 use legacy::import_legacy;
 pub use legacy::{ImportReport, Platform};
 #[allow(unused_imports)]

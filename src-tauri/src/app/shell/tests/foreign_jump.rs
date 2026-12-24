@@ -247,7 +247,7 @@ fn query_results_jump_only_when_the_source_is_known(cx: &mut gpui_kit::TestAppCo
         });
         frame(cx, window);
         cx.update(|cx| view.update(cx, |view, cx| view.perform("run-current", cx)));
-        assert!(pump_for(cx, window, &view, WAIT, |view, cx| view.query.read(cx).run_count() > 0 && !view.query.read(cx).busy()));
+        assert!(pump_for(cx, window, &view, WAIT, |view, cx| view.query().read(cx).run_count() > 0 && !view.query().read(cx).busy()));
         let arrow = |cx: &mut gpui_kit::TestAppContext| on_screen(cx, window, "grid-cell-jump-0-2");
         for _ in 0..40 {
             if arrow(cx) {

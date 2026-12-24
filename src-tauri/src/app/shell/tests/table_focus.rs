@@ -346,7 +346,7 @@ fn result_tools_live_in_the_results_head(cx: &mut gpui_kit::TestAppContext) {
 fn escape_in_a_maximized_diagnostic_leaves_full_screen_first(cx: &mut gpui_kit::TestAppContext) {
     let (window, view, dir) = super::query_workspace::keyboard_query(cx, "SELECT * FROM missing_table");
     press(cx, window, "secondary-enter");
-    assert!(pump_until(cx, window, &view, |view, cx| view.query.read(cx).run_count() > 0 && !view.query.read(cx).busy()));
+    assert!(pump_until(cx, window, &view, |view, cx| view.query().read(cx).run_count() > 0 && !view.query().read(cx).busy()));
     frame(cx, window);
     let act = |cx: &mut gpui_kit::TestAppContext, id: &str| {
         cx.update(|cx| view.update(cx, |view, cx| view.perform(id, cx)));
@@ -355,7 +355,7 @@ fn escape_in_a_maximized_diagnostic_leaves_full_screen_first(cx: &mut gpui_kit::
     };
     act(cx, "query-view:diagnostic");
     act(cx, "result-maximize");
-    let at = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| view.read(cx).query.read(cx).keyboard_spot(window, cx)).unwrap();
+    let at = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| view.read(cx).query().read(cx).keyboard_spot(window, cx)).unwrap();
     assert_eq!((cx.update(|cx| layout(&view, cx)), at(cx)), (ResultLayout::Maximized, "诊断"), "前提");
     press(cx, window, "escape");
     assert_eq!((cx.update(|cx| layout(&view, cx)), at(cx)), (ResultLayout::Normal, "诊断"));
@@ -372,17 +372,17 @@ fn a_slow_run_from_the_grid_parks_the_keyboard_in_the_results(cx: &mut gpui_kit:
     cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx)));
     frame(cx, window);
     press(cx, window, "f6");
-    let at = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| view.read(cx).query.read(cx).keyboard_spot(window, cx)).unwrap();
+    let at = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| view.read(cx).query().read(cx).keyboard_spot(window, cx)).unwrap();
     assert_eq!(at(cx), "表格", "前提");
     press(cx, window, "secondary-enter");
     frame(cx, window);
     frame(cx, window);
-    assert!(cx.update(|cx| view.read(cx).query.read(cx).busy()), "前提：仍在执行");
+    assert!(cx.update(|cx| view.read(cx).query().read(cx).busy()), "前提：仍在执行");
     assert!(on_screen(cx, window, &view), "执行期间键盘画在界面上");
-    let results = cx.update(|cx| view.read(cx).query.read(cx).results_focus_handle());
+    let results = cx.update(|cx| view.read(cx).query().read(cx).results_focus_handle());
     assert!(cx.update_window(window, |_, window, cx| results.contains_focused(window, cx)).unwrap(), "停在结果区里");
     cx.update(|cx| view.update(cx, |view, cx| view.perform("request-cancel", cx)));
-    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()));
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()));
     frame(cx, window);
     frame(cx, window);
     frame(cx, window);
@@ -470,4 +470,41 @@ fn table_tools_in_the_target_row_are_blocked_while_the_preview_is_open(cx: &mut 
     assert_eq!(rows(cx), before + 1, "关掉预览后可以插入");
     close_window(cx, window);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 单元格展开编辑打开时，两种摆法的表格工具都挡在遮罩后面：点不到，关掉才恢复。
+#[gpui_kit::test]
+fn table_tools_are_blocked_while_a_cell_is_expanded(cx: &mut gpui_kit::TestAppContext) {
+    for width in [1360., 900.] {
+        let cx = &mut cx.new_app();
+        let (window, _view, pane, dir) = wide_table(cx, width);
+        cx.update(|cx| pane.update(cx, |pane, cx| {
+            pane.choose_cell(1, 1);
+            pane.request_focus();
+            cx.notify();
+        }));
+        frame(cx, window);
+        frame(cx, window);
+        press(cx, window, "enter");
+        press(cx, window, "shift-enter");
+        assert!(shown(cx, window, "grid-expand"), "{width}: 前提：展开编辑已打开");
+        let state = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| (pane.read(cx).loaded_len(), pane.read(cx).uncommitted(), pane.read(cx).find_open(), pane.read(cx).filters_shown()));
+        let before = state(cx);
+        for id in ["grid-insert", "mark-delete", "grid-filter-add", "grid-find-toggle"] {
+            let at = cx.update_window(window, |_, window, _| window.try_find(id).map(|item| item.bounds().center())).unwrap();
+            let Some(at) = at else { continue };
+            let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+            visual.simulate_click(at, gpui_kit::Modifiers::default());
+            frame(cx, window);
+            assert_eq!(state(cx), before, "{width}: {id} 点不到");
+        }
+        assert!(shown(cx, window, "grid-expand"), "{width}: 展开编辑还开着");
+        assert!(!shown(cx, window, "grid-find-input") && !shown(cx, window, "grid-filter-bar"), "{width}: 查找与筛选没有打开");
+        click(cx, window, "grid-expand-cancel");
+        assert!(!shown(cx, window, "grid-expand"), "{width}: 已关闭");
+        click(cx, window, "grid-insert");
+        assert_eq!(state(cx).0, before.0 + 1, "{width}: 关掉之后可以插入");
+        close_window(cx, window);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

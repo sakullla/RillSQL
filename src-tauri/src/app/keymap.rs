@@ -21,7 +21,7 @@ gpui_kit::actions!(rillsql_keymap, [Suppressed, ShowErrorDetails]);
 use super::{
     CloseTab, CommandPalette, CommitEdit, Dismiss, ExecuteCurrent, ExecuteQuery, ExecuteScript, ExplainSql, FocusExplorerSearch, FormatSql, NewQuery,
     NextTab, OpenFile, OpenSettings, PrevTab, QuickOpen, RequestCancel, RevealActiveTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
-    SelectTab7, SelectTab8, SelectTab9, ShowAutocomplete, ShowHelp, SwitchPaneFocus, ToggleBlockComment, ToggleComment, ToggleResults, ToggleSidebar,
+    SelectTab7, SelectTab8, SelectTab9, ShowAutocomplete, ShowHelp, SwitchPaneFocus, MoveTabToOtherSide, FocusOtherSide, ToggleBlockComment, ToggleComment, ToggleResults, ToggleSidebar,
 };
 
 /// 由组合键的一个按法（gpui 记法，如 `cmd-shift-f`）生成绑定；第二个参数是“是否按 macOS 生成”。
@@ -186,6 +186,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("next-tab", "global", "Control+Tab", "shell.shortcuts.nextTab").command("next-tab").binds(&[global!(NextTab)]),
     Shortcut::new("prev-tab", "global", "Control+Shift+Tab", "shell.shortcuts.prevTab").command("prev-tab").binds(&[global!(PrevTab)]),
     Shortcut::new("nth-tab", "global", "Alt+1…9", "shell.shortcuts.nthTab"),
+    // 分屏：把当前标签放到另一侧（没有分屏时就此分开），以及把键盘切到另一侧。F6 已用于编辑器与结果区。
+    Shortcut::new("split-move-tab", "global", "Mod+\\", "shell.command.splitMoveTab").command("split-move-tab").binds(&[global!(MoveTabToOtherSide)]),
+    Shortcut::new("split-focus-other", "global", "Shift+F6", "shell.command.splitFocusOther").command("split-focus-other").binds(&[global!(FocusOtherSide)]),
     Shortcut::new("open-settings", "global", "Mod+,", "shell.shortcuts.openSettings").command("settings").binds(&[global!(OpenSettings)]),
     // 文本框和编辑器里 ? 是要输入的字符，只在它们以外打开帮助。
     Shortcut::new("shortcut-help", "global", "?", "shell.shortcuts.shortcutHelp")

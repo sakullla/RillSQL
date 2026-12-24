@@ -5,7 +5,7 @@ use crate::app::views::query::ResultLayout;
 use crate::app::FocusTarget;
 
 pub(super) fn layout(view: &gpui_kit::Entity<super::super::view::Workbench>, cx: &gpui_kit::App) -> ResultLayout {
-    view.read(cx).query.read(cx).result_layout()
+    view.read(cx).query().read(cx).result_layout()
 }
 
 /// Mod+J 真的开合结果区，结果与焦点都还在。
@@ -156,7 +156,7 @@ fn the_run_menu_runs_the_whole_script_and_opens_the_results(cx: &mut gpui_kit::T
         window.click("context-act-run-script", cx);
     })
     .unwrap();
-    assert!(pump_until(cx, window, &view, |view, cx| { let pane = view.query.read(cx); !pane.busy() && pane.cell(0, 0, cx) == "1" }), "没有跑出结果");
+    assert!(pump_until(cx, window, &view, |view, cx| { let pane = view.query().read(cx); !pane.busy() && pane.cell(0, 0, cx) == "1" }), "没有跑出结果");
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(layout(&view, cx), ResultLayout::Normal);
@@ -220,7 +220,7 @@ fn a_hand_sized_results_area_survives_a_restart(cx: &mut gpui_kit::TestAppContex
             let sized = view.read(cx).model.active_tab.clone().unwrap();
             view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx));
             window.render_frame(cx);
-            let pane = view.read(cx).query.clone();
+            let pane = view.read(cx).query().clone();
             pane.update(cx, |pane, cx| {
                 pane.command("toggle-split-axis", cx);
                 pane.command("toggle-results", cx);
@@ -250,7 +250,7 @@ fn a_hand_sized_results_area_survives_a_restart(cx: &mut gpui_kit::TestAppContex
         view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx));
         window.render_frame(cx);
         assert_eq!(layout(&view, cx), ResultLayout::Collapsed, "用户收起过的保持收起");
-        assert_eq!(view.read(cx).query.read(cx).split_axis(), crate::app::views::query::SplitAxis::Horizontal);
+        assert_eq!(view.read(cx).query().read(cx).split_axis(), crate::app::views::query::SplitAxis::Horizontal);
         view.update(cx, |view, cx| view.settle(cx));
         assert_eq!(stored(&sized, &view.read(cx).model.snapshot()), Some(expected), "没有再改动时原样写回");
     })
@@ -424,7 +424,7 @@ pub(super) fn assert_typing_lands_in_the_editor(cx: &mut gpui_kit::TestAppContex
 }
 
 fn idle_with_results(view: &super::super::view::Workbench, cx: &gpui_kit::App) -> bool {
-    let pane = view.query.read(cx);
+    let pane = view.query().read(cx);
     !pane.busy() && !pane.cell(0, 0, cx).is_empty() && pane.cell(0, 0, cx) != "未设置"
 }
 
@@ -503,7 +503,7 @@ fn a_run_that_needs_an_answer_takes_the_keyboard_and_gives_it_back(cx: &mut gpui
                     frame(cx, window);
                     cx.update_window(window, |_, window, _| assert_eq!(window.find("query-var-answer").value(), Some("7"), "{what}: 直接输入变量值")).unwrap();
                 } else {
-                    cx.update(|cx| assert!(view.read(cx).query.read(cx).awaiting_risk_confirmation(), "{what}"));
+                    cx.update(|cx| assert!(view.read(cx).query().read(cx).awaiting_risk_confirmation(), "{what}"));
                 }
                 match answer {
                     "confirm" => {
@@ -513,16 +513,16 @@ fn a_run_that_needs_an_answer_takes_the_keyboard_and_gives_it_back(cx: &mut gpui
                             frame(cx, window);
                         }
                         press(cx, window, "enter");
-                        cx.update(|cx| assert!(!view.read(cx).query.read(cx).awaiting_risk_confirmation(), "{what}: 已确认"));
+                        cx.update(|cx| assert!(!view.read(cx).query().read(cx).awaiting_risk_confirmation(), "{what}: 已确认"));
                         assert!(pump_until(cx, window, &view, |view, cx| view.query_executed(cx)), "{what}: 确认后真的执行");
                     }
                     key => press(cx, window, key),
                 }
-                assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()), "{what}");
+                assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()), "{what}");
                 frame(cx, window);
                 cx.update_window(window, |_, window, cx| {
                     assert!(window.try_find("query-var-answer").is_none(), "{what}: 变量输入已收起");
-                    assert!(!view.read(cx).query.read(cx).awaiting_risk_confirmation(), "{what}: 确认框已关");
+                    assert!(!view.read(cx).query().read(cx).awaiting_risk_confirmation(), "{what}: 确认框已关");
                 })
                 .unwrap();
                 assert_typing_lands_in_the_editor(cx, window, &view, &what);
@@ -548,17 +548,17 @@ fn swapping_run_and_stop_keeps_the_keyboard(cx: &mut gpui_kit::TestAppContext) {
     press(cx, window, "enter");
     cx.update(|cx| {
         use crate::app::views::query::ResultTiming;
-        let timing = view.read(cx).query.read(cx).result_timing();
+        let timing = view.read(cx).query().read(cx).result_timing();
         assert!(matches!(timing, ResultTiming::Cancelling | ResultTiming::Cancelled), "前提：回车按下的是停止：{timing:?}");
     });
-    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()), "没有停下来");
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()), "没有停下来");
     frame(cx, window);
     assert_typing_lands_in_the_editor(cx, window, &view, "键盘停止");
     // 鼠标点停止不影响编辑器里的键盘。
     cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
     frame(cx, window);
     click(cx, window, "context-act-stop");
-    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()), "没有停下来");
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()), "没有停下来");
     assert_typing_lands_in_the_editor(cx, window, &view, "鼠标停止");
     close_window(cx, window);
     let _ = std::fs::remove_dir_all(dir);
@@ -570,7 +570,7 @@ fn a_maximized_result_keeps_the_keyboard_on_screen(cx: &mut gpui_kit::TestAppCon
     let (window, view, dir) = keyboard_query(cx, "SELECT 1");
     cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx)));
     frame(cx, window);
-    let results = cx.update(|cx| view.read(cx).query.read(cx).results_focus_handle());
+    let results = cx.update(|cx| view.read(cx).query().read(cx).results_focus_handle());
     let inside = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| results.contains_focused(window, cx)).unwrap();
     click(cx, window, "query-act-result-maximize");
     cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Maximized));
@@ -640,7 +640,7 @@ fn the_more_menus_leave_the_keyboard_somewhere_visible(cx: &mut gpui_kit::TestAp
         assert!(has_keyboard(cx, window, trigger) || editor_has_keyboard(cx, window, &view), "键盘 {item}: 焦点仍在可见的控件上");
     }
     // 用键盘按全屏，再从菜单改分栏（同时退出全屏）：原来的按钮重建，键盘落进结果表格。
-    let grid = cx.update(|cx| view.read(cx).query.read(cx).grid_focus_handle(cx));
+    let grid = cx.update(|cx| view.read(cx).query().read(cx).grid_focus_handle(cx));
     tab_to(cx, window, "query-results-more");
     step_back(cx, window, 2);
     press(cx, window, "enter");
@@ -712,7 +712,7 @@ fn opening_the_results_by_hand_lands_on_the_content(cx: &mut gpui_kit::TestAppCo
     let (window, view, dir) = keyboard_query(cx, "SELECT 1");
     cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()], vec!["2".into()]], cx)));
     frame(cx, window);
-    let grid = cx.update(|cx| view.read(cx).query.read(cx).grid_focus_handle(cx));
+    let grid = cx.update(|cx| view.read(cx).query().read(cx).grid_focus_handle(cx));
     for path in ["mod-j", "bar-click", "bar-enter"] {
         press(cx, window, "secondary-j");
         cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Collapsed, "{path}"));
@@ -729,7 +729,7 @@ fn opening_the_results_by_hand_lands_on_the_content(cx: &mut gpui_kit::TestAppCo
             assert_eq!(layout(&view, cx), ResultLayout::Normal, "{path}");
             if path != "mod-j" {
                 assert!(grid.contains_focused(window, cx), "{path}: 键盘在结果表格里");
-                assert_eq!(view.read(cx).query.read(cx).grid_focus_cell(cx), Some((0, 0)), "{path}: 有看得见的当前格");
+                assert_eq!(view.read(cx).query().read(cx).grid_focus_cell(cx), Some((0, 0)), "{path}: 有看得见的当前格");
             }
         })
         .unwrap();
@@ -750,7 +750,7 @@ fn opening_the_results_by_hand_lands_on_the_content(cx: &mut gpui_kit::TestAppCo
     assert!(pump_until(cx, window, &view, idle_with_results), "没有跑出结果");
     frame(cx, window);
     cx.update_window(window, |_, window, cx| {
-        let results = view.read(cx).query.read(cx).results_focus_handle();
+        let results = view.read(cx).query().read(cx).results_focus_handle();
         assert!(results.contains_focused(window, cx), "细栏消失后键盘进了结果区");
     })
     .unwrap();

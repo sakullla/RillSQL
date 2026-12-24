@@ -17,13 +17,16 @@ pub(crate) mod nav;
 mod overview;
 mod search;
 mod shortcuts;
+mod side_host;
 mod sidebar;
+pub(crate) mod split;
 pub(crate) mod transaction;
 mod update;
 mod view;
 
 pub use close::{update_block_key, CloseFacts};
 pub use model::{WorkItemKind, WorkbenchModel};
+pub use split::PaneSide;
 pub use view::Workbench;
 
 #[cfg(test)]

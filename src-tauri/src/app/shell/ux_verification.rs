@@ -23,7 +23,7 @@
 //! customers / orders 等），不读取用户配置或真实环境数据。
 
 #[cfg(test)]
-mod matrix {
+pub(super) mod matrix {
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -565,7 +565,7 @@ async fn render_workspace_surface(
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             let first = open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
-            let pane = view.query.clone();
+            let pane = view.query().clone();
             pane.update(cx, |pane, cx| {
                 pane.plant_run(
                     vec![ux_statement(sql, None, &["id", "label"], vec![vec!["1", "order-1"], vec!["2", "order-2"]])],
@@ -629,7 +629,7 @@ async fn sql_selection(
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
-            view.query.update(cx, |pane, _| pane.request_focus());
+            view.query().update(cx, |pane, _| pane.request_focus());
             cx.notify();
         });
     });
@@ -644,7 +644,7 @@ async fn sql_selection(
     ux_render(window, cx, 3).await?;
     window
         .update(cx, |_, window, cx| {
-            let caret = view.read(cx).query.read(cx).active_caret(cx).ok_or_else(|| format!("{stem}: 没有光标"))?;
+            let caret = view.read(cx).query().read(cx).active_caret(cx).ok_or_else(|| format!("{stem}: 没有光标"))?;
             ensure!(caret.lines == 4 && caret.chars == sql.chars().count(), "{stem}: 中文多行选区有误");
             let run = window.find("context-act-run");
             let label = crate::i18n::text(cell.locale_enum(), "query.run.selection");
@@ -674,7 +674,7 @@ async fn render_query_surface(
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
-            let pane = view.query.clone();
+            let pane = view.query().clone();
             pane.update(cx, |pane, cx| {
                 let first = ux_statement("SELECT id, name FROM customers;", None, &["id", "name"], vec![vec!["1", "ada"], vec!["2", "linus"]]);
                 let mut second = ux_statement("SELECT id, label FROM orders;", None, &["id", "label"], vec![vec!["1", "order-1"], vec!["2", "order-2"]]);
@@ -716,7 +716,7 @@ async fn query_results_messages(
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
-            let pane = view.query.clone();
+            let pane = view.query().clone();
             pane.update(cx, |pane, cx| {
                 let first = ux_statement("SELECT id, name FROM customers;", None, &["id", "name"], vec![vec!["1", "ada"], vec!["2", "linus"]]);
                 let second = ux_statement("SELECT id, label FROM orders;", None, &["id", "label"], vec![vec!["1", "order-1"], vec!["2", "order-2"]]);
@@ -779,7 +779,7 @@ async fn prepare_rich_error(
     cx.update(|cx| view.update(cx, |view, cx| view.perform("run-script", cx)));
     let done = crate::app::shell::tests::t9_poll(cx, 15000, |cx| {
         cx.update(|cx| {
-            let pane = view.read(cx).query.read(cx);
+            let pane = view.read(cx).query().read(cx);
             pane.executed() && !pane.running()
         })
     })
@@ -811,7 +811,7 @@ async fn prepare_rich_error(
     });
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            let pane = view.query.clone();
+            let pane = view.query().clone();
             pane.update(cx, |pane, cx| {
                 pane.plant_run(vec![first, failed], cx);
                 pane.command("statement:1", cx);
@@ -884,7 +884,7 @@ async fn error_diagnostic(
     ux_render(window, cx, 2).await?;
     cx.update(|cx| view.update(cx, |view, cx| view.perform("run-script", cx)));
     ux_render(window, cx, 2).await?;
-    let waiting = cx.update(|cx| view.read(cx).query.read(cx).awaiting_risk_confirmation());
+    let waiting = cx.update(|cx| view.read(cx).query().read(cx).awaiting_risk_confirmation());
     ensure!(waiting, "{stem}: 写语句没有进入风险确认");
     window
         .update(cx, |_, window, cx| {
@@ -935,12 +935,12 @@ async fn query_cancel_summary(
     });
     ux_render(window, cx, 2).await?;
     cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
-    let started = crate::app::shell::tests::t9_poll(cx, 5000, |cx| cx.update(|cx| view.read(cx).query.read(cx).running())).await;
+    let started = crate::app::shell::tests::t9_poll(cx, 5000, |cx| cx.update(|cx| view.read(cx).query().read(cx).running())).await;
     ensure!(started, "{stem}: 取消用例的查询没有进入运行态");
     cx.update(|cx| view.update(cx, |view, cx| view.perform("request-cancel", cx)));
     let done = crate::app::shell::tests::t9_poll(cx, 20000, |cx| {
         cx.update(|cx| {
-            let pane = view.read(cx).query.read(cx);
+            let pane = view.read(cx).query().read(cx);
             !pane.running() && pane.executed()
         })
     })
@@ -953,7 +953,7 @@ async fn query_cancel_summary(
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
             ensure!(
-                view.read(cx).query.read(cx).result_timing() == crate::app::views::query::ResultTiming::Cancelled,
+                view.read(cx).query().read(cx).result_timing() == crate::app::views::query::ResultTiming::Cancelled,
                 "{stem}: 取消后结果时序不是已取消"
             );
             let summary = window
@@ -1216,7 +1216,7 @@ async fn result_source_draft_change(
     cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
     let done = crate::app::shell::tests::t9_poll(cx, 15000, |cx| {
         cx.update(|cx| {
-            let pane = view.read(cx).query.read(cx);
+            let pane = view.read(cx).query().read(cx);
             pane.executed() && !pane.running()
         })
     })
@@ -1224,7 +1224,7 @@ async fn result_source_draft_change(
     ensure!(done, "{stem}: 准备结果来源的查询没有完成：{}", cx.update(|cx| view.read(cx).query_note(cx)));
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            let pane = view.query.clone();
+            let pane = view.query().clone();
             pane.update(cx, |pane, cx| {
                 let mut statement = ux_statement(
                     sql,
@@ -1267,7 +1267,7 @@ async fn result_source_draft_change(
         view.update(cx, |view, cx| {
             view.model.set_query_target(&tab_id, Some("shop-main".into()), Some("shop-main".into()), Some("main".into()), Some("sqlite".into()));
             view.settle(cx);
-            view.query.update(cx, |pane, _cx| pane.request_focus());
+            view.query().update(cx, |pane, _cx| pane.request_focus());
             cx.notify();
         });
     });
@@ -1724,14 +1724,14 @@ async fn focus_result_actions(
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", sql);
-            let pane = view.query.clone();
+            let pane = view.query().clone();
             pane.update(cx, |pane, cx| {
                 let mut statement = ux_statement(sql, None, &["id", "label"], vec![vec!["1", "order-1"], vec!["2", "order-2"]]);
                 statement.truncated = true;
                 pane.plant_run(vec![statement], cx);
             });
             view.settle(cx);
-            view.query.update(cx, |pane, _cx| pane.request_focus());
+            view.query().update(cx, |pane, _cx| pane.request_focus());
             cx.notify();
         });
     });
@@ -2109,6 +2109,18 @@ fn workspace_core_ux_offscreen_matrix() {
                 }
             }
 
+            for cell in pages::split_cells() {
+                for (name, _) in pages::SPLIT_SCENES {
+                    let stem = format!("ux-{name}_{}", cell.tag());
+                    if skip(&stem) {
+                        continue;
+                    }
+                    println!("UX RUN {stem}");
+                    let result = run_case(cx, &page_fixture, &out_for_run, &stem, cell, Scenario::Page(name)).await;
+                    let _ = record(stem, 1, result, &mut report_lines);
+                }
+            }
+
             // 全新安装：不下发密度与字号，确认默认值就是标准密度、14 号编辑器字体。
             for dark in [false, true] {
                 let cell = UxCell { locale: "zh", width: 1360., height: 900., density: "default", preset: ThemePreset::Studio, dark };
@@ -2124,7 +2136,7 @@ fn workspace_core_ux_offscreen_matrix() {
             }
 
             let files = UX_FILES.load(Ordering::Relaxed);
-            let page_runs = (pages::cells().len() * pages::SCENES.len() + 2 * pages::FRESH_SCENES.len()) as u32;
+            let page_runs = (pages::cells().len() * pages::SCENES.len() + pages::split_cells().len() * pages::SPLIT_SCENES.len() + 2 * pages::FRESH_SCENES.len()) as u32;
             let base_count = base_scenario_list().len();
             let base_shots: u32 = base_scenario_list().iter().map(|(_, _, count)| count).sum();
             let expected_scenarios = (base_cells().len() * base_count) as u32 + 32 + 24 + 26 + page_runs;
@@ -2237,7 +2249,7 @@ fn workspace_core_ux_offscreen_matrix() {
 ///
 /// 数据全部来自隔离目录里的 SQLite 文件，以及本进程在 127.0.0.1 随机端口上应答的 Redis / MongoDB 替身，
 /// 不需要真实服务器。MySQL、PostgreSQL 专有的内容（例程、事件、序列）直接装进会话状态。
-mod pages {
+pub(in crate::app::shell) mod pages {
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -2322,6 +2334,21 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
 
 /// “全新安装”另拍的场景。
 pub(super) const FRESH_SCENES: [&str; 2] = ["query-results-rich", "table-rich"];
+
+/// 左右分屏：并排与合并两种画面都要拍到；760 宽放不下两侧，合并成一张卡片。
+pub(super) const SPLIT_SCENES: &[(&str, &[&str])] = &[
+    ("split-query-table", &["workbench-content"]),
+    ("split-query-query", &["workbench-content"]),
+    ("split-transaction", &["workbench-content"]),
+    ("split-redis", &["workbench-content"]),
+    ("split-mongo", &["workbench-content"]),
+];
+
+pub(super) fn split_cells() -> [UxCell; 5] {
+    let preset = ThemePreset::Studio;
+    let cell = |locale, width, dark| UxCell { locale, width, height: 900., density: "standard", preset, dark };
+    [cell("zh", 1360., false), cell("zh", 1360., true), cell("zh", 1100., false), cell("en", 1100., true), cell("zh", 760., false)]
+}
 
 /// 页面基线格：1360 宽中文深浅色是改造前后的对照图，另两格守住窄窗与英文。
 pub(super) fn cells() -> [UxCell; 4] {
@@ -2498,6 +2525,30 @@ pub(super) fn fixture(data: &Path) -> UxFixture {
     });
     let (services, rows) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("page fixture");
     UxFixture { services, rows, connected: &["shop-main", "demo-uat", "cache", "docs"], history_file: data.join("pages").join("query-history.sqlite") }
+}
+
+/// 两个 Redis 与两个 MongoDB 替身，都已连上；分屏的同类页面用例用它读到真实回执。
+pub(in crate::app::shell) fn stores(data: &Path) -> Arc<AppServices> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let file = data.join("connections.sqlite");
+    let ports = [serve(serve_redis), serve(serve_redis), serve(serve_mongo), serve(serve_mongo)];
+    crate::app::views::grid::runtime_for_views().spawn(async move {
+        let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(file))));
+        for (id, engine, port) in [("redis-west", Engine::Redis, ports[0]), ("redis-east", Engine::Redis, ports[1]), ("mongo-west", Engine::Mongodb, ports[2]), ("mongo-east", Engine::Mongodb, ports[3])] {
+            let mut draft = ConnectionDraft::blank(engine);
+            draft.id = Some(id.to_owned());
+            draft.name = id.to_owned();
+            draft.save_password = false;
+            draft.host = "127.0.0.1".to_owned();
+            draft.port = port.to_string();
+            draft.tls_mode = TlsMode::Off;
+            services.connections.save(draft, SecretInput::default()).await.map_err(|error| error.message()).expect("save store");
+            let outcome = services.connections.open(id, SecretInput::default()).await.expect("open store");
+            assert!(outcome.connected, "{id} 没有连上替身");
+        }
+        let _ = tx.send(services);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120)).expect("stores")
 }
 
 /// 历史与已存查询每个场景重写一遍：前面场景真实执行过的语句不会混进画面，时间也固定。
@@ -2820,6 +2871,8 @@ fn mongo_reply(command: &Document) -> Document {
             doc! { "cursor": { "id": 0i64, "ns": format!("{database}.$cmd.listCollections"), "firstBatch": batch }, "ok": 1.0 }
         }
         "count" => doc! { "n": mongo_collection(database, target).len() as i32, "ok": 1.0 },
+        // 带条件时用聚合计数；替身不解释条件，一律全部命中。
+        "aggregate" => doc! { "cursor": { "id": 0i64, "ns": format!("{database}.{target}"), "firstBatch": [{ "_id": 1i32, "n": mongo_collection(database, target).len() as i32 }] }, "ok": 1.0 },
         "find" => {
             let limit = match number("limit") {
                 0 => usize::MAX,
@@ -2951,13 +3004,13 @@ impl Stage<'_> {
         });
         self.until(cx, "编辑器文本", |view, cx| view.query_editor_text(cx) == sql).await?;
         self.act(cx, &["run-script"]);
-        self.until(cx, "查询结束", |view, cx| view.query_executed(cx) && !view.query.read(cx).running()).await
+        self.until(cx, "查询结束", |view, cx| view.query_executed(cx) && !view.query().read(cx).running()).await
     }
 
     async fn open_redis(&self, cx: &mut gpui_kit::AsyncApp, page: &str) -> Result<(), String> {
         self.act(cx, &["open-redis:cache|cache|0"]);
         self.until(cx, "键扫描结束", |view, cx| {
-            let pane = view.redis.read(cx);
+            let pane = view.redis().read(cx);
             pane.scan_done() && !pane.scan_running() && !pane.keys().is_empty()
         })
         .await?;
@@ -2987,7 +3040,7 @@ impl Stage<'_> {
         self.act(cx, &[&format!("open-structure-for:{ORDERS_SPEC}")]);
         self.until_visible(cx, "structure-table-head").await?;
         self.edit(cx, |view, cx| {
-            view.structure.update(cx, |pane, cx| {
+            view.structure().update(cx, |pane, cx| {
                 pane.session.section = section;
                 cx.notify();
             })
@@ -3094,7 +3147,7 @@ async fn scene(
         "structure-create" => {
             stage.structure(cx, Section::Columns).await?;
             stage.edit(cx, |view, cx| {
-                view.structure.update(cx, |pane, cx| {
+                view.structure().update(cx, |pane, cx| {
                     let target = GridTarget { table: String::new(), ..pane.session.target.clone() };
                     pane.begin_create(target);
                     pane.session.table_name = "coupons".into();
@@ -3166,13 +3219,13 @@ async fn scene(
         }
         "admin-sqlite" => {
             stage.edit(cx, |view, _| view.model.open_item(WorkItemKind::Admin, SHOP_SCOPE.into()));
-            stage.until(cx, "管理清单", |view, cx| view.admin.read(cx).session.inventory.connected).await?;
+            stage.until(cx, "管理清单", |view, cx| view.admin().read(cx).session.inventory.connected).await?;
         }
         "admin-postgres" => {
             stage.edit(cx, |view, _| view.model.open_item(WorkItemKind::Admin, "pg-demo|pg-demo|shop|public|shop|postgres|prod".into()));
-            stage.until(cx, "离线清单", |view, cx| view.admin.read(cx).session.inventory.probed).await?;
+            stage.until(cx, "离线清单", |view, cx| view.admin().read(cx).session.inventory.probed).await?;
             stage.edit(cx, |view, cx| {
-                view.admin.update(cx, |pane, cx| {
+                view.admin().update(cx, |pane, cx| {
                     let sequence = |name: &str| SequenceChoice { name: name.into(), start: 1, increment: 1, min_value: 1, max_value: 9_999_999, cycle: false };
                     let inventory = &mut pane.session.inventory;
                     inventory.connected = true;
@@ -3190,17 +3243,17 @@ async fn scene(
         }
         "redis-keys" => {
             stage.open_redis(cx, "keys").await?;
-            let index = cx.update(|cx| view.read(cx).redis.read(cx).keys().iter().position(|key| key.name == "cart:1003")).ok_or_else(|| format!("{stem}: 没有扫描到 cart:1003"))?;
+            let index = cx.update(|cx| view.read(cx).redis().read(cx).keys().iter().position(|key| key.name == "cart:1003")).ok_or_else(|| format!("{stem}: 没有扫描到 cart:1003"))?;
             stage.act(cx, &[&format!("redis-select:{index}")]);
-            stage.until(cx, "键值", |view, cx| view.redis.read(cx).detail_text().contains("updated_at")).await?;
+            stage.until(cx, "键值", |view, cx| view.redis().read(cx).detail_text().contains("updated_at")).await?;
         }
         "redis-console" => {
             stage.open_redis(cx, "console").await?;
             for line in ["PING", "HGETALL cart:1003", "GET config:site"] {
-                stage.edit(cx, |view, cx| view.redis.update(cx, |pane, _| pane.set_command(line)));
-                let before = cx.update(|cx| view.read(cx).redis.read(cx).console_log().len());
+                stage.edit(cx, |view, cx| view.redis().update(cx, |pane, _| pane.set_command(line)));
+                let before = cx.update(|cx| view.read(cx).redis().read(cx).console_log().len());
                 stage.act(cx, &["redis-exec"]);
-                stage.until(cx, "控制台回复", |view, cx| view.redis.read(cx).console_log().len() > before && !view.redis.read(cx).running()).await?;
+                stage.until(cx, "控制台回复", |view, cx| view.redis().read(cx).console_log().len() > before && !view.redis().read(cx).running()).await?;
             }
         }
         "redis-slowlog" | "redis-info" | "redis-clients" => {
@@ -3231,11 +3284,11 @@ async fn scene(
         }
         "mongo-documents" | "mongo-insert" => {
             stage.act(cx, &["open-mongo:docs|docs|shop|customers"]);
-            stage.until(cx, "集合清单", |view, cx| view.mongo.read(cx).collections().len() == 3 && !view.mongo.read(cx).running()).await?;
-            if cx.update(|cx| view.read(cx).mongo.read(cx).documents().is_empty()) {
+            stage.until(cx, "集合清单", |view, cx| view.mongo().read(cx).collections().len() == 3 && !view.mongo().read(cx).running()).await?;
+            if cx.update(|cx| view.read(cx).mongo().read(cx).documents().is_empty()) {
                 stage.act(cx, &["mongo-refresh"]);
             }
-            stage.until(cx, "文档", |view, cx| view.mongo.read(cx).documents().len() == 20).await?;
+            stage.until(cx, "文档", |view, cx| view.mongo().read(cx).documents().len() == 20).await?;
             if name == "mongo-insert" {
                 stage.act(cx, &["mongo-insert"]);
             }
@@ -3269,7 +3322,7 @@ async fn scene(
             stage.open_table(cx, CUSTOMERS_SPEC).await?;
             stage.run_query(cx, CITY_SQL).await?;
             stage.edit(cx, |view, cx| {
-                view.query.update(cx, |pane, cx| {
+                view.query().update(cx, |pane, cx| {
                     pane.place_caret(CITY_SQL.len(), cx);
                     pane.select_grid_cell(2, 2, cx);
                 });
@@ -3282,7 +3335,7 @@ async fn scene(
         }
         "query-collapsed" | "query-transaction" => {
             stage.run_query(cx, "SELECT id, name, city FROM customers ORDER BY id;\n\nSELECT id, order_no, amount FROM orders WHERE status = 'paid';").await?;
-            stage.edit(cx, |view, cx| view.query.update(cx, |pane, cx| pane.place_caret(60, cx)));
+            stage.edit(cx, |view, cx| view.query().update(cx, |pane, cx| pane.place_caret(60, cx)));
             if name == "query-collapsed" {
                 stage.act(cx, &["result-collapse"]);
             } else {
@@ -3293,7 +3346,7 @@ async fn scene(
         "query-error" => stage.run_query(cx, "SELECT order_no, amount\nFROM missing_orders\nWHERE amount > 100;").await?,
         "query-plan" => stage.edit(cx, |view, cx| {
             open_query(view, cx, "pg-demo", "pg-demo", "shop", "postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id");
-            view.query.update(cx, |pane, cx| pane.plant_run(vec![t9_plan_statement()], cx));
+            view.query().update(cx, |pane, cx| pane.plant_run(vec![t9_plan_statement()], cx));
         }),
         "table-rich" | "table-record" | "table-staged" | "table-filtered" | "table-no-match" => {
             stage.open_table(cx, CUSTOMERS_SPEC).await?;
@@ -3365,9 +3418,54 @@ async fn scene(
             stage.open_table(cx, ORDERS_SPEC).await?;
             stage.edit(cx, |view, _| view.model.shell.sidebar_open = false);
         }
+        "split-redis" | "split-mongo" => {
+            let redis = name == "split-redis";
+            let commands = if redis { ["open-redis:cache|cache|0", "open-redis:cache|cache|1"] } else { ["open-mongo:docs|docs|shop|customers", "open-mongo:docs|docs|shop|orders"] };
+            for command in commands {
+                stage.act(cx, &[command]);
+                stage.until(cx, "这一侧读完", |view, cx| if redis { view.redis().read(cx).scan_done() && !view.redis().read(cx).running() } else { view.mongo().read(cx).collections().len() == 3 && !view.mongo().read(cx).running() }).await?;
+                if redis {
+                    stage.act(cx, &["redis-select:0"]);
+                    stage.until(cx, "键的内容", |view, cx| !view.redis().read(cx).selected().is_empty() && !view.redis().read(cx).running()).await?;
+                } else {
+                    stage.act(cx, &["mongo-refresh"]);
+                    stage.until(cx, "文档", |view, cx| view.mongo().read(cx).documents().len() == 20 && !view.mongo().read(cx).running()).await?;
+                }
+            }
+            stage.act(cx, &["split-move-tab"]);
+            let both = cell.width >= 1000.;
+            let placed = stage.poll(cx, 20, |window, _| (window.try_find("pane-left").is_some() && window.try_find("pane-right").is_some()) == both).await?;
+            ensure!(placed, "{stem}: 没有按宽度并排或合并");
+        }
+        "split-query-table" | "split-query-query" | "split-transaction" => {
+            stage.run_query(cx, CITY_SQL).await?;
+            if name == "split-query-table" {
+                stage.open_table(cx, ORDERS_SPEC).await?;
+                stage.edit(cx, |view, cx| {
+                    let pane = view.table_pane(cx).expect("表网格");
+                    pane.update(cx, |pane, _| pane.choose_cell(2, 5));
+                });
+            } else {
+                stage.run_query(cx, "SELECT id, order_no, status, amount, created_at\nFROM orders\nWHERE status = 'paid'\nORDER BY id;").await?;
+            }
+            stage.act(cx, &["split-move-tab"]);
+            if name == "split-transaction" {
+                stage.act(cx, &["tx-begin"]);
+            }
+            let both = cell.width >= 1000.;
+            stage
+                .poll(cx, 20, |window, _| {
+                    let cards = window.try_find("pane-left").is_some() && window.try_find("pane-right").is_some();
+                    let bars = window.find_all("transaction-bar").len();
+                    cards == both && (name != "split-transaction" || bars == if both { 2 } else { 1 })
+                })
+                .await?
+                .then_some(())
+                .ok_or_else(|| format!("{stem}: 没有按宽度并排或合并"))?;
+        }
         other => return Err(format!("未知页面场景：{other}")),
     }
-    let ids = SCENES.iter().find(|(scene, _)| *scene == name).map(|(_, ids)| *ids).unwrap_or_default();
+    let ids = SCENES.iter().chain(SPLIT_SCENES).find(|(scene, _)| *scene == name).map(|(_, ids)| *ids).unwrap_or_default();
     for id in ids {
         // `wide:` 的区域在窄窗里按设计收起或排到首屏之外，只在宽窗核对。
         match id.strip_prefix("wide:") {
@@ -3390,10 +3488,10 @@ async fn scene(
         // 订阅线程握着连接服务：拍完就停，隔离目录才删得掉。
         stage.act(cx, &["redis-sub-stop"]);
     }
-    if name == "query-transaction" {
+    if name == "query-transaction" || name == "split-transaction" {
         // 各场景共用一条连接：拍完就回滚，不把事务带进下一张图。
         stage.act(cx, &["tx-rollback"]);
-        stage.until_visible(cx, "transaction-mode").await?;
+        stage.poll(cx, 20, |window, _| window.find_all("transaction-bar").is_empty()).await?.then_some(()).ok_or("事务没有回滚")?;
     }
     shot
 }

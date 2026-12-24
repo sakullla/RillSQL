@@ -32,6 +32,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use super::conn_modal;
 use super::model::{ConnFilterMenu, DraftField, PaletteScope, WorkItemKind, WorkTool};
 use super::transaction::{self, GuardDecision, TransactionActions, TransactionMenu};
+use super::split::PaneSide;
 use super::view::Workbench;
 use crate::adapters::Workbench as WorkbenchKind;
 use crate::transaction::TransactionCapabilities;
@@ -55,9 +56,14 @@ impl Render for ConnectionDragGhost {
 }
 
 /// 拖拽页签重排时携带的源标签 id。
+/// 正在拖动两侧之间的手柄。
+struct SplitDrag;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TabDrag {
     id: String,
+    /// 从哪一侧拖出来的。
+    side: PaneSide,
 }
 
 /// 活动事务条的高度。覆盖式侧栏的遮罩从它下方开始铺，两处取同一个值。
@@ -133,6 +139,22 @@ fn field_changed(this: &mut Workbench, field: DraftField, value: String, cx: &mu
     }
 }
 
+/// 卡片的圆角遮罩与描边，两层都不接鼠标，见 `content_card`。
+fn card_frame(p: &Palette, line: gpui_kit::Hsla) -> [gpui_kit::Div; 2] {
+    [
+        div()
+            .absolute()
+            .top(px(-CARD_CORNER_MASK))
+            .bottom(px(-CARD_CORNER_MASK))
+            .left(px(-CARD_CORNER_MASK))
+            .right(px(-CARD_CORNER_MASK))
+            .rounded(px(Radius::PANEL + CARD_CORNER_MASK))
+            .border(px(CARD_CORNER_MASK))
+            .border_color(p.chrome),
+        div().absolute().inset_0().rounded(px(Radius::PANEL)).border_1().border_color(line),
+    ]
+}
+
 impl Workbench {
     pub(super) fn t(&self, key: &str) -> SharedString {
         i18n::static_text(self.model.locale(), key)
@@ -196,7 +218,7 @@ impl Workbench {
         for pane in self.table_panes.values() {
             pane.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
         }
-        self.query.update(cx, |pane, cx| pane.sync_grid_read_only(cx));
+        self.query().update(cx, |pane, cx| pane.sync_grid_read_only(cx));
     }
 
     /// 当前密度的尺寸指标；绘制只读这一处。
@@ -331,8 +353,8 @@ impl Workbench {
                 .active_tab()
                 .filter(|tab| tab.kind == WorkItemKind::Query)
                 .map(|tab| tab.id.clone());
-            let side_open = active_query.is_some() && self.query.read(cx).side_open();
-            if let Some((previous_tab, was_open)) = self.query_side_seen.take() {
+            let side_open = active_query.is_some() && self.query().read(cx).side_open();
+            if let Some((previous_tab, was_open)) = self.host_mut().query_side_seen.take() {
                 if previous_tab.is_some()
                     && previous_tab == active_query
                     && was_open
@@ -345,11 +367,11 @@ impl Workbench {
                     && !self.model.exchange_open
                 {
                     self.model.shell.focus = FocusTarget::Editor;
-                    self.query.update(cx, |pane, _| pane.request_focus());
+                    self.query().update(cx, |pane, _| pane.request_focus());
                     self.restore_pending = true;
                 }
             }
-            self.query_side_seen = Some((active_query, side_open));
+            self.host_mut().query_side_seen = Some((active_query, side_open));
         }
         if std::mem::take(&mut self.restore_pending) {
             self.restore_focus(window, cx);
@@ -389,16 +411,21 @@ impl Workbench {
         let sidebar_visible = self.model.shell.sidebar_open;
         let overlay_sidebar = sidebar_visible && frame.sidebar_overlay;
 
-        let content: AnyElement = match page {
-            AppPage::Connections => self.connections_page(window, cx),
-            AppPage::History => self.history_page(window, cx),
-            AppPage::Settings => self.settings_page(window, cx),
-            _ => self.workspace(window, cx),
+        let content = match page {
+            AppPage::Connections => Some(self.connections_page(window, cx)),
+            AppPage::History => Some(self.history_page(window, cx)),
+            AppPage::Settings => Some(self.settings_page(window, cx)),
+            // 分屏时两侧各是一张卡片，在 `split_cards` 里搭。
+            _ if self.model.split_shown() => None,
+            _ => Some(self.workspace(window, cx)),
         };
 
         let sidebar = if sidebar_visible { Some(self.sidebar(window, cx)) } else { None };
         let (docked_sidebar, floating_sidebar) = if overlay_sidebar { (None, sidebar) } else { (sidebar, None) };
-        let card = self.content_card(content, docked_sidebar.is_some(), &p, cx);
+        let card = match content {
+            Some(content) => self.content_card(content, docked_sidebar.is_some(), &p, cx),
+            None => self.split_cards(docked_sidebar.is_some(), &p, window, cx),
+        };
         let floating = floating_sidebar.map(|sidebar| self.sidebar_overlay(sidebar, &p, cx));
         let status = self.status_bar(cx);
 
@@ -520,7 +547,7 @@ impl Workbench {
             root = root.child(self.password_layer(window, cx));
         }
         if self.model.shell.page == AppPage::Structure && self.model.tool == WorkTool::Structure {
-            let overlay = self.structure.update(cx, |pane, cx| pane.render_shell_overlay(window, cx));
+            let overlay = self.structure().update(cx, |pane, cx| pane.render_shell_overlay(window, cx));
             if let Some(overlay) = overlay {
                 covered = true;
                 root = root.child(overlay);
@@ -561,20 +588,183 @@ impl Workbench {
                     .flex_col()
                     .children(banner)
                     .child(div().flex_1().min_h_0().flex().flex_col().child(content))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(-CARD_CORNER_MASK))
-                            .bottom(px(-CARD_CORNER_MASK))
-                            .left(px(-CARD_CORNER_MASK))
-                            .right(px(-CARD_CORNER_MASK))
-                            .rounded(px(Radius::PANEL + CARD_CORNER_MASK))
-                            .border(px(CARD_CORNER_MASK))
-                            .border_color(p.chrome),
-                    )
-                    .child(div().absolute().inset_0().rounded(px(Radius::PANEL)).border_1().border_color(p.line)),
+                    .children(self.split_drop_zone(p, cx))
+                    .children(card_frame(p, p.line)),
             )
             .into_any_element()
+    }
+
+    /// 分屏：左右两张独立的内容卡片，中间是可拖动的窄间隙。
+    #[inline(never)]
+    fn split_cards(&mut self, docked: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let gutter = px(super::layout::CARD_GUTTER as f32);
+        let banner = self.vault_banner(p, cx);
+        let left = self.side_card(PaneSide::Left, p, window, cx);
+        let right = self.side_card(PaneSide::Right, p, window, cx);
+        let handle = self.split_handle(p, cx);
+        div()
+            .id("workbench-content")
+            .test_support()
+            .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.model.leave_sidebar_focus()))
+            .flex_1()
+            .min_h_0()
+            .mr(gutter)
+            .when(!docked, |this| this.ml(gutter))
+            .flex()
+            .flex_col()
+            .children(banner)
+            .child(div().id("split-row").test_support().flex_1().min_h_0().flex().child(left).child(handle).child(right))
+            .into_any_element()
+    }
+
+    /// 一侧的内容卡片：自己的页签栏、目标行、事务条与正文。当前侧用一圈强调色细线标明。
+    #[inline(never)]
+    fn side_card(&mut self, side: PaneSide, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.model.side() == side;
+        let width = self.model.side_width(side) as f32;
+        let content = self.at_side(side, |this| this.workspace(window, cx));
+        let strip_h = self.metrics().topbar_h;
+        let strip = self.side_strips[side.index()].clone();
+        let id = match side {
+            PaneSide::Left => "pane-left",
+            PaneSide::Right => "pane-right",
+        };
+        div()
+            .id(id)
+            .test_support()
+            .role(gpui_kit::Role::Group)
+            .aria_label(self.t(match side {
+                PaneSide::Left => "shell.split.left",
+                PaneSide::Right => "shell.split.right",
+            }))
+            .aria_selected(current)
+            .track_focus(&self.host_at(side).focus)
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .rounded(px(Radius::PANEL))
+            .bg(p.surface)
+            .shadow_xs()
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("side-tabs")
+                            .test_support()
+                            .flex_none()
+                            .w_full()
+                            .h(px(strip_h))
+                            .px(px(Space::SM))
+                            .bg(p.sunken)
+                            .border_b_1()
+                            .border_color(p.line_soft)
+                            .child(gpui_kit::AnyView::from(strip).cached(gpui_kit::StyleRefinement::default().w_full().h_full())),
+                    )
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(content))
+                    .children(self.side_drop_zone(side, p, cx))
+                    .children(card_frame(p, if current { p.accent.opacity(0.55) } else { p.line }))
+                    // 先换到这一侧，再让里面的控件处理这次按下：命令、菜单与选择都落在点中的这一侧。
+                    // 铺在最上面而不是挂在卡片上：页签、遮罩等控件会挡住它们下面的祖先，只有画在它们之上才收得到；
+                    // 它自己不挡鼠标，又在菜单、弹层之下，点浮在这一侧上方的别处菜单不会误换侧。
+                    .child(div().absolute().inset_0().capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                        this.focus_side(side, cx);
+                    }))),
+            )
+            .into_any_element()
+    }
+
+    /// 两侧之间的手柄：拖动调整比例，双击恢复等宽。
+    fn split_handle(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let accent = p.accent;
+        div()
+            .id("split-handle")
+            .test_support()
+            .role(gpui_kit::Role::Splitter)
+            .aria_label(self.t("shell.split.resize"))
+            .tooltip_text(self.t("shell.split.resizeHint"))
+            .group("split-handle")
+            .flex_none()
+            .w(px(super::split::SPLIT_GAP as f32))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_col_resize()
+            .child(div().w(px(2.)).h(px(Space::XXL)).rounded_full().bg(p.line).group_hover("split-handle", move |style| style.bg(accent)))
+            .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| ConnectionDragGhost))
+            .on_drag_move(cx.listener(|this, event: &gpui_kit::DragMoveEvent<SplitDrag>, _, cx| {
+                // 手柄左边就是左侧卡片：左缘由手柄此刻的位置和左侧宽度推出来。
+                let left_edge = f32::from(event.bounds.left()) - this.model.side_width(PaneSide::Left) as f32;
+                let left = f32::from(event.event.position.x) - left_edge - super::split::SPLIT_GAP as f32 / 2.;
+                if this.model.drag_split(left) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.persist_if_needed(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.persist_if_needed(cx)))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    this.perform("split-reset", cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// 单栏时把标签拖到内容区右半边：在右侧打开它。
+    fn split_drop_zone(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let work = matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure);
+        if !work || !cx.has_active_drag() || self.model.split_on() || self.model.tabs.len() < 2 || !self.model.split_fits() {
+            return None;
+        }
+        let tint = p.accent_soft;
+        Some(
+            div()
+                .id("split-drop-right")
+                .test_support()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(gpui_kit::relative(0.5))
+                .drag_over::<TabDrag>(move |style, _, _, _| style.bg(tint.opacity(0.6)))
+                .on_drop(cx.listener(|this, drag: &TabDrag, _, cx| {
+                    this.move_tab(&drag.id, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// 分屏时把另一侧的标签拖进这张卡片。
+    fn side_drop_zone(&self, side: PaneSide, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            return None;
+        }
+        let tint = p.accent_soft;
+        Some(
+            div()
+                .id("side-drop")
+                .test_support()
+                .absolute()
+                .top(px(self.metrics().topbar_h))
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .can_drop(move |drag, _, _| drag.downcast_ref::<TabDrag>().is_some_and(|drag| drag.side != side))
+                .drag_over::<TabDrag>(move |style, _, _, _| style.bg(tint.opacity(0.6)))
+                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                    if this.model.side_of(&drag.id).is_some_and(|from| from != side) {
+                        this.move_tab(&drag.id, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
     }
 
     /// 覆盖式侧栏：下面压一层轻遮罩，点遮罩或按 Esc 收起。
@@ -743,7 +933,7 @@ impl Workbench {
             }
             if self.model.shell.page == AppPage::Structure
                 && self.model.tool == WorkTool::Structure
-                && self.structure.update(cx, |pane, cx| {
+                && self.structure().update(cx, |pane, cx| {
                     let closed = pane.handle_escape();
                     if closed {
                         cx.notify();
@@ -755,7 +945,7 @@ impl Workbench {
                 return;
             }
             // 查询结果全屏时 Esc 退出全屏（正在原位编辑单元格时 Esc 仍归那一格）。
-            if self.active_query_context() && self.query.update(cx, |pane, cx| pane.handle_escape(cx)) {
+            if self.active_query_context() && self.query().update(cx, |pane, cx| pane.handle_escape(cx)) {
                 cx.notify();
                 return;
             }
@@ -823,7 +1013,7 @@ impl Workbench {
             || self.model.ddl_view.as_ref().is_some_and(|view| !view.copy_only)
             || (self.model.shell.page == AppPage::Structure
                 && self.model.tool == WorkTool::Structure
-                && self.structure.read(cx).has_modal_overlay());
+                && self.structure().read(cx).has_modal_overlay());
         if self.model.menu.is_none()
             && self.model.close_prompt.is_none()
             && !self.model.shell.palette_open
@@ -1029,7 +1219,7 @@ impl Workbench {
 
     /// 键盘焦点在内容区的某个控件上。内容区根节点自己有焦点只是“没有具体控件”的落点，不算。
     pub(super) fn content_holds_keyboard(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.focus.contains_focused(window, cx) && !self.focus.is_focused(window)
+        self.focus.contains_focused(window, cx) && !self.focus.is_focused(window) && !self.hosts.iter().any(|host| host.focus.is_focused(window))
     }
 
     /// 弹层关闭后把真实键盘焦点送回触发区域；模型里的 focus 只是可读状态。
@@ -1048,38 +1238,38 @@ impl Workbench {
         match self.model.shell.focus {
             FocusTarget::Sidebar if self.model.shell.sidebar_open => window.focus(&self.nav_focus, cx),
             // 查询页的结果网格属于 QueryPane。公开焦点入口是编辑器；表格页才回到活动表页签自己的网格。
-            FocusTarget::Grid if self.model.tool == super::model::WorkTool::Query => self.query.update(cx, |pane, _| pane.request_focus()),
+            FocusTarget::Grid if self.model.tool == super::model::WorkTool::Query => self.query().update(cx, |pane, _| pane.request_focus()),
             FocusTarget::Grid => {
-                if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                if let Some(pane) = self.active_table_pane(cx) {
                     pane.update(cx, |pane, _| pane.request_focus());
                 } else {
-                    window.focus(&self.focus, cx);
+                    window.focus(&self.content_focus(), cx);
                 }
             }
             // 结构页将焦点还原给 StructurePane，确保关闭浮层后结构页内快捷键立即恢复。
             FocusTarget::Editor if self.model.shell.page == AppPage::Structure && self.model.tool == super::model::WorkTool::Structure => {
-                let handle = self.structure.update(cx, |pane, cx| pane.focus_handle(cx));
+                let handle = self.structure().update(cx, |pane, cx| pane.focus_handle(cx));
                 window.focus(&handle, cx);
             }
             // 查询编辑器只画在工作区；在别的页面（连接页、历史页）关掉浮层时把焦点交回工作台根，
             // 否则焦点落在已经不在界面上的浮层输入框里，Esc、方向键都没人接。
-            FocusTarget::Editor if self.model.shell.page != AppPage::Workspace => window.focus(&self.focus, cx),
+            FocusTarget::Editor if self.model.shell.page != AppPage::Workspace => window.focus(&self.content_focus(), cx),
             FocusTarget::Editor if self.model.tool == super::model::WorkTool::Table => {
-                if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                if let Some(pane) = self.active_table_pane(cx) {
                     pane.update(cx, |pane, _| pane.request_focus());
                 } else {
-                    window.focus(&self.focus, cx);
+                    window.focus(&self.content_focus(), cx);
                 }
             }
             FocusTarget::Editor if self.model.active_tab().is_some_and(|tab| tab.kind == WorkItemKind::Query) => {
-                self.query.update(cx, |pane, _| pane.request_focus())
+                self.query().update(cx, |pane, _| pane.request_focus())
             }
             FocusTarget::Editor if self.model.shell.page == AppPage::Workspace && self.model.active_tab().is_none() => {
-                window.focus(&self.focus, cx)
+                window.focus(&self.content_focus(), cx)
             }
             FocusTarget::Editor if self.model.shell.page == AppPage::Workspace => {
                 // 其他工作项（Redis/Mongo/概览等）没有查询编辑器：焦点落到工作区根，键盘仍可继续操作。
-                window.focus(&self.focus, cx)
+                window.focus(&self.content_focus(), cx)
             }
             // 覆盖式侧栏关闭后原来记录的 Sidebar 焦点已不可见：回到当前工作项的可见控件。
             FocusTarget::Sidebar => {
@@ -1087,23 +1277,23 @@ impl Workbench {
                     match self.model.active_tab().map(|tab| tab.kind) {
                         Some(WorkItemKind::Query) => {
                             self.model.shell.focus = FocusTarget::Editor;
-                            self.query.update(cx, |pane, _| pane.request_focus());
+                            self.query().update(cx, |pane, _| pane.request_focus());
                         }
                         Some(WorkItemKind::Table) => {
                             self.model.shell.focus = FocusTarget::Grid;
-                            if let Some(pane) = self.active_table_pane(cx).or_else(|| self.first_table_pane()) {
+                            if let Some(pane) = self.active_table_pane(cx) {
                                 pane.update(cx, |pane, _| pane.request_focus());
                             } else {
-                                window.focus(&self.focus, cx);
+                                window.focus(&self.content_focus(), cx);
                             }
                         }
-                        _ => window.focus(&self.focus, cx),
+                        _ => window.focus(&self.content_focus(), cx),
                     }
                 } else {
-                    window.focus(&self.focus, cx);
+                    window.focus(&self.content_focus(), cx);
                 }
             }
-            _ => window.focus(&self.focus, cx),
+            _ => window.focus(&self.content_focus(), cx),
         }
     }
 
@@ -1228,10 +1418,13 @@ impl Workbench {
                     .flex_1()
                     .min_w(px(Space::ZERO))
                     .h_full()
-                    .child(
-                        gpui_kit::AnyView::from(self.tab_strip_host.clone())
-                            .cached(gpui_kit::StyleRefinement::default().w_full().h_full()),
-                    ),
+                    // 分屏时页签在各自的卡片里，标题栏只留拖动窗口的空白。
+                    .when(!self.model.split_shown(), |this| {
+                        this.child(
+                            gpui_kit::AnyView::from(self.tab_strip_host.clone())
+                                .cached(gpui_kit::StyleRefinement::default().w_full().h_full()),
+                        )
+                    }),
             )
             .children(search_trigger);
 
@@ -2288,7 +2481,18 @@ impl Workbench {
             .bg(state_bg)
             .text_size(px(TypeScale::SM))
             .child(kit::status_dot(if idle { p.line_strong } else { state_fg }))
-            .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(if idle { p.text_muted } else { state_fg }).child(t(transaction::state_key(state))));
+            // 一侧很窄时文字让位，回滚与提交始终完整。
+            .child(div().min_w_0().flex_shrink(1.).truncate().font_weight(FontWeight::MEDIUM).text_color(if idle { p.text_muted } else { state_fg }).child(t(transaction::state_key(state))));
+        if self.model.shares_connection() {
+            row = row.child(
+                div()
+                    .id("transaction-shared")
+                    .test_support()
+                    .flex_none()
+                    .tooltip_text(t("shell.split.sharedConnectionTip"))
+                    .child(kit::pill(t("shell.split.sharedConnection"), state_fg, p.surface)),
+            );
+        }
         if snapshot.unresolved.is_some() {
             // 旧事务的最终结果还没核对：即使当前会话已回到自动提交，也必须一直可见（R10）。
             let state = transaction::unresolved_state_key(&snapshot).map(|key| i18n::text(locale, key)).unwrap_or_default();
@@ -2726,7 +2930,7 @@ impl Workbench {
         if page == AppPage::Structure {
             let content_width = self.model.layout().content_width as f32;
             let env_tags = self.model.env_tags.clone();
-            self.structure.update(cx, |pane, cx| {
+            self.structure().update(cx, |pane, cx| {
                 let width_changed = pane.set_content_width(content_width);
                 let tags_changed = pane.remember_env_tags(env_tags);
                 if width_changed || tags_changed {
@@ -2735,8 +2939,22 @@ impl Workbench {
             });
         } else if !welcome && !tool_view {
             let content_width = self.model.layout().content_width as f32;
-            self.query.update(cx, |pane, cx| {
+            self.query().update(cx, |pane, cx| {
                 if pane.set_content_width(content_width) {
+                    cx.notify();
+                }
+            });
+        }
+        let side_width = self.model.split_shown().then(|| self.model.layout().content_width as f32);
+        if mongo_view {
+            self.mongo().update(cx, |pane, cx| {
+                if pane.set_side_width(side_width) {
+                    cx.notify();
+                }
+            });
+        } else if page == AppPage::Structure && tool == WorkTool::Admin {
+            self.admin().update(cx, |pane, cx| {
+                if pane.set_side_width(side_width) {
                     cx.notify();
                 }
             });
@@ -2744,22 +2962,22 @@ impl Workbench {
         let body: AnyElement = if welcome {
             self.welcome_page(window, cx)
         } else if page == AppPage::Structure && tool == WorkTool::Admin {
-            self.admin.clone().into_any_element()
+            self.admin().clone().into_any_element()
         } else if page == AppPage::Structure {
-            self.structure.clone().into_any_element()
+            self.structure().clone().into_any_element()
         } else if page == AppPage::Compare {
             self.compare.clone().into_any_element()
         } else if page == AppPage::Diagram {
             self.diagram.clone().into_any_element()
         } else if redis_view {
-            self.redis.clone().into_any_element()
+            self.redis().clone().into_any_element()
         } else if mongo_view {
-            self.mongo.clone().into_any_element()
+            self.mongo().clone().into_any_element()
         } else if overview_view {
             self.overview_page(window, cx)
         } else if table_view {
             let entity = cx.entity();
-            let pane = self.active_table_pane(cx).or_else(|| self.first_table_pane());
+            let pane = self.active_table_pane(cx);
             div()
                 .id("table-host")
                 .flex()
@@ -2784,7 +3002,7 @@ impl Workbench {
                     entity.update(cx, |this, cx| {
                         this.menu_at = event.position;
                         // 表格优先（表格在结果区里面，两种请求会同时记下），其次是结果区，最后才是编辑器。
-                        let (grid, results) = this.query.update(cx, |pane, _| (pane.take_grid_menu_request(), pane.take_results_menu_request()));
+                        let (grid, results) = this.query().update(cx, |pane, _| (pane.take_grid_menu_request(), pane.take_results_menu_request()));
                         let menu = if grid {
                             "menu-grid"
                         } else if results {
@@ -2795,7 +3013,7 @@ impl Workbench {
                         this.perform(menu, cx);
                     });
                 })
-                .child(self.query.clone())
+                .child(self.query().clone())
                 .into_any_element()
         };
         // 工作区分层：标题栏（root，内含页签）→ 工作项上下文栏 → 活动事务条 → 正文 → 状态栏（root）。
@@ -2868,34 +3086,38 @@ impl Workbench {
         // 并且切过去之后列表自己把当前项滚进视口，不用手动横向拖。
         // 新建按钮紧跟最后一个标签（浏览器式），标签多到放不下时列表自己横向滚动。
         let mut items: Vec<AnyElement> = Vec::new();
+        let strip = self.strip_index();
+        // 在替另一侧画：它的活动标签不抢当前侧的眼。
+        let quiet = strip > 0 && self.drawing_other_side;
+        let tabs: Vec<super::model::WorkItem> = self.model.tabs.iter().filter(|tab| self.model.in_strip(tab)).cloned().collect();
         let work_page = matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure);
         // 当前页签或页签数量一变就挂一个“把它滚进视口”的请求；请求一直挂到确认可见为止，
         // 因为页签位置要下一帧才量得出来（首帧、刚新建时都还没有几何）。确认可见后就不再动，
         // 用户手动横向滚开也不会被每帧拉回。
         if work_page {
             if let Some(active) = self.model.active_tab.clone() {
-                let index = self.model.tabs.iter().position(|tab| tab.id == active);
-                let key = Some((active, self.model.tabs.len()));
-                if self.tab_scroll_seen != key {
-                    self.tab_scroll_seen = key;
-                    self.tab_scroll_pending = index.map(tabs::Reveal::new);
+                let index = tabs.iter().position(|tab| tab.id == active);
+                let key = Some((active, tabs.len()));
+                let state = &mut self.strips[strip];
+                if state.seen != key {
+                    state.seen = key;
+                    state.pending = index.map(tabs::Reveal::new);
                 }
             } else {
-                self.tab_scroll_seen = None;
-                self.tab_scroll_pending = None;
+                self.strips[strip].seen = None;
+                self.strips[strip].pending = None;
             }
         }
         // 确认走共享的 reveal 协议：可见就结束，确认不了（零宽视口、列表还没挂载）
         // 最多再请求 `REVEAL_MAX_FRAMES` 帧就放弃，不会每帧都要一帧重绘。
-        let visible = self
-            .tab_scroll_pending
-            .is_some_and(|reveal| tabs::tab_visible(&self.tab_scroll, reveal.index));
-        let reveal = tabs::reveal_step(&mut self.tab_scroll_pending, visible);
+        let state = &mut self.strips[strip];
+        let visible = state.pending.is_some_and(|reveal| tabs::tab_visible(&state.scroll, reveal.index));
+        let reveal = tabs::reveal_step(&mut state.pending, visible);
         if reveal.is_some() {
             // 这一帧才开始滚，页签位置要等画完才量得出来：再要一帧确认它真的进来了。
             // 页签条是缓存视图，在 prepaint 阶段才构建；这时的通知不产生效果，
             // 所以延到这一轮结束再通知页签条自己，下一帧它才会重建并确认。
-            let host = self.tab_strip_host.downgrade();
+            let host = if strip == 0 { &self.tab_strip_host } else { &self.side_strips[strip - 1] }.downgrade();
             cx.defer(move |cx| {
                 let _ = host.update(cx, |_, cx| cx.notify());
             });
@@ -2911,7 +3133,8 @@ impl Workbench {
             self.tab_rename_focused = false;
             self.tab_rename_blur = None;
         }
-        for tab in self.model.tabs.clone() {
+        for tab in &tabs {
+            let tab = tab.clone();
             if renaming.as_deref() == Some(tab.id.as_str()) {
                 items.push(self.tab_rename_chip(window, cx));
                 continue;
@@ -2934,7 +3157,7 @@ impl Workbench {
                 _ => (tab.uncommitted_cells, Some(dirty_table_text.clone())),
             };
             // 等待风险确认的查询标签：沿用脏标记的位置，提示文字说明还在等确认（切走后也看得到）。
-            let paused = tab.running && tab.kind.is_query() && self.query.read(cx).tab_awaits_batch_decision(&tab.id);
+            let paused = tab.running && tab.kind.is_query() && self.query_of(&tab.id).read(cx).tab_awaits_batch_decision(&tab.id);
             let (dirty, dirty_tip) = if paused {
                 (true, Some(self.t("query.batch.paused")))
             } else if self.tab_awaits_risk(&tab, cx) {
@@ -2993,6 +3216,7 @@ impl Workbench {
                 tabs::TabSpec::new(SharedString::from(format!("tab-{id}")), item_icon(tab.kind), title)
                     .workspace()
                     .active(active)
+                    .quiet(quiet)
                     .running(running)
                     .spinner(spinner)
                     .pinned(tab.pinned.then(|| pinned_text.clone()))
@@ -3004,10 +3228,14 @@ impl Workbench {
                     .dirty(dirty, dirty_tip),
                 &p,
             )
-            .on_drag(TabDrag { id: drag_id }, |_, _, _, cx| cx.new(|_| ConnectionDragGhost))
+            .on_drag(TabDrag { id: drag_id, side: tab.side }, |_, _, _, cx| cx.new(|_| ConnectionDragGhost))
             .occlude()
             .drag_over::<TabDrag>(move |style, _, _, _| style.border_l_2().border_color(drop_accent))
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                // 从另一侧拖来的先换侧，再排到放手的位置。
+                if this.model.side_of(&drag.id) != this.model.side_of(&drop_id) && !this.move_tab(&drag.id, cx) {
+                    return;
+                }
                 if this.model.reorder_tab(&drag.id, &drop_id) {
                     this.persist_if_needed(cx);
                     cx.notify();
@@ -3048,7 +3276,7 @@ impl Workbench {
                     }
                 }
                 if this.model.tool == WorkTool::Query {
-                    this.query.update(cx, |pane, _| pane.request_focus());
+                    this.query().update(cx, |pane, _| pane.request_focus());
                 }
                 this.persist_if_needed(cx);
                 cx.notify();
@@ -3075,8 +3303,9 @@ impl Workbench {
             ))
             .into_any_element();
         // 标签列表：标签多到放不下时也一直在右侧，带计数入口，可按标题、连接、库搜索后切过去。
-        let anchor = self.tab_picker_anchor.clone();
-        let tab_count = self.model.tabs.len();
+        let anchor = self.strips[strip].anchor.clone();
+        let tab_count = tabs.len();
+        let picker_open = self.tab_picker.is_some() && self.tab_picker_strip == strip;
         let list_action = div()
             .relative()
             .flex_none()
@@ -3085,12 +3314,12 @@ impl Workbench {
             .items_center()
             .occlude()
             .child(
-                kit::interactive_states(div().id("tab-picker"), &p, self.model.tabs.is_empty())
+                kit::interactive_states(div().id("tab-picker"), &p, tabs.is_empty())
                     .test_support()
                     .role(gpui_kit::Role::Button)
                     .aria_label(self.t("shell.tabs.list"))
                     // 列表打开时不挂提示气泡，免得气泡压住弹层里的搜索框。
-                    .when(self.tab_picker.is_none(), |this| this.tooltip_text(self.t("shell.tabs.list")))
+                    .when(!picker_open, |this| this.tooltip_text(self.t("shell.tabs.list")))
                     .h(px(kit::HitArea::CONTROL))
                     .min_w(px(kit::HitArea::CONTROL))
                     .px(px(if tab_count > 1 { 6. } else { 0. }))
@@ -3099,11 +3328,11 @@ impl Workbench {
                     .items_center()
                     .justify_center()
                     .gap(px(Space::XXS))
-                    .when(self.tab_picker.is_some(), |this| this.bg(p.accent_soft).text_color(p.accent_text))
-                    .when(self.tab_picker.is_none() && !self.model.tabs.is_empty(), |this| {
+                    .when(picker_open, |this| this.bg(p.accent_soft).text_color(p.accent_text))
+                    .when(!picker_open && !tabs.is_empty(), |this| {
                         this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text))
                     })
-                    .when(self.model.tabs.is_empty(), |this| this.text_color(p.text_faint))
+                    .when(tabs.is_empty(), |this| this.text_color(p.text_faint))
                     .when(tab_count > 1, |this| {
                         this.child(
                             div()
@@ -3118,9 +3347,9 @@ impl Workbench {
                     .child(kit::icon(
                         IconName::ChevronDown,
                         12.,
-                        if self.tab_picker.is_some() { p.accent_text } else { p.text_muted },
+                        if picker_open { p.accent_text } else { p.text_muted },
                     ))
-                    .when(!self.model.tabs.is_empty(), |this| {
+                    .when(!tabs.is_empty(), |this| {
                         this.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_tab_picker(window, cx)))
                     }),
             )
@@ -3132,21 +3361,21 @@ impl Workbench {
                     .size_full(),
             )
             .into_any_element();
-        let strip = tabs::tab_strip_integrated(
+        let bar = tabs::tab_strip_integrated(
             "tabs",
             self.t("shell.tabs.tablist"),
             "tab-list",
             items,
             // 一个页签都没有时不摆空的列表入口。
-            if self.model.tabs.is_empty() { vec![new_action] } else { vec![new_action, list_action] },
-            &self.tab_scroll,
+            if tabs.is_empty() { vec![new_action] } else { vec![new_action, list_action] },
+            &self.strips[strip].scroll,
             reveal,
-            // 工作区页签画在标题栏上，溢出一侧淡出到外壳色。
-            p.chrome,
+            // 工作区页签画在标题栏上，溢出一侧淡出到外壳色；分屏时画在卡片自己的页签栏上。
+            if strip == 0 { p.chrome } else { p.sunken },
             &p,
         );
-        let host = div().size_full().min_w_0().flex().items_center().child(strip);
-        match self.render_tab_picker(window, cx) {
+        let host = div().size_full().min_w_0().flex().items_center().child(bar);
+        match picker_open.then(|| self.render_tab_picker(window, cx)).flatten() {
             Some(overlay) => host.child(overlay).into_any_element(),
             None => host.into_any_element(),
         }
@@ -3167,7 +3396,7 @@ impl Workbench {
     /// 标签列表（溢出“N ▾”）：每项带类型图标、环境徽标（生产为红色）、脏 / 待提交标记、关闭按钮，当前标签常亮。
     /// 查询标签是否在等待执行前的风险确认。
     pub(super) fn tab_awaits_risk(&self, tab: &super::model::WorkItem, cx: &App) -> bool {
-        tab.kind == WorkItemKind::Query && self.query.read(cx).tab_awaits_risk(&tab.id)
+        tab.kind == WorkItemKind::Query && self.query_of(&tab.id).read(cx).tab_awaits_risk(&tab.id)
     }
 
     pub(super) fn tab_picker_items(&self, cx: &App) -> Vec<crate::ui::picker::PickerItem> {
@@ -3176,6 +3405,7 @@ impl Workbench {
         self.model
             .tabs
             .iter()
+            .filter(|tab| self.model.in_strip(tab))
             .map(|tab| {
                 let mut detail: Vec<String> = Vec::new();
                 if let Some(name) = tab.connection_name.as_ref().filter(|name| !name.is_empty()) {
@@ -3243,6 +3473,7 @@ impl Workbench {
             crate::ui::picker::PickerEvent::Toggled(_) => {}
         });
         picker.update(cx, |picker, cx| picker.focus_search(window, cx));
+        self.tab_picker_strip = self.strip_index();
         self.tab_picker = Some((picker, subscription));
         cx.notify();
     }
@@ -3273,7 +3504,7 @@ impl Workbench {
             return;
         }
         if self.model.tool == WorkTool::Query {
-            self.query.update(cx, |pane, _| pane.request_focus());
+            self.query().update(cx, |pane, _| pane.request_focus());
         }
         self.persist_if_needed(cx);
         cx.notify();
@@ -3281,7 +3512,7 @@ impl Workbench {
 
     fn render_tab_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.tab_picker.as_ref()?.0.clone();
-        let anchor = self.tab_picker_anchor.get().unwrap_or_default();
+        let anchor = self.strips[self.tab_picker_strip].anchor.get().unwrap_or_default();
         let viewport = window.viewport_size();
         // 遮罩铺满窗口、画在弹层下面：点弹层以外的地方只关闭它，不会顺手点到页签。
         let backdrop = gpui_kit::deferred(
@@ -3351,10 +3582,9 @@ impl Workbench {
         // 网格选区即时统计（查询结果或表数据页选中 >= 2 格时显示；non_null_count 为 None 时省略非空计数）。
         let in_work_view = self.model.shell.page == AppPage::Workspace && !self.model.show_welcome();
         let selection_stats = if in_work_view && self.model.tool == WorkTool::Query {
-            self.query.read(cx).active_selection_stats(cx)
+            self.query().read(cx).active_selection_stats(cx)
         } else if in_work_view && self.model.tool == WorkTool::Table {
             self.active_table_pane(cx)
-                .or_else(|| self.first_table_pane())
                 .and_then(|pane| pane.read(cx).selection_stats())
         } else {
             None
@@ -3414,7 +3644,7 @@ impl Workbench {
 
         // 实时 SQL 编辑器光标位置与选中字符数（替代原嵌入式 22px #sql-editor-status 条）。
         let caret_chip = (in_work_view && self.model.tool == WorkTool::Query)
-            .then(|| self.query.read(cx).active_caret(cx))
+            .then(|| self.query().read(cx).active_caret(cx))
             .flatten()
             .filter(|caret| caret.line > 0 && caret.col > 0)
             .map(|caret| {

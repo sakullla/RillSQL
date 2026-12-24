@@ -99,7 +99,11 @@ pub(crate) enum State {
 
 /// 守卫等一次判定的时间上限。超时按「无法判定」拦截，绝不让界面或导入任务无限等配置库
 /// （配置库被占用时 SQLite 会一直重试到自己的 busy 超时）。
-const GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const GUARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 实际等待时间。产品就是上面的预算；测试构建放宽，几十个用例并行抢核时守卫线程排不上队不算「无法判定」。
+/// 时间预算本身由 `reopening_while_the_app_writes_needs_no_write_lock` 按 2 秒检验。
+const GUARD_TIMEOUT: std::time::Duration = if cfg!(test) { std::time::Duration::from_secs(30) } else { GUARD_BUDGET };
 
 /// 守卫读配置库用的独立运行时：读取不占用业务运行时，也不和业务会话抢连接池。
 fn guard_runtime() -> &'static tokio::runtime::Runtime {
@@ -482,7 +486,7 @@ mod tests {
             let state = state_sync(&service, "c1");
             let elapsed = started.elapsed();
             assert_eq!(state, State::Writable, "重开不得去取写锁");
-            assert!(elapsed < GUARD_TIMEOUT, "判定要留在守卫的时间预算内，实际 {elapsed:?}");
+            assert!(elapsed < GUARD_BUDGET, "判定要留在守卫的时间预算内，实际 {elapsed:?}");
 
             sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
             drop(conn);

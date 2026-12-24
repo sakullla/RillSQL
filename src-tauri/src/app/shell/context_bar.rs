@@ -25,7 +25,7 @@ const TABLE_TOOLS_W: f32 = 800.;
 /// 环境标签的估宽。
 const ENV_PILL_W: f32 = 48.;
 
-/// 变更预览打开时，表格被遮罩盖住；画在上下文栏里的同一组工具也要跟着变暗并挡住点击，不能在确认写入时改动数据。
+/// 变更预览或单元格展开编辑打开时，表格被遮罩盖住；画在上下文栏里的同一组工具也要跟着变暗并挡住点击，不能在确认写入时改动数据。
 fn behind_preview(tools: gpui_kit::Div, blocked: bool) -> gpui_kit::Div {
     if !blocked {
         return tools;
@@ -235,11 +235,11 @@ impl Workbench {
             .flex_none();
         if context.has_item() && context.kind == WorkItemKind::Query {
             // 编辑辅助与运行同在一行，正文上方不再多一条查询工具条。
-            actions = actions.child(self.query.read(cx).render_assist(compact, &self.query));
+            actions = actions.child(self.query().read(cx).render_assist(compact, &self.query()));
         }
         if let Some(pane) = &table_tools {
             let pane_ref = pane.read(cx);
-            actions = actions.child(behind_preview(div().child(pane_ref.render_bar_actions(&p, pane)), pane_ref.preview_open()));
+            actions = actions.child(behind_preview(div().child(pane_ref.render_bar_actions(&p, pane)), pane_ref.covered()));
         }
         // 事务与次要工具保持在右侧，活动事务仍有自己的风险提示条。
         if let Some(transaction) = self.transaction_quick(cx) {
@@ -248,7 +248,7 @@ impl Workbench {
         if context.has_item() {
             match context.kind {
                 WorkItemKind::Query => {
-                    let running = context.running || self.query.read(cx).busy();
+                    let running = context.running || self.query().read(cx).busy();
                     actions = actions.child(self.run_control(running, compact, &p, cx));
                 }
                 WorkItemKind::Table => {
@@ -290,7 +290,7 @@ impl Workbench {
             .when_some(table_tools, |this, pane| {
                 let pane_ref = pane.read(cx);
                 let tools = div().flex_none().flex().items_center().gap(px(Space::XS)).children(pane_ref.render_bar_tools(&p, &pane));
-                this.child(kit::vline(&p)).child(behind_preview(tools, pane_ref.preview_open()))
+                this.child(kit::vline(&p)).child(behind_preview(tools, pane_ref.covered()))
             })
             .child(div().flex_1().min_w(px(Space::ZERO)))
             .child(actions);
@@ -327,7 +327,7 @@ impl Workbench {
                 .tooltip(with_chord("ui.query.stop", "request-cancel"));
             return div().flex().items_center().gap(px(Space::SM)).child(state).child(stop).into_any_element();
         }
-        let query = self.query.read(cx);
+        let query = self.query().read(cx);
         if query.awaiting_risk_confirmation() {
             return kit::secondary_button(
                 "context-act-awaiting-confirm",

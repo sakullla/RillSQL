@@ -1177,6 +1177,16 @@ impl StructurePane {
         self.session.prod = Some(prod);
     }
 
+    /// 绑着的工作项（`标签#代次`）；没有时为空。
+    pub fn bound_item(&self) -> &str {
+        &self.item_id
+    }
+
+    /// 正在向数据库执行结构修改。
+    pub fn executing(&self) -> bool {
+        self.executing
+    }
+
     pub fn bind_item(&mut self, target: GridTarget, item: &str) {
         if self.session.target == target && self.item_id == item {
             return;

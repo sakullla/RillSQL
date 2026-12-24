@@ -51,7 +51,7 @@ fn update_sheet() -> StatementView {
 }
 
 fn plant(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, results: Vec<StatementView>) {
-    cx.update(|cx| view.update(cx, |view, cx| view.query.update(cx, |pane, cx| {
+    cx.update(|cx| view.update(cx, |view, cx| view.query().update(cx, |pane, cx| {
         pane.plant_run(results, cx);
         cx.notify();
     })));
@@ -66,7 +66,7 @@ fn perform(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle,
 }
 
 fn spot(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell) -> &'static str {
-    cx.update_window(window, |_, window, cx| view.read(cx).query.read(cx).keyboard_spot(window, cx)).unwrap()
+    cx.update_window(window, |_, window, cx| view.read(cx).query().read(cx).keyboard_spot(window, cx)).unwrap()
 }
 
 fn on_screen(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell) -> bool {
@@ -80,7 +80,7 @@ fn assert_keyboard_works(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::An
     match at {
         "编辑器" => assert_typing_lands_in_the_editor(cx, window, view, what),
         "表格" => {
-            let cell = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).query.read(cx).grid_focus_cell(cx));
+            let cell = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).query().read(cx).grid_focus_cell(cx));
             let before = cell(cx);
             press(cx, window, "down");
             if cell(cx) == before {
@@ -89,7 +89,7 @@ fn assert_keyboard_works(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::An
             assert_ne!(cell(cx), before, "{what}: 方向键移动当前格");
         }
         "计划" => {
-            let node = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).query.read(cx).plan_cursor());
+            let node = |cx: &mut gpui_kit::TestAppContext| cx.update(|cx| view.read(cx).query().read(cx).plan_cursor());
             let before = node(cx);
             press(cx, window, "down");
             if node(cx) == before {
@@ -162,7 +162,7 @@ fn with_variable(sql: &str) -> String {
 
 /// 从键盘所在处执行；变量输入框里先填值再回车。
 fn run_from(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, from: &str, what: &str) {
-    let before = cx.update(|cx| view.read(cx).query.read(cx).run_count());
+    let before = cx.update(|cx| view.read(cx).query().read(cx).run_count());
     if from == "变量" {
         cx.update_window(window, |_, window, cx| window.input("7", cx)).unwrap();
         frame(cx, window);
@@ -170,13 +170,18 @@ fn run_from(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle
     } else {
         press(cx, window, "secondary-enter");
     }
-    let started = pump_until(cx, window, view, |view, cx| view.query.read(cx).run_count() > before);
-    let note = cx.update(|cx| view.read(cx).query.read(cx).note());
+    let started = pump_until(cx, window, view, |view, cx| view.query().read(cx).run_count() > before);
+    let note = cx.update(|cx| view.read(cx).query().read(cx).note());
     assert!(started, "{what}: 没有开始执行：{note}");
 }
 
+/// 语句真的发到数据库、正在执行：取消先于首条语句发出时，那条语句是“未执行”，没有诊断可看。
+fn wait_executing(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, what: &str) {
+    assert!(pump_until(cx, window, view, |view, cx| view.query().read(cx).statement_executing()), "{what}: 语句没有进入执行中");
+}
+
 fn wait_idle(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, what: &str) {
-    assert!(pump_until(cx, window, view, |view, cx| !view.query.read(cx).busy()), "{what}: 没有结束");
+    assert!(pump_until(cx, window, view, |view, cx| !view.query().read(cx).busy()), "{what}: 没有结束");
     frame(cx, window);
     frame(cx, window);
 }
@@ -191,6 +196,7 @@ fn finishing_a_run_leaves_the_keyboard_on_something_drawn(cx: &mut gpui_kit::Tes
             let (window, view, dir) = start(cx, from, sql);
             run_from(cx, window, &view, from, &what);
             if action == "取消" {
+                wait_executing(cx, window, &view, &what);
                 perform(cx, window, &view, "request-cancel");
             }
             wait_idle(cx, window, &view, &what);
@@ -303,7 +309,7 @@ fn a_paused_batch_keeps_the_keyboard_on_something_drawn(cx: &mut gpui_kit::TestA
     plant(cx, window, &view, vec![rows_sheet()]);
     press(cx, window, "f6");
     press(cx, window, "secondary-alt-enter");
-    let paused = |view: &super::super::view::Workbench, cx: &gpui_kit::App| view.model.active_tab.as_deref().is_some_and(|tab| view.query.read(cx).tab_awaits_batch_decision(tab));
+    let paused = |view: &super::super::view::Workbench, cx: &gpui_kit::App| view.model.active_tab.as_deref().is_some_and(|tab| view.query().read(cx).tab_awaits_batch_decision(tab));
     assert!(pump_until(cx, window, &view, paused), "批次没有停下来");
     frame(cx, window);
     frame(cx, window);
@@ -369,7 +375,7 @@ fn collapsing_during_a_run_returns_the_keyboard_at_once(cx: &mut gpui_kit::TestA
         let (window, view, dir) = start(cx, from, SLOW_SQL);
         run_from(cx, window, &view, from, from);
         press(cx, window, "secondary-j");
-        assert!(cx.update(|cx| view.read(cx).query.read(cx).busy()), "{from}: 前提：仍在执行");
+        assert!(cx.update(|cx| view.read(cx).query().read(cx).busy()), "{from}: 前提：仍在执行");
         assert_eq!(cx.update(|cx| layout(&view, cx)), ResultLayout::Collapsed, "{from}");
         assert_typing_lands_in_the_editor(cx, window, &view, from);
         perform(cx, window, &view, "request-cancel");
@@ -462,4 +468,30 @@ fn switching_panes_without_a_grid_does_not_steal_the_keyboard_later(cx: &mut gpu
     assert_typing_lands_in_the_editor(cx, window, &view, "F6 之后执行");
     close_window(cx, window);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 关掉窗口、放掉应用时目录与元数据还在读：晚到的回执不能再去碰已经释放的应用。
+/// 同一个调度器接着跑下一个应用，直到上一个应用的后台读取全部收尾。
+#[gpui_kit::test]
+fn an_app_released_while_metadata_is_being_read_stays_quiet(cx: &mut gpui_kit::TestAppContext) {
+    let services = {
+        let cx = &mut cx.new_app();
+        let (window, view, dir) = keyboard_query(cx, ROWS);
+        let services = cx.update(|cx| {
+            view.update(cx, |view, cx| view.perform("refresh-tree", cx));
+            Arc::downgrade(&view.read(cx).services)
+        });
+        frame(cx, window);
+        close_window(cx, window);
+        let _ = std::fs::remove_dir_all(dir);
+        services
+    };
+    // 后台读取各持一份服务；全部放掉说明没有回执还在路上。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while services.strong_count() > 0 && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::park_timeout(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(services.strong_count(), 0, "后台读取没有收尾");
+    cx.run_until_parked();
 }

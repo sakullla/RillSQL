@@ -659,7 +659,7 @@ impl Workbench {
         div()
             .id("overview-page")
             .test_support()
-            .track_focus(&self.overview_focus)
+            .track_focus(&self.host().overview_focus)
             // R14：回车 = 双击（库/模式进入下一层，表/视图打开数据）；上下方向键移动选中。都不触发破坏性操作。
             .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
                 let mods = event.keystroke.modifiers;
@@ -758,7 +758,7 @@ impl Workbench {
                 this.perform(&format!("overview-menu:{menu_name}"), cx);
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                window.focus(&this.overview_focus, cx);
+                window.focus(&this.host().overview_focus, cx);
                 let mods = event.modifiers();
                 let prefix = match RowPick::from_modifiers(mods.shift, mods.secondary(cx)) {
                     RowPick::Replace => "overview-select",

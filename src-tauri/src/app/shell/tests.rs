@@ -25,6 +25,7 @@ use gpui_kit::test::TestWindowExt;
 mod foreign_jump;
 mod query_focus;
 mod query_workspace;
+mod split;
 mod table_focus;
 
 fn services_at(dir: &std::path::Path) -> Arc<AppServices> {
@@ -612,7 +613,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
         view.update(cx, |view, cx| view.perform(&format!("open-structure-for:{customers}"), cx));
         window.render_frame(cx);
         view.update(cx, |view, cx| {
-            view.structure.update(cx, |pane, _| {
+            view.structure().update(cx, |pane, _| {
                 pane.type_into("column_name", "leak");
                 pane.session.section = crate::app::views::structure::Section::Indexes;
                 pane.session.arm_fixture(&snapshot);
@@ -623,7 +624,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
     })
     .unwrap();
     cx.update(|cx| {
-        let pane = view.read(cx).structure.read(cx);
+        let pane = view.read(cx).structure().read(cx);
         assert_eq!(pane.session.target.table, "orders");
         assert!(pane.session.column_name.is_empty(), "换表不能带走上一张表的列名");
         assert_eq!(pane.session.section, crate::app::views::structure::Section::Columns);
@@ -637,7 +638,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
         });
         window.render_frame(cx);
         view.update(cx, |view, cx| {
-            view.admin.update(cx, |pane, _| {
+            view.admin().update(cx, |pane, _| {
                 pane.type_into("reindex", "customers");
                 pane.choose("reindex");
                 pane.session.arm_fixture(&snapshot);
@@ -649,7 +650,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
     })
     .unwrap();
     cx.update(|cx| {
-        let pane = view.read(cx).admin.read(cx);
+        let pane = view.read(cx).admin().read(cx);
         assert_eq!(pane.session.target.table, "orders");
         assert!(matches!(pane.session.operation, crate::app::views::admin::AdminOp::Vacuum), "换表不能沿用上一个索引操作");
         assert!(!pane.session.preview_open(), "换表不能沿用管理预览");
@@ -664,7 +665,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
     .unwrap();
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
-            view.redis.update(cx, |pane, _| {
+            view.redis().update(cx, |pane, _| {
                 pane.plant_key("leak-key");
                 pane.set_command("DEL leak-key");
             });
@@ -674,7 +675,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
     })
     .unwrap();
     cx.update(|cx| {
-        let pane = view.read(cx).redis.read(cx);
+        let pane = view.read(cx).redis().read(cx);
         assert!(!pane.confirm_open(), "换 Redis 目标不能保留旧确认");
         assert!(pane.selected().is_empty());
         assert!(pane.command_input().is_empty());
@@ -689,7 +690,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
     .unwrap();
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
-            view.mongo.update(cx, |pane, _| {
+            view.mongo().update(cx, |pane, _| {
                 pane.set_editor(r#"{"name":"临时"}"#);
             });
             view.perform("open-mongo:docs|文档|app|orders", cx);
@@ -698,7 +699,7 @@ fn switching_work_items_drops_structure_admin_redis_and_mongo_state(cx: &mut gpu
     })
     .unwrap();
     cx.update(|cx| {
-        let pane = view.read(cx).mongo.read(cx);
+        let pane = view.read(cx).mongo().read(cx);
         assert!(!pane.confirm_open(), "换集合不能保留旧写入预览");
         assert!(!pane.editor_open());
         assert!(pane.editor_text().is_empty());
@@ -1747,7 +1748,7 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
                 view.model.shell.sidebar_open = true;
                 view.model.shell.page = AppPage::Structure;
                 view.model.tool = WorkTool::Structure;
-                view.structure.update(cx, |pane, cx| {
+                view.structure().update(cx, |pane, cx| {
                     pane.bind(target.clone());
                     pane.install_snapshot_for_test(4);
                     pane.session.mode = StructureMode::Create;
@@ -1762,7 +1763,7 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
             let note = format!("{note} {mode_note}");
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    view.structure.update(cx, |pane, cx| {
+                    view.structure().update(cx, |pane, cx| {
                         pane.session.mode = mode;
                         cx.notify();
                     });
@@ -1772,7 +1773,7 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
             let (content_width, viewport, workbench_w, body, row, actions) = cx
                 .update_window(window, |_, window, cx| {
                     window.render_frame(cx);
-                    let content_width = view.read(cx).structure.read(cx).content_width();
+                    let content_width = view.read(cx).structure().read(cx).content_width();
                     let body = window.find("structure-body").bounds();
                     let row = window.find("structure-row-columns-0").bounds();
                     // 新建表才有多出的上移/下移；已有表每行只有标记删除。
@@ -1817,14 +1818,14 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
                 cx.update(|cx| view.update(cx, |view, _| view.model.shell.sidebar_open = false));
                 cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
             }
-            let before: Vec<String> = cx.update(|cx| view.read(cx).structure.read(cx).session.kept_columns.iter().map(|column| column.name.clone()).collect());
+            let before: Vec<String> = cx.update(|cx| view.read(cx).structure().read(cx).session.kept_columns.iter().map(|column| column.name.clone()).collect());
             cx.update_window(window, |_, window, cx| window.click("structure-drop-col-1", cx)).unwrap();
-            assert!(cx.update(|cx| view.read(cx).structure.read(cx).session.kept_columns[1].dropped), "{note}: 标记删除可点");
+            assert!(cx.update(|cx| view.read(cx).structure().read(cx).session.kept_columns[1].dropped), "{note}: 标记删除可点");
             cx.update_window(window, |_, window, cx| window.click("structure-drop-col-1", cx)).unwrap();
-            assert!(!cx.update(|cx| view.read(cx).structure.read(cx).session.kept_columns[1].dropped), "{note}: 再点一次取消标记");
+            assert!(!cx.update(|cx| view.read(cx).structure().read(cx).session.kept_columns[1].dropped), "{note}: 再点一次取消标记");
             if mode == StructureMode::Create {
                 cx.update_window(window, |_, window, cx| window.click("structure-down-0", cx)).unwrap();
-                let after: Vec<String> = cx.update(|cx| view.read(cx).structure.read(cx).session.kept_columns.iter().map(|column| column.name.clone()).collect());
+                let after: Vec<String> = cx.update(|cx| view.read(cx).structure().read(cx).session.kept_columns.iter().map(|column| column.name.clone()).collect());
                 assert_eq!(after[0], before[1], "{note}: 下移可点且换到草稿顺序里");
                 assert_eq!(after[1], before[0]);
             }
@@ -1862,7 +1863,7 @@ fn admin_connect_action_enters_the_shared_on_demand_flow(cx: &mut gpui_kit::Test
     while started.elapsed() < std::time::Duration::from_secs(10) {
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
         cx.run_until_parked();
-        if cx.update(|cx| view.read(cx).admin.read(cx).session.inventory.probed) {
+        if cx.update(|cx| view.read(cx).admin().read(cx).session.inventory.probed) {
             break;
         }
         std::thread::park_timeout(std::time::Duration::from_millis(25));
@@ -1888,7 +1889,7 @@ fn admin_connect_action_enters_the_shared_on_demand_flow(cx: &mut gpui_kit::Test
         let queued: Vec<_> = view.model.connect_intents.iter().filter(|intent| intent.connection_id == "notes").collect();
         assert_eq!(queued.len(), 1, "请求只排一次");
         assert_eq!(queued[0].action, super::conn_modal::ConnectAction::Expand, "接的是树/连接行同一条入口：连上后停在管理页并刷新清单");
-        assert!(view.admin.read(cx).connect_request.is_none(), "请求已被外壳消费");
+        assert!(view.admin().read(cx).connect_request.is_none(), "请求已被外壳消费");
     });
     // 再渲染一帧不重复排队：消费一次就够。
     cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
@@ -2388,7 +2389,7 @@ fn inactive_query_tab_uncommitted_triggers_close_confirmation(cx: &mut gpui_kit:
             view.model.set_query_target(&first, Some("notes".into()), Some("笔记".into()), Some("main".into()), Some("sqlite".into()));
             view.settle(cx);
         });
-        let query = view.read(cx).query.clone();
+        let query = view.read(cx).query().clone();
         query.update(cx, |pane, cx| {
             pane.plant_run(vec![statement()], cx);
             pane.make_active_result_writable_for_test("id", cx);
@@ -2461,7 +2462,7 @@ fn renaming_a_connection_refreshes_open_pane_banners_and_prod_flags(cx: &mut gpu
     .unwrap();
     cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
     cx.update_window(window, |_, window, cx| {
-        let structure = view.read(cx).structure.clone();
+        let structure = view.read(cx).structure().clone();
         structure.update(cx, |pane, _| pane.type_into("column_name", "draft_col"));
         view.update(cx, |view, cx| view.perform(&format!("open-table:{spec}"), cx));
         window.render_frame(cx);
@@ -2478,7 +2479,7 @@ fn renaming_a_connection_refreshes_open_pane_banners_and_prod_flags(cx: &mut gpu
         let view = view.read(cx);
         let structure = view.structure_banner(cx);
         assert!(structure.contains("笔记") && structure.contains("dev"), "{structure}");
-        assert_eq!(view.structure.read(cx).session.column_name, "draft_col");
+        assert_eq!(view.structure().read(cx).session.column_name, "draft_col");
         let table = view.table_banner(cx);
         assert!(table.contains("笔记") && table.contains("dev"), "{table}");
         let admin = view.admin_banner(cx);
@@ -2508,8 +2509,8 @@ fn renaming_a_connection_refreshes_open_pane_banners_and_prod_flags(cx: &mut gpu
         let structure = view.structure_banner(cx);
         assert!(structure.contains("Renamed") && structure.contains("prod"), "{structure}");
         assert!(!structure.contains("笔记"), "旧连接名不能留在结构页横幅：{structure}");
-        assert_eq!(view.structure.read(cx).session.column_name, "draft_col", "只刷展示名，不清结构页会话草稿");
-        assert!(view.structure.read(cx).session.production(), "环境标签改成生产后结构页确认按新标签处理");
+        assert_eq!(view.structure().read(cx).session.column_name, "draft_col", "只刷展示名，不清结构页会话草稿");
+        assert!(view.structure().read(cx).session.production(), "环境标签改成生产后结构页确认按新标签处理");
         let table = view.table_banner(cx);
         assert!(table.contains("Renamed") && table.contains("prod"), "{table}");
         assert!(!table.contains("笔记"), "旧连接名不能留在表数据页横幅：{table}");
@@ -2545,8 +2546,8 @@ fn renaming_a_connection_refreshes_redis_and_mongo_pane_names(cx: &mut gpui_kit:
     cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.redis.read(cx).status_line().starts_with("缓存 "), "{}", view.redis.read(cx).status_line());
-        assert!(view.mongo.read(cx).status_line().starts_with("文档 "), "{}", view.mongo.read(cx).status_line());
+        assert!(view.redis().read(cx).status_line().starts_with("缓存 "), "{}", view.redis().read(cx).status_line());
+        assert!(view.mongo().read(cx).status_line().starts_with("文档 "), "{}", view.mongo().read(cx).status_line());
     });
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, _| {
@@ -2563,10 +2564,10 @@ fn renaming_a_connection_refreshes_redis_and_mongo_pane_names(cx: &mut gpui_kit:
     cx.update(|cx| view.update(cx, |view, cx| view.settle(cx)));
     cx.update(|cx| {
         let view = view.read(cx);
-        assert!(view.redis.read(cx).status_line().starts_with("Cache "), "{}", view.redis.read(cx).status_line());
-        assert!(view.mongo.read(cx).status_line().starts_with("Docs "), "{}", view.mongo.read(cx).status_line());
-        assert_eq!(view.redis.read(cx).connection_id(), "cache", "改名不重开面板、不改连接身份");
-        assert_eq!(view.mongo.read(cx).connection_id(), "docs");
+        assert!(view.redis().read(cx).status_line().starts_with("Cache "), "{}", view.redis().read(cx).status_line());
+        assert!(view.mongo().read(cx).status_line().starts_with("Docs "), "{}", view.mongo().read(cx).status_line());
+        assert_eq!(view.redis().read(cx).connection_id(), "cache", "改名不重开面板、不改连接身份");
+        assert_eq!(view.mongo().read(cx).connection_id(), "docs");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3354,7 +3355,7 @@ fn query_full_export_starts_from_the_real_query_pane(cx: &mut gpui_kit::TestAppC
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let query = view.read(cx).query.clone();
+        let query = view.read(cx).query().clone();
         query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id, label FROM item")], cx));
         view.update(cx, |view, cx| view.perform("open-exchange", cx));
         window.render_frame(cx);
@@ -3391,7 +3392,7 @@ fn query_full_export_starts_from_the_real_query_pane(cx: &mut gpui_kit::TestAppC
     // 多语句的结果不带来源：入口保持不可用。
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let query = view.read(cx).query.clone();
+        let query = view.read(cx).query().clone();
         query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id FROM item"), statement("SELECT label FROM item")], cx));
         view.update(cx, |view, cx| view.perform("open-exchange", cx));
         window.render_frame(cx);
@@ -3568,6 +3569,17 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
                     }
                     let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(dir.join("connections.sqlite")))));
                     services.connections.open_sqlite_for_test("notes", "笔记", &source).await.unwrap();
+                    // 导入写源库、迁移写目标库，两边都被锁住。导入这条连接等锁等得久得多，
+                    // 迁移先因锁失败时导入一定还在等，不靠错开时间。
+                    // 业务连接与读列用的元数据连接都会碰到这把锁，两条一起设。
+                    let held = services.connections.query_session("notes").await.unwrap().unwrap();
+                    for session in [&held.session, &services.connections.catalog_session("notes").unwrap()] {
+                        let crate::connections::CatalogSession::Sqlite { pool, .. } = session else { panic!("SQLite 会话") };
+                        // 已开的连接用 PRAGMA；取消导入后连接池可能换一条新连接，它按连接选项来。
+                        sqlx::query("PRAGMA busy_timeout = 120000").execute(pool).await.unwrap();
+                        pool.set_connect_options(pool.connect_options().as_ref().clone().busy_timeout(std::time::Duration::from_secs(120)));
+                    }
+                    drop(held);
                     services
                 })
             })
@@ -3652,13 +3664,9 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
     .unwrap();
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| Some(vec![target_opened]));
-    assert!(
-        pump_for(cx, window, &view, std::time::Duration::from_secs(3), |view, app| {
-            view.exchange_tasks(app).iter().any(|task| task.kind == "migrate" && task.phase == Phase::Running)
-        }),
-        "迁移应先进入进行中"
-    );
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    pump_exchange(cx, window, &view, |view, app| {
+        view.exchange_tasks(app).iter().any(|task| task.kind == "migrate" && task.phase == Phase::Running)
+    });
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |view, cx| view.perform("exchange-confirm", cx));
     })
@@ -3686,7 +3694,7 @@ fn exchange_blocks_empty_mapping_stops_the_earlier_import_and_fails_only_that_ta
     .unwrap();
     drop(target_lock);
     drop(source_lock);
-    pump_for(cx, window, &view, std::time::Duration::from_secs(8), |view, app| !view.exchange_running_now(app));
+    pump_exchange(cx, window, &view, |view, app| !view.exchange_running_now(app));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5379,7 +5387,7 @@ fn public_settings_reach_the_query_pane_without_a_restart(cx: &mut gpui_kit::Tes
     });
     cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
     cx.update(|cx| {
-        let query = view.read(cx).query.read(cx);
+        let query = view.read(cx).query().read(cx);
         assert_eq!(query.editor_font(), 15, "font-up 应下发到 QueryPane");
         assert_eq!(query.editor_theme(), "linen");
         assert_eq!(crate::ui::kit::active_preset(cx), crate::ui::kit::ThemePreset::Linen);
@@ -6740,7 +6748,7 @@ fn the_first_frame_uses_the_same_density_as_the_settings(cx: &mut gpui_kit::Test
         assert_eq!(view.read(cx).metrics(), Metrics::standard());
         assert_eq!(Metrics::of(cx), view.read(cx).model.shell.density.metrics(), "首帧与设置一致");
         assert_eq!(f32::from(window.find("status").bounds().size.height), Metrics::standard().status_h);
-        assert_eq!(view.read(cx).query.read(cx).editor_font(), 14);
+        assert_eq!(view.read(cx).query().read(cx).editor_font(), 14);
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -6761,7 +6769,7 @@ fn a_saved_compact_density_reaches_the_window_after_start(cx: &mut gpui_kit::Tes
     loop {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
-        let (density, font) = cx.update(|cx| (Metrics::of(cx), view.read(cx).query.read(cx).editor_font()));
+        let (density, font) = cx.update(|cx| (Metrics::of(cx), view.read(cx).query().read(cx).editor_font()));
         if (density, font) == (Metrics::compact(), 13) {
             break;
         }
@@ -7925,7 +7933,7 @@ fn query_log_side_panel_and_record_view_follow_locale_theme_and_density(cx: &mut
         window.render_frame(cx);
         view.update(cx, |view, cx| view.perform("new-query", cx));
         window.render_frame(cx);
-        let query = view.read(cx).query.clone();
+        let query = view.read(cx).query().clone();
         query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id, label FROM item")], cx));
         window.render_frame(cx);
         // 记录视图在结果表格里打开；切到消息页再切回来它还开着。
@@ -7972,7 +7980,7 @@ fn query_log_side_panel_and_record_view_follow_locale_theme_and_density(cx: &mut
             // 记录视图自己的按钮（关闭、下一行）带当前语言的可读名称。
             let record = format!("{} / {}", label(window, "grid-record-close"), label(window, "grid-record-next"));
             let palette = Palette::of(cx);
-            let colors = view.read(cx).query.read(cx).drawn_colors();
+            let colors = view.read(cx).query().read(cx).drawn_colors();
             Seen { log, log_entry, log_row_h, side, side_mode, side_mode_h, record, colors, palette: (palette.surface, palette.chrome), dark: cx.theme().is_dark() }
         })
         .unwrap()
@@ -8079,7 +8087,7 @@ fn query_workspace_scenario(cx: &mut gpui_kit::TestAppContext) -> [bool; 6] {
             window.render_frame(cx);
             view.update(cx, |view, cx| view.perform("new-query", cx));
             window.render_frame(cx);
-            let query = view.read(cx).query.clone();
+            let query = view.read(cx).query().clone();
             query.update(cx, |pane, cx| pane.plant_run(vec![result], cx));
             query.update(cx, |pane, cx| {
                 let _ = pane.grid_command("grid-record-toggle", cx);
@@ -9060,7 +9068,7 @@ fn sqlite_tree_ddl_viewer_and_drop_go_through_the_confirm_layer(cx: &mut gpui_ki
         view.update(cx, |view, cx| view.perform(&format!("open-structure-for:{spec}"), cx));
         window.render_frame(cx);
         view.update(cx, |view, cx| {
-            view.structure.update(cx, |pane, cx| {
+            view.structure().update(cx, |pane, cx| {
                 pane.session.section = crate::app::views::structure::Section::Danger;
                 pane.preview(cx);
             });
@@ -9068,12 +9076,12 @@ fn sqlite_tree_ddl_viewer_and_drop_go_through_the_confirm_layer(cx: &mut gpui_ki
     })
     .unwrap();
     assert!(
-        pump_until(cx, window, &view, |view, cx| !view.structure.read(cx).session.preview_sql().is_empty()),
+        pump_until(cx, window, &view, |view, cx| !view.structure().read(cx).session.preview_sql().is_empty()),
         "结构页没有生成预览"
     );
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |view, cx| {
-            view.structure.update(cx, |pane, cx| {
+            view.structure().update(cx, |pane, cx| {
                 pane.confirm(cx);
                 pane.confirm(cx);
             });
@@ -9105,12 +9113,12 @@ fn structure_reloads_after_a_successful_column_change(cx: &mut gpui_kit::TestApp
     })
     .unwrap();
     assert!(
-        pump_until(cx, window, &view, |view, cx| view.structure.read(cx).session.kept_columns.iter().any(|column| column.name == "body")),
+        pump_until(cx, window, &view, |view, cx| view.structure().read(cx).session.kept_columns.iter().any(|column| column.name == "body")),
         "结构没有读回来"
     );
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |view, cx| {
-            view.structure.update(cx, |pane, cx| {
+            view.structure().update(cx, |pane, cx| {
                 let column = pane.session.kept_columns.iter_mut().find(|column| column.name == "body").unwrap();
                 column.name = "note".into();
                 pane.preview(cx);
@@ -9118,12 +9126,12 @@ fn structure_reloads_after_a_successful_column_change(cx: &mut gpui_kit::TestApp
         })
     })
     .unwrap();
-    assert!(pump_until(cx, window, &view, |view, cx| !view.structure.read(cx).session.preview_sql().is_empty()), "没有生成预览");
-    assert_eq!(cx.update(|cx| view.read(cx).structure.read(cx).pending_changes()), 1);
-    cx.update_window(window, |_, _, cx| view.update(cx, |view, cx| view.structure.update(cx, |pane, cx| pane.confirm(cx)))).unwrap();
+    assert!(pump_until(cx, window, &view, |view, cx| !view.structure().read(cx).session.preview_sql().is_empty()), "没有生成预览");
+    assert_eq!(cx.update(|cx| view.read(cx).structure().read(cx).pending_changes()), 1);
+    cx.update_window(window, |_, _, cx| view.update(cx, |view, cx| view.structure().update(cx, |pane, cx| pane.confirm(cx)))).unwrap();
     assert!(
         pump_until(cx, window, &view, |view, cx| {
-            let pane = view.structure.read(cx);
+            let pane = view.structure().read(cx);
             pane.session.kept_columns.iter().any(|column| column.original.as_deref() == Some("note")) && pane.pending_changes() == 0
         }),
         "执行成功后结构没有按数据库重读"
@@ -9748,9 +9756,9 @@ fn query_editor_runs_mysql_and_redis_fixtures(cx: &mut gpui_kit::TestAppContext)
         });
         window.render_frame(cx);
     }).unwrap();
-    assert!(pump_until(cx, window, &view, |view, cx| !view.redis.read(cx).running()));
+    assert!(pump_until(cx, window, &view, |view, cx| !view.redis().read(cx).running()));
     cx.update(|cx| view.update(cx, |view, cx| view.perform("redis-db-pick:8", cx)));
-    assert!(pump_until(cx, window, &view, |view, cx| view.redis.read(cx).database() == "8" && !view.redis.read(cx).running()));
+    assert!(pump_until(cx, window, &view, |view, cx| view.redis().read(cx).database() == "8" && !view.redis().read(cx).running()));
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
             view.perform("new-query", cx);
@@ -9887,7 +9895,7 @@ fn adapter_smoke_connects_browses_and_queries_fixture_engines(cx: &mut gpui_kit:
         window.render_frame(cx);
     }).unwrap();
     assert!(pump_until(cx, window, &view, |view, cx| {
-        let redis = view.redis.read(cx);
+        let redis = view.redis().read(cx);
         !redis.running() && redis.keys().iter().any(|key| key.name == "rillsql:string:welcome")
     }), "redis keys browsed");
     cx.update_window(window, |_, window, cx| {
@@ -10556,7 +10564,7 @@ fn pending_sqlite_query(
         });
         window.render_frame(cx);
         assert_eq!(view.read(cx).query_editor_text(cx), RUN_DRAFT);
-        view.read(cx).query.clone().update(cx, |pane, cx| {
+        view.read(cx).query().clone().update(cx, |pane, cx| {
             pane.select_sql(RUN_DRAFT.find("SELECT").unwrap()..RUN_DRAFT.find(';').unwrap(), cx);
         });
         window.render_frame(cx);
@@ -10573,7 +10581,7 @@ fn queued_sql_selection_button_and_shortcut_execute_only_the_selected_statement(
             if index == 0 {
                 window.click("context-act-run", cx);
             } else {
-                view.read(cx).query.clone().update(cx, |pane, cx| {
+                view.read(cx).query().clone().update(cx, |pane, cx| {
                     pane.select_sql(RUN_DRAFT.rfind("SELECT").unwrap()..RUN_DRAFT.rfind(';').unwrap(), cx);
                 });
                 window.render_frame(cx);
@@ -10581,10 +10589,10 @@ fn queued_sql_selection_button_and_shortcut_execute_only_the_selected_statement(
             }
         }).unwrap();
         assert!(pump_until(cx, window, &view, |view, cx| {
-            view.query_runs(cx) == before + index as u32 + 1 && !view.query.read(cx).busy() && view.query_cell(0, 0, cx) == label
+            view.query_runs(cx) == before + index as u32 + 1 && !view.query().read(cx).busy() && view.query_cell(0, 0, cx) == label
         }), "应只返回选中的 {label}");
         cx.update(|cx| {
-            let source = view.read(cx).query.read(cx).exchange_query_source().expect("单语句单结果集");
+            let source = view.read(cx).query().read(cx).exchange_query_source().expect("单语句单结果集");
             assert_eq!(source.0, "audit");
             assert_eq!(source.3.trim_end_matches(';'), format!("SELECT '{label}'"));
         });
@@ -10609,7 +10617,7 @@ fn queued_sql_selection_changes_cancel_delayed_connection_and_retry(cx: &mut gpu
             view.model.connections.status.insert("audit".into(), LinkStatus::Failed);
             view.model.fail_pending_intents();
             let end = RUN_DRAFT.rfind(';').unwrap();
-            view.query.update(cx, |pane, cx| pane.select_sql(end..end, cx));
+            view.query().update(cx, |pane, cx| pane.select_sql(end..end, cx));
             assert!(view.model.retry_pending_connect());
         });
     });
@@ -10621,7 +10629,7 @@ fn queued_sql_selection_changes_cancel_delayed_connection_and_retry(cx: &mut gpu
         assert_eq!(view.read(cx).model.notice_key, Some("ui.conn.runChanged"));
         view.update(cx, |view, cx| {
             view.model.connections.status.insert("audit".into(), LinkStatus::Connecting);
-            view.query.update(cx, |pane, cx| pane.select_sql(0..RUN_DRAFT.find('\n').unwrap(), cx));
+            view.query().update(cx, |pane, cx| pane.select_sql(0..RUN_DRAFT.find('\n').unwrap(), cx));
         });
         window.render_frame(cx);
         window.click("context-act-run", cx);
@@ -10629,7 +10637,7 @@ fn queued_sql_selection_changes_cancel_delayed_connection_and_retry(cx: &mut gpu
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             assert_eq!(view.model.connect_intents.len(), 1);
-            view.query.update(cx, |pane, cx| pane.select_sql(RUN_DRAFT.len()..RUN_DRAFT.len(), cx));
+            view.query().update(cx, |pane, cx| pane.select_sql(RUN_DRAFT.len()..RUN_DRAFT.len(), cx));
             view.model.connections.status.insert("audit".into(), LinkStatus::Connected);
             view.settle(cx);
             assert!(view.model.connect_intents.is_empty());
@@ -10666,7 +10674,7 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
 
     // 工具条「运行」按下的就是查询页自己的命令入口，这里直接驱动它（不是 perform）。
     cx.update(|cx| {
-        view.update(cx, |view, cx| view.query.update(cx, |pane, cx| pane.command("execute-query", cx)));
+        view.update(cx, |view, cx| view.query().update(cx, |pane, cx| pane.command("execute-query", cx)));
     });
     cx.update(|cx| {
         let runs = view.read(cx).query_runs(cx);
@@ -10694,7 +10702,7 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
     });
 
     // 等这次执行收尾，工具条回到「运行」按钮。
-    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()));
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()));
     // 工具条那颗「运行」按钮接的也是这条入口：已连接时直接执行，不再排连接。
     cx.update_window(window, |_, window, cx| window.click("context-act-run", cx)).unwrap();
     assert!(
@@ -10702,9 +10710,9 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
         "工具条的运行按钮走同一条执行路径"
     );
     // 「更多」菜单里的「执行当前语句」走同一个入口。
-    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()));
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()));
     cx.update(|cx| {
-        view.update(cx, |view, cx| view.query.update(cx, |pane, cx| pane.command("run-current", cx)));
+        view.update(cx, |view, cx| view.query().update(cx, |pane, cx| pane.command("run-current", cx)));
     });
     assert!(
         pump_until(cx, window, &view, |view, cx| view.query_runs(cx) == runs_before + 3),
@@ -10715,9 +10723,9 @@ fn the_query_panes_own_run_button_gates_on_demand_connect(cx: &mut gpui_kit::Tes
         assert!(model.connect_intents.is_empty(), "已连接时不再排连接");
     });
     // 大纲里每条语句旁的运行图标同样交回外壳；外壳要认得它并转发回来，不能静默丢掉。
-    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()));
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query().read(cx).busy()));
     cx.update(|cx| {
-        view.update(cx, |view, cx| view.query.update(cx, |pane, cx| pane.command("outline-run:1", cx)));
+        view.update(cx, |view, cx| view.query().update(cx, |pane, cx| pane.command("outline-run:1", cx)));
     });
     assert!(
         pump_until(cx, window, &view, |view, cx| view.query_runs(cx) == runs_before + 4),
@@ -12851,7 +12859,7 @@ fn a_new_tab_in_the_cached_strip_is_revealed_on_the_next_frame(cx: &mut gpui_kit
         })
         .unwrap();
     assert!(inside, "新建的页签在下一帧就进入可视区");
-    assert!(cx.update(|cx| view.read(cx).tab_scroll_pending).is_none(), "确认可见后结束滚动请求");
+    assert!(cx.update(|cx| view.read(cx).strips[0].pending).is_none(), "确认可见后结束滚动请求");
     assert!(cx.update(|cx| view.read(cx).strip_count.get()) >= strips, "页签条按需重建");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -12892,10 +12900,10 @@ fn crowded_work_item_tabs_scroll_the_current_one_into_view(cx: &mut gpui_kit::Te
     let (inside, new_tab) = cx.update_window(window, |_, window, cx| measure(window, cx, &active)).unwrap();
     assert!(inside, "新建后的当前页签落在 tab-list 可视区内");
     assert!(f32::from(new_tab.origin.x + new_tab.size.width) <= 640.5, "尾部新建动作仍在视口内");
-    let offset = cx.update(|cx| f32::from(view.read(cx).tab_scroll.offset().x));
+    let offset = cx.update(|cx| f32::from(view.read(cx).strips[0].scroll.offset().x));
     assert!(offset < -0.5, "页签条确实横向滚动了（offset {offset}）");
     // 两帧确认之后滚动请求必须自己结束，否则每帧都会再要一帧重绘。
-    let pending = cx.update(|cx| view.read(cx).tab_scroll_pending);
+    let pending = cx.update(|cx| view.read(cx).strips[0].pending);
     assert!(pending.is_none(), "确认进入视口后清掉 tab_scroll_pending");
     // Ctrl+Tab 绕一圈回到最后一个：切换后的当前项同样要在可视区里。
     for _ in 0..10 {
@@ -12990,7 +12998,7 @@ fn palette_scope_chips_and_clear_filter_and_scroll_offscreen_selection(cx: &mut 
                 outline_only: false,
                 error: None,
             };
-            view.query.update(cx, |pane, cx| pane.adopt_navigation(&[nav_conn], tables.clone(), cx));
+            view.query().update(cx, |pane, cx| pane.adopt_navigation(&[nav_conn], tables.clone(), cx));
             let _ = view.model.set_catalog(&tables, "");
             view.perform("command-palette", cx);
         });
@@ -13588,7 +13596,7 @@ fn large_palette_virtualizes_rows_and_end_reaches_the_last_object(cx: &mut gpui_
                 outline_only: false,
                 error: None,
             };
-            view.query.update(cx, |pane, cx| pane.adopt_navigation(&[nav_conn], tables.clone(), cx));
+            view.query().update(cx, |pane, cx| pane.adopt_navigation(&[nav_conn], tables.clone(), cx));
             let _ = view.model.set_catalog(&tables, "");
             view.perform("command-palette", cx);
         });
@@ -14754,7 +14762,8 @@ fn open_file_routes_by_header_and_asks_for_unknown_files(cx: &mut gpui_kit::Test
         window.click("cmd-open-as-sql", cx);
     })
     .unwrap();
-    cx.run_until_parked();
+    // 文件在后台读：等标签真的出现。
+    pump_until(cx, window, &view, |view, _| view.model.tabs.iter().any(|tab| tab.title.contains("notes")));
     cx.update(|cx| {
         let model = &view.read(cx).model;
         assert!(model.open_choices.is_empty());
@@ -15020,14 +15029,14 @@ fn column_templates_restore_on_boot_and_persist_after_edit(cx: &mut gpui_kit::Te
     let (window, view) = open_workbench(cx, Arc::clone(&services), true);
     let restored = wait(cx, window, &|cx| {
         let view = view.read(cx);
-        view.model.column_templates == seeded && view.structure.read(cx).templates() == &seeded
+        view.model.column_templates == seeded && view.structure().read(cx).templates() == &seeded
     });
     assert!(restored, "启动时恢复模板并下发给结构页");
 
     // 结构页里新增一个模板：经 sink 交回外壳并写盘。
     let mut edited = seeded.clone();
     edited.upsert(audit("操作人")).unwrap();
-    let structure = cx.update(|cx| view.read(cx).structure.clone());
+    let structure = cx.update(|cx| view.read(cx).structure().clone());
     let edited_for_pane = edited.clone();
     cx.update(|cx| {
         structure.update(cx, |pane, cx| {
@@ -15048,7 +15057,7 @@ fn column_templates_restore_on_boot_and_persist_after_edit(cx: &mut gpui_kit::Te
 
     // 重启：新的工作台从同一份状态文件读回。
     let (window, view) = open_workbench(cx, Arc::clone(&services), true);
-    let restored = wait(cx, window, &|cx| view.read(cx).structure.read(cx).templates() == &expected);
+    let restored = wait(cx, window, &|cx| view.read(cx).structure().read(cx).templates() == &expected);
     assert!(restored, "重启后自定义模板仍在");
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -15121,7 +15130,7 @@ fn result_area_right_click_opens_its_own_menu_and_menus_close_on_scroll_right_cl
         window.render_frame(cx);
         view.update(cx, |view, cx| view.perform("result-collapse", cx));
         window.render_frame(cx);
-        assert_eq!(view.read(cx).query.read(cx).result_layout(), crate::app::views::query::ResultLayout::Collapsed);
+        assert_eq!(view.read(cx).query().read(cx).result_layout(), crate::app::views::query::ResultLayout::Collapsed);
         assert!(window.try_find("query-results-collapsed").is_some());
         window.right_click("query-results-collapsed", cx);
         window.render_frame(cx);
@@ -15140,13 +15149,13 @@ fn escape_in_maximized_results_keeps_selection_and_closes_inner_panels_first(cx:
     let dir = std::env::temp_dir().join(format!("rillsql-shell-results-escape-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench(cx, services_at(&dir), false);
-    let layout = |view: &gpui_kit::Entity<super::view::Workbench>, cx: &gpui_kit::App| view.read(cx).query.read(cx).result_layout();
+    let layout = |view: &gpui_kit::Entity<super::view::Workbench>, cx: &gpui_kit::App| view.read(cx).query().read(cx).result_layout();
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| view.perform("new-query", cx));
         window.render_frame(cx);
         view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()], vec!["2".into()], vec!["3".into()]], cx));
         window.render_frame(cx);
-        let query = view.read(cx).query.clone();
+        let query = view.read(cx).query().clone();
         query.update(cx, |pane, cx| pane.select_grid_cell(2, 0, cx));
         view.update(cx, |view, cx| view.perform("result-maximize", cx));
         window.render_frame(cx);
@@ -15355,7 +15364,7 @@ fn hundreds_of_query_tabs_stay_lazy_idle_frames_do_not_settle_and_the_tab_list_s
     cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(view.model.tabs.iter().filter(|tab| tab.kind.is_query()).count(), 300);
-        assert_eq!(view.query.read(cx).editor_count(), 1, "只给当前标签建编辑器");
+        assert_eq!(view.query().read(cx).editor_count(), 1, "只给当前标签建编辑器");
     });
 
     // 空闲：没有事件时重绘只构建元素，不再跑整理。
@@ -15404,7 +15413,7 @@ fn hundreds_of_query_tabs_stay_lazy_idle_frames_do_not_settle_and_the_tab_list_s
         let view = view.read(cx);
         assert!(view.tab_picker.is_none(), "选中后关闭");
         assert_eq!(view.model.active_tab.as_deref(), Some(first.as_str()));
-        assert!(view.query.read(cx).editor_count() <= 2, "访问过的标签才有编辑器");
+        assert!(view.query().read(cx).editor_count() <= 2, "访问过的标签才有编辑器");
     });
 }
 
@@ -15544,7 +15553,7 @@ fn index_naming_templates_are_edited_in_settings_and_reach_the_structure_pane(cx
     assert!(joiner.contains('$'), "输入落到设置：{joiner:?}");
     assert!(
         pump_until(cx, window, &view, |view, cx| view.model.settings_save == SaveState::Saved
-            && view.structure.read(cx).index_naming().joiner == view.model.settings.index_naming.joiner),
+            && view.structure().read(cx).index_naming().joiner == view.model.settings.index_naming.joiner),
         "模板改动写盘，并下发到结构页"
     );
     let stored = cx.update(|cx| view.read(cx).model.settings.to_settings().index_naming);
@@ -15568,7 +15577,7 @@ fn redis_open_requests_open_a_pinned_key_tab(cx: &mut gpui_kit::TestAppContext) 
     let browse_tab = cx.update(|cx| view.read(cx).model.active_tab.clone().unwrap());
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
-            view.redis.update(cx, |pane, cx| {
+            view.redis().update(cx, |pane, cx| {
                 pane.plant_key("a|b");
                 pane.command("redis-open-tab:0", cx);
             });
@@ -15586,12 +15595,12 @@ fn redis_open_requests_open_a_pinned_key_tab(cx: &mut gpui_kit::TestAppContext) 
         assert_eq!(view.model.tabs[0].id, tab.id, "固定标签排在最左侧");
         assert_ne!(tab.id, browse_tab);
         assert_eq!(view.model.redis_spec.as_deref(), Some(spec));
-        assert_eq!(view.redis.read(cx).selected(), "a|b", "面板按带键的规格选中这个键");
+        assert_eq!(view.redis().read(cx).selected(), "a|b", "面板按带键的规格选中这个键");
     });
     let count = cx.update(|cx| view.read(cx).model.tabs.len());
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |view, cx| {
-            view.redis.update(cx, |pane, cx| {
+            view.redis().update(cx, |pane, cx| {
                 pane.plant_key("a|b");
                 pane.command("redis-open-tab", cx);
             });
@@ -15691,7 +15700,7 @@ fn tab_rename_confirms_when_the_input_loses_focus(cx: &mut gpui_kit::TestAppCont
     cx.update(|cx| view.update(cx, |view, _| view.model.set_field(DraftField::TabTitle, "月报".into())));
     // 焦点移到别处（等同点击编辑器或其他面板）。
     cx.update_window(window, |_, window, cx| {
-        let other = view.read(cx).overview_focus.clone();
+        let other = view.read(cx).host().overview_focus.clone();
         window.focus(&other, cx);
     })
     .unwrap();
@@ -15918,7 +15927,7 @@ fn the_query_head_shows_the_statement_transaction_effect(cx: &mut gpui_kit::Test
     cx.update(|cx| view.update(cx, |view, cx| view.perform("tx-rollback", cx)));
     let tab = cx.update(|cx| view.read(cx).model.active_tab.clone()).expect("查询标签");
     assert!(
-        pump_until(cx, window, &view, |view, cx| view.query.read(cx).results_stale(&tab)),
+        pump_until(cx, window, &view, |view, cx| view.query().read(cx).results_stale(&tab)),
         "事务结束后查询结果被标记为可能过期"
     );
     assert_eq!(
@@ -16374,7 +16383,7 @@ fn palette_highlights_cycles_scopes_with_tab_and_restores_focus_to_structure_pan
     .unwrap();
     let structure_focused = cx
         .update_window(window, |_, window, cx| {
-            let structure = view.read(cx).structure.clone();
+            let structure = view.read(cx).structure().clone();
             let handle = structure.update(cx, |pane, cx| pane.focus_handle(cx));
             handle.is_focused(window)
         })
@@ -16400,7 +16409,7 @@ fn query_mod_s_saves_in_place_and_f6_routes_to_query_pane(cx: &mut gpui_kit::Tes
             view.model.open_sql_file(&sql_path, "SELECT 99;".into());
             if let Some(id) = view.model.active_tab.clone() {
                 tab_id = id.clone();
-                view.query.update(cx, |pane, _| pane.set_tab_file_path(&id, sql_path.clone()));
+                view.query().update(cx, |pane, _| pane.set_tab_file_path(&id, sql_path.clone()));
             }
         });
         window.render_frame(cx);
@@ -16467,7 +16476,7 @@ fn structure_preview_uses_full_window_shell_scrim_and_sets_overlay_flag(cx: &mut
         view.update(cx, |view, cx| {
             view.model.shell.page = AppPage::Structure;
             view.model.tool = WorkTool::Structure;
-            view.structure.update(cx, |pane, cx| {
+            view.structure().update(cx, |pane, cx| {
                 let target = crate::app::views::grid::GridTarget {
                     connection_id: "c1".into(),
                     connection_name: "local".into(),
@@ -16544,7 +16553,7 @@ fn structure_preview_uses_full_window_shell_scrim_and_sets_overlay_flag(cx: &mut
         // Esc 通过外壳关闭预览并清除 ShellOverlayOpen。
         window.press("escape", cx);
         window.render_frame(cx);
-        assert!(!view.read(cx).structure.read(cx).preview_open(), "Esc 应关闭预览弹窗");
+        assert!(!view.read(cx).structure().read(cx).preview_open(), "Esc 应关闭预览弹窗");
         assert!(!crate::ui::ShellOverlayOpen::is_covered(window, cx), "关闭预览后 ShellOverlayOpen 应复位");
     })
     .unwrap();
@@ -16984,7 +16993,7 @@ fn tabs_awaiting_risk_confirmation_are_marked_in_the_strip_and_the_list(cx: &mut
         });
         window.render_frame(cx);
         assert_ne!(view.read(cx).model.active_tab.as_deref(), Some(waiting.as_str()));
-        assert!(view.read(cx).query.read(cx).tab_awaits_risk(&waiting), "切走后确认仍在等待");
+        assert!(view.read(cx).query().read(cx).tab_awaits_risk(&waiting), "切走后确认仍在等待");
         let view = view.read(cx);
         let tab = view.model.tabs.iter().find(|tab| tab.id == waiting).expect("等待确认的标签");
         assert!(view.tab_awaits_risk(tab, cx), "标签栏按同一判断画出等待标记");
@@ -17413,7 +17422,7 @@ fn t3_status_bar_shows_live_caret_and_selection_stats(cx: &mut gpui_kit::TestApp
 
         // 全选结果网格 3×2 数值区域，状态栏应立即呈现选区统计且不与提示重叠。
         view.update(cx, |view, cx| {
-            view.query.update(cx, |pane, cx| {
+            view.query().update(cx, |pane, cx| {
                 let _ = pane.grid_command("select-all-cells", cx);
             });
         });
@@ -18015,7 +18024,7 @@ fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppCo
     })
     .unwrap();
     cx.update_window(window, |_, window, cx| {
-        let query = view.read(cx).query.clone();
+        let query = view.read(cx).query().clone();
         query.update(cx, |pane, cx| pane.plant_run(vec![statement("SELECT id, label FROM item")], cx));
         window.render_frame(cx);
     })
@@ -18032,7 +18041,7 @@ fn saving_a_connection_refreshes_the_open_grid_tabs(cx: &mut gpui_kit::TestAppCo
     // 查询结果网格是否按「连接为只读」处理：只读原因走菜单事实，连接只读时是连接本身那条文案。
     let query_read_only = |cx: &mut gpui_kit::TestAppContext| {
         cx.update(|cx| {
-            let reason = view.read(cx).query.read(cx).grid_menu_facts(cx).readonly_reason;
+            let reason = view.read(cx).query().read(cx).grid_menu_facts(cx).readonly_reason;
             [i18n::Locale::ZhCn, i18n::Locale::En].iter().any(|locale| i18n::text(*locale, "grid.readonly.connection") == reason)
         })
     };
@@ -19377,7 +19386,7 @@ fn context_bar_stays_on_one_line_across_widths_locales_and_safety_markers(cx: &m
                     assert!(inside_bounds(window.find(id).bounds(), target_bounds), "{note}: {id} 留在目标内");
                 }
                 if narrow_dock {
-                    assert!(view.read(cx).query.read(cx).active_caret(cx).is_some_and(|caret| caret.lines == 2), "{note}: 确实选中了多行 SQL");
+                    assert!(view.read(cx).query().read(cx).active_caret(cx).is_some_and(|caret| caret.lines == 2), "{note}: 确实选中了多行 SQL");
                     assert!(window.find("status-sql-selection").visible(), "{note}: 选区统计可见");
                     assert!(f32::from(target_text.bounds().size.width) >= 48., "{note}: 目标要有可读宽度");
                     assert!(inside_bounds(target_text.bounds(), target_bounds));
@@ -19472,7 +19481,7 @@ fn focus_returns_after_closing_overlay_sidebar_query_side_overlays_and_secondary
         window.render_frame(cx);
         window.render_frame(cx);
         assert!(window.try_find("query-side-overlay").is_some(), "窄宽查询侧栏以覆盖层打开");
-        let other = view.read(cx).overview_focus.clone();
+        let other = view.read(cx).host().overview_focus.clone();
         window.focus(&other, cx);
         window.click("query-side-backdrop", cx);
         window.render_frame(cx);
@@ -20741,14 +20750,14 @@ async fn t9_scenario(
             t9_wait(cx, 400).await;
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    let pane = view.query.clone();
+                    let pane = view.query().clone();
                     pane.update(cx, |pane, cx| {
                         pane.plant_run(vec![t9_statement("SELECT COUNT(*) AS total FROM orders", None, &["total"], vec![vec!["500"]])], cx);
                     });
                 })
             });
             t9_wait(cx, 500).await;
-            let reason = cx.update(|cx| view.read(cx).query.read(cx).grid_menu_facts(cx).readonly_reason);
+            let reason = cx.update(|cx| view.read(cx).query().read(cx).grid_menu_facts(cx).readonly_reason);
             println!("T9 writable-connection grid readonly_reason={reason}");
             if reason.trim().is_empty() {
                 return Err("可写连接上的聚合结果没有给出只读原因".to_owned());
@@ -20786,7 +20795,7 @@ async fn t9_scenario(
             // 拒绝原因完整写在「消息」页：切过去再截图，状态栏那一行是截断的。
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    let pane = view.query.clone();
+                    let pane = view.query().clone();
                     pane.update(cx, |pane, cx| pane.command("query-view:messages", cx));
                 })
             });
@@ -20817,7 +20826,7 @@ async fn t9_scenario(
             t9_wait(cx, 400).await;
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    let pane = view.query.clone();
+                    let pane = view.query().clone();
                     pane.update(cx, |pane, cx| {
                         let mut statement = t9_statement(
                             "SELECT id, label FROM orders",
@@ -20850,7 +20859,7 @@ async fn t9_scenario(
             t9_wait(cx, 400).await;
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    let pane = view.query.clone();
+                    let pane = view.query().clone();
                     pane.update(cx, |pane, cx| {
                         let mut statement = t9_statement(sql, Some("SELECT id, label FROM orders LIMIT 100"), &["id", "label"], vec![vec!["1", "order-1"]]);
                         statement.truncated = true;
@@ -20906,7 +20915,7 @@ async fn t9_scenario(
                 let view = view.read(cx);
                 let tasks = view.exchange_tasks(cx);
                 let sent = tasks.iter().filter_map(|task| task.sent_sql.clone()).collect::<Vec<_>>();
-                (sent, view.query_editor_text(cx), view.query.read(cx).draft(), view.exchange_text(cx))
+                (sent, view.query_editor_text(cx), view.query().read(cx).draft(), view.exchange_text(cx))
             });
             println!("T9 export finished={finished} sent={:?} editor={:?} draft={:?}", detail.0, detail.1, detail.2);
             if !finished {
@@ -21123,7 +21132,7 @@ async fn t9_scenario(
             t9_wait(cx, 400).await;
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    let pane = view.query.clone();
+                    let pane = view.query().clone();
                     pane.update(cx, |pane, cx| pane.plant_run(vec![t9_plan_statement()], cx));
                 })
             });

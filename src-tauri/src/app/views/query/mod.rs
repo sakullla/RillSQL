@@ -4,6 +4,7 @@
 mod batch;
 mod diagnostic;
 mod log;
+pub(crate) mod move_tab;
 mod plan_canvas;
 mod plan_view;
 mod results_pane;
@@ -168,6 +169,8 @@ pub struct QueryPane {
     desk: Desk,
     metadata_seen: HashSet<String>,
     metadata_reads: HashMap<String, futures::future::AbortHandle>,
+    /// 等元数据回执的本地任务：随查询页释放，晚到的回执不再碰已经关掉的应用。
+    held: crate::ui::held::HeldTasks,
     /// 补全用的整库对象清单正在读取的（连接, 库）；读完或失败后移除，失败的过一会儿再试。
     object_reads: HashMap<(String, String), ObjectRead>,
     metadata_context: Option<(String, u64, Option<Target>)>,
@@ -235,6 +238,10 @@ pub struct QueryPane {
     last_timeout: Option<u64>,
     /// 外壳当前活动工作项是否是查询；为 false 时执行类命令只能拒绝。
     context_active: bool,
+    /// 分屏时不在当前侧：只画，不拿键盘。
+    background: bool,
+    /// 这个查询页是外壳的第几套宿主：回给外壳的命令按它落到自己那一侧。
+    host: usize,
     focus_editor: bool,
     pending_pane_focus_switch: bool,
     seen_active: Option<String>,
@@ -792,6 +799,7 @@ impl QueryPane {
             desk: Desk::new(),
             metadata_seen: HashSet::new(),
             metadata_reads: HashMap::new(),
+            held: Default::default(),
             object_reads: HashMap::new(),
             metadata_context: None,
             completion_stamp: None,
@@ -840,6 +848,8 @@ impl QueryPane {
             #[cfg(test)]
             last_timeout: None,
             context_active: false,
+            background: false,
+            host: 0,
             focus_editor: false,
             pending_pane_focus_switch: false,
             seen_active: None,
@@ -1176,6 +1186,23 @@ impl QueryPane {
     }
 
     /// 当前查询是否仍在执行；交换面板据此显示“结果尚未就绪”。
+    /// 测试用：活动标签的编辑器实体；换侧后还是它，撤销记录、折叠与滚动就都在。
+    #[cfg(test)]
+    pub fn active_editor_for_test(&self) -> Option<gpui_kit::EntityId> {
+        self.desk.active_id().and_then(|id| self.editors.get(id)).map(Entity::entity_id)
+    }
+
+    #[cfg(test)]
+    pub fn active_id_for_test(&self) -> String {
+        self.desk.active_id().map(str::to_owned).unwrap_or_default()
+    }
+
+    /// 测试用：当前语句已经发到数据库、还没结束。
+    #[cfg(test)]
+    pub fn statement_executing(&self) -> bool {
+        self.desk.results().iter().any(|view| view.state() == StatementState::Running)
+    }
+
     pub fn busy(&self) -> bool {
         self.desk.active_id().is_some_and(|id| self.desk.running_ids().iter().any(|running| running == id))
     }
@@ -1491,8 +1518,9 @@ impl QueryPane {
     }
 
     /// 工具条的「运行」与「更多」里的运行项外壳只认一份：交回 Workbench 走按需连接。
-    pub(crate) fn attach_owner(&mut self, owner: gpui_kit::WeakEntity<crate::app::shell::Workbench>) {
+    pub(crate) fn attach_owner(&mut self, owner: gpui_kit::WeakEntity<crate::app::shell::Workbench>, host: usize) {
         self.owner = Some(owner);
+        self.host = host;
     }
 
     /// 面板自己的运行入口：先收起编辑器文本，再把命令交回外壳。
@@ -1505,9 +1533,10 @@ impl QueryPane {
         let Some(owner) = self.owner.clone() else { return false };
         self.capture(cx);
         let id = id.to_owned();
+        let host = self.host;
         cx.defer(move |cx| {
             if let Some(owner) = owner.upgrade() {
-                owner.update(cx, |view, cx| view.perform(&id, cx));
+                owner.update(cx, |view, cx| view.perform_from(host, &id, cx));
             }
         });
         true
@@ -1517,9 +1546,10 @@ impl QueryPane {
     fn delegate_shell_command(&self, id: &str, cx: &mut Context<Self>) {
         if let Some(owner) = self.owner.clone() {
             let id = id.to_owned();
+            let host = self.host;
             cx.defer(move |cx| {
                 if let Some(owner) = owner.upgrade() {
-                    owner.update(cx, |view, cx| view.perform(&id, cx));
+                    owner.update(cx, |view, cx| view.perform_from(host, &id, cx));
                 }
             });
         }
@@ -2082,46 +2112,53 @@ impl QueryPane {
             let font = self.editor_font;
             let theme = self.editor_theme.clone();
             let editor = cx.new(|cx| SqlEditor::new(window, cx));
-            let pane = cx.weak_entity();
             editor.update(cx, |editor, cx| {
                 // 嵌入查询工作台时隐藏 22px 独立光标条，光标行列并入全局状态栏以释放编辑高度。
                 editor.set_show_status_bar(false);
                 editor.set_font_size(font);
                 editor.set_theme(&theme);
                 editor.set_sql(&sql, window, cx);
-                // 链接在编辑器更新里触发；推迟到这一轮结束再交给外壳，外壳会回头读编辑器。
-                editor.set_object_sink(Rc::new(move |link: ObjectLink, cx: &mut App| {
-                    let pane = pane.clone();
-                    cx.defer(move |cx| {
-                        let sink = pane.upgrade().and_then(|pane| pane.read(cx).definition_sink.clone());
-                        if let Some(sink) = sink {
-                            sink(link, cx);
-                        }
-                    });
-                }));
             });
-            // 光标位置、选区字符数或文本版本任一变化时通知查询页，驱动工具条与外壳状态栏实时更新。
-            let read_caret = |editor: &SqlEditor| {
-                let c = editor.caret();
-                Caret { line: c.line, col: c.col, chars: c.chars, lines: c.lines }
-            };
-            let last_caret = std::cell::Cell::new(read_caret(editor.read(cx)));
-            let version = std::cell::Cell::new(editor.read(cx).version());
-            let detail_pending = std::cell::Cell::new(editor.read(cx).detail_request_pending());
-            let watch = cx.observe(&editor, move |_, editor, cx| {
-                let editor = editor.read(cx);
-                let caret = read_caret(editor);
-                let caret_changed = last_caret.replace(caret) != caret;
-                let changed = version.replace(editor.version()) != editor.version();
-                let detail_requested = detail_pending.replace(editor.detail_request_pending()) != editor.detail_request_pending();
-                if caret_changed || changed || detail_requested {
-                    cx.notify();
-                }
-            });
-            self.editor_watch.insert(id.clone(), watch);
-            self.editors.insert(id.clone(), editor);
+            self.attach_editor(&id, editor, cx);
             self.links.insert(id, DraftLink { applied: sql.clone(), editor: sql, dirty: false });
         }
+    }
+
+    /// 把编辑器接到这个查询页：对象链接的出口，以及光标、选区与文本变化的通知。
+    fn attach_editor(&mut self, id: &str, editor: Entity<SqlEditor>, cx: &mut Context<Self>) {
+        let pane = cx.weak_entity();
+        editor.update(cx, |editor, _| {
+            // 链接在编辑器更新里触发；推迟到这一轮结束再交给外壳，外壳会回头读编辑器。
+            editor.set_object_sink(Rc::new(move |link: ObjectLink, cx: &mut App| {
+                let pane = pane.clone();
+                cx.defer(move |cx| {
+                    let sink = pane.upgrade().and_then(|pane| pane.read(cx).definition_sink.clone());
+                    if let Some(sink) = sink {
+                        sink(link, cx);
+                    }
+                });
+            }));
+        });
+        // 光标位置、选区字符数或文本版本任一变化时通知查询页，驱动工具条与外壳状态栏实时更新。
+        let read_caret = |editor: &SqlEditor| {
+            let c = editor.caret();
+            Caret { line: c.line, col: c.col, chars: c.chars, lines: c.lines }
+        };
+        let last_caret = std::cell::Cell::new(read_caret(editor.read(cx)));
+        let version = std::cell::Cell::new(editor.read(cx).version());
+        let detail_pending = std::cell::Cell::new(editor.read(cx).detail_request_pending());
+        let watch = cx.observe(&editor, move |_, editor, cx| {
+            let editor = editor.read(cx);
+            let caret = read_caret(editor);
+            let caret_changed = last_caret.replace(caret) != caret;
+            let changed = version.replace(editor.version()) != editor.version();
+            let detail_requested = detail_pending.replace(editor.detail_request_pending()) != editor.detail_request_pending();
+            if caret_changed || changed || detail_requested {
+                cx.notify();
+            }
+        });
+        self.editor_watch.insert(id.to_owned(), watch);
+        self.editors.insert(id.to_owned(), editor);
     }
 
     /// 测试用：把一批结果当作一次完成的执行写到活动标签（含消息记录）。
@@ -3870,7 +3907,7 @@ impl QueryPane {
             .and_then(|value| value);
             let _ = tx.send(result);
         }, abort));
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else { return };
             let _ = cx.update(|cx| {
                 this.update(cx, |pane, cx| {
@@ -3897,8 +3934,8 @@ impl QueryPane {
                     cx.notify();
                 })
             });
-        })
-        .detach();
+        });
+        self.held.hold(task);
     }
 
     fn request_statement_metadata(&mut self, cx: &mut Context<Self>) {
@@ -3947,7 +3984,7 @@ impl QueryPane {
                 let _ = tx.send(result);
             }, abort));
             let owner = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
+            let task = cx.spawn(async move |_, cx| {
                 let result = rx.await;
                 cx.update(|cx| {
                     let Some(owner) = owner.upgrade() else { return };
@@ -3965,7 +4002,8 @@ impl QueryPane {
                         cx.notify();
                     });
                 });
-            }).detach();
+            });
+            self.held.hold(task);
         }
     }
 
@@ -3976,7 +4014,7 @@ impl QueryPane {
         runtime().spawn(async move {
             let _ = tx.send(desk::load_tree(&services.connections, page).await);
         });
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             if let Ok(loaded) = rx.await {
                 let _ = cx.update(|cx| {
                     this.update(cx, |pane, cx| {
@@ -4012,8 +4050,8 @@ impl QueryPane {
                     })
                 });
             }
-        })
-        .detach();
+        });
+        self.held.hold(task);
     }
 
     fn prompt_open(&mut self, cx: &mut Context<Self>) {
@@ -4417,6 +4455,14 @@ impl QueryPane {
     }
 
     fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.background {
+            // 换回这一侧时由外壳重新请求焦点，过期的请求不留着。
+            self.focus_editor = false;
+            self.pending_pane_focus_switch = false;
+            self.focus_variables = false;
+            self.enter_results = false;
+            return;
+        }
         if self.pending_pane_focus_switch {
             self.pending_pane_focus_switch = false;
             if self.result_layout() == ResultLayout::Normal && self.has_result_content() {
@@ -10420,6 +10466,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn r4_sql_save_remembers_path_and_preserves_draft_on_error(cx: &mut TestAppContext) {
+        // 写盘在后台运行时上完成，回执由外部线程唤醒界面。
+        cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!("rillsql-r4-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -10437,13 +10485,21 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        // 等待后台写盘线程完成。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !file.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            cx.run_until_parked();
-        }
-        cx.run_until_parked();
+        // 文件先出现、回执后到：等界面真的收到结果，不拿文件存在当完成信号。
+        let saved = i18n::text(Locale::ZhCn, "query.fileIo.saved");
+        let wait_note = |cx: &mut TestAppContext, done: &dyn Fn(&str) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                cx.run_until_parked();
+                let note = cx.update(|cx| pane.read(cx).desk.active_note().to_string());
+                if done(&note) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "保存没有回执：{note:?}");
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
+            }
+        };
+        wait_note(cx, &|note| note == saved);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "SELECT 42;");
         cx.update(|cx| {
             let pane = pane.read(cx);
@@ -10462,14 +10518,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while cx.update(|cx| pane.read(cx).desk.active_note() == i18n::text(Locale::ZhCn, "query.fileIo.saved"))
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            cx.run_until_parked();
-        }
-        cx.run_until_parked();
+        wait_note(cx, &|note| note != saved);
         cx.update(|cx| {
             let pane = pane.read(cx);
             assert_eq!(pane.desk.draft(), "SELECT 42;", "保存失败应保留草稿");

@@ -116,6 +116,8 @@ pub struct MongoPane {
     viewer_sub: Option<Subscription>,
     viewer_editable: bool,
     viewport_w: f32,
+    /// 分屏时外壳下发的这一侧宽度；为空时按整个窗口排版。
+    side_w: Option<f32>,
     /// 文档表格整体只占一个 Tab 停靠点：方向键在格子间移动，Enter 打开当前格。
     cell_focus: Option<FocusHandle>,
     /// 键盘光标所在单元格（行、列下标），鼠标点格子也会同步到这里。
@@ -127,6 +129,11 @@ pub struct MongoPane {
 }
 
 impl MongoPane {
+    /// 分屏时按这一侧的宽度收合导航与工具；变了返回 true。
+    pub fn set_side_width(&mut self, width: Option<f32>) -> bool {
+        std::mem::replace(&mut self.side_w, width) != width
+    }
+
     pub fn new(services: Arc<AppServices>) -> Self {
         Self {
             services,
@@ -172,6 +179,7 @@ impl MongoPane {
             viewer_sub: None,
             viewer_editable: false,
             viewport_w: 1200.,
+            side_w: None,
             cell_focus: None,
             focused_cell: None,
             doc_selection: None,
@@ -1066,7 +1074,7 @@ use crate::ui::kit::stack_frame;
 
 impl Render for MongoPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.viewport_w = f32::from(window.viewport_size().width);
+        self.viewport_w = self.side_w.unwrap_or_else(|| f32::from(window.viewport_size().width));
         let collapsed = self.nav_collapsed(self.viewport_w);
         let p = Palette::of(cx);
         let m = kit::Metrics::of(cx);

@@ -48,6 +48,7 @@ pub struct TabSpec {
     pub icon: IconName,
     pub title: SharedString,
     pub active: bool,
+    pub quiet: bool,
     pub running: bool,
     pub dirty: bool,
     /// 是否关联生产环境连接：指示条与图标改用危险色，防止跨环境误操作。
@@ -80,6 +81,7 @@ impl TabSpec {
             icon,
             title: title.into(),
             active: false,
+            quiet: false,
             running: false,
             dirty: false,
             prod: false,
@@ -124,6 +126,12 @@ impl TabSpec {
     /// 固定标签；参数是 tooltip 里的状态文字（已翻译）。
     pub fn pinned(mut self, label: Option<SharedString>) -> Self {
         self.pinned = label;
+        self
+    }
+
+    /// 选中但不在当前侧（分屏）：保留选中的底色，文字退到次要。
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
         self
     }
 
@@ -213,9 +221,10 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     let resolved_env = spec.resolve_env_tint(p);
     let env_color = resolved_env.map(|(fg, _)| fg);
     let is_prod = resolved_env.is_some_and(|(_, prod)| prod);
-    let tone = if spec.active { p.text } else { p.text_muted };
+    let strong = spec.active && !spec.quiet;
+    let tone = if strong { p.text } else { p.text_muted };
     let icon_tone = if is_prod { p.danger } else { p.text_muted };
-    let weight = if spec.active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+    let weight = if strong { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
     // 图标与转圈占同一个方形槽位，页签在运行/空闲之间切换时标题不左右跳。
     let slot = |child: AnyElement| {
         div()

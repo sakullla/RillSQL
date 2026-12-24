@@ -161,6 +161,8 @@ pub struct WorkItem {
     pub engine: Option<String>,
     /// 固定标签：排在最左侧，批量关闭时跳过；随会话保存。
     pub pinned: bool,
+    /// 分屏时画在哪一侧；没有分屏时都在左侧。
+    pub side: super::split::PaneSide,
 }
 
 impl WorkItem {
@@ -185,6 +187,7 @@ impl WorkItem {
             database: None,
             engine: None,
             pinned: false,
+            side: Default::default(),
         }
     }
 
@@ -736,7 +739,10 @@ pub struct WorkbenchModel {
     /// 待视图执行的更新任务（检查或下载安装）；视图取走后在后台线程执行。
     pub update_job: Option<super::update::UpdateJob>,
     pub tabs: Vec<WorkItem>,
+    /// 当前侧正在显示的标签；另一侧的见 `split`。
     pub active_tab: Option<String>,
+    /// 左右分屏：标签归属、当前侧与另一侧的状态。
+    pub split: super::split::SplitView,
     pub connections: ConnectionPage,
     pub history: HistoryPage,
     pub welcome: WelcomePage,
@@ -968,6 +974,7 @@ impl WorkbenchModel {
             update_job: None,
             tabs: Vec::new(),
             active_tab: None,
+            split: Default::default(),
             connections: ConnectionPage::default(),
             history: HistoryPage::default(),
             welcome: WelcomePage::default(),
@@ -1131,7 +1138,17 @@ impl WorkbenchModel {
         i18n::text(self.locale(), key)
     }
 
+    /// 当前侧内容可用的布局：并排显示时内容宽度是这一侧卡片的宽度，工具按它收合。
     pub fn layout(&self) -> ChromeLayout {
+        let mut layout = self.full_layout();
+        if self.split_shown() {
+            layout.content_width = self.side_width(self.side());
+        }
+        layout
+    }
+
+    /// 不分侧的整个外壳布局。
+    pub fn full_layout(&self) -> ChromeLayout {
         layout_with_sidebar_metrics(
             self.viewport_width,
             self.shell.sidebar_open,
@@ -3329,6 +3346,8 @@ impl WorkbenchModel {
         let facts = super::menus::TabMenuFacts {
             pinned: target.is_some_and(|id| self.is_pinned(id)),
             unmodified: self.unmodified_tabs().len(),
+            split: self.split_on(),
+            blocked: target.and_then(|id| self.move_block(id)),
         };
         if let Some(menu) = self.menu.as_mut() {
             *menu = super::menus::OpenMenu::with_items(MenuPlace::TabBar, super::menus::tab_bar_items(&facts));
@@ -6633,7 +6652,17 @@ impl WorkbenchModel {
 
     /// 一条普通事务命令的可见回执。只在结果属于当前活动业务标签的连接时写入共享控件：
     /// 执行期间切到别的连接时，旧连接的结果不能挂到新连接的控件上（R5）。
+    /// 回执按发起时的连接落点：哪一侧还开着这条连接，哪一侧的事务条就显示它。
     pub fn apply_transaction_result(&mut self, target: &TransactionTarget, command: &TransactionCommand, result: &Result<TransactionEffect, String>) {
+        self.land_transaction_result(target, command, result);
+        if self.split_on() {
+            self.swap_sides();
+            self.land_transaction_result(target, command, result);
+            self.swap_sides();
+        }
+    }
+
+    fn land_transaction_result(&mut self, target: &TransactionTarget, command: &TransactionCommand, result: &Result<TransactionEffect, String>) {
         let active = self.transaction_target().map(|target| target.connection_id);
         if active.as_deref() != Some(target.connection_id.as_str()) {
             return;
@@ -6858,6 +6887,20 @@ impl WorkbenchModel {
                 self.connect_retry = None;
             }
         }
+        // 关的是另一侧的标签：在那一侧里挑邻居，做完换回来，不把用户带过去。
+        let side = removed.as_ref().map_or(self.side(), |tab| tab.side);
+        let away = self.split_on() && side != self.side();
+        if away {
+            self.swap_sides();
+        }
+        self.drop_tab(id, index, removed);
+        if away && self.split_on() && self.side() == side {
+            self.swap_sides();
+        }
+        self.settle_split();
+    }
+
+    fn drop_tab(&mut self, id: &str, index: Option<usize>, removed: Option<WorkItem>) {
         self.tabs.retain(|tab| tab.id != id);
         self.relabel_query_tabs();
         if self.active_tab.as_deref() != Some(id) {
@@ -6890,7 +6933,7 @@ impl WorkbenchModel {
                 if page == AppPage::Structure {
                     self.shell.page = AppPage::Workspace;
                 }
-                if !self.tabs.is_empty() {
+                if !self.tabs.is_empty() && !self.split_on() {
                     self.notice_key = Some("shell.tabs.pendingCells");
                 }
             }
@@ -6900,13 +6943,21 @@ impl WorkbenchModel {
     /// 关闭当前项后选一个邻居：优先右侧邻居，其次左侧邻居。表数据页签独立持有网格，
     /// 切换已不会清空暂存，不再因为别处有未提交修改而改变选择规则。
     fn pick_neighbour(&self, index: Option<usize>) -> Option<(String, WorkItemKind, Option<String>)> {
-        let index = index?;
-        let candidate = |index: usize| {
-            self.tabs
-                .get(index)
-                .map(|tab| (tab.id.clone(), tab.kind, tab.spec.clone()))
-        };
-        candidate(index).or_else(|| index.checked_sub(1).and_then(candidate))
+        let index = index?.min(self.tabs.len());
+        // 分屏时只在同一侧里挑。
+        let (before, after) = self.tabs.split_at(index);
+        let near = |tab: &&WorkItem| tab.side == self.side();
+        after.iter().find(near).or_else(|| before.iter().rev().find(near)).map(|tab| (tab.id.clone(), tab.kind, tab.spec.clone()))
+    }
+
+    /// 当前标签离开了这一侧：改显示邻居，没有邻居时清空这一侧。
+    pub(super) fn show_neighbour(&mut self, index: usize) {
+        let next = self.pick_neighbour(Some(index));
+        self.active_tab = None;
+        match next {
+            Some((id, kind, spec)) => self.show_item(&id, kind, spec),
+            None => self.reset_work_view(),
+        }
     }
 
     fn view_shows(&self, item: &WorkItem) -> bool {
@@ -6953,15 +7004,20 @@ impl WorkbenchModel {
     // 批量关闭都跳过固定标签：固定就是“别被顺手关掉”。单个关闭（× 按钮、中键、Ctrl+W）不受影响。
     fn close_others_of(&mut self, target: Option<String>) {
         let Some(id) = target else { return };
-        let others: Vec<String> = self.tabs.iter().filter(|tab| tab.id != id && !tab.pinned).map(|tab| tab.id.clone()).collect();
+        let others: Vec<String> = self.tabs.iter().filter(|tab| tab.id != id && !tab.pinned && self.same_strip(tab, &id)).map(|tab| tab.id.clone()).collect();
         self.close_sequence(others);
     }
 
     fn close_right_of(&mut self, target: Option<String>) {
         let Some(id) = target else { return };
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else { return };
-        let right: Vec<String> = self.tabs.iter().skip(index + 1).filter(|tab| !tab.pinned).map(|tab| tab.id.clone()).collect();
+        let right: Vec<String> = self.tabs.iter().skip(index + 1).filter(|tab| !tab.pinned && self.same_strip(tab, &id)).map(|tab| tab.id.clone()).collect();
         self.close_sequence(right);
+    }
+
+    /// 两个标签画在同一条标签条里：分屏时批量关闭只管这一侧。
+    fn same_strip(&self, tab: &WorkItem, id: &str) -> bool {
+        !self.strips_split() || self.side_of(id) == Some(tab.side)
     }
 
     /// 拖拽重排标签顺序：固定标签只在固定区内移动，普通标签只在普通区内移动，避免破坏固定区边界。
@@ -6981,12 +7037,12 @@ impl WorkbenchModel {
 
     /// Alt+1..9 按从左到右序号切换标签；越界或无标签时静默忽略。
     pub fn select_tab_index(&mut self, index: usize) -> bool {
-        let Some(id) = self.tabs.get(index).map(|tab| tab.id.clone()) else { return false };
+        let Some(id) = self.tabs.iter().filter(|tab| self.in_strip(tab)).nth(index).map(|tab| tab.id.clone()) else { return false };
         self.activate_item(&id)
     }
 
     fn request_close_all(&mut self) {
-        let ids: Vec<String> = self.tabs.iter().filter(|tab| !tab.pinned).map(|tab| tab.id.clone()).collect();
+        let ids: Vec<String> = self.tabs.iter().filter(|tab| !tab.pinned && self.in_strip(tab)).map(|tab| tab.id.clone()).collect();
         self.close_sequence(ids);
     }
 
@@ -6994,7 +7050,7 @@ impl WorkbenchModel {
     pub fn unmodified_tabs(&self) -> Vec<String> {
         self.tabs
             .iter()
-            .filter(|tab| !tab.pinned && evaluate(self.tab_facts(&tab.id)) == CloseKind::Allow)
+            .filter(|tab| !tab.pinned && self.in_strip(tab) && evaluate(self.tab_facts(&tab.id)) == CloseKind::Allow)
             .map(|tab| tab.id.clone())
             .collect()
     }
@@ -7158,6 +7214,7 @@ impl WorkbenchModel {
             database,
             engine,
             pinned: false,
+            side: self.side(),
         });
         let _ = self.activate_item(&id);
     }
@@ -7185,6 +7242,10 @@ impl WorkbenchModel {
     }
 
     fn show_item(&mut self, id: &str, kind: WorkItemKind, spec: Option<String>) {
+        // 标签在另一侧（同一张表已经在那边打开、跳转返回、标签列表里选中）：换到那一侧显示它。
+        if self.split_on() && self.side_of(id).is_some_and(|side| side != self.side()) {
+            self.swap_sides();
+        }
         // 换到别的工作项时，打开着的右键菜单属于上一个工作项：直接关掉，不让它的动作落到新标签上。
         if self.active_tab.as_deref() != Some(id) {
             self.close_menu();
@@ -7213,17 +7274,14 @@ impl WorkbenchModel {
     }
 
     fn cycle_item(&mut self, delta: isize) {
-        if self.tabs.is_empty() {
+        let ids: Vec<String> = self.tabs.iter().filter(|tab| self.in_strip(tab)).map(|tab| tab.id.clone()).collect();
+        if ids.is_empty() {
             return;
         }
-        let index = self
-            .active_tab
-            .as_deref()
-            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-            .unwrap_or(0);
-        let len = self.tabs.len() as isize;
+        let index = self.active_tab.as_deref().and_then(|active| ids.iter().position(|id| id == active)).unwrap_or(0);
+        let len = ids.len() as isize;
         let next = (index as isize + delta).rem_euclid(len) as usize;
-        let id = self.tabs[next].id.clone();
+        let id = ids[next].clone();
         let _ = self.activate_item(&id);
     }
 
@@ -7552,7 +7610,7 @@ impl WorkbenchModel {
         self.renamed_tabs.retain(|id| tabs.iter().any(|tab| &tab.id == id));
         let id = self.next_item_id(WorkItemKind::Query);
         // 标签标题是界面文案，不是用户数据；按当前语言生成并在语言切换时重排。
-        self.tabs.push(WorkItem::query(id.clone(), String::new(), draft));
+        self.tabs.push(WorkItem { side: self.side(), ..WorkItem::query(id.clone(), String::new(), draft) });
         self.relabel_query_tabs();
         self.activate_item(&id);
         if !keep_page {
@@ -8220,6 +8278,7 @@ impl WorkbenchModel {
                 })
                 .collect(),
             pinned: self.tabs.iter().filter(|tab| tab.pinned).map(|tab| tab.id.clone()).collect(),
+            split: self.split_snapshot(),
         };
         AppState::new(self.settings.to_settings(), session)
             .with_templates(self.column_templates.clone())
@@ -8260,6 +8319,7 @@ impl WorkbenchModel {
             .filter(|id| self.tabs.iter().any(|tab| &tab.id == id))
             .or_else(|| self.tabs.first().map(|tab| tab.id.clone()));
         self.active_tab = None;
+        self.restore_split(session.split.as_ref(), active.as_deref());
         if let Some(id) = active {
             self.activate_item(&id);
         }
@@ -8328,8 +8388,9 @@ fn session_to_item(tab: &SessionTab) -> Option<WorkItem> {
         connection_name: tab.connection_name.clone(),
         database: tab.database.clone(),
         engine: tab.engine.clone(),
-        // 固定状态记在 SessionState.pinned，由 restore_session 补上。
+        // 固定状态与所在侧记在 SessionState 上，由 restore_session 补上。
         pinned: false,
+        side: Default::default(),
     })
 }
 

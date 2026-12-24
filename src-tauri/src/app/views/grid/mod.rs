@@ -590,6 +590,8 @@ pub struct GridPane {
     grid_contexts: std::collections::HashMap<String, session::GridContextSnapshot>,
     /// 当前这份查询结果对应的上下文键；结果切换的统一入口据此先保存旧上下文再恢复目标上下文。
     current_context_key: Option<String>,
+    /// 分屏时不在当前侧：只画，不拿键盘。
+    background: bool,
     next_offset: u64,
     counting: Option<u64>,
     count_sequence: u64,
@@ -1003,6 +1005,7 @@ impl GridPane {
             unlocked_sheets: std::collections::HashSet::new(),
             grid_contexts: std::collections::HashMap::new(),
             current_context_key: None,
+            background: false,
             next_offset: 0,
             counting: None,
             count_sequence: 0,
@@ -1480,6 +1483,11 @@ impl GridPane {
         self.session.preview_open()
     }
 
+    /// 表格上盖着弹层（变更预览或单元格展开编辑）：画在别处的同一组工具也要挡住。
+    pub fn covered(&self) -> bool {
+        self.session.preview_open() || self.expand.is_some()
+    }
+
     pub fn preview_text(&self) -> String {
         self.session.preview_sql().join("\n")
     }
@@ -1597,6 +1605,10 @@ impl GridPane {
         true
     }
 
+    pub fn set_background(&mut self, background: bool) {
+        self.background = background;
+    }
+
     /// 按结果上下文键保存当前网格上下文；返回是否确实保存了内容。
     pub fn store_context(&mut self, key: &str) -> bool {
         if key.is_empty() {
@@ -1660,6 +1672,22 @@ impl GridPane {
             self.grid_contexts.remove(key);
             false
         }
+    }
+
+    /// 取出一个查询标签名下的全部结果上下文（选择、筛选、列布局、未提交修改）与已解锁的结果，交给另一张网格。
+    pub(crate) fn detach_contexts(&mut self, prefix: &str) -> DetachedContexts {
+        if let Some(key) = self.current_context_key.clone().filter(|key| key.starts_with(prefix)) {
+            self.store_context(&key);
+            self.current_context_key = None;
+        }
+        let keys: Vec<String> = self.grid_contexts.keys().filter(|key| key.starts_with(prefix)).cloned().collect();
+        let contexts = keys.into_iter().filter_map(|key| self.grid_contexts.remove(&key).map(|snapshot| (key, snapshot))).collect();
+        DetachedContexts { contexts, unlocked: self.unlocked_sheets.clone() }
+    }
+
+    pub(crate) fn attach_contexts(&mut self, detached: DetachedContexts) {
+        self.grid_contexts.extend(detached.contexts);
+        self.unlocked_sheets.extend(detached.unlocked);
     }
 
     /// 丢弃一个结果上下文的快照（新批次清理当前批次、取消固定或关闭页签时调用）。
@@ -1727,7 +1755,7 @@ impl GridPane {
     /// 离开单元格编辑的唯一出口：展开编辑、预览并提交、单击别的格子、打开查找/筛选、翻页/刷新、
     /// 工具栏操作都先把输入按 Enter 的语义写进待提交修改；只有 Esc 才放弃输入。
     /// 选区设值没按 Enter 不算数，直接收起。输入不合法时编辑框留着并说明原因，返回 false，调用方停手。
-    fn settle_edit(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn settle_edit(&mut self, cx: &mut Context<Self>) -> bool {
         match self.edit_target.as_ref() {
             None => true,
             Some(target) if !target.cells.is_empty() => {
@@ -3927,6 +3955,7 @@ impl GridPane {
             div()
                 .id("grid-expand-backdrop")
                 .debug_selector(|| "grid-expand-backdrop".to_owned())
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(p.scrim)
@@ -4967,6 +4996,8 @@ fn corner_badge(id: &'static str, text: SharedString, tip: Option<SharedString>,
 
 /// 工具条窄于它时，新增行与表结构只留图标。
 const TOOLS_COMPACT_BELOW: f32 = 660.;
+/// 再窄（分屏里的一侧）时，删除行也只留图标。
+const TOOLS_TIGHT_BELOW: f32 = 480.;
 
 /// 网格行高与表头高：紧凑 24 / 标准 28 / 宽松 36，比列表行更密，一屏多看几行数据。
 /// 正文行与表头行共用这一份值，换密度时一起变。
@@ -5111,6 +5142,12 @@ fn filter_note(id: &'static str, text: String, color: gpui_kit::Hsla) -> gpui_ki
         .into_any_element()
 }
 
+/// 换侧时随查询标签一起搬走的结果上下文。
+pub(crate) struct DetachedContexts {
+    contexts: Vec<(String, session::GridContextSnapshot)>,
+    unlocked: std::collections::HashSet<String>,
+}
+
 impl Render for GridPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 编辑请求在绘制阶段落地，才能创建输入状态、写入文本并把焦点交给它。
@@ -5133,11 +5170,12 @@ impl Render for GridPane {
         } else if std::mem::take(&mut self.pending_viewer) {
             // 行头双击等表格事件只记下意图，绘制阶段再打开查看并读取原值。
             let _ = self.command("grid-value-open", cx);
-        } else if self.edit_target.is_none() && std::mem::take(&mut self.refocus) {
+        } else if self.edit_target.is_none() && std::mem::take(&mut self.refocus) && !self.background {
             window.focus(&self.grid_focus, cx);
         }
         // 预览一打开就把键盘交给模态：Enter / Esc 由它处理，不会被编辑框或表格吞掉。
-        if self.session.preview_open() && std::mem::take(&mut self.focus_preview) {
+        // 不在当前侧时先留着，换回来再给，不从另一侧抢走键盘。
+        if self.session.preview_open() && !self.background && std::mem::take(&mut self.focus_preview) {
             window.focus(&self.preview_focus, cx);
             self.refocus = false;
         }
@@ -6185,7 +6223,7 @@ impl GridPane {
         gpui_kit::canvas(
             move |area, window, _| {
                 let width = f32::from(area.size.width);
-                let class = |width: Option<f32>| width.map(|width| (width < TOOLS_COMPACT_BELOW, width >= RECORD_DOCK_ABOVE));
+                let class = |width: Option<f32>| width.map(|width| (width < TOOLS_COMPACT_BELOW, width < TOOLS_TIGHT_BELOW, width >= RECORD_DOCK_ABOVE));
                 let before = cell.replace(Some(width));
                 if class(before) != class(Some(width)) {
                     window.on_next_frame(move |_, cx| {
@@ -6317,7 +6355,12 @@ impl GridPane {
                     kit::tool_button("grid-insert", Some(IconName::Plus), t("grid.action.insertShort"), pane_click(entity, "grid-insert")).into_any_element()
                 });
                 if self.session.has_selection() {
-                    actions = actions.child(kit::tool_button("mark-delete", Some(IconName::Trash), t("grid.action.deleteShort"), pane_click(entity, "mark-delete")));
+                    // 分屏里一侧很窄时连它也收成图标，工具仍是一行。
+                    actions = actions.child(if compact && self.tools_width.get().is_some_and(|width| width < TOOLS_TIGHT_BELOW) {
+                        grid_icon("mark-delete", IconName::Trash, t("grid.action.deleteShort"), entity.clone()).into_any_element()
+                    } else {
+                        kit::tool_button("mark-delete", Some(IconName::Trash), t("grid.action.deleteShort"), pane_click(entity, "mark-delete")).into_any_element()
+                    });
                 }
             }
             actions = actions.child(kit::vline(p)).child(self.render_copy_menu(entity));

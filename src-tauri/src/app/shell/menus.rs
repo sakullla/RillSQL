@@ -297,6 +297,10 @@ pub fn place_submenu(parent_x: f32, parent_y: f32, parent_w: f32, width: f32, he
 pub struct TabMenuFacts {
     pub pinned: bool,
     pub unmodified: usize,
+    /// 已经分成左右两侧：移动的说法从“在右侧打开”换成“移到另一侧”。
+    pub split: bool,
+    /// 现在不能换侧的原因。
+    pub blocked: Option<&'static str>,
 }
 
 /// 页签菜单。“固定 / 取消固定”随标签状态切换文案；“关闭全部未修改”没有可关的标签时禁用并说明原因。
@@ -307,13 +311,19 @@ pub fn tab_bar_items(facts: &TabMenuFacts) -> Vec<MenuItem> {
     } else {
         disabled("tab-close-unmodified", "shell.tabs.closeUnmodified", "shell.tabs.noneUnmodified")
     };
+    let split_key = if facts.split { "shell.split.moveOther" } else { "shell.split.openRight" };
+    let split = match facts.blocked {
+        Some(reason) => disabled("split-move-tab", split_key, reason),
+        None => item("split-move-tab", split_key),
+    };
     vec![
         with_icon(item("close-tab", "common.close"), IconName::X),
         with_icon(item("tab-close-others", "shell.tabs.closeOthers"), IconName::CircleX),
         with_icon(item("tab-close-right", "shell.tabs.closeRight"), IconName::ArrowRight),
         with_icon(unmodified, IconName::Eraser),
         with_icon(item("tab-close-all", "shell.tabs.closeAll"), IconName::Trash),
-        sep(pin),
+        sep(with_icon(split, IconName::PanelRight)),
+        pin,
         sep(with_icon(item("history-copy", "query.editor.menu.copy"), IconName::Copy)),
     ]
 }
