@@ -347,3 +347,401 @@ fn an_open_context_menu_takes_the_keys_before_the_focused_grid(cx: &mut gpui_kit
     close_window(cx, window);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+type Shell = gpui_kit::Entity<super::super::view::Workbench>;
+
+/// 键盘可用的工作台，打开一条绑定到 SQLite 夹具的查询，键盘在编辑器里。
+fn keyboard_query(cx: &mut gpui_kit::TestAppContext, sql: &str) -> (gpui_kit::AnyWindowHandle, Shell, std::path::PathBuf) {
+    let (window, view, dir) = sqlite_notes_workbench(cx, false);
+    cx.update(crate::app::bind_keys);
+    cx.update(|cx| crate::app::install_workbench_actions(cx, &view));
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.open_bound_query(sql.into(), Some("notes".into()), Some("笔记".into()), Some("main".into()), Some("sqlite".into()));
+            view.settle(cx);
+        });
+    });
+    frame(cx, window);
+    frame(cx, window);
+    assert!(editor_has_keyboard(cx, window, &view), "前提：键盘在编辑器里");
+    (window, view, dir)
+}
+
+/// 像真实窗口那样：事件的后续效果先跑完，再画一帧，焦点变化也跑完。
+fn frame(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.run_until_parked();
+}
+
+fn press(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
+    cx.update_window(window, |_, window, cx| window.press(key, cx)).unwrap();
+    frame(cx, window);
+    frame(cx, window);
+}
+
+fn click(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
+    cx.update_window(window, |_, window, cx| window.click(id, cx)).unwrap();
+    frame(cx, window);
+    frame(cx, window);
+}
+
+/// 只用 Tab 走到某个控件。
+fn tab_to(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
+    for _ in 0..120 {
+        if has_keyboard(cx, window, id) {
+            return;
+        }
+        cx.update_window(window, |_, window, cx| window.focus_next(cx)).unwrap();
+        frame(cx, window);
+    }
+    panic!("Tab 走不到 {id}");
+}
+
+/// 从当前位置往回走几个停靠点。共享按钮自己持有焦点，测试看不到它们的焦点绑定，只能按相邻位置走到。
+fn step_back(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, steps: usize) {
+    for _ in 0..steps {
+        cx.update_window(window, |_, window, cx| window.focus_prev(cx)).unwrap();
+        frame(cx, window);
+    }
+}
+
+fn has_keyboard(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) -> bool {
+    cx.update_window(window, |_, window, _| window.try_find(id).is_some_and(|element| element.focused() == Some(true))).unwrap()
+}
+
+fn editor_has_keyboard(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell) -> bool {
+    cx.update_window(window, |_, window, cx| view.read(cx).query_editor_focused(window, cx)).unwrap()
+}
+
+/// 键盘真的在编辑器里：焦点在，打的字也进了草稿。
+fn assert_typing_lands_in_the_editor(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, view: &Shell, what: &str) {
+    assert!(editor_has_keyboard(cx, window, view), "{what}: 键盘回到编辑器");
+    let before = cx.update(|cx| view.read(cx).query_editor_text(cx));
+    cx.update_window(window, |_, window, cx| window.input(" ", cx)).unwrap();
+    frame(cx, window);
+    assert_ne!(cx.update(|cx| view.read(cx).query_editor_text(cx)), before, "{what}: 打字进入编辑器");
+}
+
+fn idle_with_results(view: &super::super::view::Workbench, cx: &gpui_kit::App) -> bool {
+    let pane = view.query.read(cx);
+    !pane.busy() && !pane.cell(0, 0, cx).is_empty() && pane.cell(0, 0, cx) != "未设置"
+}
+
+const SLOW_SQL: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 36000) SELECT count(*) FROM c a, c b";
+
+/// 从运行下拉选“当前”“全部”：鼠标与键盘选完，键盘都回到编辑器；原来在侧栏也一样，被拒绝执行也一样。
+#[gpui_kit::test]
+fn the_run_menu_hands_the_keyboard_back_to_the_editor(cx: &mut gpui_kit::TestAppContext) {
+    for (sql, runs) in [("SELECT 1;\nSELECT 2;", true), ("-- 只有注释", false)] {
+        for (item, steps) in [("context-act-run-current", 1), ("context-act-run-script", 2)] {
+            for path in ["mouse", "keys", "keys-from-trigger", "mouse-from-sidebar"] {
+                let what = format!("{sql:?} {item} {path}");
+                let (window, view, dir) = keyboard_query(cx, sql);
+                match path {
+                    "keys-from-trigger" => {
+                        tab_to(cx, window, "context-act-run-menu");
+                        press(cx, window, "enter");
+                    }
+                    "mouse-from-sidebar" => {
+                        cx.update_window(window, |_, window, cx| {
+                            let nav = view.read(cx).nav_focus.clone();
+                            window.focus(&nav, cx);
+                        })
+                        .unwrap();
+                        frame(cx, window);
+                        click(cx, window, "context-act-run-menu");
+                    }
+                    _ => click(cx, window, "context-act-run-menu"),
+                }
+                if path.starts_with("keys") {
+                    for _ in 0..steps {
+                        press(cx, window, "down");
+                    }
+                    press(cx, window, "enter");
+                } else {
+                    click(cx, window, item);
+                }
+                if runs {
+                    assert!(pump_until(cx, window, &view, idle_with_results), "{what}: 没有跑出结果");
+                }
+                frame(cx, window);
+                cx.update_window(window, |_, window, _| assert!(window.try_find(item).is_none(), "{what}: 菜单已关")).unwrap();
+                assert_typing_lands_in_the_editor(cx, window, &view, &what);
+                close_window(cx, window);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+/// 从下拉执行遇到变量或风险确认：键盘落到输入框或确认框；确认、取消之后回到编辑器。
+#[gpui_kit::test]
+fn a_run_that_needs_an_answer_takes_the_keyboard_and_gives_it_back(cx: &mut gpui_kit::TestAppContext) {
+    for (sql, target, answers) in [
+        ("SELECT :answer AS answer", "query-var-answer", ["enter", "escape"]),
+        ("DELETE FROM item", "query-risks", ["confirm", "escape"]),
+    ] {
+        for answer in answers {
+            for keys in [false, true] {
+                let what = format!("{sql} {answer} keys={keys}");
+                let (window, view, dir) = keyboard_query(cx, sql);
+                click(cx, window, "context-act-run-menu");
+                if keys {
+                    press(cx, window, "down");
+                    press(cx, window, "enter");
+                } else {
+                    click(cx, window, "context-act-run-current");
+                }
+                cx.update_window(window, |_, window, cx| {
+                    assert!(window.focused(cx).is_some(), "{what}: 有明确的焦点");
+                    assert!(!view.read(cx).query_editor_focused(window, cx), "{what}: 键盘不留在编辑器");
+                })
+                .unwrap();
+                if target == "query-var-answer" {
+                    cx.update_window(window, |_, window, cx| window.input("7", cx)).unwrap();
+                    frame(cx, window);
+                    cx.update_window(window, |_, window, _| assert_eq!(window.find("query-var-answer").value(), Some("7"), "{what}: 直接输入变量值")).unwrap();
+                } else {
+                    cx.update(|cx| assert!(view.read(cx).query.read(cx).awaiting_risk_confirmation(), "{what}"));
+                }
+                match answer {
+                    "confirm" => {
+                        // 确认框里依次是取消、确认。
+                        for _ in 0..2 {
+                            cx.update_window(window, |_, window, cx| window.focus_next(cx)).unwrap();
+                            frame(cx, window);
+                        }
+                        press(cx, window, "enter");
+                        cx.update(|cx| assert!(!view.read(cx).query.read(cx).awaiting_risk_confirmation(), "{what}: 已确认"));
+                        assert!(pump_until(cx, window, &view, |view, cx| view.query_executed(cx)), "{what}: 确认后真的执行");
+                    }
+                    key => press(cx, window, key),
+                }
+                assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()), "{what}");
+                frame(cx, window);
+                cx.update_window(window, |_, window, cx| {
+                    assert!(window.try_find("query-var-answer").is_none(), "{what}: 变量输入已收起");
+                    assert!(!view.read(cx).query.read(cx).awaiting_risk_confirmation(), "{what}: 确认框已关");
+                })
+                .unwrap();
+                assert_typing_lands_in_the_editor(cx, window, &view, &what);
+                close_window(cx, window);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+/// 运行与停止在同一位置互换：用键盘按下的那个按钮消失后，键盘回到编辑器。
+#[gpui_kit::test]
+fn swapping_run_and_stop_keeps_the_keyboard(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = keyboard_query(cx, SLOW_SQL);
+    tab_to(cx, window, "context-act-run-menu");
+    step_back(cx, window, 1);
+    press(cx, window, "enter");
+    cx.update_window(window, |_, window, _| assert!(window.try_find("context-act-stop").is_some(), "前提：执行中")).unwrap();
+    assert!(editor_has_keyboard(cx, window, &view), "运行按钮换成停止后键盘在编辑器里");
+    // 停止是编辑器前面的那个停靠点。
+    step_back(cx, window, 1);
+    assert!(!editor_has_keyboard(cx, window, &view), "前提：键盘在停止按钮上");
+    press(cx, window, "enter");
+    cx.update(|cx| {
+        use crate::app::views::query::ResultTiming;
+        let timing = view.read(cx).query.read(cx).result_timing();
+        assert!(matches!(timing, ResultTiming::Cancelling | ResultTiming::Cancelled), "前提：回车按下的是停止：{timing:?}");
+    });
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()), "没有停下来");
+    frame(cx, window);
+    assert_typing_lands_in_the_editor(cx, window, &view, "键盘停止");
+    // 鼠标点停止不影响编辑器里的键盘。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
+    frame(cx, window);
+    click(cx, window, "context-act-stop");
+    assert!(pump_until(cx, window, &view, |view, cx| !view.query.read(cx).busy()), "没有停下来");
+    assert_typing_lands_in_the_editor(cx, window, &view, "鼠标停止");
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 全屏看结果时编辑器不在界面上：全屏、从下拉执行、退出全屏，键盘始终在看得见的地方。
+#[gpui_kit::test]
+fn a_maximized_result_keeps_the_keyboard_on_screen(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = keyboard_query(cx, "SELECT 1");
+    cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx)));
+    frame(cx, window);
+    let results = cx.update(|cx| view.read(cx).query.read(cx).results_focus_handle());
+    let inside = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| results.contains_focused(window, cx)).unwrap();
+    click(cx, window, "query-act-result-maximize");
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Maximized));
+    assert!(inside(cx), "全屏后键盘在结果区");
+    click(cx, window, "context-act-run-menu");
+    click(cx, window, "context-act-run-current");
+    assert!(pump_until(cx, window, &view, |view, cx| view.query_executed(cx) && idle_with_results(view, cx)), "没有跑出结果");
+    frame(cx, window);
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Maximized));
+    assert!(inside(cx), "从下拉执行后键盘仍在结果区");
+    press(cx, window, "escape");
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Normal));
+    assert!(inside(cx) || editor_has_keyboard(cx, window, &view), "退出全屏后键盘仍有落点");
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 事务控件从自己的按钮上用键盘操作：开始后按钮让位给事务条，回滚后事务条消失，键盘都回到编辑器。
+#[gpui_kit::test]
+fn the_transaction_controls_do_not_drop_the_keyboard(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = keyboard_query(cx, "SELECT 1");
+    let state = |wanted: crate::transaction::TransactionState| {
+        move |view: &super::super::view::Workbench, _: &gpui_kit::App| view.services.connections.transaction_snapshot("notes").is_some_and(|snapshot| snapshot.state == wanted)
+    };
+    tab_to(cx, window, "transaction-mode");
+    press(cx, window, "enter");
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    assert!(pump_until(cx, window, &view, state(crate::transaction::TransactionState::Active)), "事务没有开始");
+    frame(cx, window);
+    frame(cx, window);
+    assert_typing_lands_in_the_editor(cx, window, &view, "开始事务");
+    // 编辑器前面依次是提交、回滚。
+    step_back(cx, window, 2);
+    press(cx, window, "enter");
+    assert!(pump_until(cx, window, &view, state(crate::transaction::TransactionState::Idle)), "事务没有回滚");
+    frame(cx, window);
+    frame(cx, window);
+    assert_typing_lands_in_the_editor(cx, window, &view, "回滚事务");
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// “更多”与“更多结果操作”：选完之后键盘回到打开菜单之前的地方；那里已经不在界面上时也有落点。
+#[gpui_kit::test]
+fn the_more_menus_leave_the_keyboard_somewhere_visible(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = keyboard_query(cx, "SELECT 1");
+    cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx)));
+    frame(cx, window);
+    for (trigger, item) in [("query-more", "query-side-toggle"), ("query-results-more", "query-act-split-axis")] {
+        click(cx, window, trigger);
+        click(cx, window, item);
+        assert_typing_lands_in_the_editor(cx, window, &view, &format!("鼠标 {item}"));
+        tab_to(cx, window, trigger);
+        press(cx, window, "enter");
+        press(cx, window, "down");
+        if trigger == "query-results-more" {
+            press(cx, window, "down");
+        }
+        press(cx, window, "enter");
+        assert!(has_keyboard(cx, window, trigger) || editor_has_keyboard(cx, window, &view), "键盘 {item}: 焦点仍在可见的控件上");
+    }
+    // 用键盘按全屏，再从菜单改分栏（同时退出全屏）：原来的按钮重建，键盘落进结果表格。
+    let grid = cx.update(|cx| view.read(cx).query.read(cx).grid_focus_handle(cx));
+    tab_to(cx, window, "query-results-more");
+    step_back(cx, window, 2);
+    press(cx, window, "enter");
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(layout(&view, cx), ResultLayout::Maximized);
+        assert!(grid.contains_focused(window, cx), "全屏后键盘在结果表格里");
+    })
+    .unwrap();
+    tab_to(cx, window, "query-results-more");
+    press(cx, window, "enter");
+    press(cx, window, "down");
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(layout(&view, cx), ResultLayout::Normal, "改分栏同时退出全屏");
+        assert!(grid.contains_focused(window, cx), "退出全屏后键盘在结果表格里");
+    })
+    .unwrap();
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 收起结果区：键盘在结果区任何控件里都交回编辑器；在侧栏或编辑器时原地不动。
+#[gpui_kit::test]
+fn collapsing_the_results_returns_the_keyboard_from_any_control_inside(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = keyboard_query(cx, "SELECT :answer AS answer");
+    cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()]], cx)));
+    frame(cx, window);
+    // “更多结果操作”、收起、全屏、消息页签、结果页签。
+    for steps in 0..5 {
+        tab_to(cx, window, "query-results-more");
+        step_back(cx, window, steps);
+        assert!(!editor_has_keyboard(cx, window, &view), "前提：键盘在结果头的第 {steps} 个停靠点上");
+        press(cx, window, "secondary-j");
+        cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Collapsed, "{steps}"));
+        assert_typing_lands_in_the_editor(cx, window, &view, &format!("结果头第 {steps} 个停靠点上按 Mod+J"));
+        press(cx, window, "secondary-j");
+    }
+    tab_to(cx, window, "query-results-more");
+    step_back(cx, window, 1);
+    press(cx, window, "enter");
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Collapsed));
+    assert_typing_lands_in_the_editor(cx, window, &view, "在收起按钮上回车");
+    press(cx, window, "secondary-j");
+    // 变量输入框。
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
+    frame(cx, window);
+    click(cx, window, "query-var-answer");
+    assert!(!editor_has_keyboard(cx, window, &view), "前提：键盘在变量输入框里");
+    press(cx, window, "secondary-j");
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Collapsed));
+    assert_typing_lands_in_the_editor(cx, window, &view, "变量输入框里按 Mod+J");
+    press(cx, window, "secondary-j");
+    // 键盘在侧栏：收起不抢走。
+    let nav = cx.update(|cx| view.read(cx).nav_focus.clone());
+    cx.update_window(window, |_, window, cx| window.focus(&nav, cx)).unwrap();
+    frame(cx, window);
+    press(cx, window, "secondary-j");
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Collapsed));
+    cx.update_window(window, |_, window, _| assert!(nav.is_focused(window), "收起不抢侧栏的键盘")).unwrap();
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 用户展开结果区：键盘落进内容，表格里有看得见的当前格；程序自动展开时留在编辑器。
+#[gpui_kit::test]
+fn opening_the_results_by_hand_lands_on_the_content(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = keyboard_query(cx, "SELECT 1");
+    cx.update(|cx| view.update(cx, |view, cx| view.plant_query_result(vec!["id".into()], vec![vec!["1".into()], vec!["2".into()]], cx)));
+    frame(cx, window);
+    let grid = cx.update(|cx| view.read(cx).query.read(cx).grid_focus_handle(cx));
+    for path in ["mod-j", "bar-click", "bar-enter"] {
+        press(cx, window, "secondary-j");
+        cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Collapsed, "{path}"));
+        assert!(editor_has_keyboard(cx, window, &view), "{path}: 收起后在编辑器");
+        match path {
+            "mod-j" => press(cx, window, "secondary-j"),
+            "bar-click" => click(cx, window, "query-results-collapsed"),
+            _ => {
+                tab_to(cx, window, "query-results-collapsed");
+                press(cx, window, "enter");
+            }
+        }
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(layout(&view, cx), ResultLayout::Normal, "{path}");
+            assert!(grid.contains_focused(window, cx), "{path}: 键盘在结果表格里");
+            assert_eq!(view.read(cx).query.read(cx).grid_focus_cell(cx), Some((0, 0)), "{path}: 有看得见的当前格");
+        })
+        .unwrap();
+    }
+    // 收起后再执行：结果区自动展开，键盘不离开编辑器。
+    press(cx, window, "secondary-j");
+    cx.update(|cx| view.update(cx, |view, cx| view.perform("execute-query", cx)));
+    assert!(pump_until(cx, window, &view, idle_with_results), "没有跑出结果");
+    cx.update(|cx| assert_eq!(layout(&view, cx), ResultLayout::Normal));
+    assert_typing_lands_in_the_editor(cx, window, &view, "自动展开");
+    // 键盘停在细栏上时执行：细栏消失，键盘跟进结果区而不是丢掉。
+    press(cx, window, "secondary-j");
+    tab_to(cx, window, "query-results-collapsed");
+    press(cx, window, "secondary-enter");
+    assert!(pump_until(cx, window, &view, idle_with_results), "没有跑出结果");
+    frame(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let results = view.read(cx).query.read(cx).results_focus_handle();
+        assert!(results.contains_focused(window, cx), "细栏消失后键盘进了结果区");
+    })
+    .unwrap();
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}

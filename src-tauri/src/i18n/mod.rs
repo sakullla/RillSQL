@@ -907,6 +907,7 @@ dict! {
     "query.results.menu.copied" => "已复制。", "Copied.";
     "query.results.collapsedBar" => "显示结果（{count} 行）", "Show results ({count} rows)";
     "query.results.collapsedEmpty" => "显示结果", "Show results";
+    "query.results.collapsedUnknown" => "状态未知，展开后核对", "Outcome unknown, expand to verify";
     "query.results.maximizedHint" => "按 Esc 退出全屏", "Press Esc to exit full screen";
     "query.results.pinned" => "固定 {n} · 结果 {statement}", "Pinned {n} · Result {statement}";
     "query.results.unpin" => "关闭固定结果", "Close pinned result";

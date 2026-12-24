@@ -374,6 +374,7 @@ impl Workbench {
         let keyboard_owner = palette_owner.clone();
         let focus = cx.focus_handle().tab_stop(true);
         let child_subscriptions = vec![
+            cx.on_focus_lost(window, Self::recover_lost_focus),
             cx.observe(&query, |_, _, cx| cx.notify()),
             cx.observe(&admin, |_, _, cx| cx.notify()),
             cx.observe(&object_editor, |_, _, cx| cx.notify()),
@@ -3619,6 +3620,41 @@ impl Workbench {
         if self.model.shell.focus == crate::app::FocusTarget::Sidebar && self.content_holds_keyboard(window, cx) {
             self.model.leave_sidebar_focus();
         }
+    }
+
+    /// 键盘交给查询编辑器；等着填变量或确认风险时由查询页转交。
+    pub(super) fn focus_query_editor(&mut self, cx: &mut Context<Self>) {
+        self.query.update(cx, |pane, cx| {
+            pane.request_focus();
+            cx.notify();
+        });
+    }
+
+    /// 查询页上持有键盘的控件从界面上消失或变成不可用（运行换成停止、事务条收走、全屏切换重建结果头）：
+    /// 在结果区里的落到结果内容，其余回到编辑器。
+    fn recover_lost_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_query_context() {
+            return;
+        }
+        let Some(container) = window.focus_lost_restore_target(cx) else { return };
+        let in_results = container == self.query.read(cx).results_focus_handle();
+        if !in_results && container != self.focus {
+            return;
+        }
+        // 等这一帧的控件真正释放再看。结果表格、计划与变量输入框自己保管焦点，执行时暂时不画，
+        // 重新画出来键盘还在：句柄活着就不动它。
+        let lost = window.focused(cx).map(|focus| focus.downgrade());
+        cx.defer_in(window, move |this, window, cx| {
+            let moved = window.focused(cx).is_some_and(|now| in_results || lost.and_then(|lost| lost.upgrade()) != Some(now));
+            if moved || !this.active_query_context() || this.has_transient_overlay(cx) {
+                return;
+            }
+            if in_results {
+                this.query.update(cx, |pane, cx| pane.request_results_focus(cx));
+            } else {
+                this.focus_query_editor(cx);
+            }
+        });
     }
 
     /// 从侧栏打开表、查询等工作项之后，真实键盘焦点跟过去：方向键与 Delete 随即作用于打开的内容。

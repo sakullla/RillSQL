@@ -1273,6 +1273,19 @@ impl GridPane {
         self.refocus = true;
     }
 
+    /// 宿主把键盘送进网格，并保证有一个看得见的当前格。没有行可以落脚时返回 false，不要焦点。
+    pub fn land_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.session.loaded_len() == 0 {
+            return false;
+        }
+        if self.session.focus_cell().is_none() {
+            self.select_for_menu(0, 0, cx);
+        }
+        self.request_focus();
+        cx.notify();
+        true
+    }
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.grid_focus.clone()
     }

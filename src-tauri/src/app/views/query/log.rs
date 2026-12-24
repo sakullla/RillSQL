@@ -91,6 +91,7 @@ impl LogPanel<'_> {
                 &[("batch", &self.batch.to_string()), ("count", &self.entries.len().to_string())],
             )
         };
+        let ring = p.accent_text;
         let mut list = div()
             .id("query-log")
             .test_support()
@@ -98,6 +99,7 @@ impl LogPanel<'_> {
             .aria_label(SharedString::from(heading.clone()))
             .track_focus(self.focus)
             .tab_index(0)
+            .focus_visible(move |style| style.shadow(vec![kit::focus_ring(ring, 1.)]))
             .flex_1()
             .min_h_0()
             .scroll_area_y()

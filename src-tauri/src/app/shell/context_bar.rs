@@ -378,7 +378,14 @@ impl Workbench {
                     })
                     .on_click(move |_, _, cx| {
                         if let Some(owner) = owner.upgrade() {
-                            owner.update(cx, |this, cx| this.perform(command, cx));
+                            owner.update(cx, |this, cx| {
+                                this.perform(command, cx);
+                                // 开始执行后下拉按钮立刻换成停止，弹层没有地方归还焦点：由这里交回编辑器。
+                                // 要填变量或确认风险时，查询页会把它转给输入框或确认框。
+                                if !this.has_transient_overlay(cx) {
+                                    this.focus_query_editor(cx);
+                                }
+                            });
                         }
                     })
                 };

@@ -26,6 +26,15 @@ pub enum ResultLayout {
     Collapsed,
 }
 
+/// 结果区开合之后，下一帧键盘该去哪。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResultFocus {
+    /// 结果区刚收起：键盘若还在里面，交回编辑器。
+    Leave,
+    /// 用户展开了结果区：键盘落进内容。
+    Enter,
+}
+
 impl QueryPane {
     /// 活动标签的结果区布局。用户的选择优先；没选过、或没有内容可收起与全屏时按内容决定。
     pub fn result_layout(&self) -> ResultLayout {
@@ -52,14 +61,92 @@ impl QueryPane {
     /// 记下用户对活动标签的选择；`None` 交回自动。
     pub(super) fn choose_layout(&mut self, layout: Option<ResultLayout>, cx: &mut Context<Self>) {
         let Some(id) = self.desk.active_id().map(str::to_owned) else { return };
+        let was_open = self.results_open();
         match layout {
             Some(layout) => self.result_layout.insert(id, layout),
             None => self.result_layout.remove(&id),
         };
-        // 键盘还在即将消失的结果区里时，下一帧交回编辑器。
-        self.leave_results = !matches!(self.result_layout(), ResultLayout::Normal | ResultLayout::Maximized);
+        self.result_focus = match (was_open, self.results_open()) {
+            (_, false) => Some(ResultFocus::Leave),
+            (false, true) => Some(ResultFocus::Enter),
+            (true, true) => self.result_focus,
+        };
         self.save_results_pane(cx);
         cx.notify();
+    }
+
+    fn results_open(&self) -> bool {
+        matches!(self.result_layout(), ResultLayout::Normal | ResultLayout::Maximized)
+    }
+
+    /// 整个结果区的焦点容器：键盘在不在结果区里只看它。
+    pub fn results_focus_handle(&self) -> gpui_kit::FocusHandle {
+        self.results_focus.clone()
+    }
+
+    /// 结果区里原来的控件没了：下一帧把键盘落到结果内容上。
+    pub fn request_results_focus(&mut self, cx: &mut Context<Self>) {
+        self.result_focus = Some(ResultFocus::Enter);
+        cx.notify();
+    }
+
+    /// 开合之后安排键盘，在绘制前调用；这时上一帧的焦点位置还查得到。
+    pub(super) fn settle_result_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.results_open();
+        let pending = self.result_focus.take();
+        // 程序展开结果区时键盘可能正停在细栏上：细栏没了，跟着进结果区。
+        let bar_gone = self.results_bar_focus.is_focused(window) && self.result_layout() != ResultLayout::Collapsed;
+        if self.desk.pending_risks().is_some() {
+            return;
+        }
+        if open && (pending == Some(ResultFocus::Enter) || bar_gone) {
+            self.focus_editor = false;
+            self.land_in_results(window, cx);
+        } else if !open && (bar_gone || (pending == Some(ResultFocus::Leave) && self.results_focus.contains_focused(window, cx))) {
+            self.focus_editor = true;
+        }
+    }
+
+    /// 键盘落进结果区：要填的变量、诊断或消息、执行计划、表格依次优先。里面没有可操作的内容时，
+    /// 编辑器里的键盘原地不动，否则落在收起按钮上。
+    pub(super) fn land_in_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_first_variable(window, cx) {
+            return;
+        }
+        if self.desk.result_view() == ResultView::Messages {
+            window.focus(&self.diagnostic_focus, cx);
+            return;
+        }
+        let engine = self.diagnostic_engine();
+        if let Some(result) = self.desk.shown_result() {
+            if diagnostic::derive_info(result, self.shown_statement_index(), &engine).is_some() {
+                window.focus(&self.diagnostic_focus, cx);
+                return;
+            }
+            let sent = result.sent_sql.as_deref().unwrap_or(&result.sql);
+            let plan = crate::query::plan::parse(&engine, sent, &result.columns, &result.rows).is_some();
+            if plan && self.plan_mode_now() != plan_view::PlanMode::Raw {
+                window.focus(&self.plan_focus, cx);
+                return;
+            }
+            if !result.columns.is_empty() && self.grid.update(cx, |grid, cx| grid.land_focus(cx)) {
+                return;
+            }
+        }
+        let in_editor = self.result_layout() == ResultLayout::Normal
+            && self.desk.active_id().and_then(|id| self.editors.get(id)).is_some_and(|editor| editor.read(cx).is_focused(window, cx));
+        if !in_editor {
+            window.focus(&self.collapse_focus, cx);
+        }
+    }
+
+    /// 键盘给第一个要填的变量；没有变量时返回 false。
+    pub(super) fn focus_first_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(field) = self.desk.variables().into_iter().next() else { return false };
+        let value = self.variable_values.get(&field.key).cloned().unwrap_or_default();
+        let input = self.variable_input(&field.key, &value, window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        true
     }
 
     /// 展开与收起（Mod+J、收起按钮、细栏与右键菜单）。没有内容时展开的是空结果区，收起后不留细栏。
@@ -236,6 +323,9 @@ impl QueryPane {
         if let Some(local) = self.desk.active_id().and_then(|id| self.local_diagnostics.get(id)) {
             return (local.reason.lines().next().unwrap_or_default().to_owned(), Some(false));
         }
+        if self.outcome_unknown() {
+            return (t("query.results.collapsedUnknown"), Some(false));
+        }
         if self.failure_view().is_some() {
             return (t("query.log.error"), Some(true));
         }
@@ -251,6 +341,14 @@ impl QueryPane {
         }
     }
 
+    /// 正在看的结果或最近一次执行里有结局不明的语句：写入可能已经生效，不能当成普通结果。
+    fn outcome_unknown(&self) -> bool {
+        self.desk.batch_state() == BatchState::Unknown
+            || self.desk.shown_result().is_some_and(|result| result.state().is_unknown())
+            || self.desk.results().iter().any(|result| result.state().is_unknown())
+            || self.desk.log().iter().any(|entry| entry.is_unknown())
+    }
+
     /// 收起时编辑器下方的细栏：点一下展开；右键同样是结果区菜单。
     #[inline(never)]
     fn render_collapsed_bar(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> AnyElement {
@@ -264,6 +362,7 @@ impl QueryPane {
         let menu = entity.clone();
         kit::interactive(div().id("query-results-collapsed"), p, false)
             .test_support()
+            .track_focus(&self.results_bar_focus)
             .role(gpui_kit::Role::Button)
             .aria_label(SharedString::from(label.clone()))
             .flex_none()
@@ -307,6 +406,7 @@ impl QueryPane {
         let chord = crate::app::keymap::command_chord("toggle-results").map(kit::shortcut).unwrap_or_default();
         let collapse = kit::icon_button("query-act-result-collapse", IconName::ChevronDown, t("query.results.menu.collapse"), pane_act("result-collapse", entity))
             .xsmall()
+            .track_focus(&self.collapse_focus)
             .tooltip(SharedString::from([i18n::text(locale, "query.results.menu.collapse"), chord].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")))
             .into_any_element();
         [maximize, collapse, self.render_results_more(entity)]

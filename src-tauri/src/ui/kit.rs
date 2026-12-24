@@ -1774,6 +1774,7 @@ pub struct IconButton {
     tone: IconTone,
     disabled: bool,
     selected: bool,
+    focus: Option<gpui_kit::FocusHandle>,
     on_click: Click,
 }
 
@@ -1820,6 +1821,12 @@ impl IconButton {
         self.tooltip = Some(tooltip.into());
         self
     }
+
+    /// 由调用方持有焦点，需要时可以把键盘直接送到这个按钮上。
+    pub fn track_focus(mut self, focus: &gpui_kit::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
 }
 
 impl RenderOnce for IconButton {
@@ -1840,6 +1847,9 @@ impl RenderOnce for IconButton {
         if self.tone == IconTone::Outline {
             button = button.border_1().border_color(p.line_strong);
         }
+        if let Some(focus) = self.focus.filter(|_| !self.disabled) {
+            button = button.track_focus(&focus);
+        }
         A11yDisabled { inner: button, disabled: self.disabled }.test_support()
     }
 }
@@ -1855,6 +1865,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: IconName, label: impl Into<Sh
         tone: IconTone::Muted,
         disabled: false,
         selected: false,
+        focus: None,
         on_click: Box::new(on_click),
     }
 }

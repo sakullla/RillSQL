@@ -248,8 +248,14 @@ pub struct QueryPane {
     results_menu_requested: bool,
     /// 用户给每个查询标签选过的结果区开合（展开 / 全屏 / 收起）；没选过的按内容自动决定。
     result_layout: HashMap<String, ResultLayout>,
-    /// 结果区刚收起：键盘若还在里面，下一帧交回编辑器。
-    leave_results: bool,
+    /// 结果区刚开合：下一帧据此安排键盘。
+    result_focus: Option<results_pane::ResultFocus>,
+    /// 整个结果区、收起细栏与收起按钮的焦点。
+    results_focus: gpui_kit::FocusHandle,
+    results_bar_focus: gpui_kit::FocusHandle,
+    collapse_focus: gpui_kit::FocusHandle,
+    /// 执行停下来等变量：下一帧键盘给第一个输入框。
+    focus_variables: bool,
     /// 每个查询标签自己的编辑器 / 结果分栏方向与手动拖过的分割比例。
     split_axis: HashMap<String, SplitAxis>,
     split_ratios: HashMap<String, f32>,
@@ -837,7 +843,11 @@ impl QueryPane {
             grid_menu_requested: false,
             results_menu_requested: false,
             result_layout: HashMap::new(),
-            leave_results: false,
+            result_focus: None,
+            results_focus: cx.focus_handle(),
+            results_bar_focus: cx.focus_handle().tab_stop(true),
+            collapse_focus: cx.focus_handle().tab_stop(true),
+            focus_variables: false,
             split_axis: HashMap::new(),
             split_ratios: HashMap::new(),
             split_dragging: false,
@@ -1771,7 +1781,11 @@ impl QueryPane {
                 cx.notify();
             }
             "refresh-tree" => self.refresh_tree(cx),
-            "confirm-variables" => self.confirm_variables(cx),
+            "confirm-variables" => {
+                // 输入行随执行收起，键盘回编辑器；接着要确认风险时转给确认框。
+                self.focus_editor = true;
+                self.confirm_variables(cx);
+            }
             "confirm-risks" => {
                 self.risk_focused = false;
                 self.focus_editor = true;
@@ -1841,6 +1855,7 @@ impl QueryPane {
             "cancel-variables" => {
                 self.desk.cancel_variables();
                 self.variable_values.clear();
+                self.focus_editor = true;
                 cx.notify();
             }
             "open-sql-file" => {
@@ -2843,6 +2858,7 @@ impl QueryPane {
                     self.variable_values.insert(field.key, String::new());
                 }
                 self.desk.set_active_note(&i18n::text(self.locale, "query.variables.title"));
+                self.focus_variables = true;
                 cx.notify();
             }
             BeginRun::Rejected(reason) => {
@@ -4371,12 +4387,12 @@ impl QueryPane {
             }
             return;
         }
-        if std::mem::take(&mut self.leave_results) {
-            let inside = self.grid_focus_handle(cx).contains_focused(window, cx)
-                || self.plan_focus.contains_focused(window, cx)
-                || self.diagnostic_focus.contains_focused(window, cx);
-            self.focus_editor |= inside;
+        if std::mem::take(&mut self.focus_variables) && self.focus_first_variable(window, cx) {
+            self.focus_editor = false;
+            self.result_focus = None;
+            return;
         }
+        self.settle_result_focus(window, cx);
         if !self.focus_editor {
             return;
         }
@@ -4385,6 +4401,12 @@ impl QueryPane {
             self.focus_editor = false;
             self.risk_focused = true;
             window.focus(&self.risk_focus, cx);
+            return;
+        }
+        // 全屏看结果时编辑器不画：键盘给看得见的结果内容。
+        if self.result_layout() == ResultLayout::Maximized {
+            self.focus_editor = false;
+            self.land_in_results(window, cx);
             return;
         }
         let Some(editor) = self.desk.active_id().and_then(|id| self.editors.get(id)).cloned() else {
@@ -5014,6 +5036,9 @@ impl QueryPane {
         let menu_entity = entity.clone();
         let mut results_panel = div()
             .id("query-results")
+            .track_focus(&self.results_focus)
+            // 容器只用来判断键盘在不在里面，点空白处不把键盘从编辑器抢走。
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .test_support()
             .flex()
             .flex_col()
@@ -8596,6 +8621,95 @@ mod tests {
                     }
                 }
             });
+        })
+        .unwrap();
+    }
+
+    /// 结果未知时收起：细栏写明状态未知并带警示，不写成普通的行数；其他语句失败或取消也不盖过它。
+    #[gpui_kit::test]
+    fn the_collapsed_bar_names_an_unknown_outcome(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            for (locale, expected) in [(Locale::ZhCn, "状态未知"), (Locale::En, "unknown")] {
+                for (status, second) in [("unknown", "unknown"), ("cancelled", "unknown"), ("error", "unknown")] {
+                    pane.update(cx, |pane, cx| {
+                        let _ = pane.sync(std::slice::from_ref(&bound("q", "SELECT * FROM thread_items; SELECT 2")), Some("q"), locale, window, cx);
+                        let ticket = run_in(pane);
+                        let _ = pane.apply_run_snapshot(&ticket, Ok(two_statement_run(status, second)), cx);
+                        pane.command("toggle-results", cx);
+                        assert_eq!(pane.result_layout(), ResultLayout::Collapsed);
+                        assert_eq!(pane.collapsed_label().1, Some(false), "{status}/{second}: 带警示");
+                    });
+                    window.render_frame(cx);
+                    let label = window.find("query-results-collapsed").label().unwrap_or_default().to_owned();
+                    assert!(label.contains(expected), "{status}/{second}: {label}");
+                    pane.update(cx, |pane, cx| pane.command("toggle-results", cx));
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    /// 展开与收起时的键盘归属：计划、诊断、消息页各有自己的落点，收起后都回到编辑器。
+    #[gpui_kit::test]
+    fn plans_diagnostics_and_messages_take_and_return_the_keyboard(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            let failed = result("SELECT bad", "error", &[], &[], None, "no such column: bad");
+            for (what, sheet, messages) in [
+                ("计划", long_plan(), false),
+                ("诊断", failed.clone(), false),
+                ("消息", failed, true),
+                ("没有返回行", result("UPDATE a SET b = 1", "ok", &[], &[], Some(1), ""), false),
+                ("空表", result("SELECT 1 WHERE 0", "ok", &["n"], &[], None, ""), false),
+            ] {
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(std::slice::from_ref(&bound("q", "SELECT 1")), Some("q"), Locale::ZhCn, window, cx);
+                    pane.desk.plant_run(vec![sheet]);
+                    if messages {
+                        pane.command("query-view:messages", cx);
+                    }
+                    pane.choose_layout(Some(ResultLayout::Collapsed), cx);
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let editor = pane.read(cx).editors.get("q").cloned().expect("editor");
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+                window.render_frame(cx);
+                window.click("query-results-collapsed", cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let landed = {
+                    let pane = pane.read(cx);
+                    match what {
+                        "计划" => pane.plan_focus.is_focused(window),
+                        "诊断" | "消息" => pane.diagnostic_focus.is_focused(window),
+                        _ => editor.read(cx).is_focused(window, cx),
+                    }
+                };
+                assert!(landed, "{what}: 展开后有明确的落点");
+                pane.update(cx, |pane, cx| pane.command("toggle-results", cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(editor.read(cx).is_focused(window, cx), "{what}: 收起后回到编辑器");
+            }
+            // 细栏上按回车、内容里又没有可操作的东西：落在收起按钮上，再按一次就收回去。
+            for _ in 0..60 {
+                if window.find("query-results-collapsed").focused() == Some(true) {
+                    break;
+                }
+                window.focus_next(cx);
+                window.render_frame(cx);
+            }
+            window.press("enter", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(pane.read(cx).collapse_focus.is_focused(window), "落在收起按钮上");
+            window.press("enter", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).result_layout(), ResultLayout::Collapsed);
+            assert!(pane.read(cx).editor_focused(window, cx), "收起后回到编辑器");
         })
         .unwrap();
     }
