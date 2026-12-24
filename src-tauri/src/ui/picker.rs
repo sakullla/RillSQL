@@ -11,7 +11,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     anchored, deferred, div, px, Anchor, AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle, Window,
 };
 
@@ -35,7 +35,7 @@ pub struct PickerItem {
     pub dirty: Option<SharedString>,
     /// 行尾显示关闭按钮（点击发出 PickerEvent::Close）。
     pub closable: bool,
-    /// 当前项（例如当前标签）：常亮强调，不依赖键盘高亮。
+    /// 当前项（例如当前标签）：强调色标题加对勾，不依赖键盘高亮。
     pub current: bool,
 }
 
@@ -448,12 +448,8 @@ impl Picker {
             .cursor_pointer()
             .text_size(px(TypeScale::SM))
             .text_color(p.text)
-            .when(highlighted, |this| this.bg(p.selection).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
-            .when(!highlighted && current, |this| this.bg(p.accent_soft))
-            .when(!highlighted && !current, |this| this.hover(|s| s.bg(p.hover)))
-            // 当前项：左侧强调条常亮。
-            .when(current, |this| this.border_l_2().border_color(p.accent))
-            .when(!current, |this| this.border_l_2().border_color(gpui_kit::transparent_black()))
+            .when(highlighted, |this| this.bg(p.selection))
+            .when(!highlighted, |this| this.hover(|s| s.bg(p.hover)))
             .when_some(item.icon, |this, icon| {
                 this.child(div().flex_none().child(kit::icon(icon, IconSize::INLINE, if current { p.accent_text } else { p.text_muted })))
             })
@@ -473,9 +469,13 @@ impl Picker {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .when((checked && !multi) || current, |this| this.font_weight(FontWeight::MEDIUM).text_color(p.accent_text))
+                    .when((checked && !multi) || current, |this| this.text_color(p.accent_text))
                     .child(item.label.clone()),
             )
+            // 当前项除强调色外另有对勾，不只靠颜色，也不与键盘高亮的浅底混淆。
+            .when(!multi && (checked || current), |this| {
+                this.child(div().flex_none().child(kit::icon(IconName::Check, IconSize::INLINE, p.accent_text)))
+            })
             .when_some(item.dirty.clone(), |this, tip| {
                 this.child(
                     div()
@@ -584,7 +584,7 @@ impl Render for Picker {
                 .child(kit::scrollbar_overlay("picker-list-bar", &self.scroll, kit::ScrollbarAxis::Vertical))
                 .into_any_element()
         };
-        div()
+        let panel = kit::popover_surface(&p)
             .id("picker")
             .test_support()
             .track_focus(&self.focus)
@@ -597,11 +597,6 @@ impl Render for Picker {
             .flex_col()
             .gap(px(Space::XS))
             .p(px(Space::XS))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.line)
-            .rounded(px(Radius::PANEL))
-            .shadow_lg()
             .overflow_hidden()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
@@ -622,7 +617,7 @@ impl Render for Picker {
                     .h(px(m.input_h() + Space::XS))
                     .flex_none()
                     .border_b_1()
-                    .border_color(p.line)
+                    .border_color(p.line_soft)
                     .child(kit::icon(IconName::Search, IconSize::CONTROL, p.text_muted))
                     .child(div().flex_1().min_w_0().child(kit::borderless_input("picker-search", &self.input, i18n::text(self.locale, "picker.search"))))
                     .when(!self.model.query().trim().is_empty(), |this| {
@@ -636,7 +631,8 @@ impl Render for Picker {
                         )
                     }),
             )
-            .child(body)
+            .child(body);
+        kit::fade_in("picker-enter", panel)
     }
 }
 

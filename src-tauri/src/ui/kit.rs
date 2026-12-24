@@ -29,17 +29,17 @@ pub(crate) fn stack_frame<T>(build: impl FnOnce() -> T) -> T {
     build()
 }
 
-/// 内置 4 套全局联动主题：同时驱动 UI 色板、编辑器画布/行号栏与 SQL 语法高亮。
+/// 内置 4 套全局联动主题。底色、文字、线条与状态色四套共用，主题只换点缀、选区、焦点色与 SQL 关键字配色。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemePreset {
-    /// 极简工作室（默认）：中性微灰瓷白 + 午夜炭墨，现代靛蓝主色。
+    /// 极简工作室（默认）：靛蓝点缀。
     #[default]
     Studio,
-    /// 暖纸炭墨：低蓝光暖米纸面 + 温润深炭墨，松石青主色。
+    /// 暖纸炭墨：松石青点缀。
     Linen,
-    /// 冷雾石板：冷雾石板灰 + 深海石板黑，海洋青主色。
+    /// 冷雾石板：海洋青点缀。
     Mist,
-    /// 森墨青玉：柔玉白 + 深松炭黑，翡翠绿主色。
+    /// 森墨青玉：翡翠绿点缀。
     Pine,
 }
 
@@ -84,20 +84,140 @@ impl ThemePreset {
         }
     }
 
-    /// 对应 preset 在浅/深模式下的 `(surface, text)` hex 值，确保编辑器画布与工作区浑然一体。
+    /// 编辑器画布的 `(底色, 文字)` hex 值：直接取中性层，与工作区色板同一份数据，四套主题相同。
     pub fn surface_and_text_hex(self, dark: bool) -> (u32, u32) {
+        let base = neutrals(dark);
+        (base.surface, base.text)
+    }
+
+    /// 本主题的点缀层。
+    fn accents(self, dark: bool) -> &'static Accents {
         match (self, dark) {
-            (Self::Studio, false) => (0xfcfdff, 0x182337),
-            (Self::Studio, true) => (0x101825, 0xe2ebf7),
-            (Self::Linen, false) => (0xfbf9f5, 0x1c1a17),
-            (Self::Linen, true) => (0x12110f, 0xf3f0ea),
-            (Self::Mist, false) => (0xf9fbfd, 0x121b22),
-            (Self::Mist, true) => (0x0e1419, 0xedf3f7),
-            (Self::Pine, false) => (0xfafcf9, 0x141d17),
-            (Self::Pine, true) => (0x0e1511, 0xedf5f0),
+            (Self::Studio, false) => &STUDIO_LIGHT,
+            (Self::Studio, true) => &STUDIO_DARK,
+            (Self::Linen, false) => &LINEN_LIGHT,
+            (Self::Linen, true) => &LINEN_DARK,
+            (Self::Mist, false) => &MIST_LIGHT,
+            (Self::Mist, true) => &MIST_DARK,
+            (Self::Pine, false) => &PINE_LIGHT,
+            (Self::Pine, true) => &PINE_DARK,
         }
     }
 }
+
+// ---------------------------------------------------------------- 色板数据
+
+/// 中性层：底色、文字、线条与状态色。只随明暗变化，四套主题共用同一份。
+/// 明度顺序深浅一致：凹陷 < 外壳 < 内容 < 浮层，内容区像一张浮在外壳上的卡片。
+struct Neutrals {
+    surface: u32,
+    chrome: u32,
+    raised: u32,
+    sunken: u32,
+    hover: u32,
+    active: u32,
+    line: u32,
+    line_soft: u32,
+    line_strong: u32,
+    text: u32,
+    text_muted: u32,
+    text_faint: u32,
+    zebra: u32,
+    badge: u32,
+    ok: u32,
+    warn: u32,
+    danger: u32,
+    info: u32,
+    ok_soft: u32,
+    warn_soft: u32,
+    danger_soft: u32,
+    scrim: (u32, f32),
+    scrim_soft: (u32, f32),
+}
+
+const NEUTRAL_LIGHT: Neutrals = Neutrals {
+    surface: 0xfefefe,
+    chrome: 0xf4f4f5,
+    raised: 0xffffff,
+    sunken: 0xededf0,
+    hover: 0xebebee,
+    active: 0xe3e3e7,
+    line: 0xe4e4e8,
+    line_soft: 0xf0f0f2,
+    line_strong: 0xc9c9d1,
+    text: 0x1b1b1f,
+    text_muted: 0x55555f,
+    text_faint: 0x62626c,
+    zebra: 0xfafafb,
+    badge: 0xececef,
+    ok: 0x0f7350,
+    warn: 0x8a5208,
+    danger: 0xbc2f3a,
+    info: 0x2160a8,
+    ok_soft: 0xe1f3eb,
+    warn_soft: 0xfbf0dc,
+    danger_soft: 0xfcebec,
+    scrim: (0x131316, 0.36),
+    scrim_soft: (0x131316, 0.20),
+};
+
+const NEUTRAL_DARK: Neutrals = Neutrals {
+    surface: 0x1b1b1f,
+    chrome: 0x131316,
+    raised: 0x232328,
+    sunken: 0x0e0e11,
+    hover: 0x2e2e35,
+    active: 0x37373f,
+    line: 0x303037,
+    line_soft: 0x27272c,
+    line_strong: 0x484851,
+    text: 0xececf0,
+    text_muted: 0xb3b3bd,
+    text_faint: 0xa2a2ad,
+    zebra: 0x1e1e22,
+    badge: 0x29292f,
+    ok: 0x4cc38a,
+    warn: 0xe5a84b,
+    danger: 0xf2808a,
+    info: 0x86b7f5,
+    ok_soft: 0x1c3129,
+    warn_soft: 0x35291a,
+    danger_soft: 0x3a2226,
+    scrim: (0x000000, 0.56),
+    scrim_soft: (0x000000, 0.38),
+};
+
+fn neutrals(dark: bool) -> &'static Neutrals {
+    if dark { &NEUTRAL_DARK } else { &NEUTRAL_LIGHT }
+}
+
+/// 点缀层：主操作、选中、焦点与链接。主题之间只有这一层不同。
+struct Accents {
+    accent: u32,
+    hover: u32,
+    active: u32,
+    soft: u32,
+    text: u32,
+    selection: (u32, f32),
+    text_selection: u32,
+}
+
+const STUDIO_LIGHT: Accents =
+    Accents { accent: 0x4f5bd5, hover: 0x434ec2, active: 0x3842a8, soft: 0xeceefc, text: 0x424dc0, selection: (0x4f5bd5, 0.11), text_selection: 0xd5daf9 };
+const STUDIO_DARK: Accents =
+    Accents { accent: 0x5c68e2, hover: 0x505cd3, active: 0x444fbd, soft: 0x282b4a, text: 0xa5acff, selection: (0xa5acff, 0.15), text_selection: 0x31365f };
+const LINEN_LIGHT: Accents =
+    Accents { accent: 0x1d6f63, hover: 0x175f54, active: 0x124e45, soft: 0xe4f2ef, text: 0x165c52, selection: (0x1d6f63, 0.11), text_selection: 0xb8e4db };
+const LINEN_DARK: Accents =
+    Accents { accent: 0x228275, hover: 0x1c7166, active: 0x176056, soft: 0x1b3431, text: 0x78d9cb, selection: (0x78d9cb, 0.15), text_selection: 0x1a423e };
+const MIST_LIGHT: Accents =
+    Accents { accent: 0x0f6d82, hover: 0x0c5e70, active: 0x094e5e, soft: 0xe4f2f7, text: 0x0b5a6c, selection: (0x0f6d82, 0.11), text_selection: 0xb9e2f0 };
+const MIST_DARK: Accents =
+    Accents { accent: 0x1a8198, hover: 0x157186, active: 0x116073, soft: 0x1a333d, text: 0x74d6ec, selection: (0x74d6ec, 0.15), text_selection: 0x174152 };
+const PINE_LIGHT: Accents =
+    Accents { accent: 0x18744b, hover: 0x13633f, active: 0x0f5234, soft: 0xe5f4ec, text: 0x13603e, selection: (0x18744b, 0.11), text_selection: 0xbce6d0 };
+const PINE_DARK: Accents =
+    Accents { accent: 0x1d8759, hover: 0x18764d, active: 0x136441, soft: 0x1b3428, text: 0x74e3b0, selection: (0x74e3b0, 0.15), text_selection: 0x1a4432 };
 
 /// 一套色板。字段名按用途取，不按色相取。
 #[derive(Clone, Copy, Debug)]
@@ -106,8 +226,7 @@ pub struct Palette {
     pub surface: Hsla,
     /// 外壳底色（顶栏、侧栏、状态栏、标签条）。
     pub chrome: Hsla,
-    /// 比外壳再深/浅一档的深沉表面令牌（零活动栏外壳后保留供色板层级与对比度测试引用）。
-    #[allow(dead_code)]
+    /// 图标栏底色：与外壳同色，不再单独成一条色带。
     pub rail: Hsla,
     /// 浮层与卡片。
     pub raised: Hsla,
@@ -176,296 +295,44 @@ impl Palette {
         if self.dark { self.sunken } else { self.on_accent }
     }
 
+    /// 中性层加上主题的点缀层。
     pub fn for_preset(preset: ThemePreset, dark: bool) -> Self {
-        match (preset, dark) {
-            (ThemePreset::Studio, false) => Self {
-                // Studio 浅色以雾灰蓝衬托纸面，蓝色用于可交互状态。
-                surface: hex(0xfcfdff),
-                chrome: hex(0xeff3f9),
-                rail: hex(0xe5ebf5),
-                raised: hex(0xffffff),
-                sunken: hex(0xe3eaf4),
-                hover: hex(0xe1e9f6),
-                active: hex(0xd3e1f6),
-                line: hex(0xd4deed),
-                line_soft: hex(0xe6ecf5),
-                line_strong: hex(0xafbfd7),
-                text: hex(0x182337),
-                text_muted: hex(0x40516b),
-                text_faint: hex(0x526079),
-                accent: hex(0x175cd3),
-                accent_hover: hex(0x124fb9),
-                accent_active: hex(0x103e95),
-                accent_soft: hex(0xe3eeff),
-                accent_text: hex(0x124da9),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x2674e8, 0.15),
-                text_selection: hex(0xb4d6ff),
-                zebra: hex(0xf5f8fc),
-                ok: hex(0x087054),
-                warn: hex(0x924707),
-                danger: hex(0xbd273f),
-                info: hex(0x1656ad),
-                ok_soft: hex(0xe0f6ec),
-                warn_soft: hex(0xfff1d9),
-                danger_soft: hex(0xffe9ed),
-                badge: hex(0xe6ecf6),
-                scrim: alpha(0x090c14, 0.38),
-                scrim_soft: alpha(0x090c14, 0.22),
-                dark: false,
-            },
-            (ThemePreset::Studio, true) => Self {
-                // Studio 深色以深墨蓝区分画布和工具区。
-                surface: hex(0x101825),
-                chrome: hex(0x182234),
-                rail: hex(0x0c1422),
-                raised: hex(0x202e43),
-                sunken: hex(0x0b1220),
-                hover: hex(0x223552),
-                active: hex(0x2b405e),
-                line: hex(0x30435f),
-                line_soft: hex(0x213046),
-                line_strong: hex(0x4c6383),
-                text: hex(0xe2ebf7),
-                text_muted: hex(0xb2c3dc),
-                text_faint: hex(0xa1b4cf),
-                accent: hex(0x306ad7),
-                accent_hover: hex(0x245ac2),
-                accent_active: hex(0x1d4da6),
-                accent_soft: hex(0x1a3257),
-                accent_text: hex(0x95c4ff),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x508eff, 0.27),
-                text_selection: hex(0x234575),
-                zebra: hex(0x141e2d),
-                ok: hex(0x51d9ab),
-                warn: hex(0xffbe63),
-                danger: hex(0xff899a),
-                info: hex(0x88c0ff),
-                ok_soft: hex(0x0e332f),
-                warn_soft: hex(0x392914),
-                danger_soft: hex(0x401f32),
-                badge: hex(0x263448),
-                scrim: alpha(0x000000, 0.58),
-                scrim_soft: alpha(0x000000, 0.38),
-                dark: true,
-            },
-            (ThemePreset::Linen, false) => Self {
-                // 暖纸炭墨浅色：低蓝光暖米纸面 + 松石青主色。
-                surface: hex(0xfbf9f5),
-                chrome: hex(0xf2efe9),
-                rail: hex(0xebe7df),
-                raised: hex(0xfffefb),
-                sunken: hex(0xe8e4dc),
-                hover: hex(0xe6e1d7),
-                active: hex(0xdcd6ca),
-                line: hex(0xded9ce),
-                line_soft: hex(0xebe7de),
-                line_strong: hex(0xc4bdb0),
-                text: hex(0x1c1a17),
-                text_muted: hex(0x544f47),
-                text_faint: hex(0x5e584f),
-                accent: hex(0x1d6f63),
-                accent_hover: hex(0x175f54),
-                accent_active: hex(0x124e45),
-                accent_soft: hex(0xe4f2ef),
-                accent_text: hex(0x165c52),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x1d6f63, 0.15),
-                text_selection: hex(0xa4e1d6),
-                zebra: hex(0xf5f2ec),
-                ok: hex(0x157046),
-                warn: hex(0x965106),
-                danger: hex(0xbf2c37),
-                info: hex(0x1f5b8f),
-                ok_soft: hex(0xe6f4ec),
-                warn_soft: hex(0xfcf1df),
-                danger_soft: hex(0xfcebed),
-                badge: hex(0xe9e5dd),
-                scrim: alpha(0x12100d, 0.36),
-                scrim_soft: alpha(0x12100d, 0.22),
-                dark: false,
-            },
-            (ThemePreset::Linen, true) => Self {
-                // 暖纸炭墨深色：温润深炭墨 + 松石青主色。
-                surface: hex(0x12110f),
-                chrome: hex(0x191714),
-                rail: hex(0x0f0e0c),
-                raised: hex(0x22201c),
-                sunken: hex(0x0c0b09),
-                hover: hex(0x2a2722),
-                active: hex(0x34302a),
-                line: hex(0x312e28),
-                line_soft: hex(0x23201c),
-                line_strong: hex(0x4a453d),
-                text: hex(0xf3f0ea),
-                text_muted: hex(0xc0b9ad),
-                text_faint: hex(0xafa89c),
-                accent: hex(0x228275),
-                accent_hover: hex(0x1c7166),
-                accent_active: hex(0x176056),
-                accent_soft: hex(0x142c29),
-                accent_text: hex(0x78d9cb),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x2ba091, 0.27),
-                text_selection: hex(0x134c48),
-                zebra: hex(0x161512),
-                ok: hex(0x3dd69a),
-                warn: hex(0xf3b948),
-                danger: hex(0xf4767b),
-                info: hex(0x7db3f5),
-                ok_soft: hex(0x152b22),
-                warn_soft: hex(0x322614),
-                danger_soft: hex(0x371c1f),
-                badge: hex(0x24211d),
-                scrim: alpha(0x000000, 0.56),
-                scrim_soft: alpha(0x000000, 0.38),
-                dark: true,
-            },
-            (ThemePreset::Mist, false) => Self {
-                // 冷雾石板浅色：冷雾石板灰 + 海洋青主色。
-                surface: hex(0xf9fbfd),
-                chrome: hex(0xf0f4f7),
-                rail: hex(0xe8eff4),
-                raised: hex(0xffffff),
-                sunken: hex(0xe4ebf0),
-                hover: hex(0xe1e9ef),
-                active: hex(0xd5e0e8),
-                line: hex(0xd6e0e7),
-                line_soft: hex(0xe7eef3),
-                line_strong: hex(0xbac8d3),
-                text: hex(0x121b22),
-                text_muted: hex(0x445460),
-                text_faint: hex(0x4e5f6d),
-                accent: hex(0x0f6d82),
-                accent_hover: hex(0x0c5e70),
-                accent_active: hex(0x094e5e),
-                accent_soft: hex(0xe4f3f7),
-                accent_text: hex(0x0b5a6c),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x0f6d82, 0.15),
-                text_selection: hex(0xa7dff5),
-                zebra: hex(0xf3f7fa),
-                ok: hex(0x127147),
-                warn: hex(0x945005),
-                danger: hex(0xc22a38),
-                info: hex(0x155d96),
-                ok_soft: hex(0xe5f5ee),
-                warn_soft: hex(0xfdf2e0),
-                danger_soft: hex(0xfdebef),
-                badge: hex(0xe6edf2),
-                scrim: alpha(0x071017, 0.36),
-                scrim_soft: alpha(0x071017, 0.22),
-                dark: false,
-            },
-            (ThemePreset::Mist, true) => Self {
-                // 冷雾石板深色：深海石板黑 + 海洋青主色。
-                surface: hex(0x0e1419),
-                chrome: hex(0x141c23),
-                rail: hex(0x0b1015),
-                raised: hex(0x1b252f),
-                sunken: hex(0x090d11),
-                hover: hex(0x222f3b),
-                active: hex(0x2b3a49),
-                line: hex(0x293744),
-                line_soft: hex(0x1c2731),
-                line_strong: hex(0x405365),
-                text: hex(0xedf3f7),
-                text_muted: hex(0xb0c1cf),
-                text_faint: hex(0xa1b4c4),
-                accent: hex(0x1a8198),
-                accent_hover: hex(0x157186),
-                accent_active: hex(0x116073),
-                accent_soft: hex(0x122b36),
-                accent_text: hex(0x74d6ec),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x289db8, 0.27),
-                text_selection: hex(0x114963),
-                zebra: hex(0x121920),
-                ok: hex(0x34d399),
-                warn: hex(0xf5b841),
-                danger: hex(0xf4717a),
-                info: hex(0x79b8ff),
-                ok_soft: hex(0x112b24),
-                warn_soft: hex(0x302614),
-                danger_soft: hex(0x361b23),
-                badge: hex(0x1d2833),
-                scrim: alpha(0x000000, 0.56),
-                scrim_soft: alpha(0x000000, 0.38),
-                dark: true,
-            },
-            (ThemePreset::Pine, false) => Self {
-                // 森墨青玉浅色：柔玉白 + 翡翠绿主色。
-                surface: hex(0xfafcf9),
-                chrome: hex(0xf0f4f0),
-                rail: hex(0xe8efe9),
-                raised: hex(0xffffff),
-                sunken: hex(0xe4ebe5),
-                hover: hex(0xe1eae3),
-                active: hex(0xd5e1d8),
-                line: hex(0xd6e1d8),
-                line_soft: hex(0xe7efe8),
-                line_strong: hex(0xbac8bd),
-                text: hex(0x141d17),
-                text_muted: hex(0x46564b),
-                text_faint: hex(0x506156),
-                accent: hex(0x18744b),
-                accent_hover: hex(0x13633f),
-                accent_active: hex(0x0f5234),
-                accent_soft: hex(0xe5f5ec),
-                accent_text: hex(0x13603e),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x18744b, 0.15),
-                text_selection: hex(0xaae4c6),
-                zebra: hex(0xf3f7f4),
-                ok: hex(0x147147),
-                warn: hex(0x955005),
-                danger: hex(0xc22a37),
-                info: hex(0x1d5d93),
-                ok_soft: hex(0xe6f5ed),
-                warn_soft: hex(0xfdf2e0),
-                danger_soft: hex(0xfdebef),
-                badge: hex(0xe6ede7),
-                scrim: alpha(0x08120c, 0.36),
-                scrim_soft: alpha(0x08120c, 0.22),
-                dark: false,
-            },
-            (ThemePreset::Pine, true) => Self {
-                // 森墨青玉深色：深松炭黑 + 翡翠绿主色。
-                surface: hex(0x0e1511),
-                chrome: hex(0x141d18),
-                rail: hex(0x0b110d),
-                raised: hex(0x1b2720),
-                sunken: hex(0x090e0b),
-                hover: hex(0x223128),
-                active: hex(0x2b3d32),
-                line: hex(0x28382e),
-                line_soft: hex(0x1c2821),
-                line_strong: hex(0x3f5447),
-                text: hex(0xedf5f0),
-                text_muted: hex(0xb1c3b7),
-                text_faint: hex(0xa3b7aa),
-                accent: hex(0x1d8759),
-                accent_hover: hex(0x18764d),
-                accent_active: hex(0x136441),
-                accent_soft: hex(0x122c20),
-                accent_text: hex(0x74e3b0),
-                on_accent: hex(0xffffff),
-                selection: alpha(0x2aa36e, 0.27),
-                text_selection: hex(0x184c37),
-                zebra: hex(0x121a15),
-                ok: hex(0x3ee09c),
-                warn: hex(0xf5b841),
-                danger: hex(0xf4717a),
-                info: hex(0x78b8ff),
-                ok_soft: hex(0x122c21),
-                warn_soft: hex(0x312614),
-                danger_soft: hex(0x361b22),
-                badge: hex(0x1d2922),
-                scrim: alpha(0x000000, 0.56),
-                scrim_soft: alpha(0x000000, 0.38),
-                dark: true,
-            },
+        let n = neutrals(dark);
+        let a = preset.accents(dark);
+        Self {
+            surface: hex(n.surface),
+            chrome: hex(n.chrome),
+            rail: hex(n.chrome),
+            raised: hex(n.raised),
+            sunken: hex(n.sunken),
+            hover: hex(n.hover),
+            active: hex(n.active),
+            line: hex(n.line),
+            line_soft: hex(n.line_soft),
+            line_strong: hex(n.line_strong),
+            text: hex(n.text),
+            text_muted: hex(n.text_muted),
+            text_faint: hex(n.text_faint),
+            accent: hex(a.accent),
+            accent_hover: hex(a.hover),
+            accent_active: hex(a.active),
+            accent_soft: hex(a.soft),
+            accent_text: hex(a.text),
+            on_accent: hex(0xffffff),
+            selection: alpha(a.selection.0, a.selection.1),
+            text_selection: hex(a.text_selection),
+            zebra: hex(n.zebra),
+            ok: hex(n.ok),
+            warn: hex(n.warn),
+            danger: hex(n.danger),
+            info: hex(n.info),
+            ok_soft: hex(n.ok_soft),
+            warn_soft: hex(n.warn_soft),
+            danger_soft: hex(n.danger_soft),
+            badge: hex(n.badge),
+            scrim: alpha(n.scrim.0, n.scrim.1),
+            scrim_soft: alpha(n.scrim_soft.0, n.scrim_soft.1),
+            dark,
         }
     }
 
@@ -510,10 +377,8 @@ pub fn apply_theme(dark: bool, cx: &mut App) {
     let preset = active_preset(cx);
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     let p = Palette::for_preset(preset, dark);
-    let white = hex(0xffffff);
-    let clear = hsla(0., 0., 0., 0.);
     Theme::update(cx, |theme| {
-        brand(theme, &p, white, clear);
+        brand(theme, &p);
         theme.cursor_blink = caret_blink();
         apply_highlight_theme(theme, preset, &p);
     });
@@ -539,10 +404,8 @@ pub fn set_theme_preset(preset: ThemePreset, cx: &mut App) {
     }
     cx.set_global(ActivePreset(preset));
     let p = Palette::for_preset(preset, dark);
-    let white = hex(0xffffff);
-    let clear = hsla(0., 0., 0., 0.);
     Theme::update(cx, |theme| {
-        brand(theme, &p, white, clear);
+        brand(theme, &p);
         apply_highlight_theme(theme, preset, &p);
     });
 }
@@ -554,16 +417,13 @@ pub fn set_editor_surface(editor_theme: &str, cx: &mut App) {
 
 /// 把当前 `ThemePreset` 的编辑器底色、行号栏、当前行高亮与联动 SQL 语法高亮写入 `theme.highlight_theme`。
 fn apply_highlight_theme(theme: &mut Theme, preset: ThemePreset, p: &Palette) {
-    let (bg_hex, fg_hex) = preset.surface_and_text_hex(p.dark);
-    let background = hex(bg_hex);
-    let foreground = hex(fg_hex);
     let active_line = p.accent.opacity(if p.dark { 0.10 } else { 0.045 });
     let theme_name = sql_theme_name(preset, p.dark);
     let mut highlight = (*theme.highlight_theme).clone();
     highlight.name = theme_name;
-    highlight.style.editor_background = Some(background);
-    highlight.style.editor_gutter_background = Some(background);
-    highlight.style.editor_foreground = Some(foreground);
+    highlight.style.editor_background = Some(p.surface);
+    highlight.style.editor_gutter_background = Some(p.surface);
+    highlight.style.editor_foreground = Some(p.text);
     highlight.style.editor_active_line = Some(active_line);
     highlight.style.editor_line_number = Some(p.text_faint);
     highlight.style.editor_active_line_number = Some(p.accent_text);
@@ -587,69 +447,37 @@ pub struct SqlTokenColor {
     pub italic: bool,
 }
 
-const SQL_TOKENS_STUDIO: &[SqlTokenColor] = &[
-    SqlTokenColor { scope: "keyword", light: 0x134eb3, dark: 0x83c9ff, bold: true, italic: false },
-    SqlTokenColor { scope: "function", light: 0x6b28bc, dark: 0xd2a8ff, bold: false, italic: false },
-    SqlTokenColor { scope: "type", light: 0x9a3412, dark: 0xffb86c, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x07654c, dark: 0x6ee7b7, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xaa2347, dark: 0xff9b88, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb1181a, dark: 0xff9880, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x545a68, dark: 0xaab5ba, bold: false, italic: true },
-    SqlTokenColor { scope: "operator", light: 0x2e3440, dark: 0xc8cdd8, bold: false, italic: false },
-    SqlTokenColor { scope: "punctuation", light: 0x454c59, dark: 0xb0b7c6, bold: false, italic: false },
-    SqlTokenColor { scope: "variable", light: 0x182337, dark: 0xe2ebf7, bold: false, italic: false },
-    SqlTokenColor { scope: "property", light: 0x182337, dark: 0xe2ebf7, bold: false, italic: false },
-    SqlTokenColor { scope: "attribute", light: 0x9a3412, dark: 0xffb86c, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9816ab, dark: 0xfa95b5, bold: false, italic: false },
-];
+/// 语法色分两层：正文、注释、标点取中性文字，函数、类型、数字四套共用；
+/// 关键字跟随点缀色，字符串只在点缀本身偏绿或偏青时换成橄榄色，避免与关键字混在一起。
+const fn sql_tokens(keyword: (u32, u32), string: (u32, u32)) -> [SqlTokenColor; 13] {
+    const fn token(scope: &'static str, (light, dark): (u32, u32)) -> SqlTokenColor {
+        SqlTokenColor { scope, light, dark, bold: false, italic: false }
+    }
+    const TEXT: (u32, u32) = (NEUTRAL_LIGHT.text, NEUTRAL_DARK.text);
+    [
+        SqlTokenColor { scope: "keyword", light: keyword.0, dark: keyword.1, bold: true, italic: false },
+        token("function", (0x86198f, 0xf0a6e0)),
+        token("type", (0x8f4511, 0xf0b27a)),
+        token("string", string),
+        token("number", (0xad2142, 0xff9b88)),
+        token("boolean", (0xad2142, 0xff9b88)),
+        SqlTokenColor { scope: "comment", light: 0x5b5b65, dark: 0xa8a8b2, bold: false, italic: true },
+        token("operator", (0x3a3a42, 0xcfcfd6)),
+        token("punctuation", (0x4c4c55, 0xb8b8c2)),
+        token("variable", TEXT),
+        token("property", TEXT),
+        token("attribute", (0x8f4511, 0xf0b27a)),
+        token("variable.special", (0xa0195f, 0xfa95b5)),
+    ]
+}
 
-const SQL_TOKENS_LINEN: &[SqlTokenColor] = &[
-    SqlTokenColor { scope: "keyword", light: 0x165c52, dark: 0x63d6c5, bold: true, italic: false },
-    SqlTokenColor { scope: "function", light: 0x6e2ce1, dark: 0xd6a4ff, bold: false, italic: false },
-    SqlTokenColor { scope: "type", light: 0x944410, dark: 0xf4b668, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x3f6212, dark: 0xa9db74, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb02118, dark: 0xff9876, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb02118, dark: 0xff9876, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x5e584f, dark: 0xb4b3a3, bold: false, italic: true },
-    SqlTokenColor { scope: "operator", light: 0x3b352d, dark: 0xd4cdc1, bold: false, italic: false },
-    SqlTokenColor { scope: "punctuation", light: 0x524b41, dark: 0xbbb3a6, bold: false, italic: false },
-    SqlTokenColor { scope: "variable", light: 0x1c1a17, dark: 0xf3f0ea, bold: false, italic: false },
-    SqlTokenColor { scope: "property", light: 0x1c1a17, dark: 0xf3f0ea, bold: false, italic: false },
-    SqlTokenColor { scope: "attribute", light: 0x944410, dark: 0xf4b668, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9d174d, dark: 0xf795ba, bold: false, italic: false },
-];
+const GREEN_STRING: (u32, u32) = (0x0c6b52, 0x7ed3b2);
+const OLIVE_STRING: (u32, u32) = (0x4d6208, 0xc6d67c);
 
-const SQL_TOKENS_MIST: &[SqlTokenColor] = &[
-    SqlTokenColor { scope: "keyword", light: 0x0b5a6c, dark: 0x62d1eb, bold: true, italic: false },
-    SqlTokenColor { scope: "function", light: 0x5b3fd6, dark: 0xc4a7ff, bold: false, italic: false },
-    SqlTokenColor { scope: "type", light: 0x9a3d12, dark: 0xfab770, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x206a1d, dark: 0x72e0a8, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb51838, dark: 0xff9690, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb51838, dark: 0xff9690, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x4e5d6d, dark: 0x9fb6c0, bold: false, italic: true },
-    SqlTokenColor { scope: "operator", light: 0x243644, dark: 0xc1d2df, bold: false, italic: false },
-    SqlTokenColor { scope: "punctuation", light: 0x3b4e5e, dark: 0xa6bac9, bold: false, italic: false },
-    SqlTokenColor { scope: "variable", light: 0x121b22, dark: 0xedf3f7, bold: false, italic: false },
-    SqlTokenColor { scope: "property", light: 0x121b22, dark: 0xedf3f7, bold: false, italic: false },
-    SqlTokenColor { scope: "attribute", light: 0x9a3d12, dark: 0xfab770, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9d1b8a, dark: 0xf890d4, bold: false, italic: false },
-];
-
-const SQL_TOKENS_PINE: &[SqlTokenColor] = &[
-    SqlTokenColor { scope: "keyword", light: 0x13603e, dark: 0x6ae0a9, bold: true, italic: false },
-    SqlTokenColor { scope: "function", light: 0x6938c7, dark: 0xd2a8ff, bold: false, italic: false },
-    SqlTokenColor { scope: "type", light: 0x99420e, dark: 0xf6b96d, bold: false, italic: false },
-    SqlTokenColor { scope: "string", light: 0x0f5f7c, dark: 0x74c7f5, bold: false, italic: false },
-    SqlTokenColor { scope: "number", light: 0xb41b2c, dark: 0xff947e, bold: false, italic: false },
-    SqlTokenColor { scope: "boolean", light: 0xb41b2c, dark: 0xff947e, bold: false, italic: false },
-    SqlTokenColor { scope: "comment", light: 0x4e6156, dark: 0x9fb7a5, bold: false, italic: true },
-    SqlTokenColor { scope: "operator", light: 0x28382d, dark: 0xc5d7cb, bold: false, italic: false },
-    SqlTokenColor { scope: "punctuation", light: 0x3e5044, dark: 0xa9beb0, bold: false, italic: false },
-    SqlTokenColor { scope: "variable", light: 0x141d17, dark: 0xedf5f0, bold: false, italic: false },
-    SqlTokenColor { scope: "property", light: 0x141d17, dark: 0xedf5f0, bold: false, italic: false },
-    SqlTokenColor { scope: "attribute", light: 0x99420e, dark: 0xf6b96d, bold: false, italic: false },
-    SqlTokenColor { scope: "variable.special", light: 0x9c1b7b, dark: 0xf693ba, bold: false, italic: false },
-];
+const SQL_TOKENS_STUDIO: &[SqlTokenColor] = &sql_tokens((0x4f46c8, 0xa5acff), GREEN_STRING);
+const SQL_TOKENS_LINEN: &[SqlTokenColor] = &sql_tokens((0x165c52, 0x63d6c5), OLIVE_STRING);
+const SQL_TOKENS_MIST: &[SqlTokenColor] = &sql_tokens((0x0b5a6c, 0x62d1eb), OLIVE_STRING);
+const SQL_TOKENS_PINE: &[SqlTokenColor] = &sql_tokens((0x13603e, 0x6ae0a9), OLIVE_STRING);
 
 /// 默认（Studio）SQL 语法色板；各预设的联动色板见 [`sql_token_colors`]。
 #[allow(dead_code)]
@@ -757,8 +585,11 @@ pub fn editor_gutter_background(cx: &App) -> Option<Hsla> {
     cx.theme().highlight_theme.style.editor_gutter_background
 }
 
-fn brand(theme: &mut Theme, p: &Palette, _white: Hsla, clear: Hsla) {
+/// 把色板写进组件库主题。凡是组件库会画出来的颜色都在这里给值：
+/// 漏掉的字段会停在组件库自带主题上，与工作台的中性底色对不上。
+fn brand(theme: &mut Theme, p: &Palette) {
     let dark = p.dark;
+    let clear = hsla(0., 0., 0., 0.);
     theme.font_size = px(TypeScale::MD);
     theme.mono_font_size = px(TypeScale::MD);
     // 组件库按钮、输入框用 radius（控件 6px），对话框、通知等浮层用 radius_lg（面板 10px）。
@@ -770,8 +601,11 @@ fn brand(theme: &mut Theme, p: &Palette, _white: Hsla, clear: Hsla) {
     c.background = p.surface;
     c.foreground = p.text;
     c.border = p.line;
-    c.muted = p.chrome;
+    c.window_border = p.line;
+    c.overlay = p.scrim;
+    c.muted = p.badge;
     c.muted_foreground = p.text_muted;
+    c.skeleton = p.badge;
     c.primary = p.accent;
     c.primary_hover = p.accent_hover;
     c.primary_active = p.accent_active;
@@ -780,11 +614,17 @@ fn brand(theme: &mut Theme, p: &Palette, _white: Hsla, clear: Hsla) {
     c.button_primary_hover = p.accent_hover;
     c.button_primary_active = p.accent_active;
     c.button_primary_foreground = p.on_accent;
-    c.secondary = if dark { p.raised } else { p.surface };
+    let control = if dark { p.raised } else { p.surface };
+    c.secondary = control;
     c.secondary_hover = p.hover;
     c.secondary_active = p.active;
-    c.secondary_foreground = p.text;
-    c.button = if dark { p.raised } else { p.surface };
+    // 幽灵按钮（下拉触发）取这个字色：与 `tool_button` 同为次级文字色，悬停时由 accent_foreground 提亮。
+    c.secondary_foreground = p.text_muted;
+    c.button_secondary = control;
+    c.button_secondary_hover = p.hover;
+    c.button_secondary_active = p.active;
+    c.button_secondary_foreground = p.text;
+    c.button = control;
     c.button_hover = p.hover;
     c.button_active = p.active;
     c.button_foreground = p.text;
@@ -795,10 +635,50 @@ fn brand(theme: &mut Theme, p: &Palette, _white: Hsla, clear: Hsla) {
     c.ring = p.accent_text;
     c.caret = p.accent_text;
     c.selection = p.text_selection;
+    c.drag_border = p.accent;
+    c.drop_target = p.selection;
+    c.progress_bar = p.accent;
+    c.slider_bar = p.accent;
+    c.slider_thumb = p.on_accent;
+    c.switch = p.line_strong;
+    c.switch_thumb = p.on_accent;
+    // 实心状态底上的文字：深色里状态色偏亮，用最深的底色当字色。
+    let on_status = p.on_danger();
     c.danger = p.danger;
+    c.danger_hover = p.danger.opacity(0.92);
+    c.danger_active = p.danger.opacity(0.85);
+    c.danger_foreground = on_status;
+    c.button_danger = p.danger;
+    c.button_danger_hover = p.danger.opacity(0.92);
+    c.button_danger_active = p.danger.opacity(0.85);
+    c.button_danger_foreground = on_status;
     c.success = p.ok;
+    c.success_hover = p.ok.opacity(0.92);
+    c.success_active = p.ok.opacity(0.85);
+    c.success_foreground = on_status;
+    c.button_success = p.ok;
+    c.button_success_hover = p.ok.opacity(0.92);
+    c.button_success_active = p.ok.opacity(0.85);
+    c.button_success_foreground = on_status;
     c.warning = p.warn;
+    c.warning_hover = p.warn.opacity(0.92);
+    c.warning_active = p.warn.opacity(0.85);
+    c.warning_foreground = on_status;
+    c.button_warning = p.warn;
+    c.button_warning_hover = p.warn.opacity(0.92);
+    c.button_warning_active = p.warn.opacity(0.85);
+    c.button_warning_foreground = on_status;
     c.info = p.info;
+    c.info_hover = p.info.opacity(0.92);
+    c.info_active = p.info.opacity(0.85);
+    c.info_foreground = on_status;
+    c.button_info = p.info;
+    c.button_info_hover = p.info.opacity(0.92);
+    c.button_info_active = p.info.opacity(0.85);
+    c.button_info_foreground = on_status;
+    c.scrollbar = clear;
+    c.scrollbar_thumb = p.line_strong;
+    c.scrollbar_thumb_hover = p.text_faint;
     c.sidebar = p.chrome;
     c.sidebar_border = p.line_soft;
     c.sidebar_foreground = p.text;
@@ -811,19 +691,28 @@ fn brand(theme: &mut Theme, p: &Palette, _white: Hsla, clear: Hsla) {
     c.status_bar = p.chrome;
     c.status_bar_border = p.line_soft;
     c.tab_bar = p.chrome;
+    c.tab_bar_segmented = p.badge;
     c.tab = clear;
     c.tab_active = p.surface;
     c.tab_active_foreground = p.text;
     c.tab_foreground = p.text_muted;
+    c.accordion = p.surface;
+    c.group_box = p.sunken;
+    c.group_box_foreground = p.text;
+    c.description_list_label = p.badge;
+    c.description_list_label_foreground = p.text_muted;
+    // 列表头、表头与内容同底，只靠一条分隔线分开。
     c.list = p.surface;
     c.list_hover = p.hover;
     c.list_active = p.selection;
     c.list_active_border = p.accent;
     c.list_even = p.zebra;
-    c.list_head = p.chrome;
+    c.list_head = p.surface;
     c.table = p.surface;
-    c.table_head = p.chrome;
+    c.table_head = p.surface;
     c.table_head_foreground = p.text_muted;
+    c.table_foot = p.surface;
+    c.table_foot_foreground = p.text_muted;
     c.table_hover = p.hover;
     c.table_active = p.selection;
     c.table_active_border = p.accent;
@@ -920,6 +809,37 @@ impl ControlSize {
     pub const FORM_MAX_W: f32 = 360.;
     /// 索引列 chip 里前缀长度输入框的宽度（四五位数字）。
     pub const PREFIX_W: f32 = 56.;
+}
+
+// ---------------------------------------------------------------- 动效
+
+/// 短动效：只说明状态变化（弹层出现、开关切换、侧栏与结果区开合），输入和滚动不加动画。
+/// 时长统一取这里；系统开启“减弱动态效果”时（`App::reduce_motion`，由组件库启动时读入）直接落到终态。
+pub struct Motion;
+
+impl Motion {
+    pub const FAST: std::time::Duration = std::time::Duration::from_millis(120);
+    /// 弹层从这个不透明度淡入：第一帧就看得见内容，不会闪一下空白。
+    pub const ENTER_OPACITY: f32 = 0.4;
+}
+
+/// 弹层与模态的淡入。只改不透明度，不改几何：第一帧起就能点、能聚焦，位置也不跳。
+pub fn fade_in<E>(id: impl Into<ElementId>, element: E) -> AnyElement
+where
+    E: IntoElement + gpui_kit::Styled + 'static,
+{
+    use gpui_kit::AnimationExt as _;
+    element
+        .with_animation(id, gpui_kit::Animation::new(Motion::FAST).with_easing(gpui_kit::ease_out_quint()), |element, progress| {
+            element.opacity(Motion::ENTER_OPACITY + (1. - Motion::ENTER_OPACITY) * progress)
+        })
+        .into_any_element()
+}
+
+/// 数值过渡（开合宽度、滑块位置）：目标变了才动，首帧直接取目标值。`id` 在最近的带 id 祖先内唯一。
+pub fn glide(id: impl Into<ElementId>, target: f32, window: &mut Window, cx: &mut App) -> f32 {
+    use gpui_kit::base::motion::{transition, Transition, TransitionId};
+    transition(TransitionId::from(id.into()), target, Transition::new(Motion::FAST), window, cx)
 }
 
 // ---------------------------------------------------------------- 四态
@@ -1335,27 +1255,38 @@ pub fn engine_label(engine: &str) -> &'static str {
     crate::adapters::registry::parse_loose(engine).map(|engine| crate::adapters::adapter(engine).meta().label()).unwrap_or("Database")
 }
 
-/// 圆角方块里的两字母引擎徽标：柔和微透底 + 清晰品牌描边与色相，比纯色大红大绿块更精致现代。
+/// 圆角方块里的两字母引擎徽标：引擎色浅底加同色字，不描边。
+/// 深色下字色向白提亮，深蓝、深青一类的引擎色在暗底上仍认得出。
 pub fn engine_badge(engine: &str, size: f32) -> AnyElement {
     let (abbr, color) = engine_mark(engine);
-    let solid = hex(color);
-    let soft = alpha(color, 0.14);
-    let border = alpha(color, 0.28);
-    div()
-        .flex_none()
-        .size(px(size))
-        .rounded(px((size / 4.).max(3.)))
-        .bg(soft)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(solid)
-        .text_size(px((size * 0.42).max(8.)))
-        .font_weight(FontWeight::BOLD)
-        .child(abbr)
-        .into_any_element()
+    EngineBadge { abbr, color, size }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct EngineBadge {
+    abbr: &'static str,
+    color: u32,
+    size: f32,
+}
+
+impl RenderOnce for EngineBadge {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let size = self.size;
+        let dark = cx.theme().is_dark();
+        let fg = if dark { blend_opaque(hex(self.color), alpha(0xffffff, 0.35)) } else { hex(self.color) };
+        div()
+            .flex_none()
+            .size(px(size))
+            .rounded(px((size / 4.).max(3.)))
+            .bg(alpha(self.color, if dark { 0.24 } else { 0.14 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(fg)
+            .text_size(px((size * 0.42).max(8.)))
+            .font_weight(FontWeight::BOLD)
+            .child(self.abbr)
+    }
 }
 
 /// 环境安全语义色带与柔和底色：仅在识别到环境语义（prod/test/dev/info）时返回 `Some((主色, 柔和底))`，
@@ -1403,8 +1334,6 @@ pub fn pill(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> AnyElement {
         .h(px(19.))
         .rounded(px(Radius::TAG))
         .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.14))
         .text_color(fg)
         .text_size(px(TypeScale::XS))
         .font_weight(FontWeight::MEDIUM)
@@ -1550,12 +1479,12 @@ pub enum StateKind {
 }
 
 impl StateKind {
-    /// 图标块的（前景, 底色）。三类靠色调区分，尺寸与位置完全一致。
-    pub fn icon_colors(self, p: &Palette) -> (Hsla, Hsla) {
+    /// 图标颜色。三类靠图标与色调区分，尺寸与位置完全一致，不再垫彩色底块。
+    pub fn icon_color(self, p: &Palette) -> Hsla {
         match self {
-            StateKind::NoData => (p.accent_text, p.accent_soft),
-            StateKind::NoMatch => (p.text_muted, p.hover),
-            StateKind::Error => (p.danger, p.danger_soft),
+            StateKind::NoData => p.accent_text,
+            StateKind::NoMatch => p.text_muted,
+            StateKind::Error => p.danger,
         }
     }
 
@@ -1575,16 +1504,13 @@ impl StateKind {
     }
 }
 
-/// 图标块的边长：规范 S8.5 的 16px 图标放在方形浅底里。
-const STATE_ICON_BOX: f32 = 30.;
 /// 主操作与说明同列贴齐。
 pub const STATE_ACTION_INSET: f32 = 0.;
 /// 说明文字的最大宽度：窄面板里按面板宽换行，宽页面里不拉成一整行。
 pub const STATE_DETAIL_MAX_W: f32 = 360.;
 
-/// 三态共用排版：左对齐成块（图标块 + 标题 + 说明 + 可选主操作），不居中、不保留内容区的表头骨架。
+/// 三态共用排版：左对齐成块（图标 + 标题 + 说明 + 可选主操作），不居中、不保留内容区的表头骨架。
 fn state_block(kind: StateKind, icon_name: IconName, heading: impl Into<SharedString>, detail: impl Into<SharedString>, p: &Palette, action: Option<AnyElement>) -> impl gpui_kit::ParentElement + gpui_kit::Styled + IntoElement {
-    let (fg, bg) = kind.icon_colors(p);
     let mut block = div()
         .id(kind.block_id())
         .test_support()
@@ -1604,17 +1530,7 @@ fn state_block(kind: StateKind, icon_name: IconName, heading: impl Into<SharedSt
                 .flex()
                 .items_center()
                 .gap(px(Space::MD))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(STATE_ICON_BOX))
-                        .rounded(px(Radius::CONTROL))
-                        .bg(bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(icon_name, IconSize::CONTROL, fg)),
-                )
+                .child(div().flex_none().child(icon(icon_name, IconSize::RAIL, kind.icon_color(p))))
                 .child(div().min_w_0().child(title(heading, TypeScale::MD, p))),
         )
         .child(
@@ -1674,7 +1590,7 @@ pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) 
     gpui_kit::base::SelectableText::new(id, text)
 }
 
-/// 错误态：与空态同一排版，图标块换危险色。
+/// 错误态：与空态同一排版，图标换危险色。
 pub fn error_state(heading: impl Into<SharedString>, detail: impl Into<SharedString>, p: &Palette) -> impl gpui_kit::ParentElement + gpui_kit::Styled + IntoElement {
     state_block(StateKind::Error, IconName::CircleAlert, heading, detail, p, None)
 }
@@ -1767,10 +1683,7 @@ pub fn kbd_element(content: impl IntoElement, p: &Palette) -> AnyElement {
         .px(px(6.))
         .h(px(20.))
         .rounded(px(Radius::TAG))
-        .border_1()
-        .border_color(p.line)
-        .bg(if p.dark { p.sunken } else { p.raised })
-        .when(!p.dark, |this| this.shadow_xs())
+        .bg(p.badge)
         .font_features(tabular_figures())
         .text_size(px(TypeScale::XS))
         .text_color(p.text_muted)
@@ -1922,11 +1835,11 @@ pub fn icon_button(id: impl Into<ElementId>, name: IconName, label: impl Into<Sh
 pub enum ActionVariant {
     /// 主动作：强调实心底，白字。每个视图最多一个。
     Primary,
-    /// 次要动作：清晰描边 + 表面底色。
+    /// 次要动作：细描边 + 浮层底色。
     Secondary,
     /// 轻强调：强调浅底 + 强调文字（用于次主入口或已激活状态）。
     Subtle,
-    /// 工具条/行内动作：默认透明，悬停浮现浅底。
+    /// 工具条/行内动作：默认透明、次级文字色，悬停浮现浅底并提亮文字。
     Ghost,
     /// 危险确认动作：危险实心底，文字随明暗模式切换。
     Danger,
@@ -2126,7 +2039,7 @@ impl RenderOnce for ActionButton {
             ActionVariant::Subtle => (p.accent_text, p.accent_text),
             ActionVariant::DangerSoft => (p.danger, p.danger),
             ActionVariant::Secondary => (p.text, p.text_muted),
-            ActionVariant::Ghost => (p.text, p.text_muted),
+            ActionVariant::Ghost => (p.text_muted, p.text_muted),
         };
         let aria = self.aria_label.unwrap_or_else(|| self.label.clone());
         let mut el = apply_interaction_style(div().id(self.id), effective_variant.interaction(&p, inert))
@@ -2153,46 +2066,34 @@ impl RenderOnce for ActionButton {
         el = match effective_variant {
             ActionVariant::Primary => el
                 .bg(p.accent)
-                .border_1()
-                .border_color(p.accent)
-                .when(!p.dark, |this| this.shadow_xs())
-                .when(!inert, |this| {
-                    this.hover(|s| s.bg(p.accent_hover).border_color(p.accent_hover))
-                        .active(|s| s.bg(p.accent_active).border_color(p.accent_active))
-                }),
+                .when(!inert, |this| this.hover(|s| s.bg(p.accent_hover)).active(|s| s.bg(p.accent_active))),
             ActionVariant::Secondary => el
                 .bg(p.raised)
                 .border_1()
-                .border_color(p.line_strong)
+                .border_color(p.line)
                 .when(!inert, |this| {
                     this.hover(|s| s.bg(p.hover).border_color(p.line_strong))
                         .active(|s| s.bg(p.active))
                 }),
             ActionVariant::Subtle => el
                 .bg(p.accent_soft)
-                .border_1()
-                .border_color(p.accent.opacity(0.28))
                 .when(!inert, |this| {
-                    this.hover(|s| s.border_color(p.accent.opacity(0.55)))
-                        .active(|s| s.bg(p.selection))
+                    this.hover(|s| s.bg(blend_opaque(p.accent_soft, p.selection)))
+                        .active(|s| s.bg(p.text_selection))
                 }),
             ActionVariant::Ghost => el.when(!inert, |this| {
-                this.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.active))
+                this.hover(|s| s.bg(p.hover).text_color(p.text)).active(|s| s.bg(p.active))
             }),
             ActionVariant::Danger => el
                 .bg(p.danger)
-                .border_1()
-                .border_color(p.danger)
                 .when(!inert, |this| {
                     this.hover(|s| s.opacity(0.92)).active(|s| s.opacity(0.85))
                 }),
             ActionVariant::DangerSoft => el
                 .bg(p.danger_soft)
-                .border_1()
-                .border_color(p.danger.opacity(0.22))
                 .when(!inert, |this| {
-                    this.hover(|s| s.border_color(p.danger.opacity(0.6)))
-                        .active(|s| s.opacity(0.88))
+                    this.hover(|s| s.bg(blend_opaque(p.danger_soft, p.danger.opacity(0.12))))
+                        .active(|s| s.bg(blend_opaque(p.danger_soft, p.danger.opacity(0.2))))
                 }),
         };
 
@@ -2201,16 +2102,14 @@ impl RenderOnce for ActionButton {
         } else if let Some(name) = self.icon {
             el = el.child(icon(name, icon_sz, icon_fg));
         }
-        el = el.child(control_text(
-            self.label,
-            TypeScale::SM,
-            if matches!(effective_variant, ActionVariant::Primary | ActionVariant::Danger | ActionVariant::Subtle) {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            },
-            fg,
-        ));
+        // 文字颜色挂在按钮上而不是文字上：幽灵按钮悬停时才能整体提亮。
+        el = el.text_color(fg).child(
+            div()
+                .text_size(px(TypeScale::SM))
+                .line_height(px(line_height(TypeScale::SM)))
+                .font_weight(if matches!(effective_variant, ActionVariant::Primary | ActionVariant::Danger) { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .child(self.label),
+        );
         if let Some(trailing) = self.trailing_icon {
             el = el.child(icon(trailing, IconSize::INLINE, p.text_faint));
         }
@@ -2275,7 +2174,13 @@ pub fn popup_menu_row(icon_name: Option<IconName>, label: impl Into<SharedString
         })
 }
 
-/// 分段选择：一组互斥选项，凹陷轨道 + 浮起选中卡片；高度由调用方按当前密度的控件高传入。
+/// 分段控件选中项的底色：浅色是白卡片，深色与内容底同色，都比轨道更靠近内容。
+pub fn segment_selected_bg(p: &Palette) -> Hsla {
+    if p.dark { p.surface } else { p.raised }
+}
+
+/// 分段选择：一组互斥选项，中性轨道 + 浮起选中卡片；高度由调用方按当前密度的控件高传入。
+/// 选中只靠浮起与正文色表达，不叠加强调色和描边。
 pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p: &Palette, height: f32) -> AnyElement {
     let mut row = div()
         .flex()
@@ -2283,7 +2188,7 @@ pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p:
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(Radius::CONTROL))
-        .bg(p.sunken);
+        .bg(p.badge);
     for (id, label, selected, on_click) in items {
         row = row.child(
             interactive_states(div().id(ElementId::Name(id)), p, false)
@@ -2295,16 +2200,10 @@ pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p:
                 .h(px(height))
                 .flex()
                 .items_center()
-                .rounded(px(Radius::CONTROL))
+                .rounded(px(Radius::TAG))
                 .text_size(px(TypeScale::SM))
-                .when(selected, |this| {
-                    this.bg(p.raised)
-                        .border_1()
-                        .border_color(p.line_strong)
-                        .text_color(p.accent_text)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
+                .when(selected, |this| this.bg(segment_selected_bg(p)).shadow_xs().text_color(p.text).font_weight(FontWeight::MEDIUM))
+                .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.active).text_color(p.text)))
                 .child(label)
                 .on_click(move |event, window, cx| on_click(event, window, cx)),
         );
@@ -2312,7 +2211,7 @@ pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p:
     div().flex().child(row).into_any_element()
 }
 
-/// 模态里分段选择的槽：浅底圆角，选中项浮起（与 `segmented_sized` 同一外观）。选项多时整槽换行，不被裁切。
+/// 模态里分段选择的槽：中性浅底圆角，选中项浮起（与 `segmented_sized` 同一外观）。选项多时整槽换行，不被裁切。
 /// 调用方往里放各自的分段项（带图标、说明或禁用态），槽本身的外观只在这里定义。
 pub fn segment_track(p: &Palette) -> gpui_kit::Div {
     div()
@@ -2324,12 +2223,16 @@ pub fn segment_track(p: &Palette) -> gpui_kit::Div {
         .p(px(Space::XXS))
         .gap(px(Space::XXS))
         .rounded(px(Radius::CONTROL))
-        .bg(p.sunken)
-        .border_1()
-        .border_color(p.line_soft)
+        .bg(p.badge)
 }
 
-// ---------------------------------------------------------------- 模态
+// ---------------------------------------------------------------- 弹层与模态
+
+/// 浮在内容上的弹层外壳（选择器、签名提示、自绘菜单）：浮层底色、一圈细线、面板圆角与投影。
+/// 出现时的淡入由调用方套 [`fade_in`]。
+pub fn popover_surface(p: &Palette) -> gpui_kit::Div {
+    div().bg(p.raised).border_1().border_color(p.line).rounded(px(Radius::PANEL)).shadow_lg()
+}
 
 /// 模态卡片的宽度档位：确认框、变更预览、长文本（对象定义、放大编辑）。
 pub struct ModalWidth;
@@ -2347,7 +2250,7 @@ impl ModalWidth {
 /// 卡片内的点击不冒泡到遮罩（遮罩点空白处关闭）。内边距与布局由调用方决定：
 /// 简单确认用 `modal_card`，带独立滚动区的预览在外壳里自己分头、体、脚。
 pub fn modal_surface(id: impl Into<ElementId>, label: impl Into<SharedString>, width: f32, p: &Palette) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
+    popover_surface(p)
         .id(id)
         .role(gpui_kit::Role::Dialog)
         .aria_label(label.into())
@@ -2358,15 +2261,10 @@ pub fn modal_surface(id: impl Into<ElementId>, label: impl Into<SharedString>, w
         .min_w_0()
         .flex()
         .flex_col()
-        .bg(p.raised)
-        .border_1()
-        .border_color(if p.dark { p.line_soft } else { p.line })
-        .rounded(px(Radius::PANEL))
-        .shadow_lg()
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// 带语气图标的确认卡：图标块（提示 / 警告 / 危险着色）+ 标题 + 说明；调用方再追加 `modal_actions`。
+/// 带语气图标的确认卡：图标（提示 / 警告 / 危险着色）+ 标题 + 说明；调用方再追加 `modal_actions`。
 pub fn modal_card(id: impl Into<ElementId>, icon_name: IconName, tone: Hsla, title_text: SharedString, body: SharedString, p: &Palette) -> gpui_kit::Stateful<gpui_kit::Div> {
     modal_surface(id, title_text.clone(), ModalWidth::CONFIRM, p)
         .p(px(Space::XL + Space::XS))
@@ -2375,19 +2273,7 @@ pub fn modal_card(id: impl Into<ElementId>, icon_name: IconName, tone: Hsla, tit
             div()
                 .flex()
                 .gap(px(Space::LG))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(HitArea::RAIL - Space::XXS))
-                        .rounded(px(Radius::PANEL))
-                        .bg(tone.opacity(0.14))
-                        .border_1()
-                        .border_color(tone.opacity(0.24))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(icon_name, IconSize::RAIL, tone)),
-                )
+                .child(div().flex_none().child(icon(icon_name, IconSize::RAIL, tone)))
                 .child(
                     div()
                         .flex()
@@ -2406,13 +2292,14 @@ pub fn modal_actions() -> gpui_kit::Div {
 }
 
 /// 模态焦点陷阱的标准接口：把对话框注册到 GPUI 的 focus trap，Tab/Shift+Tab 只在容器内循环。
-/// 连接表单与确认/密码层都走这一处，避免每个模态各拼一套焦点容器注册。
+/// 连接表单与确认/密码层都走这一处，避免每个模态各拼一套焦点容器注册；出现时的淡入也只在这里加。
 pub fn modal_focus_trap<E>(element: E, id: impl Into<ElementId>, container: &FocusHandle) -> AnyElement
 where
     E: gpui_kit::InteractiveElement + gpui_kit::ParentElement + gpui_kit::Styled + gpui_kit::Element + 'static,
 {
     use gpui_kit::base::FocusTrapElement as _;
-    element.focus_trap(id, container).into_any_element()
+    let id: ElementId = id.into();
+    fade_in(ElementId::NamedChild(Arc::new(id.clone()), "enter".into()), element.focus_trap(id, container))
 }
 
 // ---------------------------------------------------------------- 下拉触发按钮
@@ -2436,7 +2323,7 @@ pub fn field_menu_button(id: impl Into<ElementId>) -> gpui_kit::component::butto
     gpui_kit::component::button::Button::new(id).outline().small()
 }
 
-/// 统一的下划线功能标签（页签条里的一项）：高度跟密度的工具条，选中项底边 2px 强调色、文字加重，
+/// 统一的下划线功能标签（页签条里的一项）：高度跟密度的工具条，选中项底边 2px 强调色、正文色加重，
 /// 未选中项弱化、悬停变亮。调用方在返回值上继续追加状态点、计数与点击。
 pub fn underline_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, layout: &Metrics, p: &Palette) -> impl gpui_kit::ParentElement + gpui_kit::StatefulInteractiveElement + gpui_kit::Styled + IntoElement {
     let label = label.into();
@@ -2453,8 +2340,8 @@ pub fn underline_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, a
         .gap(px(Space::XS))
         .text_size(px(TypeScale::SM))
         .border_b_2()
-        .when(active, |this| this.border_color(p.accent).text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD))
-        .when(!active, |this| this.border_color(gpui_kit::transparent_black()).text_color(p.text_muted).hover(|s| s.bg(p.hover).text_color(p.text)))
+        .when(active, |this| this.border_color(p.accent).text_color(p.text).font_weight(FontWeight::SEMIBOLD))
+        .when(!active, |this| this.border_color(gpui_kit::transparent_black()).text_color(p.text_muted).hover(|s| s.text_color(p.text)))
         .child(label)
 }
 
@@ -2486,16 +2373,11 @@ pub fn filter_chip(
         .border_1()
         .text_size(px(TypeScale::XS))
         .when(selected, |this| {
-            this.border_color(p.accent.opacity(0.45))
-                .bg(p.accent_soft)
-                .text_color(p.accent_text)
-                .font_weight(FontWeight::MEDIUM)
+            // 边框只为保持与未选项同尺寸，颜色与浅底一致。
+            this.border_color(p.accent_soft).bg(p.accent_soft).text_color(p.accent_text)
         })
         .when(!selected, |this| {
-            this.border_color(p.line_soft)
-                .bg(if p.dark { p.chrome } else { p.surface })
-                .text_color(p.text_muted)
-                .hover(|style| style.bg(p.hover).text_color(p.text).border_color(p.line))
+            this.border_color(p.line).text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text))
         })
         .when_some(dot, |this, color| this.child(div().size(px(7.)).rounded_full().bg(color)))
         .child(label)
@@ -2676,7 +2558,7 @@ impl BannerTone {
     }
 }
 
-/// 统一提示条，左侧标示严重程度，多行消息的图标与首行对齐。
+/// 统一提示条：语义浅底加同色图标，文字用正文色；多行消息的图标与首行对齐。
 pub fn banner(tone: BannerTone, icon_name: IconName, text: impl Into<SharedString>, action: Option<AnyElement>, p: &Palette) -> gpui_kit::Div {
     banner_with(tone, icon_name, text.into().into_any_element(), action, p)
 }
@@ -2694,8 +2576,6 @@ fn banner_with(tone: BannerTone, icon_name: IconName, text: AnyElement, action: 
         .py(px(Space::MD))
         .rounded(px(Radius::CONTROL))
         .bg(bg)
-        .border_l_2()
-        .border_color(fg)
         .flex()
         .items_start()
         .gap(px(Space::MD))
@@ -2709,20 +2589,35 @@ fn banner_with(tone: BannerTone, icon_name: IconName, text: AnyElement, action: 
     row
 }
 
-/// 统一开关视觉（36×20 圆胶囊轨道 + 16px 纯白圆滑块）。
-pub fn switch_visual(on: bool, p: &Palette) -> AnyElement {
-    div()
-        .flex_none()
-        .w(px(36.))
-        .h(px(20.))
-        .p(px(2.))
-        .rounded_full()
-        .bg(if on { p.accent } else { p.line_strong })
-        .flex()
-        .items_center()
-        .when(on, |this| this.justify_end())
-        .child(div().size(px(16.)).rounded_full().bg(hex(0xffffff)).shadow_sm())
-        .into_any_element()
+/// 统一开关视觉（36×20 圆胶囊轨道 + 16px 纯白圆滑块），切换时滑块短暂滑动。
+/// 滑动状态按最近的带 id 祖先区分：开关必须放在自己的带 id 容器里（各处都是整行可点的开关行）。
+pub fn switch_visual(on: bool, _p: &Palette) -> AnyElement {
+    SwitchVisual { on }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct SwitchVisual {
+    on: bool,
+}
+
+/// 滑块行程：轨道 36 减去滑块 16 与两侧 2px 内边距。
+const SWITCH_TRAVEL: f32 = 16.;
+
+impl RenderOnce for SwitchVisual {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let at = glide("switch-knob", if self.on { SWITCH_TRAVEL } else { 0. }, window, cx);
+        div()
+            .flex_none()
+            .w(px(36.))
+            .h(px(20.))
+            .p(px(2.))
+            .rounded_full()
+            .bg(if self.on { p.accent } else { p.line_strong })
+            .flex()
+            .items_center()
+            .child(div().flex_none().ml(px(at)).size(px(16.)).rounded_full().bg(p.on_accent).shadow_sm())
+    }
 }
 
 /// 统一一体式步进器：`[ - | 数值 | + ]` 合并在一个精致边框容器内。
@@ -3019,9 +2914,333 @@ pub fn form_row(label: impl Into<SharedString>, control: impl IntoElement, p: &P
         .flex_col()
         .gap(px(Space::SM))
         .min_w_0()
-        .child(div().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(label.into()))
+        .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(label.into()))
         .child(control)
         .into_any_element()
+}
+
+// ---------------------------------------------------------------- 页面构件
+
+/// 页面标题栏：可选返回入口、标题、说明与状态标签在左，动作在右。
+/// 宽度不够时动作整组折到下一行，不压住标题，也不被裁掉。
+// 页面在后续任务里接入。
+#[allow(dead_code)]
+#[derive(IntoElement)]
+pub struct PageHeader {
+    id: SharedString,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    leading: Option<AnyElement>,
+    badges: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
+}
+
+#[allow(dead_code)]
+impl PageHeader {
+    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+        Self { id: id.into(), title: title.into(), subtitle: None, leading: None, badges: Vec::new(), actions: Vec::new() }
+    }
+
+    /// 标题下的一行说明（连接、库、数量）；过长时省略，完整文字在提示里。
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// 标题左侧的返回按钮或引擎徽标。
+    pub fn leading(mut self, leading: impl IntoElement) -> Self {
+        self.leading = Some(leading.into_any_element());
+        self
+    }
+
+    /// 标题右侧的环境、只读等状态标签。
+    pub fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badges.push(badge.into_any_element());
+        self
+    }
+
+    /// 右侧动作，按加入顺序排列；主操作最后加。
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.actions.push(action.into_any_element());
+        self
+    }
+}
+
+/// 标题块的最小宽度：窄于它就让动作折行，标题仍读得出来。
+const PAGE_TITLE_MIN_W: f32 = 160.;
+
+impl RenderOnce for PageHeader {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let m = Metrics::of(cx).for_viewport(f32::from(window.viewport_size().width));
+        let part = |name: &str| ElementId::Name(SharedString::from(format!("{}-{name}", self.id)));
+        let mut line = div().min_w_0().flex().items_center().gap(px(Space::MD)).child(
+            div()
+                .id(part("title"))
+                .test_support()
+                .role(gpui_kit::Role::Heading)
+                .aria_label(self.title.clone())
+                .min_w_0()
+                .truncate()
+                .text_size(px(TypeScale::LG))
+                .line_height(px(line_height(TypeScale::LG)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(self.title.clone()),
+        );
+        for badge in self.badges {
+            line = line.child(div().flex_none().child(badge));
+        }
+        let text = div().flex_1().min_w_0().flex().flex_col().gap(px(Space::XXS)).child(line).when_some(self.subtitle, |this, subtitle| {
+            this.child(
+                div()
+                    .id(part("subtitle"))
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    // 不套紧行高：省略需要裁剪，紧行高会把表名里的下划线一起裁掉。
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .tooltip_text(subtitle.clone())
+                    .child(subtitle),
+            )
+        });
+        let actions = (!self.actions.is_empty())
+            .then(|| div().id(part("actions")).test_support().flex_none().max_w_full().flex().flex_wrap().items_center().gap(px(Space::MD)).children(self.actions));
+        div()
+            .id(ElementId::Name(self.id.clone()))
+            .test_support()
+            .flex_none()
+            .w_full()
+            .min_h(px(m.header_h()))
+            .px(px(m.page_pad))
+            .py(px(Space::XS))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(Space::XL))
+            .gap_y(px(Space::MD))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(PAGE_TITLE_MIN_W))
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::MD))
+                    .when_some(self.leading, |this, leading| this.child(div().flex_none().child(leading)))
+                    .child(text),
+            )
+            .children(actions)
+    }
+}
+
+/// 页面工具栏：筛选、搜索与视图切换在左，次要动作在右，放不下时折行。
+// 页面在后续任务里接入。
+#[allow(dead_code)]
+#[derive(IntoElement)]
+pub struct PageToolbar {
+    id: SharedString,
+    label: SharedString,
+    start: Vec<AnyElement>,
+    end: Vec<AnyElement>,
+    divided: bool,
+}
+
+#[allow(dead_code)]
+impl PageToolbar {
+    /// `label` 是读屏用的工具栏名称。
+    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Self { id: id.into(), label: label.into(), start: Vec::new(), end: Vec::new(), divided: false }
+    }
+
+    pub fn start(mut self, item: impl IntoElement) -> Self {
+        self.start.push(item.into_any_element());
+        self
+    }
+
+    pub fn end(mut self, item: impl IntoElement) -> Self {
+        self.end.push(item.into_any_element());
+        self
+    }
+
+    /// 下方直接接表格或列表时画一条分隔线；其余情况靠留白。
+    pub fn divided(mut self) -> Self {
+        self.divided = true;
+        self
+    }
+}
+
+impl RenderOnce for PageToolbar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let m = Metrics::of(cx).for_viewport(f32::from(window.viewport_size().width));
+        let group = |items: Vec<AnyElement>| div().min_w_0().max_w_full().flex().flex_wrap().items_center().gap(px(Space::SM)).children(items);
+        div()
+            .id(ElementId::Name(self.id))
+            .test_support()
+            .role(gpui_kit::Role::Toolbar)
+            .aria_label(self.label)
+            .flex_none()
+            .w_full()
+            .min_h(px(m.toolbar_h()))
+            .px(px(m.page_pad))
+            .py(px(Space::XS))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x(px(Space::LG))
+            .gap_y(px(Space::XS))
+            .when(self.divided, |this| this.border_b_1().border_color(p.line))
+            .child(group(self.start))
+            .when(!self.end.is_empty(), |this| this.child(group(self.end)))
+    }
+}
+
+/// 分组表单里的一项：标签、控件，以及可选的说明与错误。
+// 页面在后续任务里接入。
+#[allow(dead_code)]
+pub struct FormField {
+    id: SharedString,
+    label: SharedString,
+    hint: Option<SharedString>,
+    error: Option<SharedString>,
+    inline: bool,
+    control: AnyElement,
+}
+
+#[allow(dead_code)]
+impl FormField {
+    /// 标签在上、控件在下，用于文本输入。
+    pub fn stacked(id: impl Into<SharedString>, label: impl Into<SharedString>, control: impl IntoElement) -> Self {
+        Self { id: id.into(), label: label.into(), hint: None, error: None, inline: false, control: control.into_any_element() }
+    }
+
+    /// 标签在左、控件在右，用于开关、分段与步进器；放不下时控件折到下一行。
+    pub fn inline(id: impl Into<SharedString>, label: impl Into<SharedString>, control: impl IntoElement) -> Self {
+        Self { inline: true, ..Self::stacked(id, label, control) }
+    }
+
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// 错误同时有图标和文字，不只靠颜色；有错误时说明仍保留。
+    pub fn error(mut self, error: Option<impl Into<SharedString>>) -> Self {
+        self.error = error.map(Into::into);
+        self
+    }
+
+    fn render(self, p: &Palette) -> AnyElement {
+        let error_id = ElementId::Name(SharedString::from(format!("{}-error", self.id)));
+        let note = |text: SharedString| div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(text);
+        let error = self.error.map(|error| {
+            div()
+                .id(error_id)
+                .test_support()
+                .aria_label(error.clone())
+                .flex()
+                .items_start()
+                .gap(px(Space::XS))
+                .text_size(px(TypeScale::XS))
+                .text_color(p.danger)
+                .child(div().flex_none().pt(px(HAIRLINE)).child(icon(IconName::CircleAlert, IconSize::INLINE, p.danger)))
+                .child(div().min_w_0().child(error))
+        });
+        let row = div().id(ElementId::Name(self.id)).test_support().w_full().min_w_0().flex();
+        if self.inline {
+            row.flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_x(px(Space::XL))
+                .gap_y(px(Space::SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(PAGE_TITLE_MIN_W))
+                        .flex()
+                        .flex_col()
+                        .gap(px(Space::XXS))
+                        .child(div().text_size(px(TypeScale::SM)).text_color(p.text).child(self.label))
+                        .children(self.hint.map(note))
+                        .children(error),
+                )
+                .child(div().flex_none().max_w_full().child(self.control))
+                .into_any_element()
+        } else {
+            row.flex_col()
+                .gap(px(Space::SM))
+                .child(form_row(self.label, self.control, p))
+                .children(self.hint.map(note))
+                .children(error)
+                .into_any_element()
+        }
+    }
+}
+
+/// 分组表单：组标题与说明在卡片外，各项放在同一张卡片里，用一条细线分隔。
+// 页面在后续任务里接入。
+#[allow(dead_code)]
+#[derive(IntoElement)]
+pub struct FormSection {
+    id: SharedString,
+    title: SharedString,
+    description: Option<SharedString>,
+    fields: Vec<FormField>,
+}
+
+#[allow(dead_code)]
+impl FormSection {
+    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+        Self { id: id.into(), title: title.into(), description: None, fields: Vec::new() }
+    }
+
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn field(mut self, field: FormField) -> Self {
+        self.fields.push(field);
+        self
+    }
+}
+
+impl RenderOnce for FormSection {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let m = Metrics::of(cx);
+        let mut body = card(&p).w_full().min_w_0().flex().flex_col();
+        for (index, field) in self.fields.into_iter().enumerate() {
+            body = body.child(
+                div()
+                    .px(px(m.card_pad()))
+                    .py(px(m.space(Space::MD)))
+                    .when(index > 0, |this| this.border_t_1().border_color(p.line_soft))
+                    .child(field.render(&p)),
+            );
+        }
+        div()
+            .id(ElementId::Name(self.id))
+            .test_support()
+            .role(gpui_kit::Role::Group)
+            .aria_label(self.title.clone())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(Space::MD))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .child(title(self.title, TypeScale::MD, &p))
+                    .when_some(self.description, |this, text| this.child(muted(text, &p))),
+            )
+            .child(body)
+    }
 }
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -3070,6 +3289,68 @@ mod palette_tests {
                 let ratio = contrast(fg, p.text_selection);
                 assert!(ratio >= 4.5, "{preset:?} {} on selection dark={}: {ratio:.2}", token.scope, p.dark);
             }
+        }
+    }
+
+    /// 四套主题只换点缀、选区与焦点色：底色、文字、线条和状态色在同一明暗下逐项相同，且都是低饱和中性色。
+    #[test]
+    fn themes_share_one_neutral_layer_and_differ_only_in_accents() {
+        let neutral = |p: &Palette| {
+            [
+                p.surface, p.chrome, p.rail, p.raised, p.sunken, p.hover, p.active, p.line, p.line_soft, p.line_strong, p.text, p.text_muted, p.text_faint, p.zebra,
+                p.badge,
+            ]
+        };
+        let status = |p: &Palette| [p.on_accent, p.ok, p.warn, p.danger, p.info, p.ok_soft, p.warn_soft, p.danger_soft, p.scrim, p.scrim_soft];
+        let accents = |p: &Palette| [p.accent, p.accent_hover, p.accent_active, p.accent_soft, p.accent_text, p.selection, p.text_selection];
+        for dark in [false, true] {
+            let base = Palette::for_preset(ThemePreset::Studio, dark);
+            for color in neutral(&base) {
+                let rgba: gpui_kit::Rgba = color.into();
+                let spread = rgba.r.max(rgba.g).max(rgba.b) - rgba.r.min(rgba.g).min(rgba.b);
+                assert!(spread <= 0.05, "dark={dark} 中性层不带明显色相：{rgba:?}");
+            }
+            for (index, preset) in ThemePreset::ALL.into_iter().enumerate() {
+                let p = Palette::for_preset(preset, dark);
+                assert_eq!(neutral(&p), neutral(&base), "{preset:?} dark={dark} 中性层");
+                assert_eq!(status(&p), status(&base), "{preset:?} dark={dark} 状态色");
+                assert_eq!(preset.surface_and_text_hex(dark), ThemePreset::Studio.surface_and_text_hex(dark));
+                let (surface, text) = preset.surface_and_text_hex(dark);
+                assert_eq!((hex(surface), hex(text)), (p.surface, p.text), "编辑器画布与色板同源");
+                for other in ThemePreset::ALL.into_iter().skip(index + 1) {
+                    let q = Palette::for_preset(other, dark);
+                    for (left, right) in accents(&p).into_iter().zip(accents(&q)) {
+                        assert_ne!(left, right, "{preset:?} 与 {other:?} dark={dark} 的点缀层逐项不同");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 选中行的底色是半透明叠色：正文、次要文字、状态色和强调文字叠在上面仍有 4.5:1；
+    /// 主按钮悬停、按下时白字也不掉到门槛以下。
+    #[test]
+    fn selected_rows_and_pressed_buttons_keep_text_readable() {
+        for (preset, p) in all_palettes() {
+            let selected = blend_opaque(p.surface, p.selection);
+            for (name, fg) in [
+                ("text", p.text),
+                ("muted", p.text_muted),
+                ("faint", p.text_faint),
+                ("ok", p.ok),
+                ("warn", p.warn),
+                ("danger", p.danger),
+                ("accent", p.accent_text),
+            ] {
+                let ratio = contrast(fg, selected);
+                assert!(ratio >= 4.5, "{preset:?} {name} on selected row: {ratio:.2} (dark={})", p.dark);
+            }
+            for fill in [p.accent_hover, p.accent_active] {
+                assert!(contrast(p.on_accent, fill) >= 4.5, "{preset:?} dark={}", p.dark);
+            }
+            let track = contrast(p.text_muted, p.badge);
+            assert!(track >= 4.5, "{preset:?} 分段轨道上的未选项：{track:.2} (dark={})", p.dark);
+            assert_ne!(segment_selected_bg(&p), p.badge, "{preset:?} 选中项与轨道可区分");
         }
     }
 
@@ -3149,12 +3430,13 @@ mod palette_tests {
                     && luminance(light.surface) < luminance(light.raised),
                 "{preset:?} 浅色四级表面明度应严格递增：sunken < chrome < surface < raised"
             );
+            // 深色与样稿一致：外壳比内容暗，内容卡片浮在外壳上。
             let dark = Palette::for_preset(preset, true);
             assert!(
-                luminance(dark.sunken) < luminance(dark.surface)
-                    && luminance(dark.surface) < luminance(dark.chrome)
-                    && luminance(dark.chrome) < luminance(dark.raised),
-                "{preset:?} 深色四级表面明度应严格递增：sunken < surface < chrome < raised"
+                luminance(dark.sunken) < luminance(dark.chrome)
+                    && luminance(dark.chrome) < luminance(dark.surface)
+                    && luminance(dark.surface) < luminance(dark.raised),
+                "{preset:?} 深色四级表面明度应严格递增：sunken < chrome < surface < raised"
             );
         }
     }
@@ -3868,14 +4150,14 @@ mod state_tests {
     #[gpui_kit::test]
     fn empty_no_match_and_error_share_one_layout_with_distinct_tones(cx: &mut TestAppContext) {
         for p in [Palette::light(), Palette::dark()] {
-            let data = StateKind::NoData.icon_colors(&p);
-            let no_match = StateKind::NoMatch.icon_colors(&p);
-            let error = StateKind::Error.icon_colors(&p);
-            assert_eq!(data, (p.accent_text, p.accent_soft), "无数据用强调浅底");
-            assert_eq!(no_match, (p.text_muted, p.hover), "无命中用中性底，不报警");
-            assert_eq!(error, (p.danger, p.danger_soft), "错误用危险色");
-            assert_ne!(data.1, no_match.1, "无数据与无命中底色不同");
-            assert_ne!(no_match.1, error.1, "无命中与错误底色不同");
+            let data = StateKind::NoData.icon_color(&p);
+            let no_match = StateKind::NoMatch.icon_color(&p);
+            let error = StateKind::Error.icon_color(&p);
+            assert_eq!(data, p.accent_text, "无数据用强调色");
+            assert_eq!(no_match, p.text_muted, "无命中用中性色，不报警");
+            assert_eq!(error, p.danger, "错误用危险色");
+            assert_ne!(data, no_match, "无数据与无命中色调不同");
+            assert_ne!(no_match, error, "无命中与错误色调不同");
         }
         let mut geometry = Vec::new();
         for (kind, block_id, detail_id) in [
@@ -4256,6 +4538,45 @@ mod control_tests {
         });
     }
 
+    /// 切换主题不留残色：从任意主题切到任意主题，组件库与编辑器配色都与直接启用目标主题时完全相同；
+    /// 同一明暗下组件库的底色、文字与线条四套一致。
+    #[gpui_kit::test]
+    fn switching_themes_leaves_no_colors_from_the_previous_one(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            // 高亮主题没有 PartialEq，按 JSON 比较。
+            let snapshot = |cx: &App| (cx.theme().colors, cx.theme().tokens, serde_json::to_value(&*cx.theme().highlight_theme).expect("highlight theme"));
+            for dark in [false, true] {
+                let mut expected = Vec::new();
+                for preset in ThemePreset::ALL {
+                    set_theme_preset(preset, cx);
+                    apply_theme(dark, cx);
+                    expected.push(snapshot(cx));
+                }
+                for from in ThemePreset::ALL {
+                    for (index, to) in ThemePreset::ALL.into_iter().enumerate() {
+                        for from_dark in [false, true] {
+                            apply_theme(from_dark, cx);
+                            set_theme_preset(from, cx);
+                            apply_theme(dark, cx);
+                            set_theme_preset(to, cx);
+                            assert!(snapshot(cx) == expected[index], "{from:?}(dark={from_dark}) → {to:?}(dark={dark}) 残留旧配色");
+                            let p = Palette::for_preset(to, dark);
+                            let c = &cx.theme().colors;
+                            assert_eq!((c.background, c.table, c.table_head, c.popover, c.sidebar), (p.surface, p.surface, p.surface, p.raised, p.chrome));
+                            assert_eq!((c.foreground, c.border, c.input, c.scrollbar_thumb), (p.text, p.line, p.line_strong, p.line_strong));
+                            assert_eq!((c.primary, c.button_primary, c.ring, c.drag_border, c.progress_bar), (p.accent, p.accent, p.accent_text, p.accent, p.accent));
+                            assert_eq!((c.button_danger, c.button_danger_foreground), (p.danger, p.on_danger()));
+                            assert_eq!(cx.theme().highlight_theme.style.editor_background, Some(p.surface));
+                            assert_eq!(cx.theme().highlight_theme.style.editor_foreground, Some(p.text));
+                        }
+                    }
+                }
+            }
+            set_theme_preset(ThemePreset::Studio, cx);
+        });
+    }
+
     /// 自有 SQL 配色：4 套 `ThemePreset` × 浅/深模式下的每种记号都在对应工作区底色上满足 WCAG AA 4.5:1。
     #[test]
     fn sql_token_colors_meet_wcag_aa_on_every_editor_background() {
@@ -4532,6 +4853,239 @@ mod control_tests {
     }
 }
 
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Bounds, Pixels, Point, Render, TestAppContext, WindowBounds, WindowOptions};
+
+    const LONG_TITLE: &str = "customer_orders_archive_with_a_very_long_name_that_cannot_fit";
+
+    #[derive(Default)]
+    struct PageProbe {
+        clicks: usize,
+        on: bool,
+        failed: bool,
+    }
+
+    impl Render for PageProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::of(cx);
+            let m = Metrics::of(cx);
+            let count = |id: &'static str, cx: &mut Context<Self>| {
+                secondary_button(id, None, "Export selected rows", cx.listener(|this: &mut Self, _, _, cx| {
+                    this.clicks += 1;
+                    cx.notify();
+                }))
+            };
+            let header = PageHeader::new("page", LONG_TITLE)
+                .subtitle("shop-main / main / customer_orders_archive_with_a_very_long_name_that_cannot_fit")
+                .leading(icon_button("page-back", IconName::ChevronLeft, "Back", |_, _, _| {}))
+                .badge(env_tag("prod", "PROD", &p))
+                .action(count("page-export", cx))
+                .action(primary_button("page-save", Some(IconName::Check), "Save changes", |_, _, _| {}));
+            let toolbar = PageToolbar::new("tools", "Table tools")
+                .start(segmented_sized(
+                    vec![("seg-a".into(), "Columns".into(), true, click(|_, _, _| {})), ("seg-b".into(), "Indexes".into(), false, click(|_, _, _| {}))],
+                    &p,
+                    m.control_h,
+                ))
+                .start(count("tools-filter", cx))
+                .end(count("tools-refresh", cx))
+                .end(count("tools-more", cx))
+                .divided();
+            let toggle = interactive(div().id("switch"), &p, false).test_support().child(switch_visual(self.on, &p)).on_click(cx.listener(|this: &mut Self, _, _, cx| {
+                this.on = !this.on;
+                cx.notify();
+            }));
+            let form = FormSection::new("form", "Connection")
+                .description("Used the next time this connection opens.")
+                .field(
+                    FormField::stacked("form-host", "Host", div().id("host-control").test_support().w_full().h(px(m.control_h)))
+                        .hint("Host name or address")
+                        .error(self.failed.then_some("Host is required")),
+                )
+                .field(FormField::inline("form-tls", "Use TLS", toggle).hint("Encrypts traffic to the server"));
+            div().id("root").test_support().size_full().bg(p.surface).text_color(p.text).flex().flex_col().child(header).child(toolbar).child(form)
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, width: f32, dark: bool, metrics: Metrics) -> (gpui_kit::AnyWindowHandle, Entity<PageProbe>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme(dark, cx);
+            metrics.publish(cx);
+            let bounds = Bounds { origin: Point::default(), size: gpui_kit::size(px(width), px(900.)) };
+            gpui_kit::open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, cx, |_, cx| cx.new(|_| PageProbe::default()))
+                .expect("page window")
+        })
+    }
+
+    fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+        a.left() + px(0.5) < b.right() && b.left() + px(0.5) < a.right() && a.top() + px(0.5) < b.bottom() && b.top() + px(0.5) < a.bottom()
+    }
+
+    /// 标题栏、工具栏和分组表单在四档宽度、三档密度、深浅色下都不越界、不互相压住，窄屏折行后动作仍可点。
+    #[gpui_kit::test]
+    fn page_parts_wrap_inside_every_width_and_density(cx: &mut TestAppContext) {
+        for width in [360., 640., 760., 900., 1360.] {
+            for metrics in [Metrics::compact(), Metrics::standard(), Metrics::relaxed()] {
+                for dark in [false, true] {
+                    let (window, view) = open(cx, width, dark, metrics);
+                    let note = format!("{width} row_h={} dark={dark}", metrics.row_h);
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        let ids = [
+                            "page", "page-title", "page-subtitle", "page-back", "page-export", "page-save", "tools", "seg-a", "tools-filter", "tools-refresh", "tools-more", "form",
+                            "form-host", "host-control", "form-tls", "switch",
+                        ];
+                        for id in ids {
+                            let bounds = window.find(id).bounds();
+                            assert!(f32::from(bounds.left()) >= -0.5 && f32::from(bounds.right()) <= width + 0.5, "{note}: {id} 越出窗口 {bounds:?}");
+                            assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.), "{note}: {id} 没有尺寸");
+                        }
+                        let of = |window: &mut Window, id: &'static str| window.find(id).bounds();
+                        for (left, right) in [
+                            ("page-title", "page-export"),
+                            ("page-subtitle", "page-export"),
+                            ("page-export", "page-save"),
+                            ("tools-filter", "tools-refresh"),
+                            ("page", "tools"),
+                            ("tools", "form"),
+                            ("form-host", "form-tls"),
+                        ] {
+                            assert!(!overlap(of(window, left), of(window, right)), "{note}: {left} 与 {right} 重叠");
+                        }
+                        assert!(f32::from(of(window, "page").size.height) >= metrics.header_h() - 0.5, "{note}: 标题栏高度跟密度");
+                        assert_eq!(window.find("page-title").label(), Some(LONG_TITLE), "{note}: 省略后仍能读到完整标题");
+                        assert_eq!(window.find("tools").role(), Some(gpui_kit::Role::Toolbar));
+                        assert_eq!(window.find("form").role(), Some(gpui_kit::Role::Group));
+                        window.click("page-export", cx);
+                        window.click("tools-more", cx);
+                    })
+                    .unwrap();
+                    assert_eq!(cx.update(|cx| view.read(cx).clicks), 2, "{note}: 动作可点");
+                }
+            }
+        }
+    }
+
+    /// 表单错误以文字给出，没有错误时不占位。
+    #[gpui_kit::test]
+    fn form_errors_are_spelled_out_next_to_the_field(cx: &mut TestAppContext) {
+        let (window, view) = open(cx, 900., false, Metrics::compact());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("form-host-error").is_none());
+            view.update(cx, |probe, cx| {
+                probe.failed = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let error = window.find("form-host-error");
+            assert_eq!(error.label(), Some("Host is required"));
+            assert!(error.bounds().top() >= window.find("host-control").bounds().bottom(), "错误在控件下方");
+        })
+        .unwrap();
+    }
+
+    fn knob_offset(window: &mut Window) -> f32 {
+        let track = window.find("switch").bounds();
+        let knob = window
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                let scale = window.scale_factor();
+                let (w, h) = (quad.bounds.size.width.as_f32() / scale, quad.bounds.size.height.as_f32() / scale);
+                (w - 16.).abs() < 0.5 && (h - 16.).abs() < 0.5
+            })
+            .map(|quad| quad.bounds.origin.x.as_f32() / window.scale_factor())
+            .next_back()
+            .expect("开关滑块");
+        knob - f32::from(track.left())
+    }
+
+    /// 开关滑块：默认短暂滑动后停在终点；系统减弱动态时第一帧就在终点。
+    #[gpui_kit::test]
+    fn the_switch_glides_unless_motion_is_reduced(cx: &mut TestAppContext) {
+        for reduce in [false, true] {
+            let (window, _) = open(cx, 900., false, Metrics::compact());
+            cx.update(|cx| cx.set_reduce_motion(reduce));
+            let first = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!((knob_offset(window) - 2.).abs() < 0.6, "关闭时在左端");
+                    window.click("switch", cx);
+                    window.render_frame(cx);
+                    knob_offset(window)
+                })
+                .unwrap();
+            if reduce {
+                assert!((first - 18.).abs() < 0.6, "减弱动态时直接到位：{first}");
+            } else {
+                assert!(first < 10., "正常情况下从原位开始滑动：{first}");
+            }
+            cx.executor().advance_clock(Motion::FAST * 2);
+            let settled = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    knob_offset(window)
+                })
+                .unwrap();
+            assert!((settled - 18.).abs() < 0.6, "reduce={reduce} 停在右端：{settled}");
+        }
+    }
+
+    struct FadeProbe;
+
+    impl Render for FadeProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::of(cx);
+            let panel = popover_surface(&p).id("panel").test_support().w(px(200.)).h(px(80.));
+            div().size_full().child(fade_in("panel-enter", panel))
+        }
+    }
+
+    /// 弹层淡入只改不透明度：第一帧几何就位、已经可见，时限内到达终态；减弱动态时第一帧即终态。
+    #[gpui_kit::test]
+    fn popovers_fade_in_without_moving_and_respect_reduced_motion(cx: &mut TestAppContext) {
+        for reduce in [false, true] {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                apply_theme(false, cx);
+                cx.set_reduce_motion(reduce);
+            });
+            let raised = Palette::light().raised;
+            let (window, _) = cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| FadeProbe)).expect("fade window"));
+            let frame = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let alpha = window
+                        .painted_quads()
+                        .iter()
+                        .filter_map(|quad| quad.background.as_solid())
+                        .filter(|color| (color.l - raised.l).abs() < 0.001 && color.a > 0.)
+                        .map(|color| color.a)
+                        .next_back()
+                        .expect("弹层底色");
+                    (window.find("panel").bounds(), alpha)
+                })
+                .unwrap()
+            };
+            let (first_bounds, first_alpha) = frame(cx);
+            if reduce {
+                assert!(first_alpha > 0.99, "减弱动态时直接显示：{first_alpha}");
+            } else {
+                assert!((Motion::ENTER_OPACITY - 0.01..0.99).contains(&first_alpha), "第一帧已可见但仍在淡入：{first_alpha}");
+            }
+            cx.executor().advance_clock(Motion::FAST * 2);
+            let (bounds, alpha) = frame(cx);
+            assert!(alpha > 0.99, "reduce={reduce} 淡入结束：{alpha}");
+            assert_eq!(bounds, first_bounds, "淡入不改变位置与尺寸");
+        }
+    }
+}
 
 /// 关键信息（表名、完整路径、连接地址等）点一下就复制。悬停时出现复制图标，
 /// 复制后图标变成对勾约 1.5 秒；状态挂在元素上，调用方不用自己记。

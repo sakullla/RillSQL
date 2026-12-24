@@ -1735,8 +1735,8 @@ impl SqlEditor {
             .justify_end()
             .gap(px(14.))
             .border_t_1()
-            .border_color(p.line)
-            .bg(p.chrome)
+            .border_color(p.line_soft)
+            .bg(p.surface)
             .text_size(px(TypeScale::XS))
             .text_color(p.text_faint)
             .children(selection.map(|text| div().id("sql-editor-selection")
@@ -1962,18 +1962,13 @@ impl SqlEditor {
     /// 签名提示浮层：贴在光标上方，不压住下方的补全弹层；还没有光标几何时不显示。
     fn signature_popup(&self, hint: &SignatureHint, cx: &App) -> gpui_kit::AnyElement {
         let p = Palette::of(cx);
-        let mut row = div()
+        let mut row = crate::ui::kit::popover_surface(&p)
             .id("sql-signature")
             .flex()
             .flex_wrap()
             .max_w(px(520.))
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(Radius::PANEL))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.raised)
-            .shadow_md()
             .text_size(px(TypeScale::SM))
             .text_color(p.text_muted)
             .font_family(cx.theme().mono_font_family.clone())
@@ -2880,7 +2875,12 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(editor.read(cx).font_size(), 20, "渲染帧后字号仍是设置值");
             assert_eq!(editor.read(cx).theme(), "linen", "旧版 warm 平滑迁移至 linen 联动预设");
-            assert_ne!(editor.read(cx).theme_colors(false), settings::editor_theme_colors("auto", false));
+            let light = Palette::for_preset(crate::ui::kit::ThemePreset::Linen, false);
+            let dark = Palette::for_preset(crate::ui::kit::ThemePreset::Linen, true);
+            for (is_dark, p) in [(false, light), (true, dark)] {
+                let (background, foreground) = editor.read(cx).theme_colors(is_dark);
+                assert_eq!((gpui_kit::Hsla::from(rgb(background)), gpui_kit::Hsla::from(rgb(foreground))), (p.surface, p.text), "编辑器画布与色板同源");
+            }
             editor.update(cx, |editor, _| editor.set_font_size(999));
             assert_eq!(editor.read(cx).font_size(), 24, "字号按设置范围归一");
         });

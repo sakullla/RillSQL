@@ -653,7 +653,7 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(Radius::CONTROL))
-        .bg(p.sunken);
+        .bg(p.badge);
     for format in choices.iter().copied().filter(|_| choices.len() > 1) {
         let selected = viewer.format() == format;
         let target = entity.clone();
@@ -668,17 +668,17 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
                 .h(px((metrics.control_h - 4.).max(22.)))
                 .flex()
                 .items_center()
-                .rounded(px(Radius::CONTROL))
+                .rounded(px(Radius::TAG))
                 .text_size(px(TypeScale::SM))
                 .when(selected, |this| {
-                    this.bg(if p.dark { p.raised } else { p.surface })
-                        .text_color(p.accent_text)
+                    this.bg(kit::segment_selected_bg(p))
+                        .text_color(p.text)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .shadow_sm()
+                        .shadow_xs()
                 })
                 .when(!selected, |this| {
                     this.text_color(p.text_muted)
-                        .hover(|style| style.bg(p.hover).text_color(p.text))
+                        .hover(|style| style.bg(p.active).text_color(p.text))
                 })
                 .child(label)
                 .on_click(move |_, window, cx| {
@@ -715,7 +715,7 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
                 .p(px(2.))
                 .gap(px(2.))
                 .rounded(px(Radius::CONTROL))
-                .bg(p.sunken)
+                .bg(p.badge)
                 .child(mode_chip(entity, viewer, p, false))
                 .child(mode_chip(entity, viewer, p, true)),
         );
@@ -804,7 +804,7 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
         .gap(px(Space::SM))
         .border_b_1()
         .border_color(p.line)
-        .bg(p.chrome)
+        .bg(p.surface)
         .children(header)
         .child(
             // 窄栏里放不下时整组折到下一行（左边看什么、右边做什么），不会互相压住。
@@ -828,13 +828,13 @@ fn mode_chip(entity: &Entity<FormatViewer>, viewer: &FormatViewer, p: &Palette, 
         .h(px(22.))
         .flex()
         .items_center()
-        .rounded(px(Radius::CONTROL))
+        .rounded(px(Radius::TAG))
         .text_size(px(TypeScale::SM))
         .when(selected, |this| {
-            this.bg(if p.dark { p.raised } else { p.surface })
+            this.bg(kit::segment_selected_bg(p))
                 .text_color(p.text)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .shadow_sm()
+                .shadow_xs()
         })
         .when(!selected, |this| {
             this.text_color(p.text_muted)

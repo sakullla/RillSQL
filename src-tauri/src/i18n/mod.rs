@@ -2795,15 +2795,15 @@ dict! {
     "structure.execute.implicitCommit" => "这些结构语句触发了隐式提交：此前未提交的修改已经结束，不能再通过回滚撤销。", "These structure statements triggered an implicit commit: earlier uncommitted changes are finished and can no longer be rolled back.";
     // UI/UX Redesign (2026-12-07): Theme presets, studio chrome, query ergonomics, grid copy/stats, welcome & secondary views
     "shell.settings.themePreset" => "主题风格", "Theme preset";
-    "shell.settings.themePresetHint" => "联动界面色板、编辑器底色与 SQL 语法高亮", "Synchronizes UI surfaces, editor canvas, and SQL syntax colors";
+    "shell.settings.themePresetHint" => "更换按钮、选中、焦点和 SQL 关键字的颜色，底色与文字不变", "Changes button, selection, focus and SQL keyword colors. Backgrounds and text stay the same";
     "shell.settings.themePresetStudio" => "极简工作室", "Studio";
-    "shell.settings.themePresetStudioDesc" => "中性微灰瓷白与午夜炭墨，现代靛蓝主色", "Neutral ceramic & midnight charcoal with modern indigo";
+    "shell.settings.themePresetStudioDesc" => "靛蓝点缀", "Indigo accent";
     "shell.settings.themePresetLinen" => "暖纸炭墨", "Warm Linen";
-    "shell.settings.themePresetLinenDesc" => "低蓝光暖米纸面与温润深炭，松石青主色", "Low-blue warm paper & charcoal with pine teal";
+    "shell.settings.themePresetLinenDesc" => "松石青点缀", "Teal accent";
     "shell.settings.themePresetMist" => "冷雾石板", "Slate Mist";
-    "shell.settings.themePresetMistDesc" => "冷雾石板灰与深海石板黑，海洋青主色", "Cool slate mist & deep ocean with ocean cyan";
+    "shell.settings.themePresetMistDesc" => "海洋青点缀", "Ocean cyan accent";
     "shell.settings.themePresetPine" => "森墨青玉", "Forest Pine";
-    "shell.settings.themePresetPineDesc" => "柔玉白与深松炭黑，翡翠绿主色", "Soft jade & deep pine with forest emerald";
+    "shell.settings.themePresetPineDesc" => "翡翠绿点缀", "Emerald accent";
     "shell.settings.editorPreview" => "实时 SQL 预览", "Live SQL preview";
     "shell.nav.backToWorkspace" => "返回工作台", "Back to workbench";
     "shell.nav.footerNav" => "全局导航", "Global navigation";

@@ -903,15 +903,23 @@ mod tests {
         assert_eq!(null_display("empty"), "");
         assert_eq!(null_display("N"), "\\N");
         assert_eq!(null_display("bogus"), "NULL");
+        // 四套主题的画布底色与文字相同，旧值映射要看主题本身和点缀色才分得出来。
+        let accent = |theme: &str| crate::ui::kit::Palette::for_preset(crate::ui::kit::ThemePreset::parse(theme), false).accent;
+        for (saved, expected) in [("auto", "studio"), ("contrast", "studio"), ("mono", "studio"), ("warm", "linen"), ("cool", "mist"), ("pine", "pine"), ("NEON", "studio")] {
+            assert_eq!(normalize_editor_theme(saved), expected, "{saved} 映射到 {expected}");
+            assert_eq!(accent(saved), accent(expected), "{saved} 的点缀色与 {expected} 一致");
+        }
+        let presets = ["studio", "linen", "mist", "pine"];
+        for (index, left) in presets.iter().enumerate() {
+            for right in &presets[index + 1..] {
+                assert_ne!(accent(left), accent(right), "{left} 与 {right} 的点缀色不同");
+            }
+        }
         let studio = editor_theme_colors("studio", false);
-        assert_eq!(editor_theme_colors("auto", false), studio, "旧值 auto 平滑映射到 studio");
-        assert_eq!(editor_theme_colors("warm", false), editor_theme_colors("linen", false), "旧值 warm 平滑映射到 linen");
-        assert_eq!(editor_theme_colors("cool", false), editor_theme_colors("mist", false), "旧值 cool 平滑映射到 mist");
-        assert_ne!(studio, editor_theme_colors("linen", false));
-        assert_ne!(studio, editor_theme_colors("mist", false));
-        assert_ne!(studio, editor_theme_colors("pine", false));
+        assert_eq!(studio, editor_theme_colors("linen", false), "四套主题共用中性画布");
+        assert_eq!(studio, editor_theme_colors("mist", false));
+        assert_eq!(studio, editor_theme_colors("pine", false));
         assert_ne!(studio, editor_theme_colors("studio", true));
-        assert_eq!(editor_theme_colors("NEON", false), studio, "未知档位归一为 studio");
         assert_ne!(editor_theme_colors("linen", false), editor_theme_colors("linen", true));
     }
 

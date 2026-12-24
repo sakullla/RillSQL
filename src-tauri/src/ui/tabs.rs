@@ -36,7 +36,7 @@ pub enum TabStyle {
     /// 面板内结果子页签（查询结果、固定结果、消息日志）：底线指示条，贴合内容区。
     #[default]
     Panel,
-    /// 标题栏里的工作区页签：激活项衔接工作面，左缘细色条标明连接环境。
+    /// 标题栏里的工作区页签：激活项是一张与内容同色的圆角卡片，生产与测试连接在左缘有细色条。
     Workspace,
 }
 
@@ -204,18 +204,8 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     let resolved_env = spec.resolve_env_tint(p);
     let env_color = resolved_env.map(|(fg, _)| fg);
     let is_prod = resolved_env.is_some_and(|(_, prod)| prod);
-    let tone = match (spec.active, spec.style) {
-        (true, TabStyle::Panel) => p.accent_text,
-        (true, TabStyle::Workspace) => p.text,
-        (false, _) => p.text_muted,
-    };
-    let icon_tone = if spec.active {
-        env_color.unwrap_or(p.accent_text)
-    } else if is_prod {
-        p.danger.opacity(0.8)
-    } else {
-        p.text_muted
-    };
+    let tone = if spec.active { p.text } else { p.text_muted };
+    let icon_tone = if is_prod { p.danger } else { p.text_muted };
     let weight = if spec.active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
     // 图标与转圈占同一个方形槽位，页签在运行/空闲之间切换时标题不左右跳。
     let slot = |child: AnyElement| {
@@ -238,13 +228,13 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         slot(kit::icon(spec.icon, IconSize::CONTROL, icon_tone).into_any_element())
     };
     let workspace = spec.style == TabStyle::Workspace;
-    // 面板页签用底线表示选中，工作区的激活线在上方，左侧色条仅表示环境。
+    // 面板页签用底线表示选中；工作区页签的左缘色条只提醒需要留意的环境（生产、测试），
+    // 开发与本地连接不画，环境名在提示与上下文栏里。
     let mark_color = if workspace {
-        env_color.map(|color| if spec.active { color } else { color.opacity(0.6) })
+        env_color.filter(|color| *color == p.danger || *color == p.warn)
     } else {
         spec.active.then_some(p.accent)
     };
-    let danger_tab = workspace && is_prod;
     kit::interactive_states(div().id(ElementId::Name(spec.id.clone())), p, false)
         .test_support()
         .role(gpui_kit::Role::Tab)
@@ -254,7 +244,9 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .group("tab")
         .relative()
         .flex_none()
-        .h_full()
+        .when(!workspace, |this| this.h_full())
+        // 工作区页签上下留白，激活卡片才浮在标题栏里，不顶满整条。
+        .when(workspace, |this| this.self_stretch().my(px(Space::XS)).rounded(px(Radius::CONTROL)).border_1().border_color(gpui_kit::transparent_black()))
         .min_w(px(TAB_MIN_W))
         .max_w(px(TAB_MAX_W))
         .pl(px(TAB_PAD_L))
@@ -262,26 +254,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .flex()
         .items_center()
         .gap(px(TAB_GAP))
-        .when(workspace && spec.active, |this| {
-            this.bg(p.surface)
-                .text_color(p.text)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top_0()
-                        .h(px(TAB_MARK_H))
-                        .bg(if danger_tab { p.danger } else { p.accent }),
-                )
-        })
-        .when(workspace && !spec.active, |this| {
-            this.child(
-                div().absolute().right_0().top(px(Space::LG)).bottom(px(Space::LG))
-                    .w(px(1.)).bg(p.line),
-            )
-        })
-        .when(!workspace && spec.active, |this| this.bg(p.accent_soft).text_color(p.accent_text))
+        .when(workspace && spec.active, |this| this.bg(p.surface).border_color(p.line))
         .when(!spec.active, |this| {
             this.text_color(p.text_muted)
                 .hover(|style| style.bg(p.hover).text_color(p.text))
@@ -294,7 +267,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
                 .rounded(px(Radius::TAG))
                 .bg(color);
             this.child(if workspace {
-                mark.left(px(Space::XXS)).top(px(Space::SM)).bottom(px(Space::SM)).w(px(TAB_MARK_H))
+                mark.left(px(Space::XS)).top(px(Space::SM)).bottom(px(Space::SM)).w(px(TAB_MARK_H))
             } else {
                 mark.left(px(Space::MD)).right(px(Space::MD)).bottom_0().h(px(TAB_MARK_H))
             })
@@ -467,6 +440,14 @@ pub fn tab_strip(
     tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, Some(layout.tabs_h), p)
 }
 
+/// 溢出一侧淡出带的宽度。
+const OVERFLOW_FADE_W: f32 = 24.;
+
+/// 从边缘的底色淡到透明；`angle` 90 为从左向右，270 为从右向左。
+fn overflow_fade(angle: f32, backdrop: gpui_kit::Hsla) -> gpui_kit::Background {
+    gpui_kit::linear_gradient(angle, gpui_kit::linear_color_stop(backdrop, 0.), gpui_kit::linear_color_stop(backdrop.opacity(0.), 1.))
+}
+
 /// 页签列表当前是否向左侧或右侧溢出，用于展示溢出提示。
 pub fn tab_overflow(scroll: &gpui_kit::ScrollHandle) -> (bool, bool) {
     let max_x = f32::from(scroll.max_offset().x);
@@ -529,6 +510,8 @@ fn tab_strip_inner(
         list = list.child(tab);
     }
     let (overflow_left, overflow_right) = tab_overflow(scroll);
+    // 溢出一侧淡出到页签条自己的底色：标题栏是外壳色，面板页签条是内容色。
+    let backdrop = if panel_height.is_some() { p.surface } else { p.chrome };
     let list_wrap = div()
         .relative()
         .flex()
@@ -546,10 +529,8 @@ fn tab_strip_inner(
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .w(px(14.))
-                    .bg(p.chrome.opacity(0.85))
-                    .border_l_2()
-                    .border_color(p.accent.opacity(0.75)),
+                    .w(px(OVERFLOW_FADE_W))
+                    .bg(overflow_fade(90., backdrop)),
             )
         })
         .when(overflow_right, |this| {
@@ -561,10 +542,8 @@ fn tab_strip_inner(
                     .top_0()
                     .bottom_0()
                     .right_0()
-                    .w(px(14.))
-                    .bg(p.chrome.opacity(0.85))
-                    .border_r_2()
-                    .border_color(p.accent.opacity(0.75)),
+                    .w(px(OVERFLOW_FADE_W))
+                    .bg(overflow_fade(270., backdrop)),
             )
         });
     let mut trailing = div().h_full().flex_none().flex().items_center().gap(px(Space::XXS)).px(px(Space::XS));
