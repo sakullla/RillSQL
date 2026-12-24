@@ -791,8 +791,10 @@ impl Workbench {
                     .items_center()
                     .gap(px(Space::SM))
                     .rounded(px(Radius::CONTROL))
-                    .when(selected, |this| {
-                        this.bg(p.selection).child(
+                    .when(selected, |this| this.bg(p.selection))
+                    // 侧栏里的选中行只用浅底；命令面板另有左侧色条。
+                    .when(selected && kind != SearchSlotKind::Sidebar, |this| {
+                        this.child(
                             div()
                                 .absolute()
                                 .left_0()

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::app::shell::jobs::{self, apply_done, job_request};
+use crate::app::model::ObjectTarget;
 use crate::app::shell::menus::{menu_items, MenuPlace, MenuTarget, NavKey};
 use crate::app::views::connections::{sample_draft, with_tls_ssh, Secrets};
 use crate::app::views::history::{HistorySection, ListPhase};
@@ -460,7 +461,7 @@ fn six_menus_keyboard_and_close_guard_stay_on_one_command_layer() {
             MenuPlace::HistoryEntry => MenuTarget::Run,
             // 分组菜单由模型用 with_items 现算，不在这份通用表里。
             MenuPlace::ExplorerGroup => MenuTarget::Connection,
-            MenuPlace::Results => MenuTarget::QueryTab,
+            MenuPlace::Results | MenuPlace::App => MenuTarget::QueryTab,
         };
         let items = menu_items(place, target);
         assert!(!items.is_empty(), "{place:?}");
@@ -1790,7 +1791,7 @@ fn structure_row_actions_stay_inside_the_real_content_column(cx: &mut gpui_kit::
             if width > 640. {
                 assert!(content_width < viewport - 1., "{note}: 停靠侧栏时内容宽应小于窗口视口宽 {viewport}");
             } else {
-                assert!((content_width + super::layout::RAIL_WIDTH as f32 - viewport).abs() < 0.5, "{note}: 覆盖侧栏不占内容宽，只扣导航栏（视口 {viewport}）");
+                assert!((content_width + 2. * super::layout::CARD_GUTTER as f32 - viewport).abs() < 0.5, "{note}: 覆盖侧栏不占内容宽，只扣卡片留白（视口 {viewport}）");
             }
             let row_right = f32::from(row.origin.x + row.size.width);
             let body_right = f32::from(body.origin.x + body.size.width);
@@ -4904,7 +4905,7 @@ fn update_offer_routes_to_the_card_and_respects_the_install_gate() {
 /// 历史页的四种非正常状态必须彼此可区分：读取中给骨架，失败给原因与重试，
 /// 无数据与无命中用不同的标题和不同的主操作；主操作沿用 kit 的 38px 缩进。
 /// 两页的分栏阈值都按内容宽度判断，而不是窗口宽度：同一个 900 宽窗口，
-/// 侧栏收起时内容 856（并排），侧栏停靠时内容 608（堆叠）。这样侧栏开合的
+/// 侧栏收起时内容 884（并排），侧栏停靠时内容 644（堆叠）。这样侧栏开合的
 /// 结果与"页面还剩多少可写宽度"一致，不会按窗口宽度给出错误的并排。
 #[gpui_kit::test]
 fn settings_and_history_breakpoints_follow_content_width(cx: &mut gpui_kit::TestAppContext) {
@@ -4912,10 +4913,10 @@ fn settings_and_history_breakpoints_follow_content_width(cx: &mut gpui_kit::Test
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for (width, content, side_by_side, stacks) in [
-        (1360f32, 1068, true, false),
-        (900f32, 856, true, false),
-        (760f32, 716, false, true),
-        (640f32, 596, false, true),
+        (1360f32, 1104, true, false),
+        (900f32, 884, true, false),
+        (760f32, 744, false, true),
+        (640f32, 624, false, true),
     ] {
         let (window, view) = open_workbench_sized(cx, services_at(&dir), false, width, 800.);
         cx.update_window(window, |_, window, cx| {
@@ -6225,13 +6226,13 @@ fn low_frequency_navigation_moves_to_the_palette_with_context() {
     assert_eq!(model.shell.focus, crate::app::FocusTarget::Grid, "返回工作项要回到它自己的焦点");
     assert_eq!(model.active_tab, active);
 
-    // 固定活动栏只剩四个入口，其余仍然能从命令面板到达。
-    for id in crate::app::model::RAIL_TOP.iter().chain(crate::app::model::RAIL_BOTTOM.iter()) {
+    // 侧栏的切换项与底部入口都能派发，其余仍然能从命令面板到达。
+    for id in ["sidebar-section:objects", "sidebar-section:queries", "sidebar-section:history"].iter().chain(crate::app::model::SIDEBAR_FOOTER.iter()) {
         assert!(model.dispatch(id).is_some(), "{id}");
     }
     for id in ["compare", "open-exchange", "help"] {
         assert!(model.palette_entries().iter().any(|entry| entry.id == id), "{id} 应留在命令面板");
-        assert!(!crate::app::model::RAIL_TOP.contains(&id) && !crate::app::model::RAIL_BOTTOM.contains(&id));
+        assert!(!crate::app::model::SIDEBAR_FOOTER.contains(&id));
     }
 }
 
@@ -6433,7 +6434,7 @@ fn grid_menu_compare_carries_the_displayed_table_not_the_tree_row(cx: &mut gpui_
 }
 
 #[gpui_kit::test]
-fn narrow_window_keeps_the_four_entry_rail_and_low_frequency_commands(cx: &mut gpui_kit::TestAppContext) {
+fn narrow_window_keeps_every_sidebar_entry_and_low_frequency_commands(cx: &mut gpui_kit::TestAppContext) {
     cx.executor().allow_parking();
     let dir = std::env::temp_dir().join(format!("rillsql-shell-rail-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -6449,29 +6450,29 @@ fn narrow_window_keeps_the_four_entry_rail_and_low_frequency_commands(cx: &mut g
         view.update(cx, |view, _| {
             view.model.set_width(640);
             assert_eq!(
-                view.model.painted().activity_width,
-                super::layout::RAIL_WIDTH,
-                "左侧只占导航栏宽度"
+                view.model.painted().gutter_width,
+                super::layout::CARD_GUTTER * 2,
+                "收起侧栏后左侧只留卡片留白"
             );
             assert!(view.model.painted().occupied_width() <= 640);
         });
     });
     cx.update_window(window, |_, window, _| {
-        assert!(window.find("activity-rail").visible(), "窄窗口也保留左侧导航栏");
-        let expected: Vec<String> = crate::app::model::RAIL_TOP
-            .iter()
-            .chain(crate::app::model::RAIL_BOTTOM.iter())
-            .map(|id| format!("cmd-{id}"))
-            .collect();
-        assert_eq!(
-            expected,
-            ["cmd-activity-workspace", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"]
-        );
-        for id in ["cmd-activity-workspace", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
-            assert!(window.try_find(id).is_some(), "{id} 在 640×900 仍要可达");
+        assert!(window.try_find("sidebar").is_none(), "窄窗口启动时侧栏收起");
+        for id in ["top-sidebar", "top-menu", "top-search"] {
+            assert!(window.find(id).visible(), "{id} 在侧栏收起时仍要可达");
         }
         for gone in ["cmd-compare", "cmd-open-exchange", "cmd-help"] {
             assert!(window.try_find(gone).is_none(), "{gone} 不再是固定入口");
+        }
+    })
+    .unwrap();
+    // 展开后，搜索、三个切换项、新建连接、连接管理、明暗切换与设置都在。
+    cx.update_window(window, |_, window, cx| {
+        window.click("top-sidebar", cx);
+        window.render_frame(cx);
+        for id in ["sidebar-palette", "sidebar-tab-objects", "sidebar-tab-queries", "sidebar-tab-history", "explorer-add", "cmd-activity-connections", "top-theme", "cmd-activity-settings"] {
+            assert!(window.find(id).visible(), "{id} 在 640×900 仍要可达");
         }
     })
     .unwrap();
@@ -7683,7 +7684,7 @@ fn display_matrix_keeps_primary_controls_visible_and_unoverlapped(cx: &mut gpui_
                 assert!(bottom <= height + 0.5, "{width}: {label} 下方越界 {bottom}");
             };
 
-            for id in ["toolbar", "activity-rail", "tabs", "tab-new", "context-bar", "workbench-content", "status"] {
+            for id in ["toolbar", "top-sidebar", "tabs", "tab-new", "context-bar", "workbench-content", "status"] {
                 inside(id, rect(id));
             }
             let toolbar = rect("toolbar");
@@ -9573,9 +9574,10 @@ fn connections_empty_state_wraps_inside_its_panel_at_every_width(cx: &mut gpui_k
                 window.render_frame(cx);
                 let details: Vec<_> = window.find_all("empty-state-detail").into_iter().filter(|detail| detail.visible()).collect();
                 assert_eq!(details.len(), 1, "{width}: 启动台应只有一个空态说明");
-                // 空态整块落在页面主体里，内容从导航栏右侧开始。
+                // 空态整块落在内容卡片里；侧栏停靠时卡片从侧栏右侧开始，否则只留一份空白。
                 let content = window.find("workbench-content").bounds();
-                assert!((f32::from(content.origin.x) - super::layout::RAIL_WIDTH as f32).abs() <= 0.5, "{width}: 内容区从导航栏右侧起算");
+                let expected = window.try_find("sidebar").map_or(super::layout::CARD_GUTTER as f32, |sidebar| f32::from(sidebar.bounds().right()));
+                assert!((f32::from(content.origin.x) - expected).abs() <= 0.5, "{width}: 内容区从侧栏右侧或卡片留白起算");
                 (details[0].bounds(), f32::from(content.origin.x), f32::from(window.find("workbench").bounds().size.width))
             })
             .unwrap();
@@ -13202,16 +13204,16 @@ fn settings_steppers_disable_at_min_and_max_bounds_and_sidebar_toggle_shows_sele
         window.render_frame(cx);
         let initially_open = view.read(cx).model.shell.sidebar_open;
         if initially_open {
-            assert_eq!(window.find("top-sidebar").selected(), Some(true));
+            assert_eq!(window.find("top-sidebar").label(), Some("收起侧栏"));
         } else {
-            assert_ne!(window.find("top-sidebar").selected(), Some(true));
+            assert_eq!(window.find("top-sidebar").label(), Some("展开侧栏"));
         }
         view.update(cx, |view, cx| view.perform("sidebar", cx));
         window.render_frame(cx);
         if !initially_open {
-            assert_eq!(window.find("top-sidebar").selected(), Some(true), "顶栏侧栏开关反映当前开合状态");
+            assert_eq!(window.find("top-sidebar").label(), Some("收起侧栏"), "顶栏侧栏开关反映当前开合状态");
         } else {
-            assert_ne!(window.find("top-sidebar").selected(), Some(true), "顶栏侧栏开关反映当前开合状态");
+            assert_eq!(window.find("top-sidebar").label(), Some("展开侧栏"), "顶栏侧栏开关反映当前开合状态");
         }
 
         // 外观分区：字号下限与上限（禁用的步进按钮不可点、不触发越界写盘；反方向可用且正常步进）。
@@ -16691,7 +16693,7 @@ fn manual_default_starts_a_transaction_and_restarts_after_commit(cx: &mut gpui_k
 }
 
 #[gpui_kit::test]
-fn one_rail_and_titlebar_tabs_leave_a_single_toolbar_row_above_the_editor(cx: &mut gpui_kit::TestAppContext) {
+fn one_sidebar_and_titlebar_tabs_leave_a_single_toolbar_row_above_the_editor(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-rail-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
@@ -16701,36 +16703,40 @@ fn one_rail_and_titlebar_tabs_leave_a_single_toolbar_row_above_the_editor(cx: &m
             view.perform("new-query", cx);
         });
     });
-    let rail_w = super::layout::RAIL_WIDTH as f32;
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let rail = window.find("activity-rail").bounds();
-        assert!((f32::from(rail.size.width) - rail_w).abs() <= 0.5, "导航栏宽度与布局一致");
-        for id in ["sidebar-scrim", "sidebar-overlay"] {
-            let left = f32::from(window.find(id).bounds().origin.x);
-            assert!((left - rail_w).abs() <= 0.5, "{id} 不盖住导航栏，实际左缘 {left}");
-        }
+        assert!(window.try_find("activity-rail").is_none(), "图标栏已并入侧栏");
         let toolbar = window.find("toolbar").bounds();
+        let overlay = window.find("sidebar-overlay").bounds();
+        assert!(f32::from(overlay.origin.x).abs() <= 0.5, "覆盖式侧栏贴着窗口左缘");
+        assert!(f32::from(overlay.top()) >= f32::from(toolbar.bottom()) - 0.5, "覆盖式侧栏不盖住标题栏，收起按钮一直可点");
         let context = window.find("context-bar").bounds();
         assert!(inside_bounds(window.find("tabs").bounds(), toolbar), "页签在标题栏里，不另占一行");
         let gap = f32::from(context.origin.y - toolbar.origin.y - toolbar.size.height);
         assert!((-0.5..=2.).contains(&gap), "上下文栏紧跟标题栏，中间没有别的横条：{gap}");
-        for id in ["top-sidebar", "cmd-activity-workspace", "cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings", "top-search", "top-theme", "tab-new"] {
+        for id in ["top-sidebar", "top-menu", "sidebar-tab-objects", "sidebar-tab-queries", "sidebar-tab-history", "cmd-activity-connections", "cmd-activity-settings", "top-search", "top-theme", "tab-new"] {
             assert!(window.find(id).visible(), "{id} 在 640px 下仍可见");
         }
     })
     .unwrap();
-    // 导航栏在每个页面都可用，可切换连接、历史、设置并回到工作区。
-    for (cmd, expected_page) in [
-        ("cmd-activity-connections", crate::app::AppPage::Connections),
-        ("cmd-activity-history", crate::app::AppPage::History),
-        ("cmd-activity-settings", crate::app::AppPage::Settings),
-        ("cmd-activity-workspace", crate::app::AppPage::Workspace),
+    // 侧栏在每个页面都可用，可切换连接、历史、设置并回到工作区；进入整页后覆盖式侧栏让开。
+    for (path, expected_page) in [
+        (&["cmd-activity-connections"][..], crate::app::AppPage::Connections),
+        (&["sidebar-tab-history", "cmd-activity-history"][..], crate::app::AppPage::History),
+        (&["cmd-activity-settings"][..], crate::app::AppPage::Settings),
+        (&["sidebar-tab-objects"][..], crate::app::AppPage::Workspace),
     ] {
+        let cmd = path[path.len() - 1];
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click(cmd, cx);
-            window.render_frame(cx);
+            if window.try_find("sidebar").is_none() {
+                window.click("top-sidebar", cx);
+                window.render_frame(cx);
+            }
+            for id in path {
+                window.click(*id, cx);
+                window.render_frame(cx);
+            }
         })
         .unwrap();
         assert_eq!(cx.update(|cx| view.read(cx).model.shell.page), expected_page, "点击 {cmd} 应切到 {expected_page:?}");
@@ -16770,7 +16776,7 @@ fn query_toolbar_compacts_for_docked_sidebar_at_900px(cx: &mut gpui_kit::TestApp
         window.render_frame(cx);
         let layout = view.read(cx).model.layout();
         let content_width = layout.content_width;
-        assert_eq!(content_width, 900 - super::layout::RAIL_WIDTH - super::layout::SIDEBAR_DEFAULT as i32, "内容宽扣除导航栏与停靠侧栏");
+        assert_eq!(content_width, 900 - super::layout::CARD_GUTTER - super::layout::SIDEBAR_DEFAULT as i32, "内容宽扣除卡片留白与停靠侧栏");
         assert!(super::layout::context_compact(content_width), "窄内容列的次要动作收成图标");
         // 查询页只保留编辑辅助与侧栏开关：运行/停止、目标选择与事务控件唯一归外壳上下文栏。
         for id in [
@@ -17380,7 +17386,7 @@ async fn importing_a_file_restores_groups_and_order_through_import_rows() {
 // ---------------------------------------------------------------- T3 全局外壳、欢迎页、连接、设置与概览重塑
 
 #[gpui_kit::test]
-fn t3_decluttered_topbar_and_rail_keeps_compare_active_state(cx: &mut gpui_kit::TestAppContext) {
+fn t3_decluttered_topbar_and_sidebar_entries_survive_width_and_page_changes(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("rillsql-t3-topbar-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 1280., 800.);
@@ -17390,48 +17396,48 @@ fn t3_decluttered_topbar_and_rail_keeps_compare_active_state(cx: &mut gpui_kit::
             view.perform("new-query", cx);
         });
     });
-    // 1. 顶栏不堆叠打开文件/新建查询；全局导航只在左侧导航栏，不与对象树重叠，侧栏多宽都一样。
+    // 1. 顶栏不堆叠打开文件/新建查询；全局入口都在侧栏里，不与对象树重叠，侧栏多宽都一样。
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("top-open-file").is_none(), "顶栏不再堆叠打开文件按钮");
         assert!(window.try_find("top-new-query").is_none(), "工作区态顶栏不重复放置新建查询按钮");
         let list_b = window.find("explorer-list").bounds();
-        let rail_b = window.find("activity-rail").bounds();
-        assert!(f32::from(rail_b.right()) <= f32::from(list_b.left()) + 0.5, "导航栏在对象树左侧，不压住列表项");
-        for id in ["cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
-            assert!(window.find(id).visible(), "导航栏应展示 {id}");
-        }
+        let sections_b = window.find("sidebar-sections").bounds();
+        let footer_b = window.find("sidebar-footer").bounds();
+        assert!(f32::from(sections_b.bottom()) <= f32::from(list_b.top()) + 0.5, "切换条在列表上方");
+        assert!(f32::from(list_b.bottom()) <= f32::from(footer_b.top()) + 0.5, "底部入口不压住列表项");
         view.update(cx, |view, cx| {
             view.model.set_sidebar_width(200.);
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.find("activity-rail").visible(), "窄侧栏下导航栏仍可见");
-        for id in ["cmd-activity-connections", "cmd-activity-history", "cmd-activity-settings"] {
-            assert!(window.find(id).visible(), "窄侧栏下 {id} 仍可点击");
+        let sidebar_b = window.find("sidebar").bounds();
+        for id in ["sidebar-palette", "sidebar-tab-objects", "sidebar-tab-queries", "sidebar-tab-history", "explorer-add", "cmd-activity-connections", "top-theme", "cmd-activity-settings"] {
+            assert!(inside_bounds(window.find(id).bounds(), sidebar_b), "窄侧栏下 {id} 仍完整可点");
         }
     })
     .unwrap();
 
-    // 2. 收起侧栏后导航栏位置不变；切到 AppPage::Compare 时工作台导航项保持激活。
+    // 2. 收起侧栏后标题栏保留展开、应用菜单与搜索；对比页不动侧栏的切换项。
     cx.update_window(window, |_, window, cx| {
         window.click("top-sidebar", cx);
         window.render_frame(cx);
-        assert!(window.find("activity-rail").visible(), "侧栏收起后导航栏仍在");
+        assert!(window.try_find("sidebar").is_none(), "侧栏已收起");
+        for id in ["top-sidebar", "top-menu", "top-search"] {
+            assert!(window.find(id).visible(), "侧栏收起后 {id} 仍在标题栏");
+        }
+        window.click("top-sidebar", cx);
         view.update(cx, |view, cx| {
             view.model.shell.page = AppPage::Compare;
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(
-            window.find("cmd-activity-workspace").selected(),
-            Some(true),
-            "AppPage::Compare 下工作台导航项必须保持选中态"
-        );
-        // 切到连接管理页后，从同一条导航栏一键回到工作台。
+        assert_eq!(window.find("sidebar-tab-objects").selected(), Some(true), "对比页下对象页仍是当前切换项");
+        // 切到连接管理页后，从同一条侧栏一键回到工作台。
         window.click("cmd-activity-connections", cx);
         window.render_frame(cx);
-        window.click("cmd-activity-workspace", cx);
+        assert_eq!(window.find("cmd-activity-connections").selected(), Some(true), "当前页在底部入口上标出");
+        window.click("sidebar-tab-objects", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -19674,7 +19680,7 @@ fn special_work_items_and_global_pages_keep_their_entries_under_new_chrome(cx: &
             assert!(window.try_find("context-bar").is_none(), "{command} 全局页不显示工作项上下文栏");
             assert!(window.find(entry).visible(), "{command} 保留专属入口 {entry}");
             assert!(window.find(secondary).visible(), "{command} 保留专属入口/内容 {secondary}");
-            assert!(window.find("cmd-activity-workspace").visible(), "{command} 导航栏可返回工作台");
+            assert!(window.find("sidebar-tab-objects").visible() || window.find("top-sidebar").visible(), "{command} 侧栏可返回工作台");
         })
         .unwrap();
     }
@@ -22122,15 +22128,6 @@ fn unified_object_search_sidebar_panel_works_across_widths_locales_themes_and_de
         assert_eq!(type_label, if locale_cmd == "locale-zh" { "表" } else { "Tables" }, "{tag}: 命中类型按语言呈现");
         assert!(english_clean, "{tag}: 英文界面无程序中文");
         assert_eq!(dark, theme_cmd == "theme-dark", "{tag}: 主题切换落到绘制主题");
-        // 本地树过滤入口仍在，打开后显示独立过滤框。
-        cx.update_window(window, |_, window, cx| {
-            window.click("explorer-filter-toggle", cx);
-            window.render_frame(cx);
-            assert!(window.try_find("explorer-tree-filter").is_some(), "{tag}: 本地树过滤是独立入口");
-            window.click("explorer-filter-toggle", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
         // 键盘：方向键选命中行、Esc 清除并回树焦点。
         cx.update_window(window, |_, window, cx| {
             window.click("field-ObjectSearch", cx);
@@ -22151,6 +22148,15 @@ fn unified_object_search_sidebar_panel_works_across_widths_locales_themes_and_de
             .unwrap(),
             "{tag}: 清除后回到对象树焦点"
         );
+        // 清除搜索后本地树过滤入口仍在，打开后显示独立过滤框。
+        cx.update_window(window, |_, window, cx| {
+            window.click("explorer-filter-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("explorer-tree-filter").is_some(), "{tag}: 本地树过滤是独立入口");
+            window.click("explorer-filter-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         // 重新输入并 Shift+Enter 打开结构；再次 Enter 打开表数据。
         cx.update(|cx| {
             view.update(cx, |view, cx| {
@@ -22625,5 +22631,323 @@ fn connection_ui_state_reaches_explorer_and_context_bar_in_both_languages(cx: &m
         .unwrap();
     assert!(network.contains("Network failed"), "网络失败与认证失败分开：{network}");
     let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ------------------------------------------------------------ 合并后的侧栏：固定、最近与偏好
+
+fn item_spec(connection: &str, name: &str, table: &str) -> String {
+    format!("{connection}|{name}|main||{table}|sqlite|dev")
+}
+
+fn shortcut_id(kind: &str, connection: &str, table: &str) -> String {
+    super::sidebar::shortcut_element_id(kind, &super::shortcuts::shortcut_key(&ObjectTarget::new(connection, "", "main", "", table, "sqlite", ""))).to_string()
+}
+
+fn close_window(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) {
+    cx.run_until_parked();
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+/// 在库文件上直接执行一条语句：模拟别的工具改动了对象。
+fn exec_outside(path: &std::path::Path, sql: &'static str) {
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).busy_timeout(std::time::Duration::from_secs(10));
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+            sqlx::query(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// 固定与最近跨重启保留，打开时回到原连接与库：没连上的先连接；两个连接里的同名表互不混淆。
+#[gpui_kit::test]
+fn pinned_and_recent_objects_survive_a_restart_and_reopen_on_their_own_connection(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = two_sqlite_connections(cx);
+    assert!(pump_until(cx, window, &view, |view, _| view.model.connections.rows.len() == 2 && view.model.running_jobs == 0));
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // 固定的是没有打开的 `audit`；最近的是已经打开的 `notes`。两边是同名表。
+            view.model.toggle_object_pin(ObjectTarget::new("audit", "审计", "main", "", "item", "sqlite", "dev"));
+            view.model.open_item(WorkItemKind::Table, item_spec("notes", "笔记", "item"));
+            view.model.set_sidebar_width(312.);
+            view.perform("sidebar-section:history", cx);
+            view.persist_if_needed(cx);
+        });
+    });
+    let services = cx.update(|cx| Arc::clone(&view.read(cx).services));
+    let path = services.state.path().to_owned();
+    assert!(
+        pump_until(cx, window, &view, |_, _| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("pinnedObjects") && text.contains("recentObjects") && text.contains("312"))),
+        "侧栏偏好没有写进会话文件"
+    );
+    close_window(cx, window);
+    drop(view);
+
+    let (window, view) = open_workbench(cx, services, true);
+    assert!(pump_until(cx, window, &view, |view, _| view.model.shortcuts.pinned.len() == 1 && view.model.connections.rows.len() == 2 && view.model.running_jobs == 0));
+    cx.update(|cx| {
+        let model = &view.read(cx).model;
+        assert_eq!(model.layout().sidebar_width, 312, "宽度跨重启保留");
+        assert_eq!(model.shortcuts.section, super::shortcuts::SidebarSection::History, "切换项跨重启保留");
+        assert_eq!(model.recent_shown().iter().map(|target| target.connection_id.as_str()).collect::<Vec<_>>(), ["notes"]);
+    });
+    let pinned = shortcut_id("shortcut", "audit", "item");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-tab-objects", cx);
+        window.render_frame(cx);
+        assert!(window.find(shortcut_id("shortcut", "notes", "item")).visible(), "最近对象在侧栏可见");
+        window.click(pinned.clone(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        pump_until(cx, window, &view, |view, _| view.model.active_tab().and_then(|tab| tab.spec.as_deref()).is_some_and(|spec| spec.starts_with("audit|"))),
+        "固定对象应连接 audit 并在它上面打开"
+    );
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 对象被别处删掉、连接被删掉、连接失败：三种原因分别写在这一行下面，可以移除，且不打开任何东西。
+#[gpui_kit::test]
+fn shortcuts_that_cannot_open_say_why_and_can_be_removed(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = two_sqlite_connections(cx);
+    assert!(pump_until(cx, window, &view, |view, _| view.model.connections.rows.len() == 2 && view.model.running_jobs == 0));
+    exec_outside(&dir.join("items.sqlite"), "ALTER TABLE item RENAME TO item_archive");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            for (connection, name) in [("notes", "笔记"), ("gone", "旧连接"), ("audit", "审计")] {
+                view.model.toggle_object_pin(ObjectTarget::new(connection, name, "main", "", "item", "sqlite", "dev"));
+            }
+            cx.notify();
+        });
+    });
+    // `audit` 的库文件路径换成一个目录：真实连接必然失败。
+    let services = cx.update(|cx| Arc::clone(&view.read(cx).services));
+    let broken = dir.join("not-a-file");
+    std::fs::create_dir_all(&broken).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    jobs::runtime().spawn(async move {
+        let mut draft = crate::connections::model::ConnectionDraft::blank(Engine::Sqlite);
+        draft.id = Some("audit".to_owned());
+        draft.name = "审计".to_owned();
+        draft.file_path = broken.display().to_string();
+        let saved = services.connections.save(draft, crate::connections::model::SecretInput::default()).await.map(|_| ()).map_err(|error| error.message());
+        let _ = tx.send(saved);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+
+    for connection in ["notes", "gone", "audit"] {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(shortcut_id("shortcut", connection, "item"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let failed = shortcut_id("shortcut-failed", connection, "item");
+        let started = std::time::Instant::now();
+        let mut label = None;
+        while label.is_none() && started.elapsed() < std::time::Duration::from_secs(30) {
+            cx.run_until_parked();
+            label = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find(failed.clone()).and_then(|row| row.label().map(str::to_owned))
+                })
+                .unwrap();
+            std::thread::park_timeout(std::time::Duration::from_millis(20));
+        }
+        let label = label.unwrap_or_else(|| panic!("{connection}: 没有说明打不开的原因"));
+        let expected = match connection {
+            "notes" => "ui.sidebar.objectMissing",
+            "gone" => "ui.sidebar.connectionDeleted",
+            _ => "ui.sidebar.connectionFailed",
+        };
+        cx.update_window(window, |_, window, cx| {
+            let expected = view.read(cx).model.text(expected);
+            assert!(label.starts_with(&expected), "{connection}: {label}");
+            assert!(view.read(cx).model.tabs.iter().all(|tab| tab.kind == WorkItemKind::Query), "{connection}: 打不开时不能打开别的对象");
+            assert_eq!(window.try_find(shortcut_id("shortcut-retry", connection, "item")).is_some(), connection != "gone", "{connection}: 重试只在有意义时出现");
+            window.click(shortcut_id("shortcut-remove", connection, "item"), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(shortcut_id("shortcut", connection, "item")).is_none(), "{connection}: 移除后不再显示");
+        })
+        .unwrap();
+    }
+    assert!(cx.update(|cx| view.read(cx).model.shortcuts.pinned.is_empty()));
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 语句执行完，侧栏“历史”自己出现这一条，且最终状态不停在“执行中”。
+#[gpui_kit::test]
+fn finished_statements_show_up_in_the_sidebar_history_without_a_manual_refresh(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = sqlite_notes_workbench(cx, true);
+    wait_for_shell_ready(cx, window, &view);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.perform("sidebar-section:history", cx);
+            view.model.open_bound_query("SELECT 41 + 1".into(), Some("notes".into()), Some("笔记".into()), Some("main".into()), Some("sqlite".into()));
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        view.update(cx, |view, cx| view.perform("run-current", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        pump_until(cx, window, &view, |view, _| view.model.history.runs.first().is_some_and(|entry| entry.sql.contains("41 + 1") && entry.status != "running")),
+        "执行完成后历史没有更新"
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let id = format!("sidebar-run-{}", view.read(cx).model.history.runs[0].id);
+        assert!(window.find(id).visible(), "刚执行的语句出现在侧栏");
+    })
+    .unwrap();
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 四种宽度、两种语言：侧栏入口都看得见、都在侧栏以内，互不重叠；停靠与覆盖用同一份内容。
+#[gpui_kit::test]
+fn sidebar_entries_fit_at_every_width_in_both_languages(cx: &mut gpui_kit::TestAppContext) {
+    let _interface_locale = InterfaceLocaleGuard::new();
+    for width in [640f32, 760., 900., 1360.] {
+        let (window, view, dir) = sqlite_notes_workbench_sized(cx, false, width, 720.);
+        for locale in ["locale-zh", "locale-en"] {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.perform(locale, cx);
+                    view.model.connections.rows = vec![record_for("notes", "Notes", Engine::Sqlite)];
+                    if view.model.shortcuts.pinned.is_empty() {
+                        view.model.toggle_object_pin(ObjectTarget::new("notes", "Notes", "main", "", "a_rather_long_table_name_for_a_sidebar_row", "sqlite", "dev"));
+                    }
+                    view.model.shell.sidebar_open = true;
+                    cx.notify();
+                });
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let tag = format!("{width} {locale}");
+                let sidebar = window.find("sidebar").bounds();
+                assert_eq!(window.try_find("sidebar-overlay").is_some(), width <= 720., "{tag}: 覆盖或停靠");
+                for id in ["sidebar-tab-objects", "sidebar-tab-queries", "sidebar-tab-history", "explorer-heading", "explorer-add", "cmd-activity-connections", "top-theme", "cmd-activity-settings"] {
+                    let node = window.find(id);
+                    assert!(node.visible() && inside_bounds(node.bounds(), sidebar), "{tag}: {id} 超出侧栏");
+                }
+                let row = window.find(shortcut_id("shortcut", "notes", "a_rather_long_table_name_for_a_sidebar_row"));
+                assert!(inside_bounds(row.bounds(), sidebar), "{tag}: 长名字撑出侧栏");
+                let footer = ["explorer-add", "cmd-activity-connections", "top-theme", "cmd-activity-settings"].map(|id| window.find(id).bounds());
+                for pair in footer.windows(2) {
+                    assert!(pair[0].right() <= pair[1].left() + gpui_kit::px(0.5), "{tag}: 底部入口重叠");
+                }
+                let card = window.find("workbench-content").bounds();
+                assert!(f32::from(card.right()) <= width + 0.5, "{tag}: 内容卡片超出窗口");
+                if width > 720. {
+                    assert!(f32::from(card.left()) >= f32::from(sidebar.right()) - 0.5, "{tag}: 卡片压住侧栏");
+                }
+            })
+            .unwrap();
+        }
+        close_window(cx, window);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 只用键盘：Ctrl+B 打开覆盖式侧栏，方向键走到固定对象，Esc 收起并把焦点还给编辑器；Delete 移除快捷对象。
+#[gpui_kit::test]
+fn overlay_sidebar_works_from_the_keyboard_and_escape_returns_focus(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = sqlite_notes_workbench_sized(cx, false, 640., 800.);
+    cx.update(crate::app::bind_keys);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.model.connections.rows = vec![record_for("notes", "Notes", Engine::Sqlite)];
+            view.model.toggle_object_pin(ObjectTarget::new("notes", "Notes", "main", "", "item", "sqlite", "dev"));
+            view.perform("new-query", cx);
+            view.settle(cx);
+        });
+    });
+    let press = |cx: &mut gpui_kit::TestAppContext, key: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).query_editor_focused(window, cx));
+    })
+    .unwrap();
+    let toggle = "secondary-b";
+    press(cx, toggle);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.find("sidebar-scrim").visible(), "覆盖式侧栏带遮罩");
+        assert!(view.read(cx).nav_focus.is_focused(window), "打开后键盘进入侧栏");
+    })
+    .unwrap();
+    press(cx, "home");
+    let key = super::shortcuts::shortcut_key(&ObjectTarget::new("notes", "", "main", "", "item", "sqlite", ""));
+    assert_eq!(cx.update(|cx| view.read(cx).model.explorer_current_row()), Some(super::explorer::ExplorerRow::Shortcut(key)), "Home 到第一个固定对象");
+    press(cx, "escape");
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("sidebar-overlay").is_none(), "Esc 收起覆盖式侧栏");
+        assert!(view.read(cx).query_editor_focused(window, cx), "焦点回到编辑器");
+        assert_eq!(view.read(cx).model.shortcuts.open_pref, None, "窄窗口的临时开合不记成偏好");
+    })
+    .unwrap();
+    press(cx, toggle);
+    press(cx, "home");
+    press(cx, "delete");
+    assert!(cx.update(|cx| view.read(cx).model.shortcuts.pinned.is_empty()), "Delete 移除当前快捷对象");
+    close_window(cx, window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 640 宽、页签溢出：淡出带不压在边缘页签的关闭图标上。
+#[gpui_kit::test]
+fn overflow_fade_never_covers_the_close_icon_of_an_edge_tab(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("rillsql-tab-fade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench_sized(cx, services_at(&dir), false, 640., 800.);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            for table in ["orders", "customers", "products", "payments", "refunds"] {
+                view.model.open_item(WorkItemKind::Table, item_spec("notes", "Notes", table));
+            }
+            cx.notify();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        for _ in 0..4 {
+            window.render_frame(cx);
+        }
+        // 活动页签滚到右缘；它的关闭按钮要完整露在淡出带之外。
+        let active = view.read(cx).model.active_tab.clone().expect("active tab");
+        let close = window.find(format!("tab-close-{active}")).bounds();
+        let icon_right = f32::from(close.center().x) + crate::ui::kit::IconSize::INLINE / 2.;
+        let icon_left = f32::from(close.center().x) - crate::ui::kit::IconSize::INLINE / 2.;
+        assert!(window.try_find("tab-overflow-left").is_some() || window.try_find("tab-overflow-right").is_some(), "夹具应造成溢出");
+        if let Some(fade) = window.try_find("tab-overflow-right") {
+            assert!(icon_right <= f32::from(fade.bounds().left()) + 0.5, "右侧淡出带盖住关闭图标");
+        }
+        if let Some(fade) = window.try_find("tab-overflow-left") {
+            assert!(icon_left >= f32::from(fade.bounds().right()) - 0.5, "左侧淡出带盖住关闭图标");
+        }
+    })
+    .unwrap();
+    close_window(cx, window);
     let _ = std::fs::remove_dir_all(dir);
 }

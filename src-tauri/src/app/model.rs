@@ -199,10 +199,8 @@ impl ObjectTarget {
     }
 }
 
-/// 融合顶栏保留的轻量全局导航入口；低频能力走命令面板与上下文菜单。
-pub const RAIL_TOP: [&str; 3] = ["activity-workspace", "activity-connections", "activity-history"];
-/// 左侧导航栏底部的全局设置入口。
-pub const RAIL_BOTTOM: [&str; 1] = ["activity-settings"];
+/// 侧栏底部固定的全局入口。对象、查询、历史在侧栏的切换条上；低频能力走命令面板与上下文菜单。
+pub const SIDEBAR_FOOTER: [&str; 2] = ["activity-connections", "activity-settings"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePrompt {
@@ -264,6 +262,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "settings", label_key: "shell.command.settings", icon: "sliders" },
     CommandSpec { id: "sidebar", label_key: "shell.command.toggleSidebar", icon: "sidebar" },
     CommandSpec { id: "reveal-active-tab", label_key: "shell.command.revealActiveTab", icon: "sidebar" },
+    CommandSpec { id: "toggle-pin-object", label_key: "shell.command.togglePinObject", icon: "sidebar" },
     CommandSpec { id: "theme-light", label_key: "shell.command.themeLight", icon: "sun" },
     CommandSpec { id: "theme-dark", label_key: "shell.command.themeDark", icon: "moon" },
     CommandSpec { id: "theme-system", label_key: "shell.command.themeSystem", icon: "monitor" },
@@ -857,6 +856,7 @@ mod tests {
                 "settings",
                 "sidebar",
                 "reveal-active-tab",
+                "toggle-pin-object",
                 "theme-light",
                 "theme-dark",
                 "theme-system",
@@ -989,12 +989,10 @@ mod tests {
     }
 
     #[test]
-    fn rail_keeps_only_workbench_connections_history_and_one_bottom_settings() {
-        assert_eq!(RAIL_TOP, ["activity-workspace", "activity-connections", "activity-history"]);
-        assert_eq!(RAIL_BOTTOM, ["activity-settings"]);
+    fn sidebar_footer_keeps_only_connections_and_settings() {
+        assert_eq!(SIDEBAR_FOOTER, ["activity-connections", "activity-settings"]);
         for gone in ["compare", "open-exchange", "help"] {
-            assert!(!RAIL_TOP.contains(&gone), "{gone} 不再是固定入口");
-            assert!(!RAIL_BOTTOM.contains(&gone), "{gone} 不再是固定入口");
+            assert!(!SIDEBAR_FOOTER.contains(&gone), "{gone} 不再是固定入口");
             assert!(Shell::command(gone).is_some(), "{gone} 仍能从命令面板到达");
         }
     }

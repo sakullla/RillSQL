@@ -289,7 +289,45 @@ pub async fn execute_job(services: &AppServices, request: JobRequest) -> JobDone
     }
 }
 
-async fn load_history(services: &AppServices) -> Result<(Vec<HistoryEntry>, Vec<SavedQuery>), String> {
+/// 一个表、视图或集合此刻还在不在。读不到（权限、超时、断线）返回错误，不当成“不存在”。
+pub async fn object_exists(
+    session: &crate::connections::CatalogSession,
+    engine: crate::catalog::model::Engine,
+    target: &crate::app::model::ObjectTarget,
+) -> Result<bool, String> {
+    use crate::catalog::search::{search_session_more, CatalogHit, SearchRequest};
+    if !engine.is_relational() {
+        let mut offset = 0;
+        loop {
+            let page = crate::catalog::read_object_page(session, engine, &target.database, &target.schema, offset, crate::catalog::DEFAULT_OBJECT_PAGE).await;
+            if let Some(error) = page.error {
+                return Err(error);
+            }
+            if page.objects.iter().any(|object| object.name == target.name) {
+                return Ok(true);
+            }
+            offset += page.objects.len();
+            if page.objects.is_empty() || offset >= page.total {
+                return Ok(false);
+            }
+        }
+    }
+    let (columns, _) = crate::catalog::read_object_details(session, engine, &target.database, &target.schema, &target.name).await;
+    if !columns?.is_empty() {
+        return Ok(true);
+    }
+    // 没有列不等于没有表：PostgreSQL 允许零列的表，再按名字精确找一次。
+    let found = search_session_more(session, engine, &SearchRequest::new(target.name.clone()), &target.database, 0, 0).await;
+    if let Some(failure) = found.failures.into_iter().next() {
+        return Err(failure.raw.unwrap_or_else(|| "读取列表失败".to_owned()));
+    }
+    Ok(found.hits.iter().any(|hit| {
+        matches!(hit, CatalogHit::Object { database, schema, name, .. }
+            if *name == target.name && *database == target.database && (target.schema.is_empty() || *schema == target.schema))
+    }))
+}
+
+pub(super) async fn load_history(services: &AppServices) -> Result<(Vec<HistoryEntry>, Vec<SavedQuery>), String> {
     let runs = history::load_runs(services).await?;
     let saved = history::load_saved(services).await?;
     Ok((runs, saved))

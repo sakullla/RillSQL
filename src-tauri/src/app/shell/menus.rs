@@ -17,6 +17,8 @@ pub enum MenuPlace {
     ExplorerGroup,
     /// 查询结果区（结果页签头、消息页）：复制、全屏、收起、关闭结果。
     Results,
+    /// 侧栏收起时标题栏上的应用菜单。
+    App,
 }
 
 impl MenuPlace {
@@ -30,6 +32,7 @@ impl MenuPlace {
             Self::HistoryEntry => "history.page.tabsLabel",
             Self::ExplorerGroup => "catalog.tree.menuLabel",
             Self::Results => "ui.query.results",
+            Self::App => "shell.nav.main",
         }
     }
 
@@ -160,6 +163,50 @@ pub fn welcome_run_items() -> Vec<MenuItem> {
     ]
 }
 
+/// 侧栏收起时的应用菜单：侧栏里的入口在这里都能到达。
+pub fn app_menu_items(dark: bool) -> Vec<MenuItem> {
+    vec![
+        with_icon(targeted("app-objects", "ui.sidebar.objects", "sidebar-section:objects".into()), IconName::Database),
+        with_icon(targeted("app-queries", "ui.sidebar.queries", "sidebar-section:queries".into()), IconName::Bookmark),
+        with_icon(targeted("app-history", "ui.sidebar.history", "sidebar-section:history".into()), IconName::Clock),
+        sep(with_icon(item("new-connection", "common.newConnection"), IconName::Plus)),
+        with_icon(item("activity-connections", "ui.sidebar.manageConnections"), IconName::Plug),
+        sep(with_icon(
+            item(if dark { "theme-light" } else { "theme-dark" }, "shell.command.toggleTheme"),
+            if dark { IconName::Sun } else { IconName::Moon },
+        )),
+        with_icon(item("activity-settings", "shell.nav.settings"), IconName::Settings),
+    ]
+}
+
+/// 固定或最近对象的右键菜单。动作都带着这个对象自己的 id。
+pub fn shortcut_items(key: &str, pinned: bool, relational: bool) -> Vec<MenuItem> {
+    let mut items = vec![with_icon(targeted("shortcut-open", "catalog.tree.openData", format!("shortcut-open:{key}")), IconName::Table)];
+    if relational {
+        items.push(with_icon(
+            targeted("shortcut-structure", "catalog.tree.viewStructure", format!("shortcut-structure:{key}")),
+            IconName::TableProperties,
+        ));
+    }
+    let pin = format!("shortcut-pin:{key}");
+    if pinned {
+        items.push(sep(with_icon(targeted("shortcut-pin", "ui.sidebar.unpin", pin), IconName::PinOff)));
+    } else {
+        items.push(sep(with_icon(targeted("shortcut-pin", "ui.sidebar.pin", pin), IconName::Pin)));
+        items.push(with_icon(targeted("shortcut-remove", "ui.sidebar.removeRecent", format!("shortcut-remove:{key}")), IconName::X));
+    }
+    items
+}
+
+/// 对象树菜单里的固定开关。
+pub fn pin_item(pinned: bool) -> MenuItem {
+    if pinned {
+        with_icon(item("tree-pin-object", "ui.sidebar.unpin"), IconName::PinOff)
+    } else {
+        with_icon(item("tree-pin-object", "ui.sidebar.pin"), IconName::Pin)
+    }
+}
+
 fn item(id: &'static str, label_key: &'static str) -> MenuItem {
     leaf(id, label_key, false, true, None)
 }
@@ -276,6 +323,7 @@ pub fn menu_items(place: MenuPlace, target: MenuTarget) -> Vec<MenuItem> {
         // 分组菜单的条目由模型按分组现算（名字与命令都带目标），这里没有通用项。
         MenuPlace::ExplorerGroup => Vec::new(),
         MenuPlace::Results => results_items(&ResultsMenuFacts::default()),
+        MenuPlace::App => app_menu_items(false),
         MenuPlace::ObjectTree => object_tree_items(target, None, 0),
         MenuPlace::Grid => grid_items(&GridMenuFacts { table: true, writable: target == MenuTarget::WritableGrid, ..GridMenuFacts::default() }),
         MenuPlace::TabBar => tab_bar_items(&TabMenuFacts::default()),

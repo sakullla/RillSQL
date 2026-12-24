@@ -182,6 +182,42 @@ pub struct SessionState {
 }
 
 
+/// 侧栏里固定或最近打开的一个对象。只记身份与展示名，不记任何凭据或数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StoredObject {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub engine: String,
+}
+
+/// 外壳侧栏的偏好与快捷对象。旧文件没有这一节时全部取默认，单项缺失也不影响其余项。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SidebarState {
+    /// 停靠时的开合。没有记录过时由窗口宽度决定；窄窗口的覆盖式开合是临时的，不写进来。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<i64>,
+    /// `objects` / `queries` / `history`；认不出的值按对象页处理。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_objects: Vec<StoredObject>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_objects: Vec<StoredObject>,
+}
+
+impl SidebarState {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -191,15 +227,23 @@ pub struct AppState {
     /// 用户自定义的常用字段模板与被隐藏的内置模板。
     #[serde(default)]
     pub column_templates: TemplateStore,
+    /// 侧栏偏好、固定与最近对象。可选字段，不需要升版本：旧文件没有它，旧程序会忽略它。
+    #[serde(default, skip_serializing_if = "SidebarState::is_default")]
+    pub sidebar: SidebarState,
 }
 
 impl AppState {
     pub fn new(shell: ShellSettings, session: SessionState) -> Self {
-        Self { version: APP_STATE_VERSION, shell, session, column_templates: TemplateStore::default() }
+        Self { version: APP_STATE_VERSION, shell, session, column_templates: TemplateStore::default(), sidebar: SidebarState::default() }
     }
 
     pub fn with_templates(mut self, templates: TemplateStore) -> Self {
         self.column_templates = templates;
+        self
+    }
+
+    pub fn with_sidebar(mut self, sidebar: SidebarState) -> Self {
+        self.sidebar = sidebar;
         self
     }
 }

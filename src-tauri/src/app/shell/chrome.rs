@@ -1,4 +1,4 @@
-//! 外壳的画法：顶栏、活动栏、资源管理器、标签条、状态栏、页面与浮层。
+//! 外壳的画法：顶栏、内容卡片、对象树的行、标签条、状态栏、页面与浮层。
 //! 状态与命令都在 `WorkbenchModel`；这里只把它画出来，并把点击交回 `perform`。
 
 use gpui_kit::component::input::Input;
@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, point, px,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 use crate::app::views::connections::{engines, ConnectionHealth, ConnectionUiState, LinkStatus};
@@ -40,14 +40,10 @@ use crate::ui::kit::stack_frame;
 
 /// 资源管理器连接行里只读小徽标的边长（像素）。定宽，与语言和文字长度无关。
 const READ_ONLY_MARKER_SIZE: f32 = 14.;
-/// 标题栏左上角品牌图形的边长。
-const BRAND_MARK_SIZE: f32 = 22.;
-/// 导航栏条目的点击区域：比栏宽窄一圈，悬停与选中底色不贴边。
-const RAIL_ITEM_SIZE: f32 = 34.;
+/// 内容卡片圆角外侧的遮角宽度：盖住内容在四角露出的直角。
+const CARD_CORNER_MASK: f32 = 6.;
 /// macOS 标题栏左侧留给交通灯的宽度，与组件库 `TitleBar` 的左内边距一致。
 const MAC_TRAFFIC_LIGHTS_W: f32 = 80.;
-/// 视口不窄于它时命令面板入口带文字与快捷键。
-const TOPBAR_SEARCH_LABEL_MIN_W: i32 = 1180;
 
 /// 拖拽连接时的拖动图形：不画内容，避免挡住目标分组标题。
 pub(super) struct ConnectionDragGhost;
@@ -385,10 +381,9 @@ impl Workbench {
         if page != AppPage::History || !self.model.history.rename_open {
             self.history_rename_focused = false;
         }
-        let sidebar_visible = self.model.shell.sidebar_open && matches!(page, AppPage::Workspace | AppPage::Structure | AppPage::Compare | AppPage::Diagram);
+        // 侧栏在所有页面都在：连接、历史、设置页上同样能搜索、换列表或回到工作台。
+        let sidebar_visible = self.model.shell.sidebar_open;
         let overlay_sidebar = sidebar_visible && frame.sidebar_overlay;
-        let docked_sidebar = sidebar_visible && !frame.sidebar_overlay;
-        let rail = self.activity_rail(&p, cx);
 
         let content: AnyElement = match page {
             AppPage::Connections => self.connections_page(window, cx),
@@ -397,7 +392,11 @@ impl Workbench {
             _ => self.workspace(window, cx),
         };
 
-        let sidebar = if sidebar_visible { Some(self.explorer(window, cx)) } else { None };
+        let sidebar = if sidebar_visible { Some(self.sidebar(window, cx)) } else { None };
+        let (docked_sidebar, floating_sidebar) = if overlay_sidebar { (None, sidebar) } else { (sidebar, None) };
+        let card = self.content_card(content, docked_sidebar.is_some(), &p, cx);
+        let floating = floating_sidebar.map(|sidebar| self.sidebar_overlay(sidebar, &p, cx));
+        let status = self.status_bar(cx);
 
         let mut root = div()
             .id("workbench")
@@ -426,72 +425,10 @@ impl Workbench {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(rail)
-                    .when_some(if docked_sidebar { sidebar } else { None }, |this, sidebar| this.child(sidebar))
-                    .child(
-                        div()
-                            .id("workbench-content")
-                            .test_support()
-                            .track_focus(&self.focus)
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .bg(p.surface)
-                            .border_l_1()
-                            .border_t_1()
-                            .border_color(p.line)
-                            .overflow_hidden()
-                            .when_some(self.vault_banner(&p, cx), |this, banner| this.child(banner))
-                            .child(content),
-                    )
-                    .when(overlay_sidebar, |this| {
-                        let sidebar = self.explorer(window, cx);
-                        let entity = cx.entity();
-                        // 覆盖式侧栏下面压一层轻遮罩，点遮罩收起侧栏。导航栏不被盖住；
-                        // 遮罩从上下文栏下方开始铺，运行、计划等动作仍可点。
-                        let strip = self.transaction_facts_for_bar().is_some_and(|facts| !facts.quiet);
-                        // 正文顶边有 1px 分隔线，上下文栏从它下面开始。
-                        let header_top = kit::HAIRLINE
-                            + self.model.layout().context_height as f32
-                            + if strip { transaction_strip_h(self.metrics()) } else { 0. };
-                        let scrim = div()
-                            .id("sidebar-scrim")
-                            .test_support()
-                            .absolute()
-                            .top(px(header_top))
-                            .bottom_0()
-                            .left(px(super::layout::RAIL_WIDTH as f32))
-                            .right_0()
-                            .bg(p.scrim_soft)
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.model.shell.sidebar_open = false;
-                                    this.restore_visible_focus(window, cx);
-                                    this.persist_if_needed(cx);
-                                    cx.notify();
-                                });
-                            });
-                        this.child(scrim).child(
-                            div()
-                                .id("sidebar-overlay")
-                                .test_support()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(super::layout::RAIL_WIDTH as f32))
-                                .border_1()
-                                .border_color(p.line)
-                                .shadow_lg()
-                                // 覆盖式侧栏盖在工作区上方：鼠标事件只到侧栏，不能穿透到下面的编辑器/表格
-                                // （否则右键树节点会弹出编辑器菜单，点击也会落到编辑器上）。
-                                .occlude()
-                                .child(sidebar),
-                        )
-                    }),
-            )
-            .child(self.status_bar(cx));
+                    .children(docked_sidebar)
+                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(card).child(status))
+                    .children(floating),
+            );
 
         // 导入结果的可阅读承载：状态栏那一格只是单行摘要，完整清单（跳过项与「保持只读」等说明）画在它上方。
         if let Some(panel) = self.import_report_panel(cx) {
@@ -579,6 +516,115 @@ impl Workbench {
         }
         crate::ui::ShellOverlayOpen::set(window, covered, cx);
         root.into_any_element()
+    }
+
+    /// 内容区：浮在外壳上的圆角卡片，一圈细线加细阴影。
+    ///
+    /// 裁切只按矩形，内容的直角会盖住圆角：最上面补一圈与外壳同色的粗边框，它的内缘正好是卡片圆角，
+    /// 超出卡片的部分被裁掉，只剩四个角。两层都不接鼠标。
+    #[inline(never)]
+    fn content_card(&mut self, content: AnyElement, docked: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let gutter = px(super::layout::CARD_GUTTER as f32);
+        let banner = self.vault_banner(p, cx);
+        div()
+            .id("workbench-content")
+            .test_support()
+            .track_focus(&self.focus)
+            // 点到连接、历史、设置页里就离开侧栏：方向键跟着到那一页的列表。
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                if this.model.shell.focus == FocusTarget::Sidebar {
+                    match this.model.shell.page {
+                        AppPage::Connections => this.model.shell.focus = FocusTarget::Connections,
+                        AppPage::Settings => this.model.shell.focus = FocusTarget::Settings,
+                        AppPage::History => this.model.shell.focus = FocusTarget::Editor,
+                        _ => {}
+                    }
+                }
+            }))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .mr(gutter)
+            .when(!docked, |this| this.ml(gutter))
+            .rounded(px(Radius::PANEL))
+            .bg(p.surface)
+            .shadow_xs()
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(banner)
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(content))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-CARD_CORNER_MASK))
+                            .bottom(px(-CARD_CORNER_MASK))
+                            .left(px(-CARD_CORNER_MASK))
+                            .right(px(-CARD_CORNER_MASK))
+                            .rounded(px(Radius::PANEL + CARD_CORNER_MASK))
+                            .border(px(CARD_CORNER_MASK))
+                            .border_color(p.chrome),
+                    )
+                    .child(div().absolute().inset_0().rounded(px(Radius::PANEL)).border_1().border_color(p.line)),
+            )
+            .into_any_element()
+    }
+
+    /// 覆盖式侧栏：下面压一层轻遮罩，点遮罩或按 Esc 收起。
+    /// 遮罩从上下文栏下方开始铺，运行、计划等动作仍可点；状态栏也不被盖住。
+    #[inline(never)]
+    fn sidebar_overlay(&mut self, sidebar: AnyElement, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let layout = self.model.layout();
+        let work_page = !matches!(self.model.shell.page, AppPage::Connections | AppPage::History | AppPage::Settings);
+        let header_top = if work_page && self.model.visible_workspace_context().is_some() {
+            let strip = self.transaction_facts_for_bar().is_some_and(|facts| !facts.quiet);
+            layout.context_height as f32 + if strip { transaction_strip_h(self.metrics()) } else { 0. }
+        } else {
+            0.
+        };
+        let gutter = px(super::layout::CARD_GUTTER as f32);
+        let entity = cx.entity();
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("sidebar-scrim")
+                    .test_support()
+                    .absolute()
+                    .top(px(header_top))
+                    .bottom(px(layout.status_height as f32))
+                    .left(gutter)
+                    .right(gutter)
+                    .rounded_b(px(Radius::PANEL))
+                    .bg(p.scrim_soft)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.dismiss_overlay_sidebar(window, cx));
+                    }),
+            )
+            .child(
+                div()
+                    .id("sidebar-overlay")
+                    .test_support()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .rounded_r(px(Radius::PANEL))
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow_lg()
+                    // 覆盖式侧栏盖在工作区上方：鼠标事件只到侧栏，不能穿透到下面的编辑器/表格
+                    // （否则右键树节点会弹出编辑器菜单，点击也会落到编辑器上）。
+                    .occlude()
+                    .child(sidebar),
+            )
+            .into_any_element()
     }
 
     /// 浮层打开时，方向键、回车与 Esc 归浮层。回车经由 `perform` 执行，保证效果完整。
@@ -792,8 +838,29 @@ impl Workbench {
                 return;
             }
             let mods = event.keystroke.modifiers;
+            // 覆盖式侧栏按 Esc 收起，焦点回到下面的内容；停靠的侧栏不因 Esc 消失。
+            if key == "escape" && self.model.sidebar_overlay_open() {
+                self.dismiss_overlay_sidebar(window, cx);
+                return;
+            }
             if key == "/" && !mods.secondary(cx) && !mods.alt && !mods.control {
                 self.fields.focus(DraftField::ObjectSearch, window, cx);
+                cx.notify();
+                return;
+            }
+            // “查询 / 历史”是平铺列表，不是树：只有上下、Home/End 与回车。
+            if self.model.shortcuts.section != super::shortcuts::SidebarSection::Objects {
+                if let Some(nav) = super::view::nav_key(key).filter(|_| self.nav_focus.is_focused(window)) {
+                    self.sidebar_quick_key(nav, cx);
+                }
+                cx.notify();
+                return;
+            }
+            // Delete 把固定或最近的对象从侧栏移除；树上的对象不响应，删除只走确认层。
+            if key == "delete" {
+                if let Some(command) = self.model.shortcut_remove_command() {
+                    self.perform(&command, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -910,6 +977,10 @@ impl Workbench {
             && !self.model.shell.help_open
             && self.model.tag_manager.is_none()
         {
+            // 焦点在覆盖式侧栏的按钮上、或还留在下面的内容里时，Esc 同样收起侧栏。
+            if key == "escape" && !modal_blocks_page && self.model.sidebar_overlay_open() {
+                self.dismiss_overlay_sidebar(window, cx);
+            }
             return;
         }
         if matches!(nav, super::menus::NavKey::Enter) {
@@ -1053,104 +1124,77 @@ impl Workbench {
 
     // ------------------------------------------------------------ 顶栏
 
-    /// 标题栏：窗口拖动区、工作区页签和命令入口同在一行，正文上方不再另占一条页签栏。
+    /// 标题栏：窗口拖动区与工作区页签同在一行，正文上方不再另占一条页签栏。
     ///
-    /// 左段宽度等于导航栏加停靠侧栏，页签的起点与正文左缘对齐；切到连接、历史、设置页时
-    /// 左段宽度不变，页签不会左右跳，点任意页签就回到对应工作项。
+    /// 侧栏停靠时左段与侧栏同宽，只放应用名与收起按钮，页签起点与内容卡片左缘对齐；搜索、设置等入口在侧栏里。
+    /// 侧栏收起或以覆盖方式出现时，左段换成展开按钮与应用菜单，右侧补一个搜索入口。
+    #[inline(never)]
     fn topbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let m = self.metrics();
-        let page = self.model.shell.page;
         let entity = cx.entity();
         let layout = self.model.layout();
-        let in_workspace = !matches!(page, AppPage::Connections | AppPage::History | AppPage::Settings);
         let docked = layout.sidebar_mode == super::layout::SidebarMode::Docked;
         let mac = cfg!(target_os = "macos");
-        let rail_w = super::layout::RAIL_WIDTH as f32;
         // 空白处可拖动窗口与双击最大化，所有交互控件均包在 occlude() 内。
         let controls = |child: AnyElement| div().flex_none().flex().items_center().occlude().child(child);
 
-        let toggle = in_workspace.then(|| {
-            controls(
-                kit::icon_button("top-sidebar", IconName::PanelLeft, self.t("shell.command.toggleSidebar"), cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.perform("sidebar", cx);
-                    if this.model.shell.sidebar_open {
-                        this.restore_focus(window, cx);
-                    } else {
-                        this.restore_visible_focus(window, cx);
-                    }
-                }))
-                .selected(self.model.shell.sidebar_open)
-                .into_any_element(),
-            )
-        });
+        let toggle = kit::icon_button(
+            "top-sidebar",
+            if self.model.shell.sidebar_open { IconName::PanelLeftClose } else { IconName::PanelLeftOpen },
+            // 名字直接说出点下去会怎样；停靠时不加选中底色，开合由图标与侧栏本身表明。
+            self.t(if self.model.shell.sidebar_open { "ui.sidebar.collapse" } else { "ui.sidebar.expand" }),
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.perform("sidebar", cx);
+                if this.model.shell.sidebar_open {
+                    this.restore_focus(window, cx);
+                } else {
+                    this.restore_visible_focus(window, cx);
+                }
+            }),
+        )
+        .selected(!docked && self.model.shell.sidebar_open);
         let mut lead = div()
             .id("topbar-lead")
             .test_support()
             .flex_none()
             .h_full()
+            .pr(px(Space::SM))
             .flex()
             .items_center()
+            .gap(px(Space::XXS))
             .overflow_hidden();
         if docked {
             // macOS 的交通灯占掉标题栏左侧 80px，左段相应收窄，右缘仍与侧栏对齐。
-            lead = lead.w(px((rail_w + layout.sidebar_width as f32 - if mac { MAC_TRAFFIC_LIGHTS_W } else { 0. }).max(rail_w)));
+            lead = lead.w(px(layout.sidebar_width as f32 - if mac { MAC_TRAFFIC_LIGHTS_W } else { 0. })).child(
+                div()
+                    .id("topbar-heading")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(Space::XL))
+                    .truncate()
+                    .text_size(px(TypeScale::MD))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    // 页面自己的页头已经写了页名，这里固定是应用名，不重复。
+                    .child("RillSQL"),
+            );
         }
-        if !mac {
-            lead = lead.child(div().flex_none().w(px(rail_w)).h_full().bg(p.rail).flex().items_center().justify_center().child(brand_mark(BRAND_MARK_SIZE, &p)));
+        lead = lead.when(!docked, |this| this.pl(px(Space::MD))).child(controls(toggle.into_any_element()));
+        if !docked {
+            let menu = kit::icon_button("top-menu", IconName::Menu, self.t("shell.nav.main"), cx.listener(|this, event: &ClickEvent, _, cx| {
+                this.menu_at = event.position();
+                this.perform("menu-app", cx);
+            }));
+            lead = lead.child(controls(menu.into_any_element()));
         }
-        lead = lead
-            .when(docked, |this| {
-                this.child(
-                    div()
-                        .id("topbar-heading")
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .pl(px(Space::SM))
-                        .truncate()
-                        .text_size(px(TypeScale::MD))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        // 页面自己的页头已经写了页名，这里固定是应用名，不重复。
-                        .child("RillSQL"),
-                )
-            })
-            .children(toggle)
-            .pr(px(Space::SM));
-
-        // 命令面板入口：宽屏带文字与快捷键，窄屏只留图标，把宽度让给页签。
         // 组合键读注册表（R5）：改绑后这里显示新组合键。
-        let palette_chord = kit::shortcut(crate::app::keymap::command_chord("command-palette").unwrap_or("Mod+K"));
-        let search_trigger: AnyElement = if self.model.viewport_width < TOPBAR_SEARCH_LABEL_MIN_W {
-            kit::icon_button(
-                "top-search",
-                IconName::Search,
-                SharedString::from(format!("{} ({})", self.t("shell.palette.title"), palette_chord)),
-                act("command-palette", cx),
-            )
-            .into_any_element()
-        } else {
-            kit::interactive_states(div().id("top-search"), &p, false)
-                .test_support()
-                .role(gpui_kit::Role::Button)
-                .aria_label(self.t("shell.palette.title"))
-                .tooltip_text(self.t("shell.palette.title"))
-                .h(px(m.control_h - Space::XXS))
-                .pl(px(Space::MD))
-                .pr(px(Space::XS))
-                .flex()
-                .items_center()
-                .gap(px(Space::MD))
-                .rounded(px(Radius::CONTROL))
-                .bg(p.sunken)
-                .hover(|style| style.bg(p.hover))
-                .child(kit::icon(IconName::Search, kit::IconSize::INLINE, p.text_muted))
-                .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("shell.palette.title")))
-                .child(kit::kbd(palette_chord, &p))
-                .on_click(act("command-palette", cx))
-                .into_any_element()
-        };
+        let search_trigger = (!docked).then(|| {
+            let palette_chord = kit::shortcut(crate::app::keymap::command_chord("command-palette").unwrap_or("Mod+K"));
+            let label = SharedString::from(format!("{} ({})", self.t("shell.palette.title"), palette_chord));
+            controls(kit::icon_button("top-search", IconName::Search, label, act("command-palette", cx)).into_any_element())
+        });
 
         let row = div()
             .id("toolbar")
@@ -1178,7 +1222,7 @@ impl Workbench {
                             .cached(gpui_kit::StyleRefinement::default().w_full().h_full()),
                     ),
             )
-            .child(controls(search_trigger));
+            .children(search_trigger);
 
         TitleBar::new()
             .h(px(m.topbar_h))
@@ -1193,399 +1237,17 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 左侧导航栏：工作台、连接、历史在上，主题与设置在下。所有页面、所有宽度都是这同一条，
-    /// 全局入口不再分散在侧栏底部和标题栏两处。
-    fn activity_rail(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let page = self.model.shell.page;
-        let dark = matches!(self.model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark);
-        let entry = |id: &'static str, cx: &mut Context<Self>| {
-            rail_entry(id, page).map(|(icon, key, active)| {
-                let button = kit::icon_action(
-                    SharedString::from(format!("cmd-{id}")),
-                    icon,
-                    self.t(key),
-                    RAIL_ITEM_SIZE,
-                    if active { p.accent_text } else { p.text_muted },
-                    p,
-                    false,
-                    active,
-                    act(id, cx),
-                );
-                div()
-                    .relative()
-                    .w_full()
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .child(button)
-                    .when(active, |this| {
-                        this.child(
-                            div().absolute().left_0().top(px(Space::SM)).bottom(px(Space::SM))
-                                .w(px(Space::XXS)).rounded(px(Radius::TAG)).bg(p.accent),
-                        )
-                    })
-                    .into_any_element()
-            })
-        };
-        let mut rail = div()
-            .id("activity-rail")
-            .test_support()
-            .role(gpui_kit::Role::Navigation)
-            .aria_label(self.t("shell.nav.main"))
-            .flex_none()
-            .w(px(super::layout::RAIL_WIDTH as f32))
-            .h_full()
-            .py(px(Space::XS))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(Space::SM))
-            .bg(p.rail);
-        for &id in crate::app::model::RAIL_TOP.iter() {
-            rail = rail.children(entry(id, cx));
-        }
-        rail = rail.child(div().flex_1()).child(kit::icon_action(
-            "top-theme",
-            if dark { IconName::Sun } else { IconName::Moon },
-            // 名称固定、不随当前主题变：悬停提示在点击后的那一帧之前就已生成，
-            // “切换到浅色主题”这类随状态变的文案会在切换后还挂着旧说法。图标本身表明去向。
-            self.t("shell.command.toggleTheme"),
-            RAIL_ITEM_SIZE,
-            p.text_muted,
-            p,
-            false,
-            false,
-            act(if dark { "theme-light" } else { "theme-dark" }, cx),
-        ));
-        for id in crate::app::model::RAIL_BOTTOM {
-            rail = rail.children(entry(id, cx));
-        }
-        rail.into_any_element()
-    }
-
     // ------------------------------------------------------------ 资源管理器
 
-    fn explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let p = Palette::of(cx);
-        let m = self.metrics();
-        let width = self.model.layout().sidebar_width as f32;
-        let (search, _) =
-            self.field_input(DraftField::ObjectSearch, &self.model.text("ui.objectSearch.placeholder"), false, window, cx);
-        if self.focus_explorer_filter {
-            self.focus_explorer_filter = false;
-            self.fields.focus(DraftField::ObjectSearch, window, cx);
-        }
-        let tree_filter_input = if self.model.tree_filter_open {
-            let (filter, filter_state) =
-                self.field_input(DraftField::ObjectFilter, &self.model.text("ui.explorer.filterObjects"), false, window, cx);
-            filter_state.update(cx, |state, _| state.set_clean_on_escape(true));
-            if self.focus_tree_filter {
-                self.focus_tree_filter = false;
-                self.fields.focus(DraftField::ObjectFilter, window, cx);
-            }
-            Some(filter.prefix(kit::input_prefix(IconName::ListFilter, kit::IconSize::INLINE, p.text_faint)).cleanable(true))
-        } else {
-            self.focus_tree_filter = false;
-            None
-        };
-        let group_prompt = self.group_prompt_panel(window, cx);
-        let sidebar_list: AnyElement = if self.model.sidebar_search_active() {
-            self.sidebar_search_panel(&p, cx)
-        } else {
-            // 对象索引来自模型里的同一份快照；连接列表保持完整，连接筛选只属于连接页。
-            // 可见行先拍成扁平序列（分组标题 → 连接 → 树行），渲染只创建视口窗口里的行。
-            let mut list = div()
-                .id("explorer-list")
-                .test_support()
-                .track_focus(&self.nav_focus)
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .scroll_area_y()
-                .scroll_handle(&self.explorer_scroll)
-                .px(px(6.))
-                .pb(px(8.));
-            if self.model.connections.rows.is_empty() {
-                list = list.child(kit::empty_state_with_action(
-                    IconName::Database,
-                    self.t("ui.explorer.empty"),
-                    self.t("ui.explorer.emptyHint"),
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .child(self.launcher_action(
-                            "explorer-new",
-                            IconName::Plus,
-                            self.t("common.newConnection"),
-                            Some(&self.conn_sidebar_focus.clone()),
-                            "conn-new-sidebar",
-                            true,
-                            &p,
-                            cx,
-                        ))
-                        .child(kit::secondary_button(
-                            "explorer-open-file",
-                            Some(IconName::FolderOpen),
-                            self.t("shell.command.openFile"),
-                            act("open-file", cx),
-                        )),
-                    &p,
-                ));
-            } else {
-                let items = self.model.explorer_rows();
-                let heights = self.model.explorer_heights(&items);
-                let viewport = f32::from(self.explorer_scroll.bounds().size.height);
-                // 跳转定义与键盘定位：把目标行滚进视口一次，滚过就清掉。
-                let reveal = self
-                    .model
-                    .reveal_row
-                    .take()
-                    .or_else(|| self.model.reveal_node.take().map(|id| format!("nav:{id}")));
-                if let Some(reveal) = reveal {
-                    if let Some(index) = items.iter().position(|item| item.id() == reveal) {
-                        let offset = super::explorer::scroll_offset_for(&heights, index, viewport);
-                        self.explorer_scroll.set_offset(point(px(0.), px(-offset)));
-                    }
-                }
-                let scroll_top = -f32::from(self.explorer_scroll.offset().y);
-                let window = super::explorer::window_rows(&heights, scroll_top, viewport, super::explorer::OVERSCAN_ROWS);
-                if window.pad_top > 0. {
-                    list = list.child(div().id("explorer-pad-top").flex_none().h(px(window.pad_top)));
-                }
-                for item in &items[window.range.clone()] {
-                    let row = self.explorer_row(item, &p, cx);
-                    // 定位命中的行短暂描边高亮；不改行高，不挡点击。
-                    if self.model.reveal_flash_active(&item.id()) {
-                        list = list.child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .child(row)
-                                .child(
-                                    div()
-                                        .id("explorer-reveal-flash")
-                                        .test_support()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded(px(Radius::CONTROL))
-                                        .border_1()
-                                        .border_color(p.accent)
-                                        .bg(p.accent_soft.opacity(0.5)),
-                                ),
-                        );
-                    } else {
-                        list = list.child(row);
-                    }
-                }
-                if window.pad_bottom > 0. {
-                    list = list.child(div().id("explorer-pad-bottom").flex_none().h(px(window.pad_bottom)));
-                }
-            }
-            list.into_any_element()
-        };
-        let dragging = self.model.sidebar_dragging;
-        let has_connections = !self.model.connections.rows.is_empty();
-        let filter_active = self.model.tree_filter_open;
-        // 连接管理放在标题行，对象筛选紧靠搜索，树的操作固定在底部。
-        // 收窄到最小宽度时先收起按钮文字，避免再把六个图标塞在标题旁边。
-        let explorer_header = div()
-            .id("explorer-heading")
-            .test_support()
-            .flex_none()
-            .h(px(self.model.layout().context_height as f32))
-            .pl(px(Space::LG))
-            .pr(px(Space::SM))
-            .flex()
-            .items_center()
-            .gap(px(Space::XS))
-            .child(
-                div().flex_1().min_w_0().truncate().text_size(px(TypeScale::MD))
-                    .font_weight(FontWeight::SEMIBOLD).child(self.t("shell.sidebar.explorer")),
-            )
-            .child(kit::icon_button("explorer-group-add", IconName::Folder, self.t("ui.group.new"), act("group-new", cx)).xsmall())
-            .when(has_connections, |this| {
-                if width >= 232. {
-                    this.child(
-                        kit::secondary_button("explorer-add", Some(IconName::Plus), self.t("ui.explorer.newShort"), act("conn-new-sidebar", cx))
-                            .xsmall()
-                            .tooltip(self.t("common.newConnection")),
-                    )
-                } else {
-                    this.child(kit::icon_button("explorer-add", IconName::Plus, self.t("common.newConnection"), act("conn-new-sidebar", cx)).xsmall())
-                }
-            });
-        let search_row = has_connections.then(|| {
-            div()
-                .flex_none()
-                .px(px(Space::MD))
-                .pb(px(Space::SM))
-                .flex()
-                .items_center()
-                .gap(px(Space::XS))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(search.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_faint)).cleanable(true)),
-                )
-                .child(
-                    kit::icon_button("explorer-filter-toggle", IconName::ListFilter, self.t("ui.explorer.treeFilter"), act("explorer-tree-filter-toggle", cx))
-                        .selected(filter_active)
-                        .tooltip(self.t("ui.explorer.treeFilter")),
-                )
-        });
-        let tree_actions = has_connections.then(|| {
-            let can_locate = self.model.can_reveal_active_tab();
-            let tip = if can_locate { self.t("ui.explorer.locate") } else { self.t("ui.explorer.locateNone") };
-            div()
-                .id("explorer-actions")
-                .test_support()
-                .role(gpui_kit::Role::Toolbar)
-                .aria_label(self.t("shell.sidebar.explorer"))
-                .flex_none()
-                .h(px(m.control_h + Space::MD))
-                .px(px(Space::SM))
-                .flex()
-                .items_center()
-                .border_t_1()
-                .border_color(p.line)
-                .child(
-                    kit::tool_button("explorer-locate", Some(IconName::LocateFixed), self.t("ui.explorer.locateShort"), act("reveal-active-tab", cx))
-                        .xsmall()
-                        .disabled(!can_locate)
-                        .tooltip(tip),
-                )
-                .child(div().flex_1())
-                .child(
-                    kit::icon_button("explorer-refresh", IconName::RefreshCw, self.t("query.tree.refresh"), act("refresh-tree", cx))
-                        .xsmall()
-                        .disabled(!self.model.has_connected()),
-                )
-                .child(
-                    kit::icon_button("explorer-collapse", IconName::ChevronsUp, self.t("ui.explorer.collapseAll"), act("collapse-tree", cx))
-                        .xsmall()
-                        .disabled(!self.model.nav.has_expanded()),
-                )
-        });
-        div()
-            .id("sidebar")
-            .test_support()
-            .role(gpui_kit::Role::Navigation)
-            .aria_label(self.t("shell.sidebar.explorer"))
-            .aria_expanded(self.model.shell.sidebar_open)
-            .flex_none()
-            .w(px(width))
-            .h_full()
-            .flex()
-            .bg(p.chrome)
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<kit::ResizeDrag>, _, cx| {
-                if event.drag(cx).key.as_ref() != "sidebar-resize" {
-                    return;
-                }
-                let width = f32::from(event.event.position.x - event.bounds.left());
-                this.model.set_sidebar_width(width);
-                this.model.sidebar_dragging = true;
-                cx.notify();
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.model.sidebar_dragging {
-                    this.model.sidebar_dragging = false;
-                    cx.notify();
-                }
-            }))
-            // 侧栏对象搜索的键盘归属：输入框聚焦或结果面板打开时，方向键/Enter/Shift+Enter/Esc 直接操作结果，
-            // 不让输入框先吞掉 Enter 或让方向键落到对象树上。
-            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                if this.model.shell.palette_open || this.model.menu.is_some() || this.model.conn_modal.open || this.model.password_prompt.is_some() {
-                    return;
-                }
-                let key = event.keystroke.key.as_str();
-                let focused = this.fields.is_focused(DraftField::ObjectSearch, window, cx);
-                if !this.model.sidebar_search_active() && !focused {
-                    return;
-                }
-                let hits = this.model.object_search.sidebar.hits().len();
-                match key {
-                    "escape" => {
-                        cx.stop_propagation();
-                        if !this.model.object_search.sidebar.query.trim().is_empty() {
-                            this.perform("object-search-clear", cx);
-                        }
-                        window.focus(&this.nav_focus, cx);
-                        cx.notify();
-                    }
-                    "up" | "down" => {
-                        if hits > 0 || focused {
-                            cx.stop_propagation();
-                        }
-                        if hits > 0 {
-                            let delta = if key == "up" { -1 } else { 1 };
-                            this.model.move_object_search_selection(super::search::SearchSlotKind::Sidebar, delta);
-                        }
-                        cx.notify();
-                    }
-                    "enter" if focused || hits > 0 => {
-                        cx.stop_propagation();
-                        if hits > 0 {
-                            let index = this.model.object_search.sidebar.selected_index();
-                            let command = if event.keystroke.modifiers.shift {
-                                format!("object-search-secondary:s:{index}")
-                            } else {
-                                format!("object-search-open:s:{index}")
-                            };
-                            this.perform(&command, cx);
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(explorer_header)
-                    .children(search_row)
-                    .when_some(tree_filter_input, |this, input| {
-                        this.child(
-                            div()
-                                .id("explorer-tree-filter")
-                                .test_support()
-                                .flex_none()
-                                .px(px(Space::MD))
-                                .pb(px(Space::XS))
-                                .child(input),
-                        )
-                    })
-                    .when_some(group_prompt, |this, prompt| this.child(prompt))
-                    .child(sidebar_list)
-                    .children(tree_actions),
-            )
-            .child({
-                let entity = cx.entity().downgrade();
-                kit::resize_handle("sidebar-resize", self.t("shell.sidebar.explorer"), dragging, &p, move |_, _, cx| {
-                    if let Some(entity) = entity.upgrade() {
-                        entity.update(cx, |this, cx| {
-                            this.model.reset_sidebar_width();
-                            cx.notify();
-                        });
-                    }
-                })
-            })
-            .into_any_element()
-    }
-
     /// 扁平序列里的一行。每行都用稳定 id 绑定动作：图形不随滚动错位，命令也不按下标走。
-    fn explorer_row(&self, item: &super::explorer::ExplorerItem, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn explorer_row(&self, item: &super::explorer::ExplorerItem, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         use super::explorer::ExplorerItem;
+        if let Some(row) = self.sidebar_item(item, p, cx) {
+            return row;
+        }
         match item {
+            // 小节标题与快捷对象已经由侧栏画完。
+            ExplorerItem::Section { .. } | ExplorerItem::Shortcut { .. } | ExplorerItem::ShortcutFailed { .. } => div().into_any_element(),
             ExplorerItem::Group { id, collapsed, members } => self.group_row(id, *collapsed, *members, p, cx),
             ExplorerItem::Connection { id } => {
                 let status = self.model.connections.row_status(id);
@@ -1951,7 +1613,6 @@ impl Workbench {
             .gap(px(6.))
             .rounded(px(Radius::CONTROL))
             .when(selected, |this| this.bg(p.selection))
-            .when(!selected && current_target, |this| this.bg(p.accent_soft))
             .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
             .child(
                 div()
@@ -1988,8 +1649,9 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_weight(if current_target || expanded { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .when(current_target, |this| this.text_color(p.accent_text))
+                    .text_size(px(TypeScale::SM))
+                    // 只有当前目标所在的连接加一档字重，整列连接名保持常规。
+                    .when(current_target, |this| this.font_weight(FontWeight::MEDIUM))
                     .child(name),
             )
             .children(self.read_only_row_marker(&format!("side-readonly-{id}"), row.saved.read_only, p))
@@ -2251,6 +1913,9 @@ impl Workbench {
         let open_data_id = id.clone();
         let open_struct_id = id.clone();
         let has_error = row.error.is_some();
+        // 键盘停在固定或最近的对象上时，树上原来的焦点行不再一起亮着。
+        let on_shortcut = matches!(self.model.explorer_current, Some(super::explorer::ExplorerRow::Shortcut(_)));
+        let highlighted = (row.focused && !on_shortcut) || row.selected;
         let quick_table = row.kind == NavKind::Object
             && matches!(row.object_kind, Some(ObjectKind::Table | ObjectKind::View))
             && !row.stale
@@ -2271,7 +1936,7 @@ impl Workbench {
             .group(group.clone())
             .role(gpui_kit::Role::TreeItem)
             .aria_label(label.clone())
-            .aria_selected(row.focused || row.selected)
+            .aria_selected(highlighted)
             .aria_expanded(row.expanded)
             // 右键菜单打开时不再挂悬停提示：提示浮层会盖住菜单的第一项。
             .when(self.model.menu.is_none(), |this| this.tooltip_text(tooltip))
@@ -2284,19 +1949,8 @@ impl Workbench {
             .items_center()
             .gap(px(5.))
             .rounded(px(Radius::CONTROL))
-            .when(row.focused || row.selected, |this| {
-                this.bg(p.selection).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(Space::XS))
-                        .bottom(px(Space::XS))
-                        .w(px(Space::XXS))
-                        .rounded(px(Radius::TAG))
-                        .bg(p.accent),
-                )
-            })
-            .when(!row.focused && !row.selected, |this| this.hover(|style| style.bg(p.hover)))
+            .when(highlighted, |this| this.bg(p.selection))
+            .when(!highlighted, |this| this.hover(|style| style.bg(p.hover)))
             .children(guides)
             .child(
                 div()
@@ -2351,7 +2005,7 @@ impl Workbench {
                                 .invisible()
                                 .group_hover(group.clone(), |style| style.visible())
                                 // 底色与行当前底色一致且完全不透明：选中行用 chrome+selection 合成不透明底，防止下方文字透出。
-                                .bg(if row.focused || row.selected { kit::blend_opaque(p.chrome, p.selection) } else { p.hover })
+                                .bg(if highlighted { kit::blend_opaque(p.chrome, p.selection) } else { p.hover })
                                 .rounded(px(Radius::CONTROL))
                                 .child(explorer_hover_icon(
                                     SharedString::from(format!("nav-quick-data-{id}")),
@@ -3446,6 +3100,8 @@ impl Workbench {
             if self.model.tabs.is_empty() { vec![new_action] } else { vec![new_action, list_action] },
             &self.tab_scroll,
             reveal,
+            // 工作区页签画在标题栏上，溢出一侧淡出到外壳色。
+            p.chrome,
             &p,
         );
         let host = div().size_full().min_w_0().flex().items_center().child(strip);
@@ -3772,8 +3428,6 @@ impl Workbench {
             .items_center()
             .gap(px(Space::MD))
             .bg(p.chrome)
-            .border_t_1()
-            .border_color(p.line_soft)
             .text_size(px(TypeScale::XS))
             .text_color(p.text_muted)
             .children(transaction_status)
@@ -10067,21 +9721,6 @@ fn brand_mark(size: f32, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// 导航栏条目的图标、文案与选中态；固定项之外不再画任何按钮。
-fn rail_entry(id: &'static str, page: AppPage) -> Option<(IconName, &'static str, bool)> {
-    Some(match id {
-        "activity-workspace" => (
-            IconName::SquareTerminal,
-            "shell.nav.workspace",
-            matches!(page, AppPage::Workspace | AppPage::Structure | AppPage::Compare | AppPage::Diagram),
-        ),
-        "activity-connections" => (IconName::Plug, "shell.nav.connections", page == AppPage::Connections),
-        "activity-history" => (IconName::Clock, "shell.nav.history", page == AppPage::History),
-        "activity-settings" => (IconName::Settings, "shell.nav.settings", page == AppPage::Settings),
-        _ => return None,
-    })
-}
-
 /// 状态栏选区统计数值格式化：整数去尾零，小数保留最多两位。
 fn format_stat_number(value: f64) -> String {
     if !value.is_finite() {
@@ -10526,7 +10165,7 @@ pub(super) fn localized_nav_tooltip(path: &str, name: &str, label: &str, localiz
     nav_row_tooltip(path, label)
 }
 
-fn one_line(sql: &str) -> String {
+pub(super) fn one_line(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

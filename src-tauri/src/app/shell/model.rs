@@ -34,6 +34,7 @@ use super::layout::{
     HISTORY_PREVIEW_DEFAULT,
     SIDEBAR_DEFAULT,
 };
+use super::shortcuts::SidebarShortcuts;
 use super::menus::{flatten_items, tree_menu_items_with_selection, MenuPlace, MenuTarget, NavKey, ObjectFacts, OpenMenu};
 use super::transaction::{
     self, GuardCause, GuardDecision, GuardFact, GuardOutcome, GuardStep, TransactionBarState, TransactionCommand, TransactionGuard, TransactionMenu,
@@ -864,6 +865,8 @@ pub struct WorkbenchModel {
     /// 对象树侧栏宽度，默认 234，范围 200–480。
     pub sidebar_width: f32,
     pub sidebar_dragging: bool,
+    /// 侧栏的切换项、固定与最近对象。
+    pub shortcuts: SidebarShortcuts,
     /// 历史预览宽度，默认 360，范围 260–520，并排时列表至少留 240。
     pub history_preview_width: f32,
     pub history_dragging: bool,
@@ -1036,6 +1039,7 @@ impl WorkbenchModel {
             pending_template: None,
             clipboard_out: None,
             sidebar_width: SIDEBAR_DEFAULT,
+            shortcuts: SidebarShortcuts::default(),
             sidebar_dragging: false,
             history_preview_width: HISTORY_PREVIEW_DEFAULT,
             history_dragging: false,
@@ -1129,9 +1133,13 @@ impl WorkbenchModel {
     }
 
     pub fn set_width(&mut self, width: i32) {
+        let was_overlay = self.viewport_width <= super::layout::SIDEBAR_OVERLAY_MAX;
         self.viewport_width = width;
-        if width <= 960 && self.shell.sidebar_open && width <= 640 {
-            // 640 以下侧栏改为覆盖，仍允许打开。
+        // 窗口从覆盖宽度变回停靠宽度：恢复用户在停靠时选的开合，窄窗口里的临时开合不算数。
+        if was_overlay && width > super::layout::SIDEBAR_OVERLAY_MAX {
+            if let Some(open) = self.shortcuts.open_pref {
+                self.shell.sidebar_open = open;
+            }
         }
     }
 
@@ -1141,7 +1149,12 @@ impl WorkbenchModel {
     }
 
     pub fn dispatch(&mut self, id: &str) -> Option<Effect> {
+        let sidebar_before = self.shell.sidebar_open;
         let effect = self.dispatch_command(id);
+        // 停靠时由命令改动的开合就是用户的偏好；启动时的自动收起不经过这里。
+        if self.shell.sidebar_open != sidebar_before && self.viewport_width > super::layout::SIDEBAR_OVERLAY_MAX {
+            self.shortcuts.open_pref = Some(self.shell.sidebar_open);
+        }
         if effect.is_some() {
             self.load_vault_for_security_card();
         }
@@ -1202,6 +1215,7 @@ impl WorkbenchModel {
                 self.history.cancel_rename();
                 self.history.confirm_delete = false;
                 self.history.delete_target = None;
+                self.leave_sidebar_focus();
                 self.refresh_history_on_entry();
             }
             "saved-queries" => {
@@ -1211,6 +1225,7 @@ impl WorkbenchModel {
                 self.history.confirm_delete = false;
                 self.history.delete_target = None;
                 self.shell.page = AppPage::History;
+                self.leave_sidebar_focus();
                 self.refresh_history_on_entry();
             }
             "open-exchange" => {
@@ -1231,12 +1246,13 @@ impl WorkbenchModel {
                 }
             }
             "explorer-search" => {
-                self.shell.sidebar_open = true;
+                self.show_object_tree();
                 self.shell.focus = FocusTarget::Sidebar;
             }
             "reveal-active-tab" => {
                 let _ = self.reveal_active_tab();
             }
+            "toggle-pin-object" => self.toggle_pin_candidate(),
             "execute-query" | "run-current" | "run-selection" => self.executions += 1,
             "command-palette" | "quick-open" => {
                 self.palette_query.clear();
@@ -1500,6 +1516,9 @@ impl WorkbenchModel {
             self.open_item(WorkItemKind::Mongo, spec.to_owned());
             return true;
         }
+        if self.sidebar_command(id) {
+            return true;
+        }
         if let Some(connection_id) = id.strip_prefix("connection:") {
             self.connections.selected = Some(connection_id.to_owned());
             if self.connections.row_status(connection_id) == LinkStatus::Connected {
@@ -1510,7 +1529,7 @@ impl WorkbenchModel {
                 self.nav.set_focus(&node);
                 self.return_to_work();
                 self.shell.page = AppPage::Workspace;
-                self.shell.sidebar_open = true;
+                self.show_object_tree();
                 return true;
             }
             self.shell.page = AppPage::Connections;
@@ -2315,7 +2334,7 @@ impl WorkbenchModel {
 
     /// 进入历史页时重读一次本机历史库：刚执行完的语句要能马上看到，不必再点“刷新”。
     /// 只读本机库，不连业务库；已经在排队时不重复排。
-    fn refresh_history_on_entry(&mut self) {
+    pub(super) fn refresh_history_on_entry(&mut self) {
         if !self.pending.iter().any(|job| matches!(job, PendingJob::RefreshHistory)) {
             self.enqueue(PendingJob::RefreshHistory);
         }
@@ -2585,6 +2604,9 @@ impl WorkbenchModel {
 
     /// 这条命令是否要"先有连接"。返回待续接动作；None 表示照常执行。
     pub fn on_demand_intent(&self, id: &str) -> Option<ConnectIntent> {
+        if let Some(intent) = self.shortcut_intent(id) {
+            return Some(intent);
+        }
         if let Some(rest) = id.strip_prefix("connection:") {
             let connection = rest.split('|').next().unwrap_or(rest);
             if self.connections.rows.iter().any(|row| row.saved.id == connection) {
@@ -2747,6 +2769,7 @@ impl WorkbenchModel {
             .cloned()
             .collect();
         self.connect_intents.retain(|intent| self.connections.row_status(&intent.connection_id) != LinkStatus::Failed);
+        self.shortcuts_connect_failed(&failed);
         let Some((intent, rest)) = failed.split_first() else { return };
         self.notice_key = Some("connections.status.error");
         self.notice_detail = self
@@ -2875,6 +2898,7 @@ impl WorkbenchModel {
             .iter()
             .map(|row| (row.saved.id.clone(), row.saved.name.clone(), row.saved.env.clone()))
             .collect();
+        self.shortcuts_refresh_names();
         let lookup = |connection_id: &str| rows.iter().find(|(id, _, _)| id == connection_id).cloned();
         let mut display_changed = false;
         // 目录快照里的连接名同步刷新：对象树的展示名与路径在读取时按这份快照归一化，
@@ -3043,7 +3067,14 @@ impl WorkbenchModel {
         // 在多选里的表上右键：菜单按多选数量给“对比表”；不在多选里的行按单表处理。
         let selected = if self.nav.is_selected(node_id) { self.nav.selection().len() } else { 0 };
         self.open_menu(MenuPlace::ObjectTree, target);
-        self.menu = Some(OpenMenu::with_items(MenuPlace::ObjectTree, tree_menu_items_with_selection(target, facts, selected)));
+        let mut items = tree_menu_items_with_selection(target, facts, selected);
+        if matches!(target, MenuTarget::Object | MenuTarget::DocumentObject) {
+            // 固定紧跟在复制名称后面；库、分组、列与没有数据的对象不能固定。
+            let pinned = nav::target_for(&node, "").is_some_and(|object| self.is_object_pinned(&object));
+            let at = items.iter().position(|item| item.id == "tree-copy-name").map_or(items.len(), |index| index + 1);
+            items.insert(at, super::menus::pin_item(pinned));
+        }
+        self.menu = Some(OpenMenu::with_items(MenuPlace::ObjectTree, items));
         self.nav_menu_node = Some(node_id.to_owned());
         true
     }
@@ -3654,7 +3685,7 @@ impl WorkbenchModel {
         if !self.connections.rows.iter().any(|row| row.saved.id == connection_id) {
             return false;
         }
-        self.shell.sidebar_open = true;
+        self.show_object_tree();
         self.shell.page = AppPage::Workspace;
         self.shell.focus = FocusTarget::Sidebar;
         self.expand_nav_connection(connection_id);
@@ -4906,7 +4937,7 @@ impl WorkbenchModel {
 
     /// 键盘可停留的行，按渲染顺序。
     pub fn explorer_focus_rows(&self) -> Vec<ExplorerRow> {
-        focus_rows(&self.explorer_rows())
+        focus_rows(&self.sidebar_rows())
     }
 
     /// 键盘当前行：显式记录优先，否则落在树焦点上（鼠标点树行的老路径）。
@@ -4929,8 +4960,8 @@ impl WorkbenchModel {
     /// 把键盘当前行写进三份状态：分组焦点、连接选择、树焦点各归其位。
     pub fn set_explorer_current(&mut self, row: ExplorerRow) {
         match &row {
-            // 分组行只记焦点：菜单与折叠状态各自独立。
-            ExplorerRow::Group(_) => {}
+            // 分组行与快捷对象只记焦点：菜单与折叠状态各自独立，树上的选中不跟着走。
+            ExplorerRow::Group(_) | ExplorerRow::Shortcut(_) => {}
             ExplorerRow::Connection(id) => {
                 self.connections.selected = Some(id.clone());
             }
@@ -4996,6 +5027,7 @@ impl WorkbenchModel {
                 self.sync_object_spec_from_focus();
                 command.or_else(|| Some(format!("nav-focus:{id}")))
             }
+            ExplorerRow::Shortcut(key) => Some(format!("shortcut-open:{key}")),
         }
     }
 
@@ -5021,11 +5053,22 @@ impl WorkbenchModel {
                 self.copy_to_clipboard(name);
                 None
             }
+            ExplorerRow::Shortcut(key) => {
+                let target = self.shortcut_target(&key)?.clone();
+                self.copy_to_clipboard(if full { Self::qualified_name(&target) } else { target.name });
+                None
+            }
         }
     }
 
     pub fn explorer_open_structure(&mut self) -> Option<String> {
-        let ExplorerRow::Node(id) = self.explorer_current_row()? else { return None };
+        let id = match self.explorer_current_row()? {
+            ExplorerRow::Node(id) => id,
+            ExplorerRow::Shortcut(key) if self.shortcut_target(&key).is_some_and(ObjectTarget::is_relational) => {
+                return Some(format!("shortcut-structure:{key}"));
+            }
+            _ => return None,
+        };
         let node = self.nav.node(&id)?;
         let object = node.object()?;
         if !object.opens_data() {
@@ -5074,6 +5117,7 @@ impl WorkbenchModel {
                     None
                 }
             }
+            ExplorerRow::Shortcut(_) => None,
             ExplorerRow::Node(id) => {
                 let action = if forward { self.nav.activate(&id) } else { self.nav.retreat(&id) };
                 let command = self.nav_activation_command(action);
@@ -5172,7 +5216,7 @@ impl WorkbenchModel {
         self.nav.set_focus(&node.id);
         self.sync_object_spec_from_focus();
         // 定位要看得见：侧栏收起时打开，并让对象树把这一行滚进可见区。
-        self.shell.sidebar_open = true;
+        self.show_object_tree();
         self.reveal_node = Some(node.id.clone());
         let structure = node.engine.workbench() != Workbench::Mongo && node.object().is_some_and(|object| object.opens_data());
         if structure {
@@ -5327,7 +5371,7 @@ impl WorkbenchModel {
         if waiting {
             self.pending_reveal = Some(target.clone());
         }
-        self.shell.sidebar_open = true;
+        self.show_object_tree();
         self.shell.focus = FocusTarget::Sidebar;
         let row = match landing {
             Some(id) => {
@@ -6025,6 +6069,7 @@ impl WorkbenchModel {
                 tab.spec = Some(spec.clone());
             }
         }
+        self.note_recent(WorkItemKind::Structure, &spec);
         self.table_spec = Some(spec);
         if !connection.is_empty() {
             self.request_nav_refresh(Some(connection));
@@ -6032,6 +6077,7 @@ impl WorkbenchModel {
     }
 
     fn close_tabs_for_dropped(&mut self, connection_id: &str, database: &str, schema: &str, name: &str) {
+        self.shortcuts_dropped(connection_id, database, schema, name);
         let doomed_ids: Vec<String> = self
             .tabs
             .iter()
@@ -6060,6 +6106,7 @@ impl WorkbenchModel {
         if new_name.is_empty() {
             return;
         }
+        self.shortcuts_renamed(connection_id, database, schema, old_name, new_name);
         let rewrite = |spec: &str| -> Option<String> {
             let mut target = ObjectTarget::parse(spec)?;
             if target.connection_id == connection_id && target.database == database && target.schema == schema && target.name == old_name {
@@ -7019,6 +7066,7 @@ impl WorkbenchModel {
     pub fn open_item(&mut self, kind: WorkItemKind, spec: String) {
         // 展示段以当前连接清单为准：目录里带来的旧连接名/环境不能把刚刷新的页签改回去。
         let spec = self.freshen_spec_display(kind, spec);
+        self.note_recent(kind, &spec);
         if let Some(index) = self
             .tabs
             .iter()
@@ -8145,7 +8193,9 @@ impl WorkbenchModel {
                 .collect(),
             pinned: self.tabs.iter().filter(|tab| tab.pinned).map(|tab| tab.id.clone()).collect(),
         };
-        AppState::new(self.settings.to_settings(), session).with_templates(self.column_templates.clone())
+        AppState::new(self.settings.to_settings(), session)
+            .with_templates(self.column_templates.clone())
+            .with_sidebar(self.sidebar_snapshot())
     }
 
     pub fn restore_session(&mut self, session: &SessionState) {

@@ -2294,6 +2294,10 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("table-filtered", &["context-bar", "grid-footer"]),
     ("table-no-match", &["context-bar", "grid-search"]),
     ("exchange-export", &["exchange-export-card"]),
+    ("sidebar-shortcuts", &["sidebar", "explorer-heading", "cmd-activity-settings"]),
+    ("sidebar-queries", &["sidebar", "sidebar-queries", "sidebar-all-queries"]),
+    ("sidebar-history", &["sidebar", "sidebar-history", "cmd-activity-history"]),
+    ("sidebar-collapsed", &["top-sidebar", "top-menu", "top-search"]),
 ];
 
 /// 页面基线格：1360 宽中文深浅色是改造前后的对照图，另两格守住窄窗与英文。
@@ -3298,6 +3302,29 @@ async fn scene(
         "exchange-export" => {
             stage.open_table(cx, ORDERS_SPEC).await?;
             stage.act(cx, &["open-exchange"]);
+        }
+        "sidebar-shortcuts" => {
+            stage.open_table(cx, CUSTOMERS_SPEC).await?;
+            stage.open_table(cx, ORDERS_SPEC).await?;
+            stage.edit(cx, |view, _| {
+                let target = |connection: &str, name: &str| crate::app::model::ObjectTarget::new(connection, connection, "main", "", name, "sqlite", "dev");
+                for pinned in [target("shop-main", "orders"), target("demo-uat", "orders"), target("old-demo", "invoices")] {
+                    view.model.toggle_object_pin(pinned);
+                }
+            });
+            stage.act(cx, &["sidebar-section:objects", "reveal-active-tab"]);
+            // 定位高亮淡出后再拍，留下平时的选中样式。
+            t9_wait(cx, 2500).await;
+        }
+        "sidebar-queries" | "sidebar-history" => {
+            stage.open_table(cx, ORDERS_SPEC).await?;
+            stage.act(cx, &["history"]);
+            stage.until(cx, "历史清单", |view, _| view.model.history.runs.len() == 7 && view.model.history.saved.len() == 3).await?;
+            stage.act(cx, &["back-workspace", &name.replace("sidebar-", "sidebar-section:")]);
+        }
+        "sidebar-collapsed" => {
+            stage.open_table(cx, ORDERS_SPEC).await?;
+            stage.edit(cx, |view, _| view.model.shell.sidebar_open = false);
         }
         other => return Err(format!("未知页面场景：{other}")),
     }

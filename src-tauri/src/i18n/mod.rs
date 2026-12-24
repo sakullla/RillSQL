@@ -2795,7 +2795,7 @@ dict! {
     "structure.execute.implicitCommit" => "这些结构语句触发了隐式提交：此前未提交的修改已经结束，不能再通过回滚撤销。", "These structure statements triggered an implicit commit: earlier uncommitted changes are finished and can no longer be rolled back.";
     // UI/UX Redesign (2026-12-07): Theme presets, studio chrome, query ergonomics, grid copy/stats, welcome & secondary views
     "shell.settings.themePreset" => "主题风格", "Theme preset";
-    "shell.settings.themePresetHint" => "更换按钮、选中、焦点和 SQL 关键字的颜色，底色与文字不变", "Changes button, selection, focus and SQL keyword colors. Backgrounds and text stay the same";
+    "shell.settings.themePresetHint" => "更换按钮、选中、焦点和 SQL 语法的颜色，底色与界面文字不变", "Changes button, selection, focus and SQL syntax colors. Backgrounds and interface text stay the same";
     "shell.settings.themePresetStudio" => "极简工作室", "Studio";
     "shell.settings.themePresetStudioDesc" => "靛蓝点缀", "Indigo accent";
     "shell.settings.themePresetLinen" => "暖纸炭墨", "Warm Linen";
@@ -3056,7 +3056,7 @@ dict! {
     "connections.status.networkFailed" => "网络失败", "Network failed";
     "ui.explorer.treeFilter" => "过滤已加载对象", "Filter loaded objects";
     "ui.objectSearch.title" => "搜索对象和列", "Search objects and columns";
-    "ui.objectSearch.placeholder" => "搜索对象和列…", "Search objects and columns…";
+    "ui.objectSearch.placeholder" => "搜索对象和列…", "Find objects, columns";
     "ui.objectSearch.prompt" => "输入关键词搜索所有已连接的对象和列", "Type to search objects and columns across connected databases";
     "ui.objectSearch.promptHint" => "搜索只覆盖已连接的关系型连接；未连接连接和 Redis/Mongo 会如实标为未覆盖，不会自动连接。", "Search covers connected relational connections only; disconnected connections and Redis/Mongo are reported as not covered and never auto-connect.";
     "ui.objectSearch.searching" => "正在搜索 {n} 个连接…", "Searching {n} connections…";
@@ -3086,6 +3086,33 @@ dict! {
     "ui.objectSearch.hintOpen" => "打开", "Open";
     "ui.objectSearch.hintSecondary" => "结构 / 定义", "Structure / definition";
     "ui.objectSearch.hintClear" => "清除", "Clear";
+    // ---- 合并后的侧栏：切换项、固定与最近对象
+    "ui.sidebar.sections" => "侧栏内容", "Sidebar content";
+    "ui.sidebar.objects" => "对象", "Objects";
+    "ui.sidebar.queries" => "查询", "Queries";
+    "ui.sidebar.history" => "历史", "History";
+    "ui.sidebar.connections" => "连接", "Connections";
+    "ui.sidebar.pinned" => "固定", "Pinned";
+    "ui.sidebar.recent" => "最近", "Recent";
+    "ui.sidebar.pin" => "固定到侧栏", "Pin to sidebar";
+    "ui.sidebar.unpin" => "取消固定", "Unpin";
+    "ui.sidebar.removeRecent" => "从最近中移除", "Remove from recent";
+    "ui.sidebar.remove" => "移除", "Remove";
+    "ui.sidebar.pinNeedsObject" => "先选中一个表、视图或集合", "Select a table, view or collection first";
+    "ui.sidebar.checking" => "正在核对对象…", "Checking the object…";
+    "ui.sidebar.objectMissing" => "对象已不存在", "This object no longer exists";
+    "ui.sidebar.connectionDeleted" => "连接已删除", "The connection was deleted";
+    "ui.sidebar.connectionFailed" => "连接失败", "Could not connect";
+    "ui.sidebar.checkFailed" => "无法核对对象", "Could not check the object";
+    "ui.sidebar.manageConnections" => "连接管理", "Manage connections";
+    "ui.sidebar.allQueries" => "查看全部查询", "View all queries";
+    "ui.sidebar.allHistory" => "查看全部历史", "View all history";
+    "ui.sidebar.noQueries" => "还没有保存的查询", "No saved queries yet";
+    "ui.sidebar.noHistory" => "还没有执行记录", "No runs yet";
+    "ui.sidebar.newShort" => "新建", "New";
+    "ui.sidebar.collapse" => "收起侧栏", "Hide sidebar";
+    "ui.sidebar.expand" => "展开侧栏", "Show sidebar";
+    "shell.command.togglePinObject" => "固定 / 取消固定当前对象", "Pin / unpin the current object";
 }
 
 #[cfg(test)]

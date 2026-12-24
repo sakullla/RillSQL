@@ -437,11 +437,30 @@ pub fn tab_strip(
     layout: &Metrics,
     p: &Palette,
 ) -> AnyElement {
-    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, Some(layout.tabs_h), p)
+    // 面板页签条画在内容区上，淡出到内容色。底色不同的容器改用 `tab_strip_on`。
+    tab_strip_on(id, aria_label, list_id, tabs, actions, scroll, reveal, layout, p.surface, p)
 }
 
-/// 溢出一侧淡出带的宽度。
-const OVERFLOW_FADE_W: f32 = 24.;
+/// 与 `tab_strip` 相同，`backdrop` 是页签条所在容器的底色：溢出一侧淡出到它。
+#[allow(clippy::too_many_arguments)]
+pub fn tab_strip_on(
+    id: impl Into<SharedString>,
+    aria_label: impl Into<SharedString>,
+    list_id: impl Into<SharedString>,
+    tabs: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
+    scroll: &gpui_kit::ScrollHandle,
+    reveal: Option<usize>,
+    layout: &Metrics,
+    backdrop: gpui_kit::Hsla,
+    p: &Palette,
+) -> AnyElement {
+    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, Some(layout.tabs_h), backdrop, p)
+}
+
+/// 溢出一侧淡出带的宽度。边缘页签的关闭图标离页签边缘 `TAB_PAD_R` 加上命中区内的留白，
+/// 淡出带比这段距离窄，图标始终完整可见。
+const OVERFLOW_FADE_W: f32 = 8.;
 
 /// 从边缘的底色淡到透明；`angle` 90 为从左向右，270 为从右向左。
 fn overflow_fade(angle: f32, backdrop: gpui_kit::Hsla) -> gpui_kit::Background {
@@ -471,9 +490,10 @@ pub fn tab_strip_integrated(
     actions: Vec<AnyElement>,
     scroll: &gpui_kit::ScrollHandle,
     reveal: Option<usize>,
+    backdrop: gpui_kit::Hsla,
     p: &Palette,
 ) -> AnyElement {
-    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, None, p)
+    tab_strip_inner(id, aria_label, list_id, tabs, actions, scroll, reveal, None, backdrop, p)
 }
 
 /// `panel_height` 为空时是标题栏内嵌形态，否则是带底边线的面板页签条。
@@ -487,6 +507,7 @@ fn tab_strip_inner(
     scroll: &gpui_kit::ScrollHandle,
     reveal: Option<usize>,
     panel_height: Option<f32>,
+    backdrop: gpui_kit::Hsla,
     p: &Palette,
 ) -> AnyElement {
     let mut list = div()
@@ -510,8 +531,6 @@ fn tab_strip_inner(
         list = list.child(tab);
     }
     let (overflow_left, overflow_right) = tab_overflow(scroll);
-    // 溢出一侧淡出到页签条自己的底色：标题栏是外壳色，面板页签条是内容色。
-    let backdrop = if panel_height.is_some() { p.surface } else { p.chrome };
     let list_wrap = div()
         .relative()
         .flex()
@@ -1157,6 +1176,7 @@ mod tab_tests {
                     vec![new_btn],
                     &scroll,
                     None,
+                    p.chrome,
                     &p,
                 ))
         }

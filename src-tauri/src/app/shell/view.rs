@@ -106,6 +106,8 @@ pub struct Workbench {
     /// 最近一次设置写盘的回执监听：持有句柄让它随视图一起在界面线程上释放，
     /// 否则脱离的本地任务会在测试拆卸时被别的线程丢弃并 panic。
     settings_task: Option<gpui_kit::Task<()>>,
+    /// 执行结束后补读历史的等待；换一次就取消上一次。
+    history_follow: Option<gpui_kit::Task<()>>,
     /// 接收后台作业的本地任务随工作台释放；下次派发时回收已完成句柄。
     job_tasks: Vec<gpui_kit::Task<()>>,
     /// 应用内更新的后台任务（检查、下载、安装）与启动后的延迟检查：持有句柄，随视图在界面线程上释放。
@@ -158,6 +160,11 @@ pub struct Workbench {
     pub(super) ddl_editor: Option<(u64, Entity<gpui_kit::component::input::EditorState>)>,
     /// 对象树列表的滚动；跳转定义后把选中行滚进可见区。
     pub(super) explorer_scroll: gpui_kit::ScrollHandle,
+    /// 侧栏“查询”与“历史”列表各自的滚动位置。
+    pub(super) saved_scroll: gpui_kit::ScrollHandle,
+    pub(super) runs_scroll: gpui_kit::ScrollHandle,
+    /// 快捷键或菜单刚切换过侧栏：下一帧把键盘焦点放到看得见的地方。
+    sidebar_toggled: bool,
     /// 命令面板列表滚动：上下/Home/End 导航与循环越界时把选中行滚进可视区。
     pub(super) palette_scroll: gpui_kit::ScrollHandle,
     pub(super) palette_virtual_scroll: gpui_kit::UniformListScrollHandle,
@@ -478,6 +485,7 @@ impl Workbench {
             booted: false,
             health_task: None,
             settings_task: None,
+            history_follow: None,
             job_tasks: Vec::new(),
             update_task: None,
             update_timer: None,
@@ -510,6 +518,9 @@ impl Workbench {
             nav_gate: metadata_gate,
             ddl_editor: None,
             explorer_scroll: gpui_kit::ScrollHandle::new(),
+            saved_scroll: gpui_kit::ScrollHandle::new(),
+            runs_scroll: gpui_kit::ScrollHandle::new(),
+            sidebar_toggled: false,
             palette_scroll: gpui_kit::ScrollHandle::new(),
             palette_virtual_scroll: gpui_kit::UniformListScrollHandle::new(),
             palette_scroll_seen: None,
@@ -629,6 +640,9 @@ impl Workbench {
         }
         if id == "explorer-tree-filter" {
             self.focus_tree_filter = true;
+        }
+        if id == "sidebar" {
+            self.sidebar_toggled = true;
         }
         if id == "reveal-active-tab" {
             // 定位高亮到时自动淡出：到点重绘一次。
@@ -776,6 +790,13 @@ impl Workbench {
         if id == "settings-retry-save" {
             self.persist_settings(cx);
             return;
+        }
+        // 侧栏里停在固定或最近的对象上时，Delete 只把它从侧栏移除，不碰表格与数据库。
+        if id == "mark-delete" && self.model.shell.focus == crate::app::FocusTarget::Sidebar && self.model.shell.sidebar_open {
+            if let Some(command) = self.model.shortcut_remove_command() {
+                self.perform(&command, cx);
+                return;
+            }
         }
         // 历史页的 Delete 与条目右键菜单一致：删除当前选中的记录。
         // 表格的标记删除只在工作台的网格上有意义，不能在次级页里空转。
@@ -1358,10 +1379,17 @@ impl Workbench {
         if let Some(spec) = effect.selected_object {
             self.model.object_spec = Some(spec);
         }
+        let mut finished = false;
         for tab in &mut self.model.tabs {
             if tab.kind.is_query() {
-                tab.running = effect.running.iter().any(|id| id == &tab.id);
+                let running = effect.running.iter().any(|id| id == &tab.id);
+                finished |= tab.running && !running;
+                tab.running = running;
             }
+        }
+        if finished {
+            // 执行结束：侧栏“历史”与历史页都要看到这一条，不必手动刷新。
+            self.model.follow_history();
         }
         for (id, sql) in effect.executed {
             if let Some(tab) = self.model.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -3402,9 +3430,7 @@ impl Workbench {
         if !self.sized {
             self.sized = true;
             self.model.set_width(width);
-            if width <= 960 {
-                self.model.shell.sidebar_open = false;
-            }
+            self.model.shell.sidebar_open &= self.model.sidebar_opens_at(width);
             return;
         }
         if width != self.model.viewport_width {
@@ -3449,9 +3475,7 @@ impl Workbench {
                                 this.model.notice_key = Some(key);
                                 this.model.startup_warning = Some(startup.warning_detail);
                             }
-                            if this.model.viewport_width <= 960 {
-                                this.model.shell.sidebar_open = false;
-                            }
+                            this.model.restore_sidebar(&startup.state.sidebar);
                             let _ = this.model.dispatch("conn-refresh");
                             // 分组与折叠状态跟着配置库走：重启后回到离开时的分组结构。
                             let _ = this.model.dispatch("group-refresh");
@@ -3492,6 +3516,9 @@ impl Workbench {
             PendingJob::ReadProfiles(..) | PendingJob::SaveProfiles(_) => "profile-import",
             _ => "connections",
         };
+        if owner == "history" {
+            self.model.bump_history_epoch();
+        }
         let token = if owner == "connections" {
             self.model.prepare_list_token(&self.services.tasks)
         } else {
@@ -3529,6 +3556,9 @@ impl Workbench {
                     view.update(cx, |this, cx| {
                         if let Ok(done) = done {
                             apply_done(&mut this.model, &this.services, owner, done);
+                            if owner == "history" {
+                                this.model.bump_history_epoch();
+                            }
                             if sync_read_only {
                                 this.sync_read_only_panes(cx);
                             }
@@ -3547,6 +3577,79 @@ impl Workbench {
                 }
             });
         }));
+    }
+
+    /// 覆盖式侧栏盖住了内容，打开时键盘要进到侧栏里；收起后焦点回到下面的内容。
+    /// 停靠的侧栏不盖住内容，用快捷键打开时焦点留在原处。
+    fn focus_after_sidebar_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.sidebar_toggled) {
+            return;
+        }
+        if self.model.sidebar_overlay_open() {
+            self.restore_focus(window, cx);
+        } else if !self.model.shell.sidebar_open {
+            self.restore_visible_focus(window, cx);
+        }
+    }
+
+    /// 执行结束后补读一次历史；最终状态还没写进历史库时稍后再读。
+    fn pump_history_follow(&mut self, cx: &mut Context<Self>) {
+        let Some(epoch) = self.model.take_history_follow() else { return };
+        let services = Arc::clone(&self.services);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        jobs::runtime().spawn(async move {
+            let _ = tx.send(jobs::load_history(&services).await);
+        });
+        self.history_follow = Some(cx.spawn(async move |view, cx| {
+            let Ok(result) = rx.await else { return };
+            let again = view.update(cx, |this, cx| {
+                let again = this.model.finish_history_follow(epoch, result);
+                cx.notify();
+                again
+            });
+            if !again.unwrap_or(false) {
+                return;
+            }
+            cx.background_executor().timer(HISTORY_FOLLOW_DELAY).await;
+            let _ = view.update(cx, |this, cx| {
+                this.model.request_history_follow();
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 打开固定或最近对象之前，在后台核对它是否还在。
+    fn pump_shortcuts(&mut self, cx: &mut Context<Self>) {
+        while let Some(check) = self.model.take_shortcut_check() {
+            let services = Arc::clone(&self.services);
+            let gate = Arc::clone(&self.nav_gate);
+            let current = self.model.nav_connection_database(&check.target.connection_id);
+            let (key, epoch) = (check.key.clone(), check.epoch);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            jobs::runtime().spawn(async move {
+                let connection = check.target.connection_id.clone();
+                let result = match nav_read_session(&services, check.engine, &connection, &check.target.database, current.as_deref()).await {
+                    Ok((session, held)) => {
+                        let read = jobs::object_exists(&session, check.engine, &check.target);
+                        let found = crate::catalog::nav_read::limited_metadata(gate, &connection, read).await.and_then(|found| found);
+                        drop(held);
+                        found
+                    }
+                    Err(message) => Err(message),
+                };
+                let _ = tx.send(result);
+            });
+            cx.spawn(async move |view, cx| {
+                let result = rx.await.unwrap_or_else(|_| Err("目录读取已停止".to_owned()));
+                let _ = view.update(cx, |this, cx| {
+                    if this.model.finish_shortcut_check(&key, epoch, result) {
+                        this.persist_if_needed(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub(super) fn persist_if_needed(&mut self, cx: &mut Context<Self>) {
@@ -4387,6 +4490,7 @@ impl Render for Workbench {
         // 新打开/切换到的表页签在渲染时按需建立独立网格（实体创建需要真实 Window）。
         self.ensure_visible_table_pane(window, cx);
         self.apply_pending_column_focus(cx);
+        self.focus_after_sidebar_toggle(window, cx);
         // 唯一的例外：对比页的交接（放入查询页、返回、运行标记）在这里也收一次。只有两次 take 和一次
         // 布尔读取，不遍历、不分配；对比页的按钮直接改它自己的实体，嵌套更新里观察回调还没轮到时，
         // 下一帧仍能拿到交接，关闭窗口的判断也不会读到旧的运行标记。
@@ -4458,6 +4562,8 @@ impl Workbench {
         self.boot_state(cx);
         self.monitor_connections(cx);
         self.pump_jobs(cx);
+        self.pump_shortcuts(cx);
+        self.pump_history_follow(cx);
         self.pump_reorder(cx);
         self.pump_transactions(cx);
         self.sync_transaction_views(cx);
@@ -4583,6 +4689,9 @@ impl Render for TabStripHost {
 pub(super) fn nav_read_drop_clears(ours_aborted: bool, other_live: bool) -> bool {
     !ours_aborted || !other_live
 }
+
+/// 执行结束后隔多久补读一次历史，等最终状态落库。
+const HISTORY_FOLLOW_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// 启动后多久做第一次自动更新检查。
 const AUTO_UPDATE_DELAY: std::time::Duration = std::time::Duration::from_secs(20);

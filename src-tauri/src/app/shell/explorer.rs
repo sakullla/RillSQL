@@ -24,6 +24,12 @@ pub enum ExplorerItem {
     CatalogError { message: String },
     /// 筛选之后没有任何命中。
     NoMatch,
+    /// 小节标题：固定、最近、连接。
+    Section { key: &'static str },
+    /// 固定或最近打开的一个对象；名字、图标与状态由渲染阶段按 key 取。
+    Shortcut { key: String },
+    /// 快捷对象打不开的原因，写在它自己下面，旁边是重试与移除。
+    ShortcutFailed { key: String, failure: super::shortcuts::ShortcutFailure },
 }
 
 impl ExplorerItem {
@@ -46,12 +52,15 @@ impl ExplorerItem {
             ExplorerItem::Nav(row) => format!("nav:{}", row.id),
             ExplorerItem::CatalogError { .. } => "catalog-error".to_owned(),
             ExplorerItem::NoMatch => "explorer-no-match".to_owned(),
+            ExplorerItem::Section { key } => format!("section:{key}"),
+            ExplorerItem::Shortcut { key } => format!("shortcut:{key}"),
+            ExplorerItem::ShortcutFailed { key, .. } => format!("shortcut-failed:{key}"),
         }
     }
 
     /// 键盘能停的行：说明行、错误行与无命中提示不参与移动。
     pub fn focusable(&self) -> bool {
-        matches!(self, ExplorerItem::Group { .. } | ExplorerItem::Connection { .. } | ExplorerItem::Nav(_))
+        matches!(self, ExplorerItem::Group { .. } | ExplorerItem::Connection { .. } | ExplorerItem::Nav(_) | ExplorerItem::Shortcut { .. })
     }
 
     pub fn nav_row(&self) -> Option<&NavRow> {
@@ -74,12 +83,14 @@ pub struct GroupDrag {
     pub group: String,
 }
 
-/// 键盘当前行。分组、连接与树节点三种身份都来自这里的稳定 id。
+/// 键盘当前行。分组、连接、树节点与快捷对象的身份都来自这里的稳定 id。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplorerRow {
     Group(String),
     Connection(String),
     Node(String),
+    /// 固定或最近的对象。
+    Shortcut(String),
 }
 
 impl ExplorerRow {
@@ -89,6 +100,7 @@ impl ExplorerRow {
             ExplorerRow::Group(id) => format!("group:{id}"),
             ExplorerRow::Connection(id) => format!("conn:{id}"),
             ExplorerRow::Node(id) => format!("nav:{id}"),
+            ExplorerRow::Shortcut(key) => format!("shortcut:{key}"),
         }
     }
 
@@ -97,6 +109,7 @@ impl ExplorerRow {
             ExplorerItem::Group { id, .. } => Some(ExplorerRow::Group(id.clone())),
             ExplorerItem::Connection { id } => Some(ExplorerRow::Connection(id.clone())),
             ExplorerItem::Nav(row) => Some(ExplorerRow::Node(row.id.clone())),
+            ExplorerItem::Shortcut { key } => Some(ExplorerRow::Shortcut(key.clone())),
             _ => None,
         }
     }

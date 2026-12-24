@@ -226,8 +226,6 @@ pub struct Palette {
     pub surface: Hsla,
     /// 外壳底色（顶栏、侧栏、状态栏、标签条）。
     pub chrome: Hsla,
-    /// 图标栏底色：与外壳同色，不再单独成一条色带。
-    pub rail: Hsla,
     /// 浮层与卡片。
     pub raised: Hsla,
     /// 凹陷表面：比工作区和外壳都收进去一档，用来放代码、预览和嵌套分区。
@@ -302,7 +300,6 @@ impl Palette {
         Self {
             surface: hex(n.surface),
             chrome: hex(n.chrome),
-            rail: hex(n.chrome),
             raised: hex(n.raised),
             sunken: hex(n.sunken),
             hover: hex(n.hover),
@@ -956,7 +953,7 @@ impl HitArea {
     pub const INLINE: f32 = 20.;
     /// 工具条与页签条尾部的紧凑动作（新建页签）。
     pub const CONTROL: f32 = 26.;
-    /// 活动栏。
+    /// 空态与大图标入口。
     pub const RAIL: f32 = 38.;
 }
 
@@ -1353,6 +1350,16 @@ pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
+/// 随所在分组悬停换色的图标。`Icon` 的颜色在布局时就定下，悬停样式要直接挂在 svg 上。
+fn hover_icon(name: IconName, size: f32, color: Hsla, hover: Hsla, group: SharedString) -> impl IntoElement {
+    gpui_kit::svg()
+        .path(name.path())
+        .flex_none()
+        .size(px(size))
+        .text_color(color)
+        .group_hover(group, move |style| style.text_color(hover))
+}
+
 /// 分区小标题：11px、加粗、弱色。
 pub fn eyebrow(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
     div()
@@ -1428,10 +1435,32 @@ pub fn resize_handle(
     p: &Palette,
     on_reset: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    resize_handle_with(id, label, dragging, p.line_soft, p, on_reset)
+}
+
+/// 与 `resize_handle` 相同，但平时不画线：两侧靠底色或卡片边缘分开的地方，悬停与拖拽时才显出来。
+pub fn resize_handle_plain(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    dragging: bool,
+    p: &Palette,
+    on_reset: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    resize_handle_with(id, label, dragging, gpui_kit::transparent_black(), p, on_reset)
+}
+
+fn resize_handle_with(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    dragging: bool,
+    idle: Hsla,
+    p: &Palette,
+    on_reset: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let key = id.into();
     let group = key.clone();
     let accent = p.accent;
-    let line = if dragging { p.accent } else { p.line_soft };
+    let line = if dragging { p.accent } else { idle };
     div()
         .group(group.clone())
         .id(ElementId::Name(key.clone()))
@@ -2042,7 +2071,10 @@ impl RenderOnce for ActionButton {
             ActionVariant::Ghost => (p.text_muted, p.text_muted),
         };
         let aria = self.aria_label.unwrap_or_else(|| self.label.clone());
+        // 图标有自己的颜色，不跟着按钮的悬停文字色走：幽灵按钮用这个组名让图标一起提亮。
+        let hover_group = (effective_variant == ActionVariant::Ghost && !inert).then(|| SharedString::from(format!("action-{}", self.id)));
         let mut el = apply_interaction_style(div().id(self.id), effective_variant.interaction(&p, inert))
+            .when_some(hover_group.clone(), |this, group| this.group(group))
             .role(gpui_kit::Role::Button)
             .aria_label(aria)
             .when(self.selected, |this| this.aria_selected(true))
@@ -2100,7 +2132,10 @@ impl RenderOnce for ActionButton {
         if self.loading {
             el = el.child(gpui_kit::component::spinner::Spinner::new().xsmall().color(icon_fg));
         } else if let Some(name) = self.icon {
-            el = el.child(icon(name, icon_sz, icon_fg));
+            el = match hover_group {
+                Some(group) => el.child(hover_icon(name, icon_sz, icon_fg, p.text, group)),
+                None => el.child(icon(name, icon_sz, icon_fg)),
+            };
         }
         // 文字颜色挂在按钮上而不是文字上：幽灵按钮悬停时才能整体提亮。
         el = el.text_color(fg).child(
@@ -3297,7 +3332,7 @@ mod palette_tests {
     fn themes_share_one_neutral_layer_and_differ_only_in_accents() {
         let neutral = |p: &Palette| {
             [
-                p.surface, p.chrome, p.rail, p.raised, p.sunken, p.hover, p.active, p.line, p.line_soft, p.line_strong, p.text, p.text_muted, p.text_faint, p.zebra,
+                p.surface, p.chrome, p.raised, p.sunken, p.hover, p.active, p.line, p.line_soft, p.line_strong, p.text, p.text_muted, p.text_faint, p.zebra,
                 p.badge,
             ]
         };
@@ -3570,7 +3605,7 @@ mod palette_tests {
             assert_ne!(on.hover_bg, None);
             assert_ne!(on.active_bg, on.hover_bg, "按下与悬停可区分");
             let ring = on.ring.expect("可用时有焦点环");
-            for (name, bg) in [("surface", p.surface), ("chrome", p.chrome), ("raised", p.raised), ("rail", p.rail), ("hover", p.hover), ("sunken", p.sunken)] {
+            for (name, bg) in [("surface", p.surface), ("chrome", p.chrome), ("raised", p.raised), ("hover", p.hover), ("sunken", p.sunken)] {
                 let ratio = contrast(ring, bg);
                 assert!(ratio >= 3., "{preset:?} focus ring on {name}: {ratio:.2} (dark={})", p.dark);
             }
@@ -3769,6 +3804,7 @@ mod token_tests {
         ("ui/kit.rs", "px(size)", "kit::title 与 kit::control_text 的实现；调用方的 size 参数本身被本测试按 TypeScale 检查"),
         ("ui/editor_proto.rs", "px(self.font_size)", "SQL 编辑器字号来自用户设置（规范 S4.1：编辑器字号由设置控制）"),
         ("app/shell/chrome.rs", "px(size * 0.28)", "品牌标记的圆角随尺寸等比缩放，属于图形"),
+        ("app/shell/chrome.rs", "px(Radius::PANEL + CARD_CORNER_MASK)", "内容卡片的遮角外缘：内缘才是 PANEL，外缘要加上边框宽度"),
         ("app/views/query/plan_canvas.rs", "px(text_sm)", "计划画布节点卡片随画布缩放：字号为 TypeScale::SM × 缩放"),
         ("app/views/query/plan_canvas.rs", "px(text_xs)", "计划画布节点卡片随画布缩放：字号为 TypeScale::XS × 缩放"),
         ("app/views/query/plan_canvas.rs", "px(radius)", "计划画布节点卡片随画布缩放：圆角为 Radius::PANEL × 缩放"),
