@@ -1091,7 +1091,7 @@ impl WorkbenchModel {
             palette_scope: PaletteScope::All,
             history_reveal: false,
             launcher_reveal: false,
-            conn_board_cards: true,
+            conn_board_cards: false,
             transactions: TransactionBarState::default(),
             transaction_request: None,
             transaction_guard: None,
@@ -1319,7 +1319,9 @@ impl WorkbenchModel {
                 {
                     // 树上没有选中的对象节点时回落到活动工作项的目标；只接受能解析成对象的目标，
                     // Redis/Mongo/概览的专属规格不能新开一个没有对象的结构工作项。
-                    self.open_item(WorkItemKind::Structure, spec);
+                    if !self.open_item(WorkItemKind::Structure, spec) {
+                        self.shell.page = page_before;
+                    }
                 } else {
                     self.notice_key = Some("shell.tabs.needObject");
                     self.notice_detail.clear();
@@ -1774,7 +1776,10 @@ impl WorkbenchModel {
                     self.notice_key = Some("connections.editor.newTitle");
                 }
             }
-            "conn-refresh" => self.enqueue(PendingJob::RefreshConnections),
+            "conn-refresh" => {
+                self.connections.list_failure = None;
+                self.enqueue(PendingJob::RefreshConnections);
+            }
             "conn-export" => {
                 if self.export_path.is_some() {
                     self.enqueue(PendingJob::ExportConnections);
@@ -3600,7 +3605,8 @@ impl WorkbenchModel {
                 None
             }
             NavKey::Enter => {
-                let id = entries.get(self.palette_index).map(|entry| entry.id.clone())?;
+                // 选中的命令现在做不了：原因就写在这一行，面板不关，也不执行。
+                let id = entries.get(self.palette_index).filter(|entry| !entry.blocked).map(|entry| entry.id.clone())?;
                 self.shell.close_overlay();
                 let _ = self.dispatch(&id);
                 Some(id)
@@ -3643,13 +3649,15 @@ impl WorkbenchModel {
         }
         let mut entries = Vec::new();
         for command in COMMANDS.iter().filter(|_| matches!(scope, PaletteScope::All | PaletteScope::Commands)) {
+            let blocked = self.command_blocked(command.id);
             entries.push(PaletteEntry {
                 id: command.id.to_owned(),
                 group: "command",
                 label_key: palette_kind_key("command"),
                 label: self.text(command.label_key),
-                detail: self.command_detail(command.id),
+                detail: blocked.map(|key| self.text(key)).unwrap_or_else(|| self.command_detail(command.id)),
                 shortcut: super::menus::command_chord(command.id),
+                blocked: blocked.is_some(),
             });
         }
         for row in self.connections.rows.iter().filter(|_| matches!(scope, PaletteScope::All | PaletteScope::Connections)) {
@@ -3660,6 +3668,7 @@ impl WorkbenchModel {
                 label: row.saved.name.clone(),
                 detail: connection_detail(row),
                 shortcut: None,
+                blocked: false,
             });
         }
         if matches!(scope, PaletteScope::All | PaletteScope::Connections) { entries.extend(self.database_entries()); }
@@ -3689,6 +3698,7 @@ impl WorkbenchModel {
                     label: database.name.clone(),
                     detail: connection.name.clone(),
                     shortcut: None,
+                    blocked: false,
                 });
             }
         }
@@ -3709,6 +3719,7 @@ impl WorkbenchModel {
                 label: item.name.clone(),
                 detail: saved_detail(item),
                 shortcut: None,
+                blocked: false,
             })
             .collect()
     }
@@ -3771,6 +3782,29 @@ impl WorkbenchModel {
     }
 
     /// 命令面板里“对比”“导入导出”要带上当前对象或结果；没有上下文时这一行说明缺什么。
+    /// 这条命令现在做不了的原因；能执行时返回 None。判断条件与命令自己执行时的一致。
+    pub fn command_blocked(&self, id: &str) -> Option<&'static str> {
+        let has_object = || {
+            self.object_spec.as_deref().and_then(ObjectTarget::parse).is_some()
+                || self.active_tab().and_then(|tab| tab.spec.as_deref()).and_then(ObjectTarget::parse).is_some()
+        };
+        match id {
+            "execute-query" | "save-query" | "query-view:diagnostic" => {
+                (!self.active_tab().is_some_and(|tab| tab.kind.is_query())).then_some("shell.palette.needQuery")
+            }
+            "open-structure" => (!has_object()).then_some("shell.tabs.needObject"),
+            "open-admin" => (self.admin_scope_spec().is_none() && self.table_spec.is_none() && self.object_spec.is_none()).then_some("shell.tabs.needObject"),
+            "split-move-tab" => match self.active_tab() {
+                Some(tab) => self.move_block(&tab.id),
+                None => Some("shell.palette.needTab"),
+            },
+            "split-focus-other" => (!self.split_on()).then_some("shell.palette.needSplit"),
+            "reveal-active-tab" => (!self.can_reveal_active_tab()).then_some("ui.explorer.locateNone"),
+            "toggle-pin-object" => self.pin_candidate().is_none().then_some("ui.sidebar.pinNeedsObject"),
+            _ => None,
+        }
+    }
+
     fn command_detail(&self, id: &str) -> String {
         match id {
             "compare" => self.compare_detail(),
@@ -6326,6 +6360,7 @@ impl WorkbenchModel {
                     label: object.name.clone(),
                     detail: object_detail(object),
                     shortcut: None,
+                    blocked: false,
                 }
             })
             .collect()
@@ -6392,6 +6427,15 @@ impl WorkbenchModel {
         }
         if scope == PaletteScope::Connections && self.palette_query.trim().is_empty() && self.connections.rows.is_empty() {
             return "ui.explorer.empty";
+        }
+        // 目录或保存的查询还在读：结果还会变，不能先说没有匹配。
+        let reading = match scope {
+            PaletteScope::Commands => false,
+            PaletteScope::Saved => self.history.loading,
+            _ => self.nav_loading > 0,
+        };
+        if reading {
+            return "ui.objectSearch.loading";
         }
         if self.palette_query.trim().is_empty() {
             "ui.palette.empty"
@@ -6500,6 +6544,10 @@ impl WorkbenchModel {
             return None;
         }
         let (connection_id, engine, connection_name, database) = self.nav_focus_connection_display()?;
+        // 清单已读完而这条连接不在里面（刚删掉、树还没同步）：没有工作项依赖它，不把它当目标警告。
+        if self.connections.loaded && !self.connections.rows.iter().any(|row| row.saved.id == connection_id) {
+            return None;
+        }
         let mut context = WorkspaceContext {
             item_id: None,
             kind: WorkItemKind::Query,
@@ -6529,8 +6577,6 @@ impl WorkbenchModel {
             if context.database.trim().is_empty() {
                 context.database = database;
             }
-        } else if self.connections.loaded && !context.connection_id.trim().is_empty() {
-            context.missing = true;
         } else {
             context.database = database;
         }
@@ -7145,15 +7191,20 @@ impl WorkbenchModel {
     /// 打开或聚焦一个异构工作项；同一对象按身份（对象：连接/库/模式/对象名/引擎；
     /// Redis：连接/库号/键；Mongo：连接/库/集合；概览：连接/库/模式/引擎）重复打开只激活已有项，
     /// 复用后刷新连接名、环境等展示字段，不复制或重建草稿、结果与暂存。
-    pub fn open_item(&mut self, kind: WorkItemKind, spec: String) {
+    ///
+    /// 已有项在另一侧、而当前侧有确认没处理时不打开，返回 false；调用方记下的后续动作要一并放弃。
+    pub fn open_item(&mut self, kind: WorkItemKind, spec: String) -> bool {
         // 展示段以当前连接清单为准：目录里带来的旧连接名/环境不能把刚刷新的页签改回去。
         let spec = self.freshen_spec_display(kind, spec);
-        self.note_recent(kind, &spec);
-        if let Some(index) = self
+        let existing = self
             .tabs
             .iter()
-            .position(|item| item.kind == kind && same_item_identity(kind, item.spec.as_deref(), &spec))
-        {
+            .position(|item| item.kind == kind && same_item_identity(kind, item.spec.as_deref(), &spec));
+        if existing.is_some_and(|index| self.side_refused(self.tabs[index].side)) {
+            return false;
+        }
+        self.note_recent(kind, &spec);
+        if let Some(index) = existing {
             match kind {
                 WorkItemKind::Table | WorkItemKind::Structure | WorkItemKind::Admin => {
                     let tab = &mut self.tabs[index];
@@ -7175,8 +7226,7 @@ impl WorkbenchModel {
                 WorkItemKind::Query => {}
             }
             let id = self.tabs[index].id.clone();
-            let _ = self.activate_item(&id);
-            return;
+            return self.activate_item(&id);
         }
         let title = self.item_title(kind, &spec);
         let id = self.next_item_id(kind);
@@ -7216,7 +7266,7 @@ impl WorkbenchModel {
             pinned: false,
             side: self.side(),
         });
-        let _ = self.activate_item(&id);
+        self.activate_item(&id)
     }
 
     /// 打开对象的规格展示段以当前连接清单为准（连接名、环境）：清单里没有这条连接或规格识别不了时原样返回。
@@ -7228,15 +7278,20 @@ impl WorkbenchModel {
 
     /// 激活工作项并把视图、工具与目标一起切到该工作项。表数据页签各自持有独立网格，
     /// 切换不再清空或阻止：选择、筛选、排序、滚动与暂存随页签保留，只在关闭/离开时确认。
+    ///
+    /// 标签在另一侧、当前侧有确认没处理时返回 false，什么都不变。
     pub fn activate_item(&mut self, id: &str) -> bool {
-        let Some((kind, spec)) = self
+        let Some((kind, spec, side)) = self
             .tabs
             .iter()
             .find(|item| item.id == id)
-            .map(|item| (item.kind, item.spec.clone()))
+            .map(|item| (item.kind, item.spec.clone(), item.side))
         else {
             return false;
         };
+        if self.side_refused(side) {
+            return false;
+        }
         self.show_item(id, kind, spec);
         true
     }
@@ -7473,8 +7528,7 @@ impl WorkbenchModel {
             return;
         };
         self.nav_menu_node = None;
-        self.pending_create = Some(spec.clone());
-        self.open_item(WorkItemKind::Structure, spec);
+        self.pending_create = self.open_item(WorkItemKind::Structure, spec.clone()).then_some(spec);
     }
 
     fn scope_spec(&self, node: &NavNode) -> Option<String> {
@@ -7672,6 +7726,10 @@ impl WorkbenchModel {
             .find(|tab| tab.kind.is_query() && tab.path.as_deref() == Some(path_str.as_str()) && !tab.running)
             .map(|tab| tab.id.clone())
         {
+            // 换不过去就连草稿也不动。
+            if self.side_of(&existing_id).is_some_and(|side| self.side_refused(side)) {
+                return;
+            }
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == existing_id) {
                 tab.draft = sql;
                 tab.title = title;
@@ -8201,7 +8259,6 @@ impl WorkbenchModel {
                 "history.page.loading",
                 "history.page.loadingSaved",
                 "history.page.retryLoad",
-                "history.page.keyboardHint",
             ],
             AppPage::Compare => vec![
                 "compare.dialog.title",
@@ -8617,6 +8674,8 @@ pub struct PaletteEntry {
     pub detail: String,
     /// 命令的快捷键，与菜单/快捷键表同源；其它类型没有。
     pub shortcut: Option<&'static str>,
+    /// 现在做不了：`detail` 是原因，排在能用的条目之后，回车与点击都不执行。
+    pub blocked: bool,
 }
 
 fn palette_object_group(kind: &str) -> &'static str {
@@ -8778,21 +8837,23 @@ fn filter_palette(entries: Vec<PaletteEntry>, query: &str, scope: PaletteScope) 
         };
         if !included { return None; }
         let score = if query.is_empty() { 1 } else { palette_score(&entry, query) };
-        (score > 0).then_some((palette_group_rank(entry.group), std::cmp::Reverse(score), index, entry))
+        (score > 0).then_some((entry.blocked, palette_group_rank(entry.group), std::cmp::Reverse(score), index, entry))
     }).collect();
     if query.is_empty() {
-        scored.sort_unstable_by_key(|(group, score, index, _)| (*group, *score, *index));
+        // 不可用的命令只排到自己这一组的末尾，分组标题仍只出现一次。
+        scored.sort_unstable_by_key(|(blocked, group, score, index, _)| (*group, *blocked, *score, *index));
     } else {
         // 有查询词时匹配度优先于分组顺序，避免高匹配项被压在低匹配分组之后。
-        scored.sort_unstable_by_key(|(group, score, index, _)| (*score, *group, *index));
+        scored.sort_unstable_by_key(|(blocked, group, score, index, _)| (*blocked, *score, *group, *index));
     }
-    scored.into_iter().map(|(_, _, _, entry)| entry).collect()
+    scored.into_iter().map(|(_, _, _, _, entry)| entry).collect()
 }
 
 /// 名字命中优先，其次是上下文（库.模式 · 连接）命中；两类都不命中就不出现。
 fn palette_score(entry: &PaletteEntry, query: &str) -> u8 {
     let label = match_score(&entry.label, query);
-    if label > 0 {
+    // 不可用命令的说明是原因，不参与匹配：搜“表”不该命中“先选择表”。
+    if label > 0 || entry.blocked {
         return label * 2;
     }
     match_score(&entry.detail, query)

@@ -433,6 +433,14 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
                 }
             }
         }
+        // 清单读取失败要留在页面上：没有行时显示原因与重试，不能看成“还没有连接”。
+        JobDone::Rows(token, Err(detail)) if owner == "connections" => {
+            if model.connections.accept_notice(&services.tasks, token, detail.clone()) {
+                model.notice_key = Some(static_notice(&detail));
+                model.notice_detail = model.connections.message_detail.clone();
+                model.connections.list_failure = Some(detail);
+            }
+        }
         JobDone::Rows(token, Err(detail)) | JobDone::Saved(token, _, Err(detail)) | JobDone::Notice(token, Err(detail)) => {
             if owner == "connections" && model.connections.accept_notice(&services.tasks, token, detail.clone()) {
                 model.notice_key = Some(static_notice(&detail));

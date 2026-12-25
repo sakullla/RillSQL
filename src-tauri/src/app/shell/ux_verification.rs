@@ -2044,7 +2044,7 @@ fn workspace_core_ux_offscreen_matrix() {
                     }
                 }
             };
-            let skip = |stem: &str| only_for_run.as_deref().is_some_and(|filter| !stem.contains(filter));
+            let skip = |stem: &str| only_for_run.as_deref().is_some_and(|filter| !filter.split('|').any(|part| stem.contains(part)));
 
             let cells = base_cells();
             for cell in &cells {
@@ -2278,6 +2278,8 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("welcome-first-run", &["welcome-page", "welcome-card-new-conn"]),
     ("welcome-recent", &["welcome-page", "wide:welcome-work-tabs"]),
     ("connections-list", &["connections-page", "conn-layout-board"]),
+    ("connections-board", &["connections-page", "conn-layout-board"]),
+    ("connections-list-failed", &["connections-page", "launcher-list-retry"]),
     ("connections-detail", &["connections-page", "wide:conn-detail"]),
     ("connections-form", &["conn-modal"]),
     ("overview-objects", &["overview-page", "overview-header"]),
@@ -2309,6 +2311,7 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("mongo-insert", &["mongo-pane"]),
     ("palette-all", &["palette", "palette-list"]),
     ("palette-objects", &["palette", "palette-list"]),
+    ("palette-blocked", &["palette", "palette-list"]),
     ("shortcuts", &["palette"]),
     ("settings-appearance", &["settings-page", "settings-group-appearance"]),
     ("settings-data", &["settings-page", "settings-group-data"]),
@@ -2339,6 +2342,7 @@ pub(super) const FRESH_SCENES: [&str; 2] = ["query-results-rich", "table-rich"];
 pub(super) const SPLIT_SCENES: &[(&str, &[&str])] = &[
     ("split-query-table", &["workbench-content"]),
     ("split-query-query", &["workbench-content"]),
+    ("split-overview", &["workbench-content", "overview-header"]),
     ("split-transaction", &["workbench-content"]),
     ("split-redis", &["workbench-content"]),
     ("split-mongo", &["workbench-content"]),
@@ -3124,6 +3128,8 @@ async fn scene(
         "welcome-first-run" => stage.edit(cx, |view, _| {
             view.model.connections.rows.clear();
             view.model.connections.status.clear();
+            // 目录快照一起清掉，否则对象树会从它长回来，画面里就多出一条不存在的连接。
+            view.model.nav_source.clear();
             view.model.nav = Default::default();
             view.model.welcome.has_connections = false;
         }),
@@ -3134,6 +3140,16 @@ async fn scene(
             stage.act(cx, &["back-workspace"]);
         }
         "connections-list" => stage.act(cx, &["connections"]),
+        "connections-list-failed" => {
+            stage.act(cx, &["connections"]);
+            stage.edit(cx, |view, _| {
+                view.model.connections.rows.clear();
+                view.model.nav_source.clear();
+                view.model.nav = Default::default();
+                view.model.connections.list_failure = Some("database disk image is malformed".into());
+            });
+        }
+        "connections-board" => stage.act(cx, &["connections", "conn-layout-board"]),
         "connections-detail" => {
             stage.act(cx, &["connections"]);
             stage.edit(cx, |view, _| {
@@ -3313,6 +3329,18 @@ async fn scene(
             stage.edit(cx, |view, _| view.model.set_field(DraftField::PaletteQuery, "ord".into()));
             stage.until(cx, "对象搜索", |view, _| view.model.object_search.palette.report().is_some_and(|report| !report.hits.is_empty())).await?;
         }
+        "palette-blocked" => {
+            stage.act(cx, &["command-palette"]);
+            // 没有打开任何标签：依赖标签的命令排在最后并写明原因。
+            stage.edit(cx, |view, _| {
+                view.model.set_field(DraftField::PaletteQuery, ">".into());
+            });
+            // 搜索框先跟上这段文字，再按 ↑ 从首项绕到末项：真的走按键这条路，列表自己滚过去。
+            ux_render(stage.window, cx, 2).await?;
+            stage.window.update(cx, |_, window, cx| window.press("up", cx)).map_err(|error| error.to_string())?;
+            let last = stage.edit(cx, |view, _| view.model.palette_entries().len() - 1);
+            stage.until(cx, "当前行到末项", |view, _| view.model.palette_index == last).await?;
+        }
         "shortcuts" => stage.act(cx, &["help"]),
         "settings-appearance" | "settings-data" | "settings-local" => {
             stage.act(cx, &["settings", &name.replace("settings-", "settings-section-")]);
@@ -3474,6 +3502,19 @@ async fn scene(
                 .then_some(())
                 .ok_or_else(|| format!("{stem}: 没有按宽度并排或合并"))?;
         }
+        // 概览放在一侧：页边距、搜索框与列按这一侧的宽度排。
+        "split-overview" => {
+            stage.run_query(cx, CITY_SQL).await?;
+            stage.edit(cx, |view, _| view.model.overview_click_connection("shop-main", true));
+            stage.until(cx, "概览读取", |view, _| view.model.active_overview().is_some_and(|state| state.load == OverviewLoad::Ready && !state.visible().is_empty())).await?;
+            stage.act(cx, &["split-move-tab"]);
+            let both = cell.width >= 1000.;
+            stage
+                .poll(cx, 20, |window, _| (window.try_find("pane-left").is_some() && window.try_find("pane-right").is_some()) == both)
+                .await?
+                .then_some(())
+                .ok_or_else(|| format!("{stem}: 没有按宽度并排或合并"))?;
+        }
         // 一侧在等风险确认时想切到另一侧：留在原处，状态栏说明原因。
         "split-risk" => {
             stage.open_table(cx, ORDERS_SPEC).await?;
@@ -3482,8 +3523,15 @@ async fn scene(
             stage.act(cx, &["split-move-tab", "run-script"]);
             stage.until(cx, "风险确认", |view, cx| view.query().read(cx).awaiting_risk_confirmation()).await?;
             stage.act(cx, &["split-focus-other"]);
-            let held = cx.update(|cx| view.read(cx).model.notice_key == Some("shell.split.layerOpen") && view.read(cx).query().read(cx).awaiting_risk_confirmation());
-            ensure!(held, "{stem}: 确认开着时换了侧");
+            if cell.width >= 1000. {
+                let held = cx.update(|cx| view.read(cx).model.notice_key == Some("shell.split.layerOpen") && view.read(cx).query().read(cx).awaiting_risk_confirmation());
+                ensure!(held, "{stem}: 确认开着时换了侧");
+            } else {
+                // 合并成一栏时只是换标签：去得了，回来确认还在。
+                stage.until(cx, "换到另一个标签", |view, cx| !view.query().read(cx).awaiting_risk_confirmation()).await?;
+                stage.act(cx, &["split-focus-other"]);
+                stage.until(cx, "确认还在原来的标签上", |view, cx| view.query().read(cx).awaiting_risk_confirmation()).await?;
+            }
         }
         // 用户早先把新命令的出厂键改绑给了别的命令。
         "split-shortcut-taken" => {

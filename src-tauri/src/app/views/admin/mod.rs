@@ -401,6 +401,8 @@ pub struct AdminPane {
     /// 当前绑定到的工作项 id；关闭后重开会拿到新 id，必须重置草稿。
     item_id: String,
     probing: bool,
+    /// 已经确认、回执还没回来。
+    executing: bool,
     probe_gen: u64,
     link_open: Option<bool>,
     /// 离线时“立即连接”交给外壳。
@@ -423,6 +425,7 @@ impl AdminPane {
             fields: Fields::default(),
             item_id: String::new(),
             probing: false,
+            executing: false,
             probe_gen: 0,
             link_open: None,
             connect_request: None,
@@ -642,7 +645,20 @@ impl AdminPane {
         .detach();
     }
 
+    /// 预览开着、用户还没确认。确认之后正在执行的不算。
+    pub fn awaiting_confirmation(&self) -> bool {
+        self.session.preview_open() && !self.executing
+    }
+
+    pub fn executing(&self) -> bool {
+        self.executing
+    }
+
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
+        // 上一次确认还没有回执：再点一次不能把同一批语句再发一遍。
+        if self.executing {
+            return;
+        }
         let sql = match self.session.confirm_steps() {
             Ok(sql) => sql,
             Err(note) => {
@@ -659,6 +675,8 @@ impl AdminPane {
         let connection = self.session.target.connection_id.clone();
         let view = cx.entity().downgrade();
         let locale = self.session.locale;
+        self.executing = true;
+        cx.notify();
         cx.spawn(async move |_, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             crate::app::views::grid::runtime_for_views().spawn(async move {
@@ -670,7 +688,16 @@ impl AdminPane {
                 };
                 let _ = tx.send(done);
             });
-            if let Ok(result) = rx.await {
+            let result = rx.await;
+            cx.update(|cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.executing = false;
+                        cx.notify();
+                    });
+                }
+            });
+            if let Ok(result) = result {
                 cx.update(|cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
@@ -1253,9 +1280,10 @@ impl Render for AdminPane {
                                     kit::danger_button("admin-confirm", Some(IconName::Check), t("structure.action.confirm"), move |_, _, cx| {
                                         owner.update(cx, |pane, cx| pane.confirm(cx));
                                     })
+                                    .loading(self.executing)
                                     .into_any_element()
                                 } else {
-                                    admin_button("admin-confirm", "structure.action.confirm", true, entity, locale).into_any_element()
+                                    admin_button("admin-confirm", "structure.action.confirm", true, entity, locale).loading(self.executing).into_any_element()
                                 }),
                         ),
                 )

@@ -1103,13 +1103,14 @@ impl Workbench {
             && self.model.shell.focus != FocusTarget::Sidebar
         {
             let filter_focused = self.fields.is_focused(DraftField::Filter, window, cx);
-            let launcher_btn_focused = self.conn_launcher_focus.is_focused(window);
+            // 焦点停在某个按钮上时回车归那个按钮；不能同时又打开当前连接。
+            let button_focused = !filter_focused && self.content_holds_keyboard(window, cx);
             let nav = match key {
                 "up" => Some(super::menus::NavKey::ArrowUp),
                 "down" => Some(super::menus::NavKey::ArrowDown),
                 "home" if !filter_focused => Some(super::menus::NavKey::Home),
                 "end" if !filter_focused => Some(super::menus::NavKey::End),
-                "enter" if !launcher_btn_focused => Some(super::menus::NavKey::Enter),
+                "enter" if !button_focused => Some(super::menus::NavKey::Enter),
                 _ => None,
             };
             if let Some(nav) = nav {
@@ -1162,7 +1163,8 @@ impl Workbench {
                 "down" => Some(super::menus::NavKey::ArrowDown),
                 "home" if !any_input => Some(super::menus::NavKey::Home),
                 "end" if !any_input => Some(super::menus::NavKey::End),
-                "enter" => Some(super::menus::NavKey::Enter),
+                // 同连接页：Tab 到“复制”“删除”上按回车，只做那一件事，不再顺带载入。
+                "enter" if any_input || !self.content_holds_keyboard(window, cx) => Some(super::menus::NavKey::Enter),
                 _ => None,
             };
             if let Some(nav) = nav {
@@ -1208,7 +1210,12 @@ impl Workbench {
             }
             if self.model.shell.palette_open {
                 let entries = self.model.palette_entries();
-                let id = entries.get(self.model.palette_index).map(|entry| entry.id.clone());
+                let entry = entries.get(self.model.palette_index);
+                // 做不了的命令：原因就写在这一行，面板留着，也不执行。
+                if entry.is_some_and(|entry| entry.blocked) {
+                    return;
+                }
+                let id = entry.map(|entry| entry.id.clone());
                 self.model.shell.close_overlay();
                 if let Some(id) = id {
                     self.perform(&id, cx);
@@ -1398,8 +1405,11 @@ impl Workbench {
         }
         // 组合键读注册表（R5）：改绑后这里显示新组合键。
         let search_trigger = (!docked).then(|| {
-            let palette_chord = kit::shortcut(crate::app::keymap::command_chord("command-palette").unwrap_or("Mod+K"));
-            let label = SharedString::from(format!("{} ({})", self.t("shell.palette.title"), palette_chord));
+            let title = self.t("shell.palette.title");
+            let label = match crate::app::keymap::hint("command-palette") {
+                Some(chord) => SharedString::from(format!("{title} ({chord})")),
+                None => title,
+            };
             controls(kit::icon_button("top-search", IconName::Search, label, act("command-palette", cx)).into_any_element())
         });
 
@@ -3275,7 +3285,6 @@ impl Workbench {
                 if !this.reach_tab(&id, cx) {
                     return;
                 }
-                let _ = this.model.activate_item(&id);
                 // 双击预览标签把它转为固定标签；双击查询标签就地重命名（R14，不触发任何破坏性操作）。
                 if event.click_count() >= 2 {
                     this.model.pin_overview();
@@ -3509,7 +3518,7 @@ impl Workbench {
 
     /// 标签列表里选中一项：切到这个标签，查询标签把焦点交回编辑器。
     pub(super) fn pick_tab(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.reach_tab(id, cx) || !self.model.activate_item(id) {
+        if !self.reach_tab(id, cx) {
             return;
         }
         if self.model.tool == WorkTool::Query {
@@ -3827,8 +3836,6 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let content_w = self.model.layout().content_width as f32;
-        // 稳定响应式断点：640px 以上 3 枚操作卡等宽横向排布（绝不折成 2+1 孤儿行），以下单列纵向堆叠。
-        let stack_quick = content_w < 640.;
         let stack_panels = content_w < 720.;
         let recent_runs: Vec<_> = self.model.welcome.recent(&self.model.history.runs).to_vec();
         let saved_queries: Vec<_> = self.model.welcome.saved(&self.model.history.saved).to_vec();
@@ -3842,89 +3849,21 @@ impl Workbench {
         };
         let _ = window;
 
-        // 第一次优先建立连接；已有连接时突出直接进入编辑器的入口。
-        let primary = if quick_connections.is_empty() { "conn-new-sidebar" } else { "new-query" };
-        let quick_card = |id: &'static str, icon: IconName, heading: SharedString, desc: SharedString, chord: Option<&'static str>, command: &'static str, cx: &mut Context<Self>| {
-            let featured = command == primary;
-            kit::interactive_states(div().id(id), &p, false)
-                .test_support()
-                .role(gpui_kit::Role::Button)
-                .aria_label(heading.clone())
-                .aria_description(desc.clone())
-                .when(!stack_quick, |this| this.flex_1())
-                .when(stack_quick, |this| this.w_full())
-                .min_w_0()
-                .p(px(if stack_quick { Space::MD } else { m.card_pad() }))
-                .flex()
-                .when(!stack_quick, |this| this.flex_col())
-                .when(stack_quick, |this| this.items_center())
-                .gap(px(Space::MD))
-                .rounded(px(Radius::PANEL))
-                .border_1()
-                .border_color(if featured { p.accent.opacity(0.4) } else { p.line })
-                .bg(if featured { p.accent_soft } else { p.surface })
-                .hover(|style| style.border_color(p.accent).bg(if featured { p.accent_soft } else { p.hover }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(Space::SM))
-                        .child(kit::icon(icon, kit::IconSize::CONTROL + Space::XS, if featured { p.accent_text } else { p.text_muted }))
-                        .when_some(chord.filter(|_| !stack_quick), |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p))),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .when(stack_quick, |this| this.flex_1())
-                        .flex()
-                        .flex_col()
-                        .gap(px(Space::XS))
-                        .child(
-                            div().min_w_0().whitespace_normal().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if featured { p.accent_text } else { p.text }).child(heading),
-                        )
-                        .child(div().min_w_0().whitespace_normal().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(desc)),
-                )
-                .when_some(chord.filter(|_| stack_quick), |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p)))
-                .on_click(act(command, cx))
-                .into_any_element()
+        // 第一次优先建立连接；已有连接时主操作是直接写查询。其余两项是次要按钮，一屏只有一个主操作。
+        let first_run = self.model.connections.list_state() == crate::app::views::connections::ListState::Empty;
+        let start = |id: &'static str, icon: IconName, label: SharedString, tip: SharedString, primary: bool, command: &'static str, cx: &mut Context<Self>| {
+            let button = if primary { kit::primary_button(id, Some(icon), label, act(command, cx)) } else { kit::secondary_button(id, Some(icon), label, act(command, cx)) };
+            let button = button.tooltip(tip);
+            match crate::app::keymap::command_chord(command) {
+                Some(chord) => button.hint(kit::shortcut(chord)),
+                None => button,
+            }
         };
-
-        let cards_row = div()
-            .id("welcome-quick-cards")
-            .test_support()
-            .flex()
-            .when(stack_quick, |this| this.flex_col())
-            .when(!stack_quick, |this| this.flex_row())
-            .gap(px(Space::LG))
-            .child(quick_card(
-                "welcome-card-new-conn",
-                IconName::Plug,
-                self.t("common.newConnection"),
-                self.t("ui.welcome.newConnDesc"),
-                None,
-                "conn-new-sidebar",
-                cx,
-            ))
-            .child(quick_card(
-                "welcome-card-open-file",
-                IconName::FolderOpen,
-                self.t("shell.welcome.openLocalOrSql"),
-                self.t("shell.welcome.openLocalOrSqlHint"),
-                crate::app::keymap::command_chord("open-file"),
-                "open-file",
-                cx,
-            ))
-            .child(quick_card(
-                "welcome-card-query",
-                IconName::SquareTerminal,
-                self.t("shell.command.newQuery"),
-                self.t("ui.welcome.newQueryDesc"),
-                crate::app::keymap::command_chord("new-query"),
-                "new-query",
-                cx,
-            ));
+        let connect = start("welcome-card-new-conn", IconName::Plug, self.t("common.newConnection"), self.t("ui.welcome.newConnDesc"), first_run, "conn-new-sidebar", cx);
+        let query = start("welcome-card-query", IconName::SquareTerminal, self.t("shell.command.newQuery"), self.t("ui.welcome.newQueryDesc"), !first_run, "new-query", cx);
+        let file = start("welcome-card-open-file", IconName::FolderOpen, self.t("shell.welcome.openLocalOrSql"), self.t("shell.welcome.openLocalOrSqlHint"), false, "open-file", cx);
+        let (lead, second) = if first_run { (connect, query) } else { (query, connect) };
+        let actions = div().id("welcome-quick-cards").test_support().flex().flex_wrap().gap(px(Space::MD)).child(lead).child(second).child(file);
 
         let retry_banner = self.model.connect_retry.clone().map(|retry| {
             let saved = self.model.connections.rows.iter().find(|row| row.saved.id == retry.connection_id).map(|row| row.saved.name.clone());
@@ -4016,26 +3955,12 @@ impl Workbench {
                         })),
                 );
             }
-            kit::card(&p)
-                .flex_1()
-                .min_w_0()
-                .p(px(m.card_pad()))
-                .flex()
-                .flex_col()
-                .gap(px(Space::MD))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(kit::eyebrow(self.t("ui.welcome.myConnections"), &p))
-                        .child(
-                            kit::tool_button("welcome-manage-conns", Some(IconName::ArrowRight), self.t("ui.welcome.manageConnections"), act("connections", cx))
-                                .xsmall(),
-                        ),
-                )
-                .child(conn_rows)
-                .into_any_element()
+            welcome_section(
+                self.t("ui.welcome.myConnections"),
+                kit::tool_button("welcome-manage-conns", Some(IconName::ArrowRight), self.t("ui.welcome.manageConnections"), act("connections", cx)).xsmall().into_any_element(),
+                conn_rows.into_any_element(),
+                &p,
+            )
         });
 
         let has_recent = !recent_runs.is_empty();
@@ -4133,81 +4058,35 @@ impl Workbench {
                     }
                 }
             }
-            let tab_pill = |id: &'static str, label: SharedString, count: usize, selected: bool, cmd: &'static str, cx: &mut Context<Self>| {
-                kit::interactive_states(div().id(id), &p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Tab)
-                    .aria_label(label.clone())
-                    .aria_selected(selected)
-                    .px(px(Space::MD))
-                    .h(px(kit::HitArea::INLINE + Space::XXS))
-                    .rounded(px(Radius::CONTROL))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .text_size(px(TypeScale::XS))
-                    .when(selected, |this| this.bg(p.raised).text_color(p.text).font_weight(FontWeight::MEDIUM).shadow_xs())
-                    .when(!selected, |this| this.text_color(p.text_muted).hover(|s| s.text_color(p.text)))
-                    .child(label)
-                    .child(
-                        div()
-                            .font_features(kit::tabular_figures())
-                            .text_color(p.text_faint)
-                            .child(SharedString::from(count.to_string())),
-                    )
-                    .on_click(act(cmd, cx))
-            };
-            let work_switcher = div()
-                .id("welcome-work-tabs")
-                .test_support()
-                .role(gpui_kit::Role::TabList)
-                .p(px(Space::XXS))
-                .rounded(px(Radius::CONTROL))
-                .bg(p.sunken)
-                .border_1()
-                .border_color(p.line_soft)
-                .flex()
-                .items_center()
-                .gap(px(Space::XXS))
-                .child(tab_pill(
-                    "welcome-tab-recent",
-                    self.t("shell.welcome.tabRecent"),
-                    recent_runs.len(),
-                    active_work_tab == WelcomeWorkTab::Recent,
-                    "welcome-tab-recent",
-                    cx,
-                ))
-                .child(tab_pill(
-                    "welcome-tab-saved",
-                    self.t("shell.welcome.tabSaved"),
-                    saved_queries.len(),
-                    active_work_tab == WelcomeWorkTab::Saved,
-                    "welcome-tab-saved",
-                    cx,
-                ));
-            kit::card(&p)
-                .flex_1()
-                .min_w_0()
-                .p(px(m.card_pad()))
-                .flex()
-                .flex_col()
-                .gap(px(Space::MD))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(Space::SM))
-                        .child(kit::eyebrow(self.t("shell.welcome.resumeTitle"), &p))
-                        .child(work_switcher),
-                )
-                .child(div().id("welcome-recent-runs").max_h(px(240.)).scroll_area_y().child(history_rows))
-                .into_any_element()
+            let switcher = kit::segmented_sized(
+                vec![
+                    (
+                        SharedString::from("welcome-tab-recent"),
+                        self.t("shell.welcome.tabRecent"),
+                        active_work_tab == WelcomeWorkTab::Recent,
+                        kit::click(act("welcome-tab-recent", cx)),
+                    ),
+                    (
+                        SharedString::from("welcome-tab-saved"),
+                        self.t("shell.welcome.tabSaved"),
+                        active_work_tab == WelcomeWorkTab::Saved,
+                        kit::click(act("welcome-tab-saved", cx)),
+                    ),
+                ],
+                &p,
+                m.control_h - Space::XS,
+            );
+            welcome_section(
+                self.t("shell.welcome.resumeTitle"),
+                div().id("welcome-work-tabs").test_support().role(gpui_kit::Role::TabList).child(switcher).into_any_element(),
+                div().id("welcome-recent-runs").child(history_rows).into_any_element(),
+                &p,
+            )
         });
 
         let has_panels = connections_section.is_some() || history_section.is_some();
 
+        // 有没有连接都用同一列宽、同一起始高度：内容多少变化时，标题与按钮不挪位置。
         div()
             .id("welcome-page")
             .role(gpui_kit::Role::Group)
@@ -4219,58 +4098,44 @@ impl Workbench {
             .flex_col()
             .items_center()
             .px(px(m.page_pad))
-            .py(px(m.page_pad_y + Space::MD))
+            .py(px(Space::XXL * 2.))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(920.))
+                    .max_w(px(WELCOME_W))
                     .flex()
                     .flex_col()
-                    .gap(px(m.section_gap() + Space::XS))
+                    .gap(px(Space::XXL))
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
                             .gap(px(Space::LG))
                             .child(brand_mark(32., &p))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(160.))
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(Space::XXS))
                                     .child(kit::title("RillSQL", TypeScale::LG, &p))
-                                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("ui.welcome.subtitle"))),
+                                    .child(kit::muted(self.t(if first_run { "ui.welcome.enginesHint" } else { "ui.welcome.subtitle" }), &p)),
                             ),
                     )
                     .children(retry_banner)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(Space::MD))
-                            .child(cards_row),
-                    )
+                    .child(actions)
                     .when(has_panels, |this| {
                         this.child(
                             div()
                                 .flex()
                                 .when(stack_panels, |row| row.flex_col())
                                 .when(!stack_panels, |row| row.flex_row().items_start())
-                                .gap(px(Space::LG))
+                                .gap(px(Space::XXL))
                                 .children(connections_section)
                                 .children(history_section),
                         )
-                    })
-                    .child(
-                        div()
-                            .pt(px(Space::XS))
-                            .text_size(px(TypeScale::XS))
-                            .text_color(p.text_faint)
-                            .child(self.t("ui.welcome.enginesHint")),
-                    ),
+                    }),
             )
             .into_any_element()
     }
@@ -4493,10 +4358,6 @@ impl Workbench {
                 .gap(px(Space::MD))
                 .px(px(pad))
                 .py(px(Space::MD))
-                .rounded_t(px(Radius::PANEL - kit::HAIRLINE))
-                .bg(p.chrome)
-                .border_b_1()
-                .border_color(p.line)
                 .child(kit::engine_badge(engine.as_str(), kit::HitArea::CONTROL))
                 .child(
                     div()
@@ -4538,9 +4399,10 @@ impl Workbench {
 
         // 2. 引擎选择条 + 分栏切换（常规 / SSH 隧道 / SSL·TLS；含配置启用与错误圆点）。
         let top_controls = stack_frame(|| {
-            let mut engine_row = div().flex().flex_wrap().items_center().gap(px(Space::SM));
+            // 引擎是第一层选择：平时只有徽标与名称，选中的一个浅底；分页是第二层，用分段控件。
+            let mut engine_row = div().mx(px(-Space::SM)).flex().flex_wrap().items_center().gap(px(Space::XXS));
             for candidate in engines() {
-                engine_row = engine_row.child(self.modal_engine_item(candidate, candidate == engine, &p, cx));
+                engine_row = engine_row.child(self.modal_engine_item(candidate, candidate == engine, narrow, &p, cx));
             }
 
             let subbar = if !file_based {
@@ -4571,11 +4433,10 @@ impl Workbench {
             div()
                 .flex_none()
                 .px(px(pad))
-                .py(px(Space::MD))
+                .pb(px(Space::LG))
                 .flex()
                 .flex_col()
-                .gap(px(Space::MD))
-                .bg(p.chrome)
+                .gap(px(Space::LG))
                 .border_b_1()
                 .border_color(p.line_soft)
                 .child(engine_row)
@@ -4617,8 +4478,7 @@ impl Workbench {
                 div()
                     .flex_none()
                     .px(px(pad))
-                    .py(px(8.))
-                    .bg(p.sunken)
+                    .py(px(Space::MD))
                     .border_b_1()
                     .border_color(p.line_soft)
                     .flex()
@@ -4815,35 +4675,15 @@ impl Workbench {
                 conn_modal::ModalTab::Ssh => stack_frame(|| {
                     let mut security = div().flex().flex_col().gap(px(12.));
                     let ssh_on = draft.ssh_on;
-                    let ssh_handle = self.modal_control(cx, conn_modal::SSH_TOGGLE, conn_modal::ModalAction::Command("conn-ssh-toggle"));
-                    security = security.child(
-                        kit::interactive_states(div().id(conn_modal::SSH_TOGGLE), &p, false)
-                            .test_support()
-                            .role(gpui_kit::Role::Switch)
-                            .aria_label(self.t("connections.editor.ssh.title"))
-                            .aria_selected(ssh_on)
-                            .track_focus(&ssh_handle)
-                            .p(px(10.))
-                            .rounded(px(Radius::PANEL))
-                            .border_1()
-                            .border_color(if ssh_on { p.accent.opacity(0.45) } else { p.line_soft })
-                            .bg(if ssh_on { p.accent_soft } else { p.sunken })
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(switch_visual(ssh_on, &p))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(div().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).child(self.t("connections.editor.ssh.title")))
-                                    .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(self.t("ui.conn.sshHint"))),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.activate_modal_control(conn_modal::SSH_TOGGLE, cx);
-                            })),
-                    );
+                    security = security.child(self.modal_switch(
+                        conn_modal::SSH_TOGGLE,
+                        "conn-ssh-toggle",
+                        ssh_on,
+                        self.t("connections.editor.ssh.title"),
+                        self.t("ui.conn.sshHint"),
+                        &p,
+                        cx,
+                    ));
                     if ssh_on {
                         let (ssh_host_hint, ssh_host_masked) = self.field_hint(DraftField::SshHost);
                         let (ssh_host, ssh_host_state) = self.field_input(DraftField::SshHost, &ssh_host_hint, ssh_host_masked, window, cx);
@@ -5063,7 +4903,7 @@ impl Workbench {
                 cx,
             );
             // 「保存并连接」沿用「运行选区」的组合键：读注册表，重绑后提示跟着变。
-            let chord = crate::app::keymap::display_chord(crate::app::keymap::command_chord("execute-query").unwrap_or("Mod+Enter"));
+            let connect_tip = crate::app::keymap::hint("execute-query").map(|chord| SharedString::from(i18n::fill(&self.model.text("ui.conn.saveConnectTip"), &[("chord", &chord)])));
             let save_connect = self.modal_button_with(
                 "conn-save-connect",
                 None,
@@ -5074,7 +4914,7 @@ impl Workbench {
                     (true, true) => ModalBusy::Working,
                     (true, false) => ModalBusy::Blocked,
                 },
-                Some(SharedString::from(i18n::fill(&self.model.text("ui.conn.saveConnectTip"), &[("chord", &chord)]))),
+                connect_tip,
                 conn_modal::ModalAction::Command("conn-save-connect"),
                 &p,
                 cx,
@@ -5089,9 +4929,6 @@ impl Workbench {
                 .py(px(Space::MD))
                 .border_t_1()
                 .border_color(p.line_soft)
-                // 父级的圆角不裁子元素的底色：页脚自己收圆角，免得底部露出直角。
-                .rounded_b(px(Radius::PANEL - kit::HAIRLINE))
-                .bg(p.chrome)
                 .child(
                     div()
                         .flex()
@@ -5271,7 +5108,7 @@ impl Workbench {
     }
 
     /// 引擎徽标：紧凑单行排布，7 种引擎在一行内完整可见，每个都是 Tab 停靠点。
-    fn modal_engine_item(&mut self, engine: Engine, selected: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn modal_engine_item(&mut self, engine: Engine, selected: bool, narrow: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let id = conn_modal::engine_control_id(engine);
         let handle = self.modal_control(cx, &id, conn_modal::ModalAction::Engine(engine));
         let name = engine.as_str();
@@ -5283,25 +5120,15 @@ impl Workbench {
             .aria_selected(selected)
             .track_focus(&handle)
             .h(px(self.metrics().control_h - 2.))
-            .px(px(7.))
+            .px(px(if narrow { Space::XS } else { Space::SM }))
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(Space::XS))
             .rounded(px(Radius::CONTROL))
-            .border_1()
-            .when(selected, |this| {
-                this.border_color(p.accent)
-                    .bg(p.accent_soft)
-                    .text_color(p.accent_text)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!selected, |this| {
-                this.border_color(p.line)
-                    .bg(if p.dark { p.raised } else { p.surface })
-                    .hover(|style| style.bg(p.hover).border_color(p.line_strong))
-            })
+            .when(selected, |this| this.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
+            .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
             .child(kit::engine_badge(name, 15.))
-            .child(div().text_size(px(TypeScale::XS)).child(kit::engine_label(name)))
+            .child(div().text_size(px(TypeScale::SM)).when(narrow, |this| this.text_size(px(TypeScale::XS))).child(kit::engine_label(name)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let id = conn_modal::engine_control_id(engine);
                 this.activate_modal_control(&id, cx);
@@ -5771,21 +5598,22 @@ impl Workbench {
             .aria_selected(on)
             .when_some(handle, |this, handle| this.track_focus(&handle))
             .w_full()
-            .px(px(10.))
-            .py(px(8.))
+            .py(px(Space::XS))
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(10.))
-            .gap_y(px(2.))
+            .items_start()
+            .gap(px(Space::LG))
             .rounded(px(Radius::CONTROL))
-            .border_1()
-            .border_color(if on { p.accent.opacity(0.28) } else { p.line_soft })
-            .bg(if on { p.accent_soft.opacity(0.45) } else { p.sunken })
-            .hover(|style| style.border_color(if on { p.accent.opacity(0.48) } else { p.line }))
             .child(switch_visual(on, p))
-            .child(div().flex_none().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).child(label))
-            .child(div().min_w_0().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(detail))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::XXS))
+                    .child(div().text_size(px(TypeScale::SM)).font_weight(FontWeight::MEDIUM).child(label))
+                    .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(detail)),
+            )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| activate(this, cx)))
             .into_any_element()
     }
@@ -6215,85 +6043,29 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let section = self.model.history.section;
-        let (search, save_name, rename_input, tabs, status_seg) = stack_frame(|| {
-        let search = self.input_for(DraftField::HistorySearch, &self.model.text("ui.history.search"), false, window, cx);
-        let save_name = self.input_for(DraftField::SaveName, &self.model.text("ui.history.saveAs"), false, window, cx);
-        let rename_input = self.input_for(DraftField::RenameName, &self.model.text("history.page.rename"), false, window, cx);
-        let tabs = kit::segmented_sized(
-            vec![
-                (
-                    SharedString::from("history-runs"),
-                    self.t("history.page.runs"),
-                    section == HistorySection::Runs,
-                    kit::click(act("history", cx)),
-                ),
-                (
-                    SharedString::from("history-saved"),
-                    self.t("history.page.saved"),
-                    section == HistorySection::Saved,
-                    kit::click(act("saved-queries", cx)),
-                ),
-            ],
-            &p,
-            self.metrics().control_h,
-        );
-        let filter_status = self.model.history.filter_status.clone();
-        let status_seg = kit::segmented_sized(
-            vec![
-                (
-                    SharedString::from("history-status-all"),
-                    self.t("history.filter.all"),
-                    filter_status.is_empty(),
-                    kit::click(act("history-status-all", cx)),
-                ),
-                (
-                    SharedString::from("history-status-ok"),
-                    self.t("history.status.ok"),
-                    filter_status == "ok",
-                    kit::click(act("history-status-ok", cx)),
-                ),
-                (
-                    SharedString::from("history-status-failed"),
-                    self.t("history.status.failed"),
-                    filter_status == "failed",
-                    kit::click(act("history-status-failed", cx)),
-                ),
-            ],
-            &p,
-            self.metrics().control_h,
-        );
-        (search, save_name, rename_input, tabs, status_seg)
-        });
-        let filter_connection = self.model.history.filter_connection.clone();
-        let connection_label = if filter_connection.is_empty() {
-            self.t("history.page.filterConnection")
-        } else {
-            self.model
-                .connections
-                .rows
-                .iter()
-                .find(|row| row.saved.id == filter_connection)
-                .map(|row| SharedString::from(row.saved.name.clone()))
-                .unwrap_or_else(|| SharedString::from(filter_connection.clone()))
-        };
-        let has_filters = self.model.history.has_filters();
-        let mono = cx.theme().mono_font_family.clone();
+        let width = self.model.layout().content_width as f32;
+        let (header, toolbar) = stack_frame(|| self.history_header(width, &p, window, cx));
+        let phase = self.model.history.phase_for(section);
+        // 窄窗口把预览放到列表上方；并排会挤压列表，长错误/元数据会互相覆盖。
+        let narrow = history_stacks_preview(width);
+        let known = self.model.known_ids();
+        let has_preview = self.model.history.preview_open && self.model.history.preview_plan(&known).is_some();
+        let list_w = width - if has_preview && !narrow { self.model.history_preview_px() } else { Space::ZERO };
+        let single = list_w >= HISTORY_SINGLE_MIN_W;
         let mut list = div()
             .id("history-list")
             .flex()
             .flex_col()
-            .gap(px(6.))
             .flex_1()
             .min_w_0()
             .min_h_0()
             .scroll_area_y()
             .scroll_handle(&self.history_scroll)
-            .pt(px(Space::SM))
-            .px(px(m.page_pad))
+            .pt(px(Space::XS))
+            .px(px(m.page_pad_for(width) - Space::MD))
             .pb(px(m.page_pad_y));
         let mut child_count = 0usize;
         let mut selected_child: Option<usize> = None;
-        let phase = self.model.history.phase_for(section);
         // R13：多选中的其他行与当前行同样高亮。
         let marked_ids: std::collections::HashSet<String> = self.model.history.marked_ids().into_iter().collect();
         // 读取失败与空态不是一回事：失败给原因和“重新读取”，旧行仍留在下面可读。
@@ -6310,399 +6082,89 @@ impl Workbench {
             );
             child_count += 1;
         }
-        if section == HistorySection::Runs {
-            list = stack_frame(|| {
-            let mut list = list;
-            let mut runs = self.model.history.iter_filtered_runs().take(200).peekable();
-            if runs.peek().is_none() {
-                // 读取中先给骨架，读到才判断“无数据”还是“无命中”。
-                list = list.child(match phase {
-                    ListPhase::Loading => kit::skeleton_state(5, &m, &p).into_any_element(),
-                    ListPhase::Empty => kit::empty_state_with_action(
-                        IconName::Clock,
-                        self.t("ui.history.empty"),
-                        self.t("history.page.loadOnlySql"),
-                        kit::primary_button("history-empty-query", Some(IconName::SquareTerminal), self.t("shell.command.newQuery"), act("new-query", cx)),
-                        &p,
-                    )
-                    .into_any_element(),
-                    ListPhase::NoMatch => kit::no_match_state_with_action(
-                        IconName::Search,
-                        self.t("history.page.noMatch"),
-                        self.t("history.filter.reset"),
-                        kit::secondary_button("history-empty-reset", Some(IconName::X), self.t("history.filter.reset"), act("history-filter-reset", cx)),
-                        &p,
-                    )
-                    .into_any_element(),
-                    ListPhase::Failed | ListPhase::Rows => div().into_any_element(),
-                });
-                child_count += 1;
-            } else if self.model.history.loading {
-                // 刷新时旧行继续显示，只在列表顶部说明还在读，不整块换成骨架。
-                list = list.child(div().id("history-loading").test_support().child(crate::ui::loading::inline_loading(self.spinners.element("history-loading", Size::Small, Some(p.accent), cx), self.t("history.page.loading"), &m, &p)));
-                child_count += 1;
+        let rows = self.history_rows(section, &marked_ids);
+        if rows.is_empty() {
+            // 读取中先给骨架，读到才判断“无数据”还是“无命中”。
+            list = list.child(self.history_empty(section, phase, &p, &m, cx));
+        } else if self.model.history.loading {
+            // 刷新时旧行继续显示，只在列表顶部说明还在读，不整块换成骨架。
+            let key = if section == HistorySection::Runs { "history.page.loading" } else { "history.page.loadingSaved" };
+            list = list.child(div().id("history-loading").test_support().px(px(Space::MD)).child(crate::ui::loading::inline_loading(
+                self.spinners.element("history-loading", Size::Small, Some(p.accent), cx),
+                self.t(key),
+                &m,
+                &p,
+            )));
+            child_count += 1;
+        }
+        for row in rows {
+            if row.selected {
+                selected_child = Some(child_count);
             }
-            for entry in runs {
-                let id = entry.id.clone();
-                let selected = self.model.history.selected_run.as_deref() == Some(id.as_str());
-                let marked = selected || marked_ids.contains(&id);
-                if selected {
-                    selected_child = Some(child_count);
-                }
-                let ok = entry.status == "ok" || entry.status == "success" || entry.status == "done";
-                let elapsed = entry.elapsed_ms.map(|ms| if ms >= 1000 { format!("{:.1} s", ms as f64 / 1000.) } else { format!("{ms} ms") }).unwrap_or_default();
-                let when = entry.started_at.replace('T', " ").chars().take(19).collect::<String>();
-                let select = id.clone();
-                let menu = id.clone();
-                let load = id.clone();
-                let delete = id.clone();
-                let row = stack_frame(|| {
-                    let build_run_actions = |id: String, delete: String, load: String, cx: &mut Context<Self>| {
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(Space::XS))
-                            .child(kit::tool_button(SharedString::from(format!("run-copy-{id}")), Some(IconName::Copy), self.t("common.copy"), cx.listener({
-                                let id = id.clone();
-                                move |this, _: &ClickEvent, _, cx| {
-                                    this.model.history.selected_run = Some(id.clone());
-                                    this.perform("history-copy", cx);
-                                }
-                            })).xsmall())
-                            .child(kit::tool_button(SharedString::from(format!("run-del-{id}")), Some(IconName::Trash), self.t("ui.history.delete"), cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.model.history.selected_run = Some(delete.clone());
-                                this.perform("history-delete", cx);
-                            })).xsmall())
-                            .child(kit::secondary_button(SharedString::from(format!("run-load-{id}")), Some(IconName::SquarePen), self.t("ui.history.load"), cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.model.history.selected_run = Some(load.clone());
-                                this.perform("history-load", cx);
-                            })).xsmall())
-                    };
-                    let run_actions = build_run_actions(id.clone(), delete, load, cx);
-                    kit::row_states(div().id(SharedString::from(format!("run-{id}"))), &p)
-                        .test_support()
-                        .group("run-row")
-                        .role(gpui_kit::Role::ListItem)
-                        .aria_label(SharedString::from(entry.sql.clone()))
-                        .aria_selected(selected)
-                        .relative()
-                        .overflow_hidden()
-                        .p(px(m.row_pad_y + Space::XS))
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(Space::MD))
-                        .rounded(px(Radius::PANEL))
-                        .border_1()
-                        .when(marked, |this| {
-                            this.border_color(p.accent.opacity(0.45))
-                                .bg(p.selection)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(Space::XS))
-                                        .bottom(px(Space::XS))
-                                        .left_0()
-                                        .w(px(Space::XXS))
-                                        .rounded(px(Radius::TAG))
-                                        .bg(p.accent),
-                                )
-                        })
-                        .when(!marked, |this| this.border_color(p.line_soft).hover(|style| style.border_color(p.line).bg(p.hover)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .font_family(mono.clone())
-                                .text_size(px(TypeScale::SM))
-                                .text_color(p.text)
-                                .when(!selected, |this| this.max_h(px(40.)).truncate())
-                                .when(selected, |this| this.max_h(px(120.)).overflow_hidden())
-                                .child(SharedString::from(if selected { entry.sql.clone() } else { clip(&entry.sql, 240) })),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .min_h(px(kit::HitArea::INLINE))
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::MD))
-                                .text_size(px(TypeScale::XS))
-                                .text_color(p.text_faint)
-                                .child(kit::status_dot(if ok { p.ok } else { p.danger }))
-                                .child(kit::engine_badge(&entry.engine, kit::IconSize::CONTROL))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("run-target-{id}")))
-                                        .max_w(px(240.))
-                                        .truncate()
-                                        .tooltip_text(SharedString::from(if entry.database_name.is_empty() { entry.connection_name.clone() } else { format!("{} / {}", entry.connection_name, entry.database_name) }))
-                                        .child(SharedString::from(if entry.database_name.is_empty() { entry.connection_name.clone() } else { format!("{} / {}", entry.connection_name, entry.database_name) })),
-                                )
-                                .child(SharedString::from(when))
-                                .when(!elapsed.is_empty(), |this| this.child(SharedString::from(elapsed)))
-                                .when(selected, |this| this.child(div().flex_1()))
-                                .child(if selected {
-                                    run_actions.into_any_element()
-                                } else {
-                                    // 空闲行不占尾部隐形空白；仅悬停时浮动显出快捷按钮。
-                                    div()
-                                        .absolute()
-                                        .right_0()
-                                        .pl(px(Space::MD))
-                                        .rounded(px(Radius::CONTROL))
-                                        .bg(kit::blend_opaque(p.surface, p.hover))
-                                        .opacity(0.)
-                                        .group_hover("run-row", |style| style.opacity(1.))
-                                        .child(run_actions)
-                                        .into_any_element()
-                                }),
-                        )
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.menu_at = event.position;
-                            this.model.history.selected_run = Some(menu.clone());
-                            this.perform("menu-history", cx);
-                        }))
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            // R13：Shift 扩展、⌘/Ctrl 切换多选；普通单击只选这一条。
-                            let mods = event.modifiers();
-                            let prefix = match RowPick::from_modifiers(mods.shift, mods.secondary(cx)) {
-                                RowPick::Replace => "history-pick",
-                                RowPick::Extend => "history-pick-extend",
-                                RowPick::Toggle => "history-pick-toggle",
-                            };
-                            this.perform(&format!("{prefix}:{select}"), cx);
-                            if event.click_count() >= 2 && !mods.modified() {
-                                this.perform("history-load", cx);
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                });
-                list = list.child(row);
-                child_count += 1;
-            }
-            list
-            });
-        } else {
-            list = stack_frame(|| {
-            let mut list = list;
-            let mut saved = self.model.history.iter_filtered_saved().take(200).peekable();
-            if saved.peek().is_none() {
-                list = list.child(match phase {
-                    ListPhase::Loading => kit::skeleton_state(4, &m, &p).into_any_element(),
-                    ListPhase::Empty => kit::empty_state_with_action(
-                        IconName::Bookmark,
-                        self.t("ui.history.emptySaved"),
-                        self.t("history.savedPanel.openNote"),
-                        kit::primary_button("history-empty-saved-query", Some(IconName::SquareTerminal), self.t("shell.command.newQuery"), act("new-query", cx)),
-                        &p,
-                    )
-                    .into_any_element(),
-                    ListPhase::NoMatch => kit::no_match_state_with_action(
-                        IconName::Search,
-                        self.t("history.page.noMatchSaved"),
-                        self.t("history.filter.reset"),
-                        kit::secondary_button("history-empty-saved-reset", Some(IconName::X), self.t("history.filter.reset"), act("history-filter-reset", cx)),
-                        &p,
-                    )
-                    .into_any_element(),
-                    ListPhase::Failed | ListPhase::Rows => div().into_any_element(),
-                });
-                child_count += 1;
-            } else if self.model.history.loading {
-                list = list.child(div().id("history-loading").test_support().child(crate::ui::loading::inline_loading(self.spinners.element("history-loading-saved", Size::Small, Some(p.accent), cx), self.t("history.page.loadingSaved"), &m, &p)));
-                child_count += 1;
-            }
-            for item in saved {
-                let id = item.id.clone();
-                let selected = self.model.history.selected_saved.as_deref() == Some(id.as_str());
-                let marked = selected || marked_ids.contains(&id);
-                if selected {
-                    selected_child = Some(child_count);
-                }
-                let select = id.clone();
-                let copy = id.clone();
-                let load = id.clone();
-                let rename = id.clone();
-                let delete = id.clone();
-                let row = stack_frame(|| {
-                    let build_saved_actions = |copy: String, load: String, rename: String, delete: String, id: &str, cx: &mut Context<Self>| {
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(Space::XS))
-                            .child(kit::tool_button(SharedString::from(format!("saved-copy-{id}")), Some(IconName::Copy), self.t("common.copy"), cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.model.history.section = HistorySection::Saved;
-                                this.model.history.selected_saved = Some(copy.clone());
-                                this.perform("history-copy", cx);
-                            })).xsmall())
-                            .child(kit::tool_button(SharedString::from(format!("saved-load-{id}")), Some(IconName::SquarePen), self.t("ui.history.load"), cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.model.history.section = HistorySection::Saved;
-                                this.model.history.selected_saved = Some(load.clone());
-                                this.perform("history-load", cx);
-                            })).xsmall())
-                            .child(kit::tool_button(SharedString::from(format!("saved-rename-{id}")), Some(IconName::Pencil), self.t("history.page.rename"), cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.model.history.section = HistorySection::Saved;
-                                this.model.history.selected_saved = Some(rename.clone());
-                                this.perform("history-rename", cx);
-                            })).xsmall())
-                            .child(kit::icon_button(SharedString::from(format!("saved-del-{id}")), IconName::Trash, self.t("ui.history.delete"), cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.model.history.section = HistorySection::Saved;
-                                this.model.history.selected_saved = Some(delete.clone());
-                                this.perform("saved-delete", cx);
-                            })).xsmall())
-                    };
-                    let saved_actions = build_saved_actions(copy, load, rename, delete, &id, cx);
-                    kit::row_states(div().id(SharedString::from(format!("saved-{id}"))), &p)
-                        .test_support()
-                        .group("saved-row")
-                        .role(gpui_kit::Role::ListItem)
-                        .aria_label(SharedString::from(item.name.clone()))
-                        .aria_selected(selected)
-                        .relative()
-                        .overflow_hidden()
-                        .p(px(m.row_pad_y + Space::XS))
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(Space::SM))
-                        .rounded(px(Radius::PANEL))
-                        .border_1()
-                        .when(marked, |this| {
-                            this.border_color(p.accent.opacity(0.45))
-                                .bg(p.selection)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(Space::XS))
-                                        .bottom(px(Space::XS))
-                                        .left_0()
-                                        .w(px(Space::XXS))
-                                        .rounded(px(Radius::TAG))
-                                        .bg(p.accent),
-                                )
-                        })
-                        .when(!marked, |this| this.border_color(p.line_soft).hover(|style| style.border_color(p.line).bg(p.hover)))
-                        .child(
-                            div()
-                                .relative()
-                                .min_h(px(kit::HitArea::INLINE))
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::MD))
-                                .child(kit::icon(IconName::Bookmark, kit::IconSize::CONTROL, p.accent_text))
-                                .child(div().id(SharedString::from(format!("saved-name-{id}"))).flex_1().min_w_0().truncate().tooltip_text(SharedString::from(item.name.clone())).font_weight(FontWeight::MEDIUM).child(SharedString::from(item.name.clone())))
-                                .child(kit::engine_badge(&item.engine, kit::IconSize::CONTROL))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("saved-client-{id}")))
-                                        .max_w(px(180.))
-                                        .truncate()
-                                        .tooltip_text(SharedString::from(item.connection_name.clone()))
-                                        .text_size(px(TypeScale::XS))
-                                        .text_color(p.text_faint)
-                                        .child(SharedString::from(item.connection_name.clone())),
-                                )
-                                .child(if selected {
-                                    saved_actions.into_any_element()
-                                } else {
-                                    div()
-                                        .absolute()
-                                        .right_0()
-                                        .pl(px(Space::MD))
-                                        .rounded(px(Radius::CONTROL))
-                                        .bg(kit::blend_opaque(p.surface, p.hover))
-                                        .opacity(0.)
-                                        .group_hover("saved-row", |style| style.opacity(1.))
-                                        .child(saved_actions)
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(div().min_w_0().font_family(mono.clone()).text_size(px(TypeScale::SM)).text_color(p.text_muted).max_h(px(36.)).truncate().child(SharedString::from(clip(&item.sql, 200))))
-                        .on_mouse_down(MouseButton::Right, cx.listener({
-                            let menu = id.clone();
-                            move |this, event: &MouseDownEvent, _, cx| {
-                                this.menu_at = event.position;
-                                this.model.history.section = HistorySection::Saved;
-                                this.model.history.selected_saved = Some(menu.clone());
-                                this.perform("menu-history", cx);
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            this.model.history.section = HistorySection::Saved;
-                            let mods = event.modifiers();
-                            let prefix = match RowPick::from_modifiers(mods.shift, mods.secondary(cx)) {
-                                RowPick::Replace => "history-pick",
-                                RowPick::Extend => "history-pick-extend",
-                                RowPick::Toggle => "history-pick-toggle",
-                            };
-                            this.perform(&format!("{prefix}:{select}"), cx);
-                            if event.click_count() >= 2 && !mods.modified() {
-                                this.perform("history-load", cx);
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                });
-                list = list.child(row);
-                child_count += 1;
-            }
-            list
-            });
+            list = list.child(self.history_row(row, single, &p, &m, cx));
+            child_count += 1;
         }
         if std::mem::take(&mut self.model.history_reveal) {
             if let Some(child_ix) = selected_child {
                 self.history_scroll.scroll_to_item(child_ix);
             }
         }
-
-        // 键盘可用性写在列表末尾：方向键选行、回车载入、Delete 删除，与右键菜单同一批命令。
-        if phase == ListPhase::Rows {
-            list = list.child(
-                div()
-                    .id("history-keyboard-hint")
-                    .test_support()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .pt(px(4.))
-                    .text_size(px(TypeScale::XS))
-                    .text_color(p.text_faint)
-                    .child(self.t("history.page.keyboardHint"))
-                    .child(kit::kbd("↑↓", &p))
-                    .child(kit::kbd("Home/End", &p))
-                    .child(kit::kbd("Enter", &p))
-                    .child(kit::kbd("Delete", &p)),
-            );
-        }
-        let can_save = self.model.active_tab().is_some_and(|tab| tab.kind.is_query());
-        let selected_any = if section == HistorySection::Saved {
-            self.model.history.selected_saved.is_some()
+        let rename_bar = stack_frame(|| self.history_rename_bar(section, width, &p, window, cx));
+        let preview = if has_preview { Some(self.history_preview(window, &known, &p, narrow, cx)) } else { None };
+        let body = if narrow {
+            // 与列表分享剩余高度，最高 300；空预览不占位，矮窗口列表不会被压没。
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex_col()
+                .children(preview.map(|preview| div().flex_1().max_h(px(300.)).min_h_0().flex().flex_col().overflow_hidden().child(preview)))
+                .child(list)
         } else {
-            self.model.history.selected_run.is_some()
+            div().flex().flex_1().min_w_0().min_h_0().child(list).children(preview)
         };
-        let preview_open = self.model.history.preview_open;
-        let page = stack_frame(|| {
-        let toolbar = div()
+        div()
+            .id("history-page")
+            .role(gpui_kit::Role::Group)
+            .aria_label(self.t("history.page.titleRuns"))
+            .size_full()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(Space::SM))
-            .child(div().flex_1().min_w(px(180.)).max_w(px(360.)).child(search.prefix(kit::input_prefix(IconName::Search, 13., p.text_faint)).cleanable(true)))
-            .when(section == HistorySection::Runs, |this| this.child(status_seg))
-            .child(kit::tool_button("history-filter-connection", Some(IconName::Funnel), connection_label, act("history-filter-connection", cx)))
-            .when(has_filters, |this| this.child(kit::tool_button("history-filter-reset", Some(IconName::X), self.t("history.filter.reset"), act("history-filter-reset", cx))))
-            .when(selected_any && !preview_open, |this| this.child(kit::tool_button("history-preview-open", Some(IconName::Eye), self.t("history.page.sqlPreview"), act("history-detail", cx))))
-            .child(div().flex_1())
-            .when(section == HistorySection::Runs, |this| {
-                this.child(kit::icon_button("history-clear", IconName::Trash, self.t("ui.history.clear"), act("history-clear", cx)))
-                    .child(kit::icon_button("history-refresh", IconName::RefreshCw, self.t("redis.tab.refresh"), act("history-refresh", cx)))
-            })
-            .when(section == HistorySection::Saved && can_save, |this| {
-                this.child(
+            .flex_col()
+            .child(header)
+            .child(toolbar)
+            .child(rename_bar)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 历史页的页头与工具栏：分类、搜索与筛选在左，清空与刷新（或保存当前查询）在右。
+    #[inline(never)]
+    fn history_header(&mut self, width: f32, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let control_h = self.metrics().control_h;
+        let section = self.model.history.section;
+        let runs = section == HistorySection::Runs;
+        let search = self.input_for(DraftField::HistorySearch, &self.model.text("ui.history.search"), false, window, cx);
+        let save_name = self.input_for(DraftField::SaveName, &self.model.text("ui.history.saveAs"), false, window, cx);
+        let tabs = kit::segmented_sized(
+            vec![
+                ("history-runs".into(), self.t("history.page.runs"), runs, kit::click(act("history", cx))),
+                ("history-saved".into(), self.t("history.page.saved"), !runs, kit::click(act("saved-queries", cx))),
+            ],
+            p,
+            control_h,
+        );
+        let mut header = kit::PageHeader::new("history-header", self.t("history.page.titleRuns")).width(width);
+        if !self.model.tabs.is_empty() {
+            header = header.leading(kit::icon_button("history-back", IconName::ArrowLeft, self.t("ui.page.backWorkspace"), act("back-workspace", cx)).small());
+        }
+        if runs {
+            header = header
+                .action(kit::tool_button("history-clear", Some(IconName::Trash), self.t("ui.history.clear"), act("history-clear", cx)))
+                .action(kit::icon_button("history-refresh", IconName::RefreshCw, self.t("redis.tab.refresh"), act("history-refresh", cx)).small());
+        } else if self.model.active_tab().is_some_and(|tab| tab.kind.is_query()) {
+            header = header
+                .action(
                     div()
                         .w(px(220.))
                         .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
@@ -6713,108 +6175,295 @@ impl Workbench {
                         }))
                         .child(save_name),
                 )
-                .child(kit::primary_button("history-save-named", Some(IconName::Save), self.t("history.savedPanel.save"), act("history-save-named", cx)))
-            });
-        let rename_bar = if section == HistorySection::Saved && self.model.history.rename_open {
-            if !self.history_rename_focused {
-                self.history_rename_focused = true;
-                self.fields.focus(DraftField::RenameName, window, cx);
-            }
-            div()
-                .id("history-rename-bar")
-                .test_support()
-                .px(px(m.page_pad))
-                .pb(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
-                    "enter" => {
-                        cx.stop_propagation();
-                        this.perform("history-rename-confirm", cx);
-                    }
-                    "escape" => {
-                        cx.stop_propagation();
-                        this.perform("history-rename-cancel", cx);
-                        this.restore_focus(window, cx);
-                    }
-                    _ => {}
-                }))
-                .child(div().w(px(260.)).child(rename_input))
-                .child(kit::primary_button("history-rename-confirm", Some(IconName::Check), self.t("history.page.renameSave"), act("history-rename-confirm", cx)))
-                .child(kit::secondary_button("history-rename-cancel", Some(IconName::X), self.t("common.cancel"), act("history-rename-cancel", cx)))
-                .into_any_element()
-        } else {
-            self.history_rename_focused = false;
-            div().into_any_element()
-        };
+                .action(kit::secondary_button("history-save-named", Some(IconName::Save), self.t("history.savedPanel.save"), act("history-save-named", cx)));
+        }
 
-        let known = self.model.known_ids();
-        // 窄窗口把预览放到列表上方；并排会挤压卡片操作，长错误/元数据会互相覆盖。
-        let narrow = history_stacks_preview(self.model.layout().content_width as f32);
-        let has_preview = preview_open && self.model.history.preview_plan(&known).is_some();
-        let preview = if has_preview {
-            self.history_preview(window, &known, &p, narrow, cx)
+        let filter_connection = self.model.history.filter_connection.clone();
+        let connection_label = if filter_connection.is_empty() {
+            self.t("history.page.filterConnection")
         } else {
-            div().into_any_element()
+            self.model
+                .connections
+                .rows
+                .iter()
+                .find(|row| row.saved.id == filter_connection)
+                .map(|row| SharedString::from(row.saved.name.clone()))
+                .unwrap_or_else(|| SharedString::from(filter_connection.clone()))
         };
-        let body = if narrow {
-            let mut column = div().flex().flex_1().min_w_0().min_h_0().flex_col();
-            if has_preview {
-                // 与列表分享剩余高度，最高 300；空预览不占位，矮窗口列表不会被压没。
-                column = column.child(
-                    div()
-                        .flex_1()
-                        .max_h(px(300.))
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(preview),
-                );
-            }
-            column.child(list)
-        } else {
-            div().flex().flex_1().min_w_0().min_h_0().child(list).child(preview)
-        };
+        let mut toolbar = kit::PageToolbar::new("history-toolbar", self.t("history.page.tabsLabel"))
+            .width(width)
+            .start(tabs)
+            .start(div().w(px(220.)).max_w_full().child(search.prefix(kit::input_prefix(IconName::Search, 13., p.text_faint)).cleanable(true)));
+        if runs {
+            let status = self.model.history.filter_status.clone();
+            toolbar = toolbar.start(kit::segmented_sized(
+                vec![
+                    ("history-status-all".into(), self.t("history.filter.all"), status.is_empty(), kit::click(act("history-status-all", cx))),
+                    ("history-status-ok".into(), self.t("history.status.ok"), status == "ok", kit::click(act("history-status-ok", cx))),
+                    ("history-status-failed".into(), self.t("history.status.failed"), status == "failed", kit::click(act("history-status-failed", cx))),
+                ],
+                p,
+                control_h,
+            ));
+        }
+        toolbar = toolbar.start(kit::tool_button("history-filter-connection", Some(IconName::Funnel), connection_label, act("history-filter-connection", cx)));
+        if self.model.history.has_filters() {
+            toolbar = toolbar.start(kit::tool_button("history-filter-reset", Some(IconName::X), self.t("history.filter.reset"), act("history-filter-reset", cx)));
+        }
+        let selected_any = if runs { self.model.history.selected_run.is_some() } else { self.model.history.selected_saved.is_some() };
+        if selected_any && !self.model.history.preview_open {
+            toolbar = toolbar.end(kit::tool_button("history-preview-open", Some(IconName::Eye), self.t("history.page.sqlPreview"), act("history-detail", cx)));
+        }
+        (header.into_any_element(), toolbar.into_any_element())
+    }
+
+    #[inline(never)]
+    fn history_rename_bar(&mut self, section: HistorySection, width: f32, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _ = p;
+        if section != HistorySection::Saved || !self.model.history.rename_open {
+            self.history_rename_focused = false;
+            return div().into_any_element();
+        }
+        let input = self.input_for(DraftField::RenameName, &self.model.text("history.page.rename"), false, window, cx);
+        if !self.history_rename_focused {
+            self.history_rename_focused = true;
+            self.fields.focus(DraftField::RenameName, window, cx);
+        }
         div()
-            .id("history-page")
-            .role(gpui_kit::Role::Group)
-            .aria_label(self.t("history.page.titleRuns"))
-            .size_full()
+            .id("history-rename-bar")
+            .test_support()
+            .px(px(self.metrics().page_pad_for(width)))
+            .py(px(Space::XS))
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_center()
+            .gap(px(Space::MD))
+            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                "enter" => {
+                    cx.stop_propagation();
+                    this.perform("history-rename-confirm", cx);
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    this.perform("history-rename-cancel", cx);
+                    this.restore_focus(window, cx);
+                }
+                _ => {}
+            }))
+            .child(div().w(px(260.)).child(input))
+            .child(kit::primary_button("history-rename-confirm", Some(IconName::Check), self.t("history.page.renameSave"), act("history-rename-confirm", cx)))
+            .child(kit::tool_button("history-rename-cancel", None, self.t("common.cancel"), act("history-rename-cancel", cx)))
+            .into_any_element()
+    }
+
+    /// 当前分类筛选后的行。只取前 200 条，与读取上限一致。
+    fn history_rows(&self, section: HistorySection, marked: &std::collections::HashSet<String>) -> Vec<HistoryRow> {
+        let place = |connection: &str, database: &str| if database.is_empty() { connection.to_owned() } else { format!("{connection} / {database}") };
+        if section == HistorySection::Runs {
+            let current = self.model.history.selected_run.as_deref();
+            self.model
+                .history
+                .iter_filtered_runs()
+                .take(200)
+                .map(|entry| HistoryRow {
+                    selected: current == Some(entry.id.as_str()),
+                    marked: marked.contains(&entry.id),
+                    id: entry.id.clone(),
+                    section,
+                    name: None,
+                    sql: entry.sql.clone(),
+                    engine: entry.engine.clone(),
+                    target: place(&entry.connection_name, &entry.database_name),
+                    when: entry.started_at.replace('T', " ").chars().take(16).collect(),
+                    elapsed: entry.elapsed_ms.map(|ms| if ms >= 1000 { format!("{:.1} s", ms as f64 / 1000.) } else { format!("{ms} ms") }).unwrap_or_default(),
+                    ok: matches!(entry.status.as_str(), "ok" | "success" | "done"),
+                })
+                .collect()
+        } else {
+            let current = self.model.history.selected_saved.as_deref();
+            self.model
+                .history
+                .iter_filtered_saved()
+                .take(200)
+                .map(|item| HistoryRow {
+                    selected: current == Some(item.id.as_str()),
+                    marked: marked.contains(&item.id),
+                    id: item.id.clone(),
+                    section,
+                    name: Some(item.name.clone()),
+                    sql: item.sql.clone(),
+                    engine: item.engine.clone(),
+                    target: place(&item.connection_name, &item.database_name),
+                    when: String::new(),
+                    elapsed: String::new(),
+                    ok: true,
+                })
+                .collect()
+        }
+    }
+
+    #[inline(never)]
+    fn history_empty(&self, section: HistorySection, phase: ListPhase, p: &Palette, m: &kit::Metrics, cx: &mut Context<Self>) -> AnyElement {
+        let runs = section == HistorySection::Runs;
+        match phase {
+            ListPhase::Loading => kit::skeleton_state(5, m, p).into_any_element(),
+            ListPhase::Empty => {
+                let (id, icon, heading, detail) = if runs {
+                    ("history-empty-query", IconName::Clock, "ui.history.empty", "history.page.loadOnlySql")
+                } else {
+                    ("history-empty-saved-query", IconName::Bookmark, "ui.history.emptySaved", "history.savedPanel.openNote")
+                };
+                let new_query = kit::primary_button(id, Some(IconName::SquareTerminal), self.t("shell.command.newQuery"), act("new-query", cx));
+                kit::empty_state_with_action(icon, self.t(heading), self.t(detail), new_query, p).into_any_element()
+            }
+            ListPhase::NoMatch => {
+                let (id, heading) = if runs { ("history-empty-reset", "history.page.noMatch") } else { ("history-empty-saved-reset", "history.page.noMatchSaved") };
+                let reset = kit::secondary_button(id, Some(IconName::X), self.t("history.filter.reset"), act("history-filter-reset", cx));
+                kit::no_match_state_with_action(IconName::Search, self.t(heading), "", reset, p).into_any_element()
+            }
+            ListPhase::Failed | ListPhase::Rows => div().into_any_element(),
+        }
+    }
+
+    /// 历史或保存查询的一行。放得下时一行排完，放不下时来源与时间换到第二行。
+    /// 操作只在当前行或悬停时出现；双击或回车载入编辑器，不执行。
+    #[inline(never)]
+    fn history_row(&self, row: HistoryRow, single: bool, p: &Palette, m: &kit::Metrics, cx: &mut Context<Self>) -> AnyElement {
+        let runs = row.section == HistorySection::Runs;
+        let prefix = if runs { "run" } else { "saved" };
+        let id = row.id.clone();
+        let mono = cx.theme().mono_font_family.clone();
+        let action = |verb: &str, icon: IconName, key: &str, command: &'static str, cx: &mut Context<Self>| {
+            let (section, id) = (row.section, row.id.clone());
+            kit::icon_button(SharedString::from(format!("{prefix}-{verb}-{}", row.id)), icon, self.t(key), cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.model.history.section = section;
+                match section {
+                    HistorySection::Runs => this.model.history.selected_run = Some(id.clone()),
+                    HistorySection::Saved => this.model.history.selected_saved = Some(id.clone()),
+                }
+                this.perform(command, cx);
+            }))
+            .xsmall()
+        };
+        let group = SharedString::from(format!("{prefix}-row-{id}"));
+        let mut actions = kit::row_actions(group.clone(), row.selected)
+            .child(action("load", IconName::SquarePen, "ui.history.load", "history-load", cx))
+            .child(action("copy", IconName::Copy, "common.copy", "history-copy", cx));
+        if !runs {
+            actions = actions.child(action("rename", IconName::Pencil, "history.page.rename", "history-rename", cx));
+        }
+        let actions = actions.child(action("del", IconName::Trash, "ui.history.delete", if runs { "history-delete" } else { "saved-delete" }, cx));
+
+        let sql = div()
+            .min_w_0()
+            .flex_1()
+            .truncate()
+            .font_family(mono)
+            .text_size(px(TypeScale::SM))
+            .text_color(if row.name.is_some() { p.text_muted } else { p.text })
+            .child(SharedString::from(clip(&one_line(&row.sql), 240)));
+        let name = row.name.clone().map(|name| {
+            div()
+                .id(SharedString::from(format!("saved-name-{id}")))
+                .min_w_0()
+                .truncate()
+                .when(single, |this| this.flex_none().w(gpui_kit::relative(0.32)))
+                .tooltip_text(SharedString::from(name.clone()))
+                .font_weight(FontWeight::MEDIUM)
+                .child(SharedString::from(name))
+        });
+        let meta = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(Space::LG))
+            .text_size(px(TypeScale::XS))
+            .text_color(p.text_muted)
             .child(
                 div()
-                    .px(px(m.page_pad))
-                    .pt(px(m.page_pad_y))
-                    .pb(px(Space::LG))
-                    .bg(p.chrome)
-                    .border_b_1()
-                    .border_color(p.line_soft)
+                    .when(single, |this| this.w(px(HISTORY_TARGET_W)))
+                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(Space::LG))
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .child(kit::engine_badge(&row.engine, kit::IconSize::CONTROL))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(Space::MD))
-                            .child(kit::title(self.t("history.page.titleRuns"), TypeScale::LG, &p))
-                            .child(tabs)
-                            .child(div().flex_1())
-                            .when(!self.model.tabs.is_empty(), |this| {
-                                this.child(kit::tool_button("history-back", Some(IconName::ArrowLeft), self.t("ui.page.backWorkspace"), act("back-workspace", cx)))
-                            }),
-                    )
-                    .child(toolbar),
+                            .id(SharedString::from(format!("{prefix}-target-{id}")))
+                            .min_w_0()
+                            .max_w(px(HISTORY_TARGET_W))
+                            .truncate()
+                            .tooltip_text(SharedString::from(row.target.clone()))
+                            .child(SharedString::from(row.target.clone())),
+                    ),
             )
-            .child(rename_bar)
-            .child(body)
-            .into_any_element()
+            .when(runs, |this| {
+                this.child(div().flex_none().font_features(kit::tabular_figures()).child(SharedString::from(row.when.clone()))).child(
+                    div().flex_none().when(single, |this| this.w(px(HISTORY_ELAPSED_W)).flex().justify_end()).font_features(kit::tabular_figures()).child(SharedString::from(row.elapsed.clone())),
+                )
+            });
+        let status = runs.then(|| {
+            let key = if row.ok { "history.status.ok" } else { "history.status.failed" };
+            div().id(SharedString::from(format!("run-status-{id}"))).flex_none().aria_label(self.t(key)).tooltip_text(self.t(key)).child(kit::status_dot(if row.ok { p.ok } else { p.danger }))
         });
-        page
+        let main = if single {
+            div().min_w_0().flex_1().flex().items_center().gap(px(Space::LG)).children(name).child(sql).child(meta)
+        } else {
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(Space::XXS))
+                .child(div().min_w_0().w_full().flex().items_center().gap(px(Space::LG)).children(name).child(sql))
+                .child(meta)
+        };
+        let (menu, select, section) = (id.clone(), id.clone(), row.section);
+        kit::row_states(div().id(SharedString::from(format!("{prefix}-{id}"))), p)
+            .test_support()
+            .group(group)
+            .role(gpui_kit::Role::ListItem)
+            .aria_label(SharedString::from(row.name.clone().unwrap_or_else(|| row.sql.clone())))
+            .aria_selected(row.selected)
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .h(px(if single { m.row_h + Space::XS } else { m.row_h * 2. - Space::XS }))
+            .px(px(Space::MD))
+            .flex()
+            .items_center()
+            .gap(px(Space::LG))
+            .rounded(px(Radius::CONTROL))
+            .when(row.selected || row.marked, |this| this.bg(p.selection))
+            .when(!row.selected && !row.marked, |this| this.hover(|style| style.bg(p.hover)))
+            .children(status)
+            .child(main)
+            .child(actions)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.menu_at = event.position;
+                this.model.history.section = section;
+                match section {
+                    HistorySection::Runs => this.model.history.selected_run = Some(menu.clone()),
+                    HistorySection::Saved => this.model.history.selected_saved = Some(menu.clone()),
+                }
+                this.perform("menu-history", cx);
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.model.history.section = section;
+                // R13：Shift 扩展、⌘/Ctrl 切换多选；普通单击只选这一条。
+                let mods = event.modifiers();
+                let pick = match RowPick::from_modifiers(mods.shift, mods.secondary(cx)) {
+                    RowPick::Replace => "history-pick",
+                    RowPick::Extend => "history-pick-extend",
+                    RowPick::Toggle => "history-pick-toggle",
+                };
+                this.perform(&format!("{pick}:{select}"), cx);
+                if event.click_count() >= 2 && !mods.modified() {
+                    this.perform("history-load", cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -6867,7 +6516,7 @@ impl Workbench {
             .when(narrow, |this| this.h_full().w_full().border_t_1())
             .when(!narrow, |this| this.w(px(preview_width)).border_l_1())
             .border_color(p.line_soft)
-            .bg(p.chrome)
+            .bg(p.surface)
             .flex()
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<kit::ResizeDrag>, _, cx| {
                 if event.drag(cx).key.as_ref() != "history-preview-resize" {
@@ -6900,50 +6549,45 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .p(px(if narrow { 12. } else { 14. }))
+                    .px(px(Space::XL))
+                    .py(px(Space::LG))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    // 标题行只放标题与关闭；动作单独一行左对齐。预览面板窄，四个按钮挤在标题旁会把关闭按钮折到下一行。
+                    .gap(px(Space::LG))
+                    // 标题行只放标题与关闭；动作单独一行。预览窄时按钮折行也不会挤走关闭。
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(Space::MD))
                             .child(kit::title(self.t("history.page.sqlPreview"), TypeScale::MD, p))
                             .child(div().flex_1())
-                            .child(kit::icon_button("history-preview-close", IconName::X, self.t("history.page.previewClose"), act("history-preview-close", cx))),
+                            .child(kit::icon_button("history-preview-close", IconName::X, self.t("history.page.previewClose"), act("history-preview-close", cx)).xsmall()),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(Space::SM))
                             .child(kit::primary_button("history-preview-load", Some(IconName::SquarePen), self.t("history.page.loadToEditor"), act("history-load", cx)))
                             .child(kit::tool_button("history-preview-copy", Some(IconName::Copy), self.t("history.preview.copy"), act("history-copy", cx)))
                             .child(kit::tool_button("history-preview-save", Some(IconName::Save), self.t("history.preview.saveQuery"), act("history-save-preview", cx))),
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .child(kit::engine_badge(&plan.engine, 14.))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(if plan.needs_target { p.warn } else { p.text_muted }).child(SharedString::from(target))),
+                            .gap(px(Space::SM))
+                            .text_size(px(TypeScale::SM))
+                            .child(kit::engine_badge(&plan.engine, kit::IconSize::CONTROL))
+                            .child(div().min_w_0().truncate().text_color(if plan.needs_target { p.warn } else { p.text }).child(SharedString::from(target)))
+                            .when_some(status_label, |this, (label, ok)| {
+                                let tone = if ok { p.ok } else { p.danger };
+                                this.child(kit::status_dot(tone)).child(div().flex_none().text_color(tone).child(label))
+                            }),
                     )
-                    .when_some(status_label, |this, (label, ok)| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(TypeScale::XS))
-                                .text_color(if ok { p.ok } else { p.danger })
-                                .child(kit::status_dot(if ok { p.ok } else { p.danger }))
-                                .child(label),
-                        )
-                    })
                     .when_some(error.filter(|text| !text.trim().is_empty()), |this, error| {
                         this.child(
                             div()
@@ -7003,52 +6647,181 @@ impl Workbench {
                 act(format!("{id}-up"), cx),
             )
         };
-        // 设置按标题与行间分隔组织，行内自动换行，
-        // 窄窗口里控件掉到下一行而不是把名称挤没。
-        let group = |id: &'static str, title: SharedString, rows: Vec<(SharedString, Option<SharedString>, AnyElement)>, p: &Palette| {
-            let mut card = div().flex().flex_col().border_t_1().border_color(p.line);
-            let count = rows.len();
-            for (index, (label, hint, control)) in rows.into_iter().enumerate() {
-                card = card.child(
-                    div()
-                        .py(px(m.row_pad_y + 5.))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(16.))
-                        .when(index + 1 < count, |this| this.border_b_1().border_color(p.line_soft))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(160.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                                .when_some(hint, |this, hint| this.child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(hint))),
-                        )
-                        .child(control),
-                );
-            }
-            div()
-                .id(SharedString::from(id))
-                .test_support()
-                .role(gpui_kit::Role::Group)
-                .aria_label(title.clone())
-                .flex()
-                .flex_col()
-                .gap(px(Space::SM))
-                .child(kit::title(title, TypeScale::MD, p))
-                .child(card)
+        let width = self.model.layout().content_width as f32;
+        let pad = m.page_pad_for(width);
+        // 每项一行：标签与说明在左，控件在右；窄窗口里控件掉到下一行而不是把名称挤没。
+        let group = |id: &'static str, title: SharedString, rows: Vec<(SharedString, Option<SharedString>, AnyElement)>| {
+            rows.into_iter().enumerate().fold(kit::FormSection::new(id, title), |section, (index, (label, hint, control))| {
+                let field = kit::FormField::inline(format!("{id}-{index}"), label, control);
+                section.field(match hint {
+                    Some(hint) => field.hint(hint),
+                    None => field,
+                })
+            })
         };
 
         // 只构建当前分区的表单：另一个分区的控件不进元素树，Tab 也不会走到看不见的控件上。
         let section = self.model.settings_section;
         let section_body = match section {
             SettingsSection::Editor => {
+                let basics = stack_frame(|| {
+                    let font = kit::stepper(
+                        "font-down",
+                        "font-up",
+                        self.t("ui.settings.smaller"),
+                        self.t("ui.settings.larger"),
+                        SharedString::from(format!("{} px", s.editor_font)),
+                        s.editor_font <= FONT_RANGE.0,
+                        s.editor_font >= FONT_RANGE.1,
+                        m.control_h,
+                        &p,
+                        act("font-down", cx),
+                        act("font-up", cx),
+                    );
+                    let active_preset = kit::ThemePreset::parse(&s.editor_theme);
+                    // 实时 SQL 配色与字号预览：使用当前 ThemePreset 联动语法色与真实 s.editor_font，所见即所得。
+                    let preview_p = Palette::for_preset(active_preset, p.dark);
+                    let active_tokens = kit::sql_token_colors(active_preset);
+                    let token_fg = |scope: &str| -> gpui_kit::Hsla {
+                        active_tokens
+                            .iter()
+                            .find(|t| t.scope == scope)
+                            .map(|t| gpui_kit::rgb(if p.dark { t.dark } else { t.light }).into())
+                            .unwrap_or(preview_p.text)
+                    };
+                    let mono = cx.theme().mono_font_family.clone();
+                    let preview_font_px = s.editor_font as f32;
+                    let preview_line = |line_no: &'static str, spans: Vec<(&'static str, gpui_kit::Hsla, bool)>| {
+                        let mut row = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::MD))
+                            .child(
+                                kit::control_text(line_no, preview_font_px, FontWeight::NORMAL, preview_p.text_faint)
+                                    .flex_none()
+                                    .font_features(kit::tabular_figures()),
+                            );
+                        let mut code = div().flex().flex_wrap().items_center();
+                        for (text, color, bold) in spans {
+                            code = code.child(kit::control_text(
+                                text,
+                                preview_font_px,
+                                if bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+                                color,
+                            ));
+                        }
+                        row = row.child(code);
+                        row
+                    };
+                    let kw = token_fg("keyword");
+                    let var = token_fg("variable");
+                    let func = token_fg("function");
+                    let str_c = token_fg("string");
+                    let num = token_fg("number");
+                    let op = token_fg("operator");
+                    let cmt = token_fg("comment");
+                    let editor_preview = div()
+                        .id("settings-editor-preview")
+                        .test_support()
+                        .w_full()
+                        .rounded(px(Radius::PANEL))
+                        .border_1()
+                        .border_color(preview_p.line)
+                        .bg(preview_p.surface)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px(px(Space::LG))
+                                .py(px(Space::SM))
+                                .border_b_1()
+                                .border_color(preview_p.line_soft)
+                                .bg(preview_p.chrome)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(TypeScale::XS))
+                                .text_color(preview_p.text_muted)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(Space::SM))
+                                        .child(self.t("shell.settings.editorPreview"))
+                                        .child(div().text_color(preview_p.text_faint).child("·"))
+                                        .child(self.t(active_preset.label_key())),
+                                )
+                                .child(
+                                    div()
+                                        .font_features(kit::tabular_figures())
+                                        .text_color(preview_p.text_faint)
+                                        .child(SharedString::from(format!("{} px", s.editor_font))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-editor-preview-code")
+                                .test_support()
+                                .px(px(Space::LG))
+                                .py(px(Space::MD))
+                                .flex()
+                                .flex_col()
+                                .gap(px(Space::XXS))
+                                .font_family(mono)
+                                .child(preview_line("1", vec![("-- Active users summary", cmt, false)]))
+                                .child(preview_line(
+                                    "2",
+                                    vec![
+                                        ("SELECT ", kw, true),
+                                        ("id, ", var, false),
+                                        ("COUNT", func, false),
+                                        ("(*) ", op, false),
+                                        ("FROM ", kw, true),
+                                        ("users ", var, false),
+                                        ("WHERE ", kw, true),
+                                        ("status ", var, false),
+                                        ("= ", op, false),
+                                        ("'active'", str_c, false),
+                                    ],
+                                ))
+                                .child(preview_line(
+                                    "3",
+                                    vec![
+                                        ("GROUP BY ", kw, true),
+                                        ("id ", var, false),
+                                        ("LIMIT ", kw, true),
+                                        ("50", num, false),
+                                        (";", op, false),
+                                    ],
+                                )),
+                        );
+                    let hints_seg = seg(
+                        self,
+                        &[("hints-compact", "ui.settings.hintsCompact", s.object_hints != "off"), ("hints-off", "ui.settings.hintsOff", s.object_hints == "off")],
+                        cx,
+                    );
+                    let alias_seg = seg(
+                        self,
+                        &[("alias-on", "ui.settings.aliasOn", s.completion_alias), ("alias-off", "ui.settings.aliasOff", !s.completion_alias)],
+                        cx,
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(Space::LG))
+                        .child(group(
+                            "settings-group-editor",
+                            self.t("ui.settings.navEditor"),
+                            vec![
+                                (self.t("shell.settings.editorFont"), None, font.into_any_element()),
+                                (self.t("ui.settings.objectHints"), Some(self.t("ui.settings.objectHintsHint")), hints_seg),
+                                (self.t("ui.settings.completionAlias"), Some(self.t("ui.settings.completionAliasHint")), alias_seg),
+                            ],
+                        ))
+                        .child(editor_preview)
+                });
                 let snippets = self.snippet_settings(&p, &m, window, cx);
                 let shortcuts = self.shortcut_settings(&p, &m, window, cx);
-                div().flex().flex_col().gap(px(m.section_gap())).child(snippets).child(shortcuts).into_any_element()
+                div().flex().flex_col().gap(px(Space::XXL)).child(basics).child(snippets).child(shortcuts).into_any_element()
             }
             SettingsSection::Appearance => stack_frame(|| {
                 let theme_seg = seg(
@@ -7073,19 +6846,6 @@ impl Workbench {
                     self,
                     &[("locale-zh", "common.localeZh", self.model.shell.locale == crate::app::Locale::ZhCn), ("locale-en", "common.localeEn", self.model.shell.locale == crate::app::Locale::En)],
                     cx,
-                );
-                let font = kit::stepper(
-                    "font-down",
-                    "font-up",
-                    self.t("ui.settings.smaller"),
-                    self.t("ui.settings.larger"),
-                    SharedString::from(format!("{} px", s.editor_font)),
-                    s.editor_font <= FONT_RANGE.0,
-                    s.editor_font >= FONT_RANGE.1,
-                    m.control_h,
-                    &p,
-                    act("font-down", cx),
-                    act("font-up", cx),
                 );
                 // 4 套联动主题可视化卡片选择器：缩略色块实时预览当前明暗模式下的外壳、画布、主色与语法色。
                 let active_preset = kit::ThemePreset::parse(&s.editor_theme);
@@ -7183,7 +6943,8 @@ impl Workbench {
                             .aria_label(label.clone())
                             .aria_selected(selected)
                             .flex_1()
-                            .min_w(px(148.))
+                            // 四张要么排一行，要么两两成行，不留落单的一张。
+                            .min_w(px(if width < PRESET_ROW_MIN_W { PRESET_PAIR_W } else { 148. }))
                             .p(px(Space::MD))
                             .rounded(px(Radius::PANEL))
                             .border_1()
@@ -7227,139 +6988,14 @@ impl Workbench {
                             .flex()
                             .flex_col()
                             .gap(px(Space::XXS))
-                            .child(kit::eyebrow(self.t("shell.settings.themePreset"), &p))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(self.t("shell.settings.themePresetHint"))),
+                            .child(kit::title(self.t("shell.settings.themePreset"), TypeScale::MD, &p))
+                            .child(kit::muted(self.t("shell.settings.themePresetHint"), &p)),
                     )
                     .child(preset_grid);
-                // 实时 SQL 配色与字号预览：使用当前 ThemePreset 联动语法色与真实 s.editor_font，所见即所得。
-                let preview_p = Palette::for_preset(active_preset, p.dark);
-                let active_tokens = kit::sql_token_colors(active_preset);
-                let token_fg = |scope: &str| -> gpui_kit::Hsla {
-                    active_tokens
-                        .iter()
-                        .find(|t| t.scope == scope)
-                        .map(|t| gpui_kit::rgb(if p.dark { t.dark } else { t.light }).into())
-                        .unwrap_or(preview_p.text)
-                };
-                let mono = cx.theme().mono_font_family.clone();
-                let preview_font_px = s.editor_font as f32;
-                let preview_line = |line_no: &'static str, spans: Vec<(&'static str, gpui_kit::Hsla, bool)>| {
-                    let mut row = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::MD))
-                        .child(
-                            kit::control_text(line_no, preview_font_px, FontWeight::NORMAL, preview_p.text_faint)
-                                .flex_none()
-                                .font_features(kit::tabular_figures()),
-                        );
-                    let mut code = div().flex().flex_wrap().items_center();
-                    for (text, color, bold) in spans {
-                        code = code.child(kit::control_text(
-                            text,
-                            preview_font_px,
-                            if bold { FontWeight::BOLD } else { FontWeight::NORMAL },
-                            color,
-                        ));
-                    }
-                    row = row.child(code);
-                    row
-                };
-                let kw = token_fg("keyword");
-                let var = token_fg("variable");
-                let func = token_fg("function");
-                let str_c = token_fg("string");
-                let num = token_fg("number");
-                let op = token_fg("operator");
-                let cmt = token_fg("comment");
-                let editor_preview = div()
-                    .id("settings-editor-preview")
-                    .test_support()
-                    .w_full()
-                    .rounded(px(Radius::PANEL))
-                    .border_1()
-                    .border_color(preview_p.line)
-                    .bg(preview_p.surface)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .px(px(Space::LG))
-                            .py(px(Space::SM))
-                            .border_b_1()
-                            .border_color(preview_p.line_soft)
-                            .bg(preview_p.chrome)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(preview_p.text_muted)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(Space::SM))
-                                    .child(self.t("shell.settings.editorPreview"))
-                                    .child(div().text_color(preview_p.text_faint).child("·"))
-                                    .child(self.t(active_preset.label_key())),
-                            )
-                            .child(
-                                div()
-                                    .font_features(kit::tabular_figures())
-                                    .text_color(preview_p.text_faint)
-                                    .child(SharedString::from(format!("{} px", s.editor_font))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-editor-preview-code")
-                            .test_support()
-                            .px(px(Space::LG))
-                            .py(px(Space::MD))
-                            .flex()
-                            .flex_col()
-                            .gap(px(Space::XXS))
-                            .font_family(mono)
-                            .child(preview_line("1", vec![("-- Active users summary", cmt, false)]))
-                            .child(preview_line(
-                                "2",
-                                vec![
-                                    ("SELECT ", kw, true),
-                                    ("id, ", var, false),
-                                    ("COUNT", func, false),
-                                    ("(*) ", op, false),
-                                    ("FROM ", kw, true),
-                                    ("users ", var, false),
-                                    ("WHERE ", kw, true),
-                                    ("status ", var, false),
-                                    ("= ", op, false),
-                                    ("'active'", str_c, false),
-                                ],
-                            ))
-                            .child(preview_line(
-                                "3",
-                                vec![
-                                    ("GROUP BY ", kw, true),
-                                    ("id ", var, false),
-                                    ("LIMIT ", kw, true),
-                                    ("50", num, false),
-                                    (";", op, false),
-                                ],
-                            )),
-                    );
-                let hints_seg = seg(
-                    self,
-                    &[("hints-compact", "ui.settings.hintsCompact", s.object_hints != "off"), ("hints-off", "ui.settings.hintsOff", s.object_hints == "off")],
-                    cx,
-                );
-                let alias_seg = seg(
-                    self,
-                    &[("alias-on", "ui.settings.aliasOn", s.completion_alias), ("alias-off", "ui.settings.aliasOff", !s.completion_alias)],
-                    cx,
-                );
                 div()
                 .flex()
                 .flex_col()
-                .gap(px(m.section_gap()))
+                .gap(px(Space::XXL))
                 .child(group(
                     "settings-group-appearance",
                     self.t("ui.settings.appearance"),
@@ -7368,20 +7004,8 @@ impl Workbench {
                         (self.t("shell.settings.density"), None, density_seg),
                         (self.t("shell.settings.language"), None, locale_seg),
                     ],
-                    &p,
                 ))
                 .child(theme_presets_card)
-                .child(group(
-                    "settings-group-editor",
-                    self.t("ui.settings.editor"),
-                    vec![
-                        (self.t("shell.settings.editorFont"), None, font.into_any_element()),
-                        (self.t("ui.settings.objectHints"), Some(self.t("ui.settings.objectHintsHint")), hints_seg),
-                        (self.t("ui.settings.completionAlias"), Some(self.t("ui.settings.completionAliasHint")), alias_seg),
-                    ],
-                    &p,
-                ))
-                .child(editor_preview)
                 .into_any_element()
             }),
             SettingsSection::Data => stack_frame(|| {
@@ -7463,7 +7087,7 @@ impl Workbench {
                 div()
                 .flex()
                 .flex_col()
-                .gap(px(m.section_gap()))
+                .gap(px(Space::XXL))
                 .child(group(
                     "settings-group-transaction",
                     self.t("ui.settings.transaction"),
@@ -7471,9 +7095,8 @@ impl Workbench {
                         (self.t("ui.settings.txDefault"), tx_manual_hint, tx_default_seg),
                         (self.t("ui.settings.txAdvanced"), Some(self.t("ui.settings.txAdvancedHint")), tx_adv_seg),
                     ],
-                    &p,
                 ))
-                .child(group("settings-group-index-naming", self.t("ui.settings.indexNaming"), naming_rows, &p))
+                .child(group("settings-group-index-naming", self.t("ui.settings.indexNaming"), naming_rows))
                 .child(group(
                     "settings-group-data",
                     self.t("ui.settings.data"),
@@ -7485,7 +7108,6 @@ impl Workbench {
                         (self.t("shell.settings.emptyDisplay"), None, empty_seg),
                         (self.t("shell.settings.timeout"), None, timeout_seg),
                     ],
-                    &p,
                 )).into_any_element()
             }),
             SettingsSection::Local => stack_frame(|| {
@@ -7498,7 +7120,7 @@ impl Workbench {
                 div()
                 .flex()
                 .flex_col()
-                .gap(px(m.section_gap()))
+                .gap(px(Space::XXL))
                 .child(self.update_card(updates.into_any_element(), &p, &m, cx))
                 .child({
                     // R7：钥匙串只保存一把主密钥；授权提示里选“始终允许”，之后不再询问。
@@ -7545,7 +7167,7 @@ impl Workbench {
                             actions.into_any_element(),
                         ));
                     }
-                    group("settings-security", self.t("ui.settings.security"), rows, &p)
+                    group("settings-security", self.t("ui.settings.security"), rows)
                 })
                 .child(
                     div()
@@ -7570,11 +7192,12 @@ impl Workbench {
                 div()
                     .max_w(px(880.))
                     .min_w_0()
-                    .px(px(m.page_pad))
-                    .py(px(m.page_pad_y))
+                    .px(px(pad))
+                    .pt(px(Space::MD))
+                    .pb(px(m.page_pad_y))
                     .flex()
                     .flex_col()
-                    .gap(px(m.section_gap()))
+                    .gap(px(Space::XXL))
                     .child(section_body),
             );
 
@@ -7583,7 +7206,7 @@ impl Workbench {
             .iter()
             .map(|item| (SharedString::from(item.command()), self.t(item.label_key()), *item == section, kit::click(act(item.command(), cx))))
             .collect();
-        let side_by_side = settings_side_by_side(self.model.layout().content_width as f32);
+        let side_by_side = settings_side_by_side(width);
         let nav: AnyElement = if side_by_side {
             let mut column = div()
                 .id("settings-nav")
@@ -7592,11 +7215,8 @@ impl Workbench {
                 .aria_label(self.t("ui.settings.nav"))
                 .flex_none()
                 .w(px(180.))
-                .py(px(m.page_pad_y))
-                .px(px(m.page_pad))
-                .bg(p.chrome)
-                .border_r_1()
-                .border_color(p.line_soft)
+                .pt(px(Space::MD))
+                .pl(px(pad - Space::MD))
                 .flex()
                 .flex_col()
                 .gap(px(Space::XXS));
@@ -7619,10 +7239,10 @@ impl Workbench {
                         .items_center()
                         .rounded(px(Radius::CONTROL))
                         .text_size(px(TypeScale::SM))
-                        .when(selected, |this| this.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
+                        .when(selected, |this| this.bg(p.selection).text_color(p.text).font_weight(FontWeight::MEDIUM))
                         .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
                         .gap(px(Space::MD))
-                        .child(kit::icon(icon, kit::IconSize::CONTROL, if selected { p.accent_text } else { p.text_muted }))
+                        .child(kit::icon(icon, kit::IconSize::CONTROL, if selected { p.text } else { p.text_muted }))
                         .child(label)
                         .on_click(click),
                 );
@@ -7635,8 +7255,8 @@ impl Workbench {
                 .role(gpui_kit::Role::Navigation)
                 .aria_label(self.t("ui.settings.nav"))
                 .flex_none()
-                .px(px(m.page_pad))
-                .pt(px(m.page_pad_y))
+                .px(px(pad))
+                .py(px(Space::XS))
                 .child(kit::segmented_sized(nav_items, &p, m.control_h))
                 .into_any_element()
         };
@@ -7652,12 +7272,16 @@ impl Workbench {
             .child(
                 div().flex_1().min_w_0().min_h_0().flex().flex_col()
                     .child(form)
-                    .child(
-                        div().flex_none().border_t_1().border_color(p.line_soft)
-                            .px(px(m.page_pad)).py(px(Space::XS)).child(self.settings_save_row(&p, &m, cx)),
-                    ),
+                    // 没有保存动作时不留空条；有结果时固定在表单外，滚动不会把重试带走。
+                    .when(self.model.settings_save != SaveState::Idle, |this| {
+                        this.child(div().flex_none().border_t_1().border_color(p.line_soft).px(px(pad)).py(px(Space::XS)).child(self.settings_save_row(&p, &m, cx)))
+                    }),
             );
 
+        let mut header = kit::PageHeader::new("settings-header", self.t("shell.settings.title")).width(width);
+        if !self.model.tabs.is_empty() {
+            header = header.leading(kit::icon_button("settings-back", IconName::ArrowLeft, self.t("ui.page.backWorkspace"), act("back-workspace", cx)).small());
+        }
         div()
             .id("settings-page")
             .test_support()
@@ -7667,24 +7291,7 @@ impl Workbench {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .px(px(m.page_pad))
-                    .pt(px(m.page_pad_y))
-                    .pb(px(Space::LG))
-                    .bg(p.chrome)
-                    .border_b_1()
-                    .border_color(p.line_soft)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(Space::MD))
-                    .child(kit::title(self.t("shell.settings.title"), TypeScale::LG, &p))
-                    .when(!self.model.tabs.is_empty(), |this| {
-                        this.child(kit::tool_button("settings-back", Some(IconName::ArrowLeft), self.t("ui.page.backWorkspace"), act("back-workspace", cx)))
-                    }),
-            )
+            .child(header)
             .child(body)
             .into_any_element()
     }
@@ -7732,7 +7339,6 @@ impl Workbench {
                     .flex_wrap()
                     .items_center()
                     .gap(px(Space::MD))
-                    .px(px(Space::MD))
                     .py(px(m.row_pad_y))
                     .border_b_1()
                     .border_color(p.line_soft)
@@ -7778,8 +7384,8 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(Space::SM))
-            .child(kit::eyebrow(self.t("ui.settings.snippets"), p))
-            .child(kit::card(p).flex().flex_col().child(list))
+            .child(kit::title(self.t("ui.settings.snippets"), TypeScale::MD, p))
+            .child(list)
             .child(
                 div()
                     .flex()
@@ -7807,7 +7413,7 @@ impl Workbench {
                     .child(self.t("ui.settings.snippetBuiltinNote")),
             );
 
-        let mut column = div().flex().flex_col().gap(px(m.section_gap())).child(list_card);
+        let mut column = div().flex().flex_col().gap(px(Space::MD)).child(list_card);
         if let Some(draft) = panel.draft.clone() {
             let name_placeholder = self.model.text("ui.settings.snippetNamePlaceholder");
             let prefix_placeholder = self.model.text("ui.settings.snippetPrefixPlaceholder");
@@ -7845,13 +7451,12 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(px(Space::SM))
-                    .child(kit::eyebrow(title, p))
+                    .child(kit::title(title, TypeScale::MD, p))
                     .child(
-                        kit::card(p)
+                        div()
                             .flex()
                             .flex_col()
-                            .gap(px(Space::MD))
-                            .p(px(Space::MD))
+                            .gap(px(Space::LG))
                             .child(kit::form_row(self.t("ui.settings.snippetName"), name_input, p))
                             .child(kit::form_row(self.t("ui.settings.snippetPrefix"), prefix_input, p))
                             .child(kit::form_row(self.t("ui.settings.snippetBody"), body_input, p))
@@ -7916,7 +7521,7 @@ impl Workbench {
         if focus_new {
             window.focus(&self.snippet_new_focus, cx);
         }
-        column.child(backup_line).child(status).into_any_element()
+        column.child(div().flex().flex_col().gap(px(Space::XS)).child(backup_line).child(status)).into_any_element()
     }
 
     /// 片段删除确认层：回车或空格激活当前聚焦的按钮；焦点不在这两个按钮上时返回 false。
@@ -8007,8 +7612,7 @@ impl Workbench {
         for group in keymap::GROUPS {
             list = list.child(
                 div()
-                    .px(px(Space::MD))
-                    .pt(px(Space::SM))
+                    .pt(px(Space::LG))
                     .pb(px(Space::XXS))
                     .child(div().text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t(&format!("ui.help.{group}")))),
             );
@@ -8027,7 +7631,6 @@ impl Workbench {
                     .flex_wrap()
                     .items_center()
                     .gap(px(Space::MD))
-                    .px(px(Space::MD))
                     .py(px(m.row_pad_y))
                     .border_b_1()
                     .border_color(p.line_soft)
@@ -8132,8 +7735,8 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(px(Space::SM))
-                    .child(kit::eyebrow(self.t("ui.settings.shortcuts"), p))
-                    .child(kit::card(p).flex().flex_col().child(list))
+                    .child(kit::title(self.t("ui.settings.shortcuts"), TypeScale::MD, p))
+                    .child(list)
                     .child(
                         div()
                             .flex()
@@ -8276,7 +7879,6 @@ impl Workbench {
         };
 
         let header = div()
-            .px(px(16.))
             .py(px(m.row_pad_y + 8.))
             .flex()
             .flex_wrap()
@@ -8323,7 +7925,6 @@ impl Workbench {
                         .id("update-progress")
                         .test_support()
                         .role(gpui_kit::Role::ProgressIndicator)
-                        .px(px(16.))
                         .pb(px(12.))
                         .flex()
                         .items_center()
@@ -8370,8 +7971,7 @@ impl Workbench {
             div()
                 .id("update-notes")
                 .test_support()
-                .mx(px(16.))
-                .mb(px(14.))
+                                .mb(px(14.))
                 .p(px(12.))
                 .rounded(px(Radius::PANEL))
                 .bg(p.sunken)
@@ -8392,7 +7992,6 @@ impl Workbench {
         });
 
         let auto = div()
-            .px(px(16.))
             .py(px(m.row_pad_y + 5.))
             .flex()
             .flex_wrap()
@@ -8420,8 +8019,8 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(kit::eyebrow(self.t("update.title"), p))
-            .child(kit::card(p).flex().flex_col().child(header).children(progress).children(notes).child(auto))
+            .child(kit::title(self.t("update.title"), TypeScale::MD, p))
+            .child(div().flex().flex_col().child(header).children(progress).children(notes).child(auto))
             .into_any_element()
     }
 
@@ -8847,6 +8446,16 @@ impl Workbench {
                         .p(px(8.))
                         .child(kit::error_state_with_action(self.t(empty_key), SharedString::from(error), actions, &p))
                         .into_any_element()
+                } else if empty_key == "ui.objectSearch.loading" {
+                    // 还在读：只说在读，不给“清除搜索”，免得看成没有匹配。
+                    div()
+                        .id("palette-loading")
+                        .test_support()
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(self.t(empty_key))
+                        .p(px(Space::LG))
+                        .child(crate::ui::loading::inline_loading(self.spinners.element("palette-loading", Size::Small, Some(p.accent), cx), self.t(empty_key), &m, &p))
+                        .into_any_element()
                 } else if filtered || empty_key == "ui.palette.noMatch" || empty_key == "ui.explorer.noMatch" || empty_key.starts_with("ui.objectSearch.") {
                     let actions = div()
                         .flex()
@@ -8866,7 +8475,7 @@ impl Workbench {
                             .small(),
                         )
                         .child(new_query_btn);
-                    let hint_key = if empty_key == "ui.objectSearch.prompt" || empty_key == "ui.objectSearch.loading" {
+                    let hint_key = if empty_key == "ui.objectSearch.prompt" {
                         "ui.objectSearch.promptHint"
                     } else {
                         "ui.palette.noMatchHint"
@@ -8970,7 +8579,6 @@ impl Workbench {
                 .gap(px(14.))
                 .border_t_1()
                 .border_color(p.line_soft)
-                .bg(p.sunken)
                 .text_size(px(TypeScale::XS))
                 .text_color(p.text_faint)
                 .child(hint("↑↓", self.t("shell.palette.hintMove")))
@@ -9020,10 +8628,17 @@ impl Workbench {
         let id = entry.id.clone();
         // 快捷键来自菜单同源（COMMANDS → SHORTCUTS），类型标注来自条目种类。
         let chord = entry.shortcut;
+        let blocked = entry.blocked;
         let type_label = self.t(super::model::palette_kind_key(entry.group));
         let show_kind = entry.group != "command";
         let detail = entry.detail.clone();
-        let icon = palette_icon(&entry.id);
+        let icon = match entry.group {
+            "table" => IconName::Table,
+            "view" => IconName::Eye,
+            "column" => IconName::Columns3,
+            "command" | "connection" | "database" | "saved" => palette_icon(&entry.id),
+            _ => IconName::Braces,
+        };
         let raw_query = self.model.palette_query.trim();
         let match_query = raw_query.strip_prefix('>').map(str::trim).unwrap_or(raw_query);
         let label_hit = crate::app::keymap::label_match(&entry.label, match_query);
@@ -9042,7 +8657,7 @@ impl Workbench {
                 .role(gpui_kit::Role::MenuItem)
                 .aria_label(SharedString::from(entry.label.clone()))
                 .aria_selected(selected)
-                .relative()
+                .when(blocked, |this| this.aria_description(SharedString::from(detail.clone())))
                 .flex_none()
                 .h(px(m.row_h + 4.))
                 .px(px(10.))
@@ -9050,33 +8665,10 @@ impl Workbench {
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(Radius::CONTROL))
-                .when(selected, |this| {
-                    this.bg(p.selection)
-                        .text_color(p.text)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(Space::XS))
-                                .bottom(px(Space::XS))
-                                .w(px(Space::XXS))
-                                .rounded(px(Radius::TAG))
-                                .bg(p.accent),
-                        )
-                })
+                .when(blocked, |this| this.text_color(p.text_faint))
+                .when(selected, |this| this.bg(p.selection))
                 .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(22.))
-                        .rounded(px(Radius::CONTROL))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(if selected { p.raised } else { p.hover })
-                        .child(kit::icon(icon, 13., if selected { p.accent_text } else { p.text_muted })),
-                )
+                .child(kit::icon(icon, kit::IconSize::CONTROL, if blocked { p.text_faint } else { p.text_muted }))
                 .child(
                     div()
                         .flex_1()
@@ -9098,10 +8690,10 @@ impl Workbench {
                                     .test_support()
                                     .tooltip_text(full_detail)
                                     .flex_none()
-                                    .max_w(px(if show_kind { 190. } else { 256. }))
+                                    .max_w(px(if show_kind { 240. } else { 360. }))
                                     .truncate()
                                     .text_size(px(TypeScale::XS))
-                                    .text_color(if selected { p.accent_text } else { p.text_faint })
+                                    .text_color(p.text_muted)
                                     .child(detail_content),
                             )
                         })
@@ -9114,15 +8706,19 @@ impl Workbench {
                                 .test_support()
                                 .flex_none()
                                 .text_size(px(TypeScale::XS))
-                                .text_color(if selected { p.accent_text } else { p.text_faint })
+                                .text_color(p.text_faint)
                                 .aria_label(type_label.clone())
                                 .child(type_label),
                         )),
                 )
                 // 组合键按注册表写法显示：Mod+ 是 ⌘/Ctrl，真正的 Control 组合键是 ⌃/Ctrl。
-                .when_some(chord, |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p)))
-                .when(selected && chord.is_none(), |this| this.child(kit::icon(IconName::CornerDownLeft, 12., p.accent_text)))
+                .when_some(chord.filter(|_| !blocked), |this, chord| this.child(kit::kbd(kit::shortcut(chord), &p)))
+                .when(selected && chord.is_none() && !blocked, |this| this.child(kit::icon(IconName::CornerDownLeft, 12., p.text_muted)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    // 做不了的命令点了不关面板：原因就在这一行上。
+                    if blocked {
+                        return;
+                    }
                     this.model.shell.close_overlay();
                     this.perform(&id, cx);
                     if !this.model.shell.palette_open && !this.model.shell.help_open {
@@ -9850,14 +9446,12 @@ impl Workbench {
             .child(
                 div()
                     .flex_none()
-                    .h(px(m.tabs_h + 8.))
-                    .px(px(16.))
+                    .h(px(m.header_h()))
+                    .px(px(m.page_pad_for(self.model.viewport_width as f32)))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .border_b_1()
-                    .border_color(p.line)
-                    .child(div().flex().items_center().gap(px(8.)).child(kit::icon(IconName::ArrowDownUp, 15., p.accent)).child(kit::title(self.t("export.open"), TypeScale::LG, &p)))
+                    .child(kit::title(self.t("export.open"), TypeScale::LG, &p))
                     .child(kit::icon_button("exchange-close", IconName::X, self.t("common.close"), act("open-exchange", cx))),
             )
             .child(div().id("exchange-scroll").flex_1().min_h_0().scroll_area_y().child(self.exchange.clone()));
@@ -10098,6 +9692,57 @@ fn list_row(id: SharedString, p: &Palette, pad_y: f32) -> gpui_kit::Stateful<gpu
         .gap(px(10.))
         .rounded(px(Radius::CONTROL))
         .hover(|style| style.bg(p.hover))
+}
+
+/// 历史列表宽于它时一行排完；更窄时来源与时间换到第二行。
+const HISTORY_SINGLE_MIN_W: f32 = 640.;
+const HISTORY_TARGET_W: f32 = 150.;
+const HISTORY_ELAPSED_W: f32 = 52.;
+
+/// 历史页的一行：执行记录与保存的查询共用一种画法。
+struct HistoryRow {
+    id: String,
+    section: HistorySection,
+    /// 保存的查询有名称；执行记录直接显示语句。
+    name: Option<String>,
+    sql: String,
+    engine: String,
+    target: String,
+    when: String,
+    elapsed: String,
+    ok: bool,
+    selected: bool,
+    marked: bool,
+}
+
+/// 设置内容区宽于它时四张主题卡片排一行，否则每行两张。
+const PRESET_ROW_MIN_W: f32 = 680.;
+const PRESET_PAIR_W: f32 = 240.;
+
+/// 欢迎页内容列的宽度。
+const WELCOME_W: f32 = 880.;
+
+/// 欢迎页的一节：标题行右侧放一个次要动作，行直接铺在页面底色上。
+/// 行自带左右内边距，向外让出同样的宽度，行内文字才与标题左对齐。
+fn welcome_section(title: SharedString, action: AnyElement, rows: AnyElement, p: &Palette) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(Space::SM))
+        .child(
+            div()
+                .min_h(px(kit::HitArea::CONTROL))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(Space::MD))
+                .child(kit::title(title, TypeScale::MD, p))
+                .child(action),
+        )
+        .child(div().mx(px(-Space::MD)).child(rows))
+        .into_any_element()
 }
 
 /// 启动台里的小节标题：11px、粗体、弱色，与 S4.1 的分区标签一致。
@@ -10434,6 +10079,10 @@ fn palette_icon(id: &str) -> IconName {
         "theme-system" => IconName::Monitor,
         "help" => IconName::Keyboard,
         "check-updates-show" => IconName::Download,
+        "split-move-tab" | "split-focus-other" => IconName::Columns2,
+        "reveal-active-tab" => IconName::Crosshair,
+        "toggle-pin-object" => IconName::Pin,
+        "query-view:diagnostic" => IconName::CircleAlert,
         _ => IconName::ChevronRight,
     }
 }

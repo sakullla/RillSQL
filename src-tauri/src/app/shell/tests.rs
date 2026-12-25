@@ -23,6 +23,7 @@ use gpui_kit::AppContext as _;
 use gpui_kit::test::TestWindowExt;
 
 mod foreign_jump;
+mod pages;
 mod query_focus;
 mod query_workspace;
 mod split;
@@ -5263,14 +5264,14 @@ fn history_and_settings_geometry_holds_in_both_themes_densities_and_three_widths
             .unwrap();
         }
         assert_eq!(history_rows.len(), 4);
-        // 密度只改内边距与控件高：历史行 67.5 → 71.5（row_pad_y 5→7，上下各 +2）。
-        assert!((history_rows[0] - 67.5).abs() < 0.5, "{width}: 紧凑历史行 67.5，实际 {:?}", history_rows);
-        assert!((history_rows[2] - 71.5).abs() < 0.5, "{width}: 标准历史行 71.5，实际 {:?}", history_rows);
-        assert!((history_rows[2] - history_rows[0] - 4.).abs() < 0.5, "{width}: 两种密度行高只差上下内边距");
+        // 放得下时一行排完，放不下时两行；行高只跟密度走（列表行高 26 / 32）。
+        let expected = if width >= 900. { [30., 36.] } else { [48., 60.] };
+        assert!((history_rows[0] - expected[0]).abs() < 0.5, "{width}: 紧凑历史行 {}，实际 {:?}", expected[0], history_rows);
+        assert!((history_rows[2] - expected[1]).abs() < 0.5, "{width}: 标准历史行 {}，实际 {:?}", expected[1], history_rows);
         assert!(history_rows[0] == history_rows[1] && history_rows[2] == history_rows[3], "{width}: 主题不改变行高");
-        // 三行设置卡片：每行 +2 下内边距、控件 26→30 = 24。
-        assert!((appearance_cards[0] - 180.).abs() < 0.5, "{width}: 紧凑外观卡片 180，实际 {:?}", appearance_cards);
-        assert!((appearance_cards[1] - 204.).abs() < 0.5, "{width}: 标准外观卡片 204，实际 {:?}", appearance_cards);
+        // 三行设置：两种密度只差控件高 26→30，三行共 12。
+        assert!((appearance_cards[0] - 169.).abs() < 0.5, "{width}: 紧凑外观分组 169，实际 {:?}", appearance_cards);
+        assert!((appearance_cards[1] - 181.).abs() < 0.5, "{width}: 标准外观分组 181，实际 {:?}", appearance_cards);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9513,7 +9514,12 @@ fn connections_empty_state_wraps_inside_its_panel_at_every_width(cx: &mut gpui_k
         let dir = std::env::temp_dir().join(format!("rillsql-shell-conn-empty-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (window, view) = open_workbench_sized(cx, services_at(&dir), false, width, 900.);
-        cx.update(|cx| view.update(cx, |view, cx| view.perform("connections", cx)));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.model.connections.loaded = true;
+                view.perform("connections", cx);
+            })
+        });
         let (detail, body_left, window_width) = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
@@ -13162,10 +13168,10 @@ fn settings_steppers_disable_at_min_and_max_bounds_and_sidebar_toggle_shows_sele
             assert_eq!(window.find("top-sidebar").label(), Some("展开侧栏"), "顶栏侧栏开关反映当前开合状态");
         }
 
-        // 外观分区：字号下限与上限（禁用的步进按钮不可点、不触发越界写盘；反方向可用且正常步进）。
+        // 编辑器分区：字号下限与上限（禁用的步进按钮不可点、不触发越界写盘；反方向可用且正常步进）。
         view.update(cx, |view, cx| {
             view.perform("settings", cx);
-            view.perform("settings-section-appearance", cx);
+            view.perform("settings-section-editor", cx);
             view.model.settings.editor_font = FONT_RANGE.0;
             view.model.settings_save = crate::app::views::settings::SaveState::Idle;
             cx.notify();
@@ -14689,13 +14695,14 @@ fn every_surface_offers_exactly_one_open_file_entry(cx: &mut gpui_kit::TestAppCo
     assert!(!ids.contains(&"open-sqlite") && !ids.contains(&"open-sql-file"), "命令表不再有两个打开入口");
     assert_eq!(crate::app::Shell::command("open-file").and_then(|command| command.chord()), Some("Mod+O"));
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, _| view.model.connections.loaded = true);
         window.render_frame(cx);
         assert!(window.try_find("top-open-file").is_none(), "减负顶栏不再堆叠打开文件按钮");
         for gone in ["top-sqlite", "top-open-sql", "welcome-card-sqlite", "welcome-card-open-sql"] {
             assert!(window.try_find(gone).is_none(), "{gone} 已合并");
         }
         assert!(window.find("explorer-open-file").visible(), "资源管理器空态保留打开文件入口");
-        assert!(window.find("welcome-card-open-file").visible(), "欢迎页只有一张打开文件卡片");
+        assert!(window.find("welcome-card-open-file").visible(), "欢迎页只有一个打开文件按钮");
         view.update(cx, |view, cx| view.perform("activity-connections", cx));
         window.render_frame(cx);
         assert!(window.find("launcher-open-file").visible(), "连接页有打开文件");
@@ -17526,7 +17533,12 @@ fn t3_settings_theme_preset_cards_sync_and_live_sql_preview(cx: &mut gpui_kit::T
             assert!(window.find(id).visible(), "4 套联动主题卡片 {id} 应全部可见");
         }
         assert_eq!(window.find("editor-theme-set-studio").selected(), Some(true));
+        view.update(cx, |view, cx| view.perform("settings-section-editor", cx));
+        window.render_frame(cx);
         let preview_before_h = f32::from(window.find("settings-editor-preview-code").bounds().size.height);
+
+        view.update(cx, |view, cx| view.perform("settings-section-appearance", cx));
+        window.render_frame(cx);
 
         // 点击森墨青玉主题卡片：全局 ThemePreset 立即联动生效。
         window.click("editor-theme-set-pine", cx);
@@ -17534,6 +17546,8 @@ fn t3_settings_theme_preset_cards_sync_and_live_sql_preview(cx: &mut gpui_kit::T
         assert_eq!(crate::ui::kit::active_preset(cx), crate::ui::kit::ThemePreset::Pine);
         assert_eq!(window.find("editor-theme-set-pine").selected(), Some(true));
 
+        view.update(cx, |view, cx| view.perform("settings-section-editor", cx));
+        window.render_frame(cx);
         // 增大编辑器字号：实时 SQL 预览区真实随字号缩放。
         for _ in 0..4 {
             window.click("font-up", cx);
@@ -17586,10 +17600,15 @@ fn t3_connection_modal_uses_modal_surface_and_overview_uses_chrome_header(cx: &m
             view.model.connections.status.insert("pg-1".into(), LinkStatus::Connected);
             view.model.overview_click_connection("pg-1", false);
             view.model.shell.page = AppPage::Workspace;
+            // 有行时才画列头；整列没有值的不占位置。
+            let state = view.model.active_overview_mut().expect("概览");
+            state.rows = vec![crate::catalog::StatRow { size: Some(4096), ..crate::catalog::StatRow::named("shop", None) }];
+            state.load = crate::app::views::overview::OverviewLoad::Ready;
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.find("overview-header").visible(), "概览页应渲染统一 p.chrome 页头");
+        assert!(window.find("overview-header").visible(), "概览页用统一页头");
+        assert!(window.try_find("overview-sort-size").is_some() && window.try_find("overview-sort-tables").is_none(), "没有数据的列不显示");
         let name_col = window.find("overview-sort-name").bounds();
         assert!(f32::from(name_col.size.width) >= 119., "概览名称列应受最小宽保护，实际 {}", f32::from(name_col.size.width));
     })

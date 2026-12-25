@@ -1301,22 +1301,6 @@ pub fn env_tint(env: &str, p: &Palette) -> Option<(Hsla, Hsla)> {
     }
 }
 
-/// 顶部 2px 环境安全细色带：用于工作区活动页签、连接卡片与查询目标胶囊；无环境标签时返回 `None`。
-pub fn env_accent_bar(env: &str, p: &Palette) -> Option<AnyElement> {
-    let (color, _) = env_tint(env, p)?;
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .left(px(Space::SM))
-            .right(px(Space::SM))
-            .h(px(2.))
-            .rounded(px(Radius::TAG))
-            .bg(color)
-            .into_any_element(),
-    )
-}
-
 /// 环境色：开发绿、测试黄、生产红、本地灰。
 pub fn env_colors(env: &str, p: &Palette) -> (Hsla, Hsla) {
     env_tint(env, p).unwrap_or((p.text_muted, p.hover))
@@ -1735,9 +1719,6 @@ pub fn shortcut(key: &str) -> String {
         key.replace("Control+", "Ctrl+").replace("Mod+", "Ctrl+")
     }
 }
-
-/// 触发补全的组合键：macOS 上 ⌃Space 切输入法、⌘Space 是聚焦搜索，都被系统占用，改用 ⌥Space。
-pub const AUTOCOMPLETE_CHORD: &str = if cfg!(target_os = "macos") { "Alt+Space" } else { "Control+Space" };
 
 pub fn vline(p: &Palette) -> AnyElement {
     div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(p.line_soft).into_any_element()
@@ -2988,10 +2969,28 @@ pub fn form_row(label: impl Into<SharedString>, control: impl IntoElement, p: &P
 
 // ---------------------------------------------------------------- 页面构件
 
+/// 列表行尾的操作：当前行一直显示，其余行悬停时才出现。
+/// 用不可见而不是透明：没画出来的按钮不进 Tab 顺序，焦点不会停在看不见的控件上；
+/// 键盘先把行选中，操作随即出现并可用 Tab 走到。
+pub fn row_actions(group: impl Into<SharedString>, current: bool) -> gpui_kit::Div {
+    let group = group.into();
+    div().flex_none().flex().items_center().gap(px(Space::XXS)).when(!current, |this| this.invisible().group_hover(group, |style| style.visible()))
+}
+
+/// 详情栏里的一项：小字标签在上，值在下，与表数据的记录详情同一写法。
+pub fn detail_field(label: impl Into<SharedString>, value: impl IntoElement, p: &Palette) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(Space::XXS))
+        .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(label.into()))
+        .child(value)
+}
+
 /// 页面标题栏：可选返回入口、标题、说明与状态标签在左，动作在右。
 /// 宽度不够时动作整组折到下一行，不压住标题，也不被裁掉。
-// 页面在后续任务里接入。
-#[allow(dead_code)]
 #[derive(IntoElement)]
 pub struct PageHeader {
     id: SharedString,
@@ -3000,12 +2999,12 @@ pub struct PageHeader {
     leading: Option<AnyElement>,
     badges: Vec<AnyElement>,
     actions: Vec<AnyElement>,
+    width: Option<f32>,
 }
 
-#[allow(dead_code)]
 impl PageHeader {
     pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), title: title.into(), subtitle: None, leading: None, badges: Vec::new(), actions: Vec::new() }
+        Self { id: id.into(), title: title.into(), subtitle: None, leading: None, badges: Vec::new(), actions: Vec::new(), width: None }
     }
 
     /// 标题下的一行说明（连接、库、数量）；过长时省略，完整文字在提示里。
@@ -3026,6 +3025,12 @@ impl PageHeader {
         self
     }
 
+    /// 页面所在一侧的宽度：分屏时页边距按这一侧取，不按整个窗口。
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
     /// 右侧动作，按加入顺序排列；主操作最后加。
     pub fn action(mut self, action: impl IntoElement) -> Self {
         self.actions.push(action.into_any_element());
@@ -3039,7 +3044,7 @@ const PAGE_TITLE_MIN_W: f32 = 160.;
 impl RenderOnce for PageHeader {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::of(cx);
-        let m = Metrics::of(cx).for_viewport(f32::from(window.viewport_size().width));
+        let m = Metrics::of(cx).for_viewport(self.width.unwrap_or_else(|| f32::from(window.viewport_size().width)));
         let part = |name: &str| ElementId::Name(SharedString::from(format!("{}-{name}", self.id)));
         let mut line = div().min_w_0().flex().items_center().gap(px(Space::MD)).child(
             div()
@@ -3102,8 +3107,6 @@ impl RenderOnce for PageHeader {
 }
 
 /// 页面工具栏：筛选、搜索与视图切换在左，次要动作在右，放不下时折行。
-// 页面在后续任务里接入。
-#[allow(dead_code)]
 #[derive(IntoElement)]
 pub struct PageToolbar {
     id: SharedString,
@@ -3111,13 +3114,13 @@ pub struct PageToolbar {
     start: Vec<AnyElement>,
     end: Vec<AnyElement>,
     divided: bool,
+    width: Option<f32>,
 }
 
-#[allow(dead_code)]
 impl PageToolbar {
     /// `label` 是读屏用的工具栏名称。
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), label: label.into(), start: Vec::new(), end: Vec::new(), divided: false }
+        Self { id: id.into(), label: label.into(), start: Vec::new(), end: Vec::new(), divided: false, width: None }
     }
 
     pub fn start(mut self, item: impl IntoElement) -> Self {
@@ -3130,7 +3133,14 @@ impl PageToolbar {
         self
     }
 
+    /// 页面所在一侧的宽度，含义与 [`PageHeader::width`] 相同。
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
     /// 下方直接接表格或列表时画一条分隔线；其余情况靠留白。
+    #[allow(dead_code)] // 结构、管理等页面接入时使用。
     pub fn divided(mut self) -> Self {
         self.divided = true;
         self
@@ -3140,7 +3150,7 @@ impl PageToolbar {
 impl RenderOnce for PageToolbar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::of(cx);
-        let m = Metrics::of(cx).for_viewport(f32::from(window.viewport_size().width));
+        let m = Metrics::of(cx).for_viewport(self.width.unwrap_or_else(|| f32::from(window.viewport_size().width)));
         let group = |items: Vec<AnyElement>| div().min_w_0().max_w_full().flex().flex_wrap().items_center().gap(px(Space::SM)).children(items);
         div()
             .id(ElementId::Name(self.id))
@@ -3165,8 +3175,6 @@ impl RenderOnce for PageToolbar {
 }
 
 /// 分组表单里的一项：标签、控件，以及可选的说明与错误。
-// 页面在后续任务里接入。
-#[allow(dead_code)]
 pub struct FormField {
     id: SharedString,
     label: SharedString,
@@ -3176,7 +3184,6 @@ pub struct FormField {
     control: AnyElement,
 }
 
-#[allow(dead_code)]
 impl FormField {
     /// 标签在上、控件在下，用于文本输入。
     pub fn stacked(id: impl Into<SharedString>, label: impl Into<SharedString>, control: impl IntoElement) -> Self {
@@ -3194,6 +3201,7 @@ impl FormField {
     }
 
     /// 错误同时有图标和文字，不只靠颜色；有错误时说明仍保留。
+    #[allow(dead_code)] // 结构、管理等页面接入时使用。
     pub fn error(mut self, error: Option<impl Into<SharedString>>) -> Self {
         self.error = error.map(Into::into);
         self
@@ -3201,7 +3209,7 @@ impl FormField {
 
     fn render(self, p: &Palette) -> AnyElement {
         let error_id = ElementId::Name(SharedString::from(format!("{}-error", self.id)));
-        let note = |text: SharedString| div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(text);
+        let note = |text: SharedString| div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(text);
         let error = self.error.map(|error| {
             div()
                 .id(error_id)
@@ -3246,9 +3254,7 @@ impl FormField {
     }
 }
 
-/// 分组表单：组标题与说明在卡片外，各项放在同一张卡片里，用一条细线分隔。
-// 页面在后续任务里接入。
-#[allow(dead_code)]
+/// 分组表单：组标题与说明在上，各项平铺在页面底色上，只用一条细线分隔，不套外框。
 #[derive(IntoElement)]
 pub struct FormSection {
     id: SharedString,
@@ -3257,12 +3263,12 @@ pub struct FormSection {
     fields: Vec<FormField>,
 }
 
-#[allow(dead_code)]
 impl FormSection {
     pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
         Self { id: id.into(), title: title.into(), description: None, fields: Vec::new() }
     }
 
+    #[allow(dead_code)] // 结构、管理等页面接入时使用。
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
         self
@@ -3278,11 +3284,10 @@ impl RenderOnce for FormSection {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::of(cx);
         let m = Metrics::of(cx);
-        let mut body = card(&p).w_full().min_w_0().flex().flex_col();
+        let mut body = div().w_full().min_w_0().flex().flex_col();
         for (index, field) in self.fields.into_iter().enumerate() {
             body = body.child(
                 div()
-                    .px(px(m.card_pad()))
                     .py(px(m.space(Space::MD)))
                     .when(index > 0, |this| this.border_t_1().border_color(p.line_soft))
                     .child(field.render(&p)),
@@ -3477,16 +3482,13 @@ mod palette_tests {
             assert!(on_accent_ratio >= 4.5, "{preset:?} on_accent on accent: {on_accent_ratio:.2} (dark={})", p.dark);
             // 遮罩令牌必须半透明且全屏遮罩深于轻柔抽屉遮罩。
             assert!(p.scrim.a > p.scrim_soft.a && p.scrim_soft.a > 0.1 && p.scrim.a < 0.9, "{preset:?} dark={} scrim alpha", p.dark);
-            // 环境安全色带：prod/test/dev/info 有明确语义色，空字符串与本地默认不画装饰。
+            // 环境标签：prod/test/dev/info 有明确语义色，空字符串与本地默认不画装饰。
             assert_eq!(env_tint("prod", &p), Some((p.danger, p.danger_soft)));
             assert_eq!(env_tint("test", &p), Some((p.warn, p.warn_soft)));
             assert_eq!(env_tint("dev", &p), Some((p.ok, p.ok_soft)));
             assert!(env_tint("info", &p).is_some());
             assert_eq!(env_tint("", &p), None);
             assert_eq!(env_tint("local", &p), None);
-            assert!(env_accent_bar("prod", &p).is_some());
-            assert!(env_accent_bar("", &p).is_none());
-            assert!(env_accent_bar("local", &p).is_none());
         }
         // 全部 4 套预设的浅/深四级表面层级各自清晰严格单调。
         for preset in ThemePreset::ALL {

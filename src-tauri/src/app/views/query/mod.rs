@@ -4697,16 +4697,8 @@ impl QueryPane {
     pub(crate) fn render_assist(&self, compact: bool, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let format_tip = SharedString::from(format!(
-            "{} · {}",
-            i18n::text(locale, "query.editor.menu.format"),
-            kit::shortcut(crate::app::keymap::command_chord("format").unwrap_or("Mod+Shift+F"))
-        ));
-        let explain_tip = SharedString::from(format!(
-            "{} · {}",
-            i18n::text(locale, "query.editor.menu.plan"),
-            kit::shortcut(crate::app::keymap::command_chord("explain").unwrap_or("Mod+Shift+E"))
-        ));
+        let format_tip = SharedString::from(crate::app::keymap::with_hint(&i18n::text(locale, "query.editor.menu.format"), "format"));
+        let explain_tip = SharedString::from(crate::app::keymap::with_hint(&i18n::text(locale, "query.editor.menu.plan"), "explain"));
         let format_btn: AnyElement = if compact {
             kit::icon_button("query-act-format", IconName::WandSparkles, t("query.editor.menu.format"), pane_act("format", entity))
                 .tooltip(format_tip)
@@ -4870,13 +4862,13 @@ impl QueryPane {
                         "autocomplete",
                         IconName::Sparkles,
                         "shell.shortcuts.autocomplete",
-                        crate::app::keymap::command_chord("autocomplete").or(Some(kit::AUTOCOMPLETE_CHORD)),
+                        crate::app::keymap::command_chord("autocomplete"),
                     ))
                     .item(item("expand-star", IconName::Columns3, "query.complete.expandStar", None))
                     .item(item("toggle-outline", IconName::ListOrdered, "query.outline.heading", None))
                     .separator()
                     .item(item("open-sql-file", IconName::FolderOpen, "shell.command.openFile", crate::app::keymap::command_chord("open-file")))
-                    .item(item("save-sql-file", IconName::Download, "query.fileIo.save", Some("Mod+S")))
+                    .item(item("save-sql-file", IconName::Download, "query.fileIo.save", crate::app::keymap::command_chord("commit")))
             })
             .into_any_element()
     }
@@ -5737,7 +5729,7 @@ impl QueryPane {
                     .into_any_element();
             }
             // 键位与动作并排显示，窄窗可换行。保留用户主动调整到很小的结果区时的可达性。
-            let hint = |label: &str, key: &str, command: &str, fallback: &str| {
+            let hint = |label: &str, key: &str, command: &str| {
                 div()
                     .id(SharedString::from(format!("query-shortcut-{command}")))
                     .flex_none()
@@ -5747,7 +5739,7 @@ impl QueryPane {
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_muted)
                     .tooltip_text(t(key))
-                    .child(kit::kbd(kit::shortcut(crate::app::keymap::command_chord(command).unwrap_or(fallback)), p))
+                    .children(crate::app::keymap::hint(command).map(|chord| kit::kbd(chord, p)))
                     .child(t(label))
             };
             let run_label = if self.has_run_selection(cx) { "query.run.selection" } else { "ui.query.run" };
@@ -5770,9 +5762,9 @@ impl QueryPane {
                         .items_center()
                         .gap_x(px(Space::XL))
                         .gap_y(px(Space::SM))
-                        .child(hint(run_label, "query.empty.run", "execute-query", "Mod+Enter"))
-                        .child(hint("query.run.current", "query.empty.runCurrent", "run-current", "Mod+Shift+Enter"))
-                        .child(hint("query.run.all", "query.empty.runAll", "run-script", "Mod+Alt+Enter")),
+                        .child(hint(run_label, "query.empty.run", "execute-query"))
+                        .child(hint("query.run.current", "query.empty.runCurrent", "run-current"))
+                        .child(hint("query.run.all", "query.empty.runAll", "run-script")),
                 )
                 .into_any_element();
         };

@@ -1767,7 +1767,7 @@ impl Render for ExchangePane {
             let entity = entity.clone();
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| entity.update(cx, |pane, cx| pane.command(id, cx))
         };
-        let section = |title: SharedString, body: gpui_kit::AnyElement| div().flex().flex_col().gap(px(8.)).child(kit::eyebrow(title, &p)).child(body);
+        let section = |title: SharedString, body: gpui_kit::AnyElement| div().flex().flex_col().gap(px(Space::MD)).child(kit::title(title, TypeScale::MD, &p)).child(body);
         // 空态的主操作：重新读取来源。它和分段控件一样走外壳，面板不自己猜来源。
         let refresh = {
             let entity = entity.clone();
@@ -1790,8 +1790,9 @@ impl Render for ExchangePane {
             .aria_label(t("export.task.title"))
             .flex()
             .flex_col()
-            .gap(px(metrics.section_gap()))
-            .p(px(metrics.page_pad));
+            .gap(px(Space::XXL))
+            .px(px(metrics.page_pad))
+            .py(px(metrics.page_pad_y));
         if !self.notice.is_empty() {
             panel = panel.child(div().px(px(12.)).py(px(8.)).rounded(px(Radius::PANEL)).bg(p.hover).text_size(px(TypeScale::SM)).child(SharedString::from(self.notice.clone())));
         }
@@ -1910,10 +1911,9 @@ impl Render for ExchangePane {
         let range_enabled = self.source.rows.len() > 100 || self.row_limit.is_some();
         panel = panel.child(section(
             t("ui.exchange.source"),
-            kit::card(&p)
+            div()
                 .id("exchange-source-card")
                 .test_support()
-                .p(px(14.))
                 .flex()
                 .flex_col()
                 // 抽屉最窄时内容按面板宽收窄，不撑出横向滚动。
@@ -1939,7 +1939,7 @@ impl Render for ExchangePane {
         let loaded_ready = state == SourceState::Ready;
         panel = stack_frame(|| {
         let mut panel = panel;
-        let mut export = div().id("exchange-export-card").test_support().flex().flex_col().gap(px(6.)).min_w(px(0.)).max_w_full();
+        let mut export = div().id("exchange-export-card").test_support().flex().flex_col().gap(px(Space::XXS)).min_w(px(0.)).max_w_full();
         // 查询结果已全部读取：已读取的行就是整个结果，入口直接叫“导出结果”，也不再摆一条
         // 不可用的“导出全部结果”——那条说的限制在这里并不存在。
         let complete_query = self.source.kind.is_query() && !self.source.truncated;
@@ -2043,7 +2043,8 @@ impl Render for ExchangePane {
                 .collect::<Vec<_>>();
             let summary = i18n::text(locale, self.blocked_summary_key());
             export = export.child(blocked_group(t("ui.exchange.unavailable"), items, summary, switch, &p));
-        }        panel = panel.child(section(t("ui.exchange.export"), export.into_any_element()));
+        }
+        panel = panel.child(section(t("ui.exchange.export"), export.into_any_element()));
         panel
         });
 
@@ -2051,10 +2052,9 @@ impl Render for ExchangePane {
         // 一条空态（原因 + 下一步），主操作直接把来源切到当前表数据。
         panel = stack_frame(|| {
         let mut panel = panel;
-        let mut import = kit::card(&p)
+        let mut import = div()
             .id("exchange-import-card")
             .test_support()
-            .p(px(14.))
             .flex()
             .flex_col()
             .min_w(px(0.))
@@ -2089,16 +2089,11 @@ impl Render for ExchangePane {
                 import = import.child(
                     div()
                         .flex()
-                        .flex_col()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(8.))
-                        .py(px(14.))
-                        .rounded(px(Radius::PANEL))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(p.line_strong)
-                        .child(kit::icon(IconName::FileUp, 22., p.text_faint))
-                        .child(kit::muted(t("ui.exchange.dropHint"), &p))
+                        .gap(px(Space::MD))
+                        .child(kit::icon(IconName::FileUp, 14., p.text_muted))
+                        .child(div().flex_1().min_w(px(160.)).child(kit::muted(t("ui.exchange.dropHint"), &p)))
                         .child(kit::secondary_button("exchange-exchange-pick", Some(IconName::FolderOpen), t("export.import.choose"), act("exchange-pick"))),
                 );
             }
@@ -2290,10 +2285,9 @@ impl Render for ExchangePane {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(Radius::CONTROL))
-                                    .bg(p.chrome)
+                                    .py(px(Space::XS))
+                                    .border_b_1()
+                                    .border_color(p.line_soft)
                                     .text_size(px(TypeScale::SM))
                                     .child(div().flex_1().min_w(px(0.)).truncate().child(SharedString::from(source.clone())))
                                     .child(kit::icon(IconName::ArrowRight, 12., p.text_faint))
@@ -2326,15 +2320,13 @@ impl Render for ExchangePane {
         // 任务：没有任务时给空态（说明 + 下一步），不再是一行灰字。
         panel = stack_frame(|| {
         let mut panel = panel;
-        let mut tasks = kit::card(&p).id("exchange-tasks").test_support().flex().flex_col().min_w(px(0.)).max_w_full();
+        let mut tasks = div().id("exchange-tasks").test_support().flex().flex_col().min_w(px(0.)).max_w_full();
         if self.log.tasks.is_empty() {
             // 没有任务时只留一行说明；导出入口就在上面，不再重复一个按钮。
             tasks = tasks.child(
                 div()
                     .id("exchange-tasks-empty")
                     .test_support()
-                    .px(px(Space::LG + Space::XXS))
-                    .py(px(Space::MD + Space::XXS))
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text_faint)
                     .child(t("ui.exchange.state.tasksDetail")),
@@ -2351,8 +2343,7 @@ impl Render for ExchangePane {
                 Phase::Cancelled => (p.text_muted, p.hover),
             };
             div()
-                    .px(px(14.))
-                    .py(px(10.))
+                    .py(px(Space::MD))
                     .flex()
                     .items_start()
                     .gap(px(10.))
@@ -2448,13 +2439,10 @@ fn blocked_group(heading: SharedString, items: Vec<(&'static str, SharedString, 
     div()
         .id("exchange-blocked")
         .test_support()
-        .mt(px(Space::XS))
-        .p(px(Space::MD + Space::XXS))
+        .pt(px(Space::MD))
         .flex()
         .flex_col()
         .gap(px(Space::SM))
-        .rounded(px(Radius::PANEL))
-        .bg(p.chrome)
         .min_w(px(0.))
         .child(div().flex().items_center().gap(px(Space::SM)).child(kit::icon(IconName::Lock, 12., p.text_faint)).child(kit::eyebrow(heading, p)))
         .child(titles)
@@ -2473,16 +2461,17 @@ fn action_row(id: &'static str, icon: IconName, title: SharedString, detail: Sha
     kit::interactive_states(div().id(id), p, false)
         .role(gpui_kit::Role::Button)
         .aria_label(title.clone())
-        .p(px(10.))
+        // 行向外让出自己的内边距：图标与上面的标题、控件左对齐，悬停底色仍有余量。
+        .mx(px(-Space::MD))
+        .px(px(Space::MD))
+        .py(px(Space::SM))
         .flex()
         .items_center()
-        .gap(px(12.))
-        .rounded(px(Radius::PANEL))
-        .border_1()
-        .border_color(p.line)
-        .hover(|style| style.border_color(p.accent).bg(p.accent_soft))
-        .child(div().flex_none().size(px(30.)).rounded(px(Radius::PANEL)).bg(p.accent_soft).flex().items_center().justify_center().child(kit::icon(icon, 15., p.accent_text)))
-        .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title)).child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(detail)))
+        .gap(px(Space::LG))
+        .rounded(px(Radius::CONTROL))
+        .hover(|style| style.bg(p.hover))
+        .child(kit::icon(icon, 14., p.text_muted))
+        .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title)).child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(detail)))
         .child(kit::icon(IconName::ChevronRight, 14., p.text_faint))
         .on_click(on_click)
         .test_support()
@@ -3541,6 +3530,30 @@ mod unified_state_tests {
             .unwrap();
             assert_inside_drawer(cx, window, &action_ids, &tag);
         }
+    }
+
+    /// 任务失败后，来源、格式与范围都保持原样，改掉原因就能再来一次。
+    #[gpui_kit::test]
+    fn a_failed_export_keeps_the_choices(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, pane) = open_pane(cx, 1360.);
+        bind(cx, &pane, table_source(Some("orders"), &["id", "total"], false));
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.command("exchange-format:json", cx);
+                pane.command("exchange-range:100", cx);
+                pane.fail_open("export-1", "export", "disk full".into());
+                cx.notify();
+            })
+        });
+        frame(cx, window);
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert_eq!((pane.format_name.as_str(), pane.row_limit), ("json", Some(100)));
+            assert_eq!(pane.source.table.as_ref().map(|table| table.table.as_str()), Some("orders"));
+            assert_eq!(pane.log.tasks.last().map(|task| task.phase), Some(Phase::Failed));
+        });
+        cx.update_window(window, |_, window, _| assert!(window.try_find("exchange-exchange-export-loaded").is_some(), "失败后仍可再次导出")).unwrap();
     }
 
     #[gpui_kit::test]

@@ -80,11 +80,13 @@ pub struct SplitView {
     /// 左右两侧各用哪一套宿主。只剩右侧时它变成单栏，换的是这里，不搬动标签的状态。
     hosts: [usize; 2],
     ratio: f32,
+    /// 当前侧有确认还没处理：任何入口都不能换到另一侧。由外壳按各页面此刻的状态写入。
+    held: bool,
 }
 
 impl Default for SplitView {
     fn default() -> Self {
-        Self { on: false, side: PaneSide::Left, parked: SideView::default(), hosts: [0, 1], ratio: DEFAULT_RATIO }
+        Self { on: false, side: PaneSide::Left, parked: SideView::default(), hosts: [0, 1], ratio: DEFAULT_RATIO, held: false }
     }
 }
 
@@ -96,6 +98,22 @@ impl WorkbenchModel {
     /// 当前侧：命令、上下文栏、导出来源与键盘都归它。
     pub fn side(&self) -> PaneSide {
         self.split.side
+    }
+
+    pub(super) fn hold_side(&mut self, held: bool) {
+        self.split.held = held;
+    }
+
+    /// 打开或激活在 `side` 的标签会不会被拦下；拦下时说明原因，调用方什么都不要改。
+    /// 打开对象的每条路最后都到 `activate_item`，那里先问这一句；要先改标签内容的路自己提前问。
+    pub(super) fn side_refused(&mut self, side: PaneSide) -> bool {
+        if !self.split.on || side == self.split.side || !self.split.held {
+            return false;
+        }
+        self.close_menu();
+        self.notice_key = Some("shell.split.layerOpen");
+        self.notice_detail.clear();
+        true
     }
 
     /// 一侧用的是哪一套宿主。

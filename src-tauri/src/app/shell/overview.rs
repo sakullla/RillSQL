@@ -14,7 +14,7 @@ use crate::app::views::connections::LinkStatus;
 use crate::app::views::overview::{columns, format_size, OverviewColumn, OverviewLoad, OverviewState, OverviewTarget, MISSING};
 use crate::catalog::hierarchy::NavKind;
 use crate::catalog::{StatRow, StatsLevel};
-use crate::ui::kit::{self, Palette, Space, Tip as _, TypeScale};
+use crate::ui::kit::{self, Palette, Radius, Space, Tip as _, TypeScale};
 use crate::ui::read_table::RowPick;
 
 use super::conn_modal::{ConnectAction, ConnectIntent};
@@ -72,6 +72,9 @@ impl WorkbenchModel {
             .position(|tab| tab.kind == WorkItemKind::Overview && same_item_identity(WorkItemKind::Overview, tab.spec.as_deref(), &spec))
         {
             let id = self.tabs[index].id.clone();
+            if self.side_refused(self.tabs[index].side) {
+                return;
+            }
             if self.tabs[index].spec.as_deref() != Some(spec.as_str()) {
                 let (name, environment) = (target.connection_name.clone(), target.environment.clone());
                 self.refresh_tab_display(index, &name, &environment);
@@ -80,11 +83,15 @@ impl WorkbenchModel {
             let _ = self.activate_item(&id);
             return;
         }
-        self.overviews.entry(spec.clone()).or_insert_with(|| OverviewState::new(target.clone()));
         let preview = self
             .preview_tab
             .clone()
             .filter(|id| self.tabs.iter().any(|tab| &tab.id == id && tab.kind == WorkItemKind::Overview));
+        // 预览标签在另一侧且换不过去：不替换它的内容。
+        if preview.as_deref().and_then(|id| self.side_of(id)).is_some_and(|side| self.side_refused(side)) {
+            return;
+        }
+        self.overviews.entry(spec.clone()).or_insert_with(|| OverviewState::new(target.clone()));
         match preview {
             Some(id) => {
                 let title = target.title();
@@ -343,7 +350,9 @@ impl WorkbenchModel {
             self.pin_overview();
             match target.child(&row) {
                 Some(child) => self.open_overview_preview(child),
-                None if OverviewState::opens_data(&row) => self.open_item(WorkItemKind::Table, target.object_spec(&row.name)),
+                None if OverviewState::opens_data(&row) => {
+                    self.open_item(WorkItemKind::Table, target.object_spec(&row.name));
+                }
                 None => {}
             }
             return true;
@@ -480,7 +489,6 @@ impl Workbench {
         let target = state.target.clone();
         let visible: Vec<StatRow> = state.visible().into_iter().cloned().collect();
         let cols = columns(level);
-        let total_width: f32 = cols.iter().map(|column| column.width()).sum();
         let heading_key = match level {
             StatsLevel::Databases => "catalog.overview.databases",
             StatsLevel::Schemas => "catalog.overview.schemas",
@@ -500,79 +508,39 @@ impl Workbench {
             )
         };
         let size_text = state.total_size().map(|size| format!(" · {}", format_size(Some(size)))).unwrap_or_default();
-        // 统计值来自引擎缓存（如 MySQL 8 的 information_schema_stats_expiry、PG 的 ANALYZE 估算），如实提示可能滞后。
-        let cached_text = if level == StatsLevel::Objects && state.missing.is_none() {
-            format!(" · {}", self.model.text("catalog.overview.statsCached"))
-        } else {
-            String::new()
-        };
-        let width = self.model.layout().content_width;
-        let narrow_header = width < 620;
-        let filter_w = if width < 820 { 160. } else { 240. };
+        // 一个值都没有的列（SQLite 没有注释、大小与更新时间）不占位置；还没读到行时先按整套列画表头。
+        let shown: Vec<usize> = (0..cols.len()).filter(|index| state.rows.is_empty() || cols[*index].has_data(&state.rows)).collect();
+        let total_width: f32 = shown.iter().map(|index| cols[*index].width()).sum();
+        let width = self.model.layout().content_width as f32;
+        let narrow_header = width < 620.;
+        let filter_w = if width < 820. { 160. } else { 240. };
         let filter = self.input_for(DraftField::OverviewFilter, &self.model.text("catalog.overview.filter"), false, window, cx);
-        let header = div()
-            .id("overview-header")
-            .test_support()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(Space::MD))
-            .px(px(m.pane_pad()))
-            .py(px(Space::MD))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line)
-            .when(!narrow_header, |this| this.child(kit::engine_badge(target.engine.as_str(), kit::HitArea::CONTROL)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .id("overview-title")
-                            .test_support()
-                            .text_size(px(TypeScale::MD))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .truncate()
-                            .tooltip_text(SharedString::from(path.clone()))
-                        .child(SharedString::from(path)),
-                    )
-                    .child(
-                        div()
-                            .id("overview-summary")
-                            .test_support()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(p.text_muted)
-                            .truncate()
-                            .child(SharedString::from(format!("{} · {count_text}{size_text}{cached_text}", self.model.text(heading_key)))),
-                    ),
-            )
-            .child(
-                div().w(px(filter_w)).flex_none()
-                    .child(filter.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_muted)).cleanable(true)),
-            )
-            .child(
-                kit::icon_button("overview-refresh", IconName::RefreshCw, self.t("catalog.overview.refresh"), act("overview-refresh", cx))
-                    .xsmall()
-                    .tooltip(self.t("catalog.overview.refresh")),
-            );
+        let mut header = kit::PageHeader::new("overview-header", path)
+            .width(width)
+            .subtitle(format!("{} · {count_text}{size_text}", self.model.text(heading_key)))
+            .action(div().w(px(filter_w)).child(filter.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_muted)).cleanable(true)))
+            .action(kit::icon_button("overview-refresh", IconName::RefreshCw, self.t("catalog.overview.refresh"), act("overview-refresh", cx)).small());
+        if !narrow_header {
+            header = header.leading(kit::engine_badge(target.engine.as_str(), kit::HitArea::CONTROL));
+        }
         let missing_banner = state.missing.as_ref().map(|reason| {
             let text = format!("{}：{}", self.model.text("catalog.overview.statsMissing"), self.model.text(reason));
             div()
                 .id("overview-stats-missing")
                 .test_support()
-                .px(px(m.pane_pad()))
-                .py(px(6.))
+                .px(px(m.page_pad_for(width)))
+                .pb(px(Space::MD))
                 .child(kit::banner(kit::BannerTone::Warn, IconName::TriangleAlert, SharedString::from(text), None, &p))
                 .into_any_element()
         });
+        // 与页头同一条左边线；单元格自带的内边距在这里扣掉。
+        let pad = m.page_pad_for(width) - Space::SM;
+        // 统计值来自引擎缓存（如 MySQL 8 的 information_schema_stats_expiry、PG 的 ANALYZE 估算）：滞后的提示挂在这些列头上。
+        let stats_hint = (level == StatsLevel::Objects && state.missing.is_none()).then(|| self.t("catalog.overview.statsCached"));
         let column_header = {
-            let mut row = div().flex_none().flex().items_center().h(px(m.row_h + 2.)).px(px(m.pane_pad())).border_b_1().border_color(p.line_soft).bg(p.chrome);
-            for column in cols {
-                let column = *column;
+            let mut row = div().flex_none().flex().items_center().h(px(m.grid_row_h())).px(px(pad)).border_b_1().border_color(p.line);
+            for index in &shown {
+                let column = cols[*index];
                 let active = state.sort == column;
                 let arrow = if !active {
                     None
@@ -596,8 +564,10 @@ impl Workbench {
                     .when(column.numeric(), |this| this.justify_end())
                     .text_size(px(TypeScale::XS))
                     .font_weight(FontWeight::MEDIUM)
-                    .when(active, |this| this.bg(p.accent_soft))
-                    .text_color(if active { p.accent_text } else { p.text_muted })
+                    .rounded(px(Radius::TAG))
+                    .hover(|style| style.bg(p.hover))
+                    .when_some(stats_hint.clone().filter(|_| column.from_stats()), |this, hint| this.tooltip_text(hint))
+                    .text_color(if active { p.text } else { p.text_muted })
                     .child(div().truncate().child(self.t(column.label_key())))
                     .when_some(arrow, |this, arrow| this.child(kit::icon(arrow, 11., p.text_muted)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -621,13 +591,20 @@ impl Workbench {
                     .child(kit::error_state_with_action(self.t("catalog.overview.failed"), SharedString::from(self.model.text(reason)), retry, &p))
                     .into_any_element()
             }
-            _ if state.rows.is_empty() => div().flex_1().child(kit::empty_state(IconName::Database, self.t("catalog.overview.empty"), "", &p)).into_any_element(),
+            _ if state.rows.is_empty() => {
+                let again = kit::secondary_button("overview-empty-refresh", Some(IconName::RefreshCw), self.t("catalog.overview.refresh"), act("overview-refresh", cx));
+                div()
+                    .flex_1()
+                    .child(kit::empty_state_with_action(IconName::Database, self.t("catalog.overview.empty"), self.t("catalog.overview.emptyHint"), again, &p))
+                    .into_any_element()
+            }
             _ if visible.is_empty() => div()
                 .flex_1()
                 .child(kit::no_match_state(IconName::Search, self.t("catalog.overview.noMatch"), SharedString::from(state.filter.clone()), &p))
                 .into_any_element(),
             _ => {
-                let row_h = m.row_h + 4.;
+                let row_h = m.grid_row_h();
+                let shown = std::rc::Rc::new(shown);
                 let owner = cx.entity().downgrade();
                 let names: Vec<String> = visible.iter().map(|row| row.name.clone()).collect();
                 let marked: std::collections::HashSet<String> = names.iter().filter(|name| state.is_marked(&names, name)).cloned().collect();
@@ -640,7 +617,7 @@ impl Workbench {
                     owner
                         .update(cx, |this, cx| {
                             range
-                                .map(|index| this.overview_row_element(&list_rows[index], index, cols, total_width, row_h, marked.contains(&list_rows[index].name), cx))
+                                .map(|index| this.overview_row_element(&list_rows[index], index, cols, &shown, total_width, pad, row_h, marked.contains(&list_rows[index].name), cx))
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default()
@@ -695,15 +672,14 @@ impl Workbench {
             .bg(p.surface)
             .child(header)
             .children(missing_banner)
-            .child(column_header)
+            .when(!state.rows.is_empty(), |this| this.child(column_header))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn overview_row_element(&self, row: &StatRow, index: usize, cols: &'static [OverviewColumn], total_width: f32, row_h: f32, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn overview_row_element(&self, row: &StatRow, index: usize, cols: &'static [OverviewColumn], shown: &[usize], total_width: f32, pad: f32, row_h: f32, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
-        let m = self.metrics();
         let name = row.name.clone();
         let click_name = name.clone();
         let menu_name = name.clone();
@@ -720,14 +696,17 @@ impl Workbench {
             // 虚拟列表的行按内容宽度布局：不写满宽时各列按百分比算不出宽度，整行挤在左边、与列头对不齐。
             .w_full()
             .h(px(row_h))
-            .px(px(m.pane_pad()))
+            .px(px(pad))
             .flex()
             .items_center()
             .border_b_1()
             .border_color(p.line_soft)
             .when(selected, |this| this.bg(p.selection))
+            .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
             .text_size(px(TypeScale::SM));
-        for (column_ix, column) in cols.iter().enumerate() {
+        // `column_ix` 是整套列里的位置：“复制列”按它取值，与隐藏了哪些列无关。
+        for column_ix in shown.iter().copied() {
+            let column = &cols[column_ix];
             let text = column.text(row);
             let faint = text == MISSING || (*column == OverviewColumn::Comment && text.is_empty());
             // 右键先到单元格：记下所在的列，“复制值 / 列”取这一列；事件继续冒泡到行上打开菜单。

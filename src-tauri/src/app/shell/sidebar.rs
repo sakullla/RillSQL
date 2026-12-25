@@ -164,7 +164,7 @@ impl Workbench {
         let mut search = search.prefix(kit::input_prefix(IconName::Search, IconSize::INLINE, p.text_faint)).cleanable(true);
         // 有输入时右端是清除按钮，两者不同时出现。
         if self.model.object_search.sidebar.query.is_empty() {
-            let chord = kit::shortcut(crate::app::keymap::command_chord("command-palette").unwrap_or("Mod+K"));
+            let chord = crate::app::keymap::hint("command-palette");
             let label = self.t("shell.palette.title");
             search = search.suffix(
                 kit::interactive_states(div().id("sidebar-palette"), p, false)
@@ -175,7 +175,11 @@ impl Workbench {
                     .flex_none()
                     .rounded(px(Radius::TAG))
                     .hover(|style| style.bg(p.hover))
-                    .child(kit::kbd(chord, p))
+                    // 没有绑定时仍要能点开命令面板，换成图标。
+                    .child(match chord {
+                        Some(chord) => kit::kbd(chord, p),
+                        None => kit::icon(IconName::SquareTerminal, IconSize::INLINE, p.text_muted).into_any_element(),
+                    })
                     .on_click(act("command-palette", cx)),
             );
         }
@@ -344,6 +348,36 @@ impl Workbench {
 
     #[inline(never)]
     fn sidebar_empty(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::app::views::connections::ListState;
+        match self.model.connections.list_state() {
+            ListState::Loading => {
+                let spinner = self.spinners.element("explorer-list-loading", gpui_kit::component::Size::Small, Some(p.accent), cx);
+                return div()
+                    .id("explorer-list-loading")
+                    .test_support()
+                    .p(px(Space::SM))
+                    .child(crate::ui::loading::inline_loading(spinner, self.t("connections.list.loading"), &self.metrics(), p))
+                    .into_any_element();
+            }
+            ListState::Failed => {
+                let reason = SharedString::from(self.model.connections.list_failure.clone().unwrap_or_default());
+                return div()
+                    .id("explorer-list-failed")
+                    .test_support()
+                    .role(Role::Alert)
+                    .aria_label(self.t("connections.list.failed"))
+                    .p(px(Space::SM))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(Space::SM))
+                    .tooltip_text(reason)
+                    .child(div().text_size(px(TypeScale::SM)).text_color(p.danger).child(self.t("connections.list.failed")))
+                    .child(kit::secondary_button("explorer-list-retry", Some(IconName::RefreshCw), self.t("common.retry"), act("conn-refresh", cx)))
+                    .into_any_element();
+            }
+            ListState::Empty | ListState::Rows => {}
+        }
         // 只占几行，不用整块空态：连接页同时开着时，那里已经有一份完整说明。
         div()
             .id("explorer-empty")

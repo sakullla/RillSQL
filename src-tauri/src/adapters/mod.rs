@@ -694,6 +694,14 @@ pub fn sample_select(engine: Engine, table: &str, limit: usize) -> String {
     }
 }
 
+/// 同上，引擎按标识给；认不出的引擎按通用写法。
+pub fn sample_select_named(engine: &str, table: &str, limit: usize) -> String {
+    match query::syntax_named(engine) {
+        Some(syntax) => syntax.sample_select(table, limit),
+        None => default_sample_select(table, limit),
+    }
+}
+
 /// 各方言的标识符引号（开、闭）的缓存。词法扫描在热循环里逐字符判断，不能每次重新收集。
 fn cached_identifier_quotes() -> &'static [(char, char)] {
     static QUOTES: std::sync::OnceLock<Vec<(char, char)>> = std::sync::OnceLock::new();

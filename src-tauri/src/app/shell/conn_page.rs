@@ -10,7 +10,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 
-use crate::app::views::connections::LinkStatus;
+use crate::app::views::connections::{LinkStatus, ListState};
 use crate::connections::model::TlsMode;
 use crate::connections::ConnectionRecord;
 use crate::ui::kit::{self, Palette, Radius, Space, Tip as _, TypeScale};
@@ -20,13 +20,40 @@ use super::chrome::{act, connection_detail, short_path, status_parts};
 use super::model::DraftField;
 use super::view::Workbench;
 
-/// 宽度够时才在右侧放详情栏；更窄时操作跟着选中行走。
-const DETAIL_MIN_WIDTH: f32 = 860.;
+/// 内容区够宽才在右侧放详情栏；更窄时操作跟着选中行走。
+const DETAIL_MIN_WIDTH: f32 = 720.;
 const DETAIL_W: f32 = 320.;
-const DETAIL_W_WIDE: f32 = 340.;
+/// 列表宽于它时一行放下名称、地址与状态；更窄时地址换到第二行。
+const ROW_SINGLE_MIN_W: f32 = 520.;
 const TAG_MODAL_W: f32 = 440.;
+/// 内容区宽于它时，页头的次要动作带文字。
+const HEADER_LABELS_MIN_W: f32 = 760.;
+const SEARCH_W: f32 = 220.;
+/// 列表里状态一列的宽度。
+const STATUS_W: f32 = 104.;
+/// 行尾操作一列的宽度：“打开”与“连接”字数不同，不能带着状态列左右挪。
+const ROW_ACTIONS_W: f32 = 96.;
 /// 标签可选的色调：与 `parse_tone` 一一对应。
 pub(super) const TONES: [&str; 5] = ["dev", "test", "prod", "info", "local"];
+
+/// 列表与看板共用的短状态：圆点加两三个字，原因只在详情里写。
+fn launcher_status(status: LinkStatus, dot: gpui_kit::Hsla, label: SharedString, p: &Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(Space::XS))
+        .text_size(px(TypeScale::XS))
+        .whitespace_nowrap()
+        .text_color(match status {
+            LinkStatus::Failed => p.danger,
+            LinkStatus::Disconnected => p.text_faint,
+            _ => p.text_muted,
+        })
+        .child(kit::status_dot(dot))
+        .child(label)
+        .into_any_element()
+}
 
 impl Workbench {
     pub(super) fn connections_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -37,7 +64,7 @@ impl Workbench {
             return self.import_profiles_page(window, cx);
         }
         let p = Palette::of(cx);
-        let wide = f32::from(window.viewport_size().width) >= DETAIL_MIN_WIDTH;
+        let wide = self.model.layout().content_width as f32 >= DETAIL_MIN_WIDTH;
         // 列表非空却没有选中：默认选第一条，详情栏不空着。
         if self.model.connections.selected.as_ref().is_none_or(|id| !self.model.connections.rows.iter().any(|row| &row.saved.id == id)) {
             self.model.connections.selected = self.model.connections.launcher_all().first().map(|row| row.saved.id.clone());
@@ -57,7 +84,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 头部两行：标题与在线概览 + 视图切换（看板/列表）与主操作；搜索、引擎筛选与环境标签条。
+    /// 页头放标题、数量与主操作；其下一行是搜索、引擎筛选、标签筛选与视图切换。
     pub(super) fn launcher_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let m = self.metrics();
@@ -71,7 +98,10 @@ impl Workbench {
             .iter()
             .filter(|row| self.model.connections.row_status(&row.saved.id) == LinkStatus::Connected)
             .count();
-        let count = if shown == total { total.to_string() } else { format!("{shown} / {total}") };
+        let mut summary = if shown == total { total.to_string() } else { format!("{shown} / {total}") };
+        if online > 0 {
+            summary = format!("{summary} · {}", crate::i18n::fill(&self.model.text("conn.page.onlineCount"), &[("count", &online.to_string())]));
+        }
         let engine = self
             .model
             .connections
@@ -83,164 +113,55 @@ impl Workbench {
             || !self.model.connections.filter_env.is_empty()
             || !self.model.connections.filter_text.trim().is_empty();
         let board_mode = self.model.conn_board_cards;
-        let wide_tools = self.model.viewport_width >= 980;
-        let icon = |id: &'static str, icon: IconName, key: &str, command: &'static str, cx: &mut Context<Self>| {
-            kit::icon_button(id, icon, self.model.text(key), act(command, cx)).small().into_any_element()
-        };
-        let layout_toggle = div()
-            .flex_none()
-            .p(px(Space::XXS))
-            .flex()
-            .items_center()
-            .gap(px(Space::XXS))
-            .rounded(px(Radius::CONTROL))
-            .bg(p.sunken)
-            .border_1()
-            .border_color(p.line_soft)
-            .child(
-                kit::interactive_states(div().id("conn-layout-board"), &p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(self.t("conn.page.layoutBoard"))
-                    .aria_selected(board_mode)
-                    .h(px(m.control_h - Space::SM))
-                    .px(px(Space::MD))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .rounded(px(Radius::CONTROL))
-                    .text_size(px(TypeScale::XS))
-                    .when(board_mode, |this| {
-                        this.bg(p.raised)
-                            .text_color(p.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .shadow_xs()
-                    })
-                    .when(!board_mode, |this| this.text_color(p.text_muted).hover(|s| s.text_color(p.text)))
-                    .child(kit::icon(IconName::LayoutDashboard, kit::IconSize::INLINE, if board_mode { p.accent_text } else { p.text_muted }))
-                    .child(self.t("conn.page.layoutBoard"))
-                    .on_click(act("conn-layout-board", cx)),
-            )
-            .child(
-                kit::interactive_states(div().id("conn-layout-list"), &p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(self.t("conn.page.layoutList"))
-                    .aria_selected(!board_mode)
-                    .h(px(m.control_h - Space::SM))
-                    .px(px(Space::MD))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .rounded(px(Radius::CONTROL))
-                    .text_size(px(TypeScale::XS))
-                    .when(!board_mode, |this| {
-                        this.bg(p.raised)
-                            .text_color(p.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .shadow_xs()
-                    })
-                    .when(board_mode, |this| this.text_color(p.text_muted).hover(|s| s.text_color(p.text)))
-                    .child(kit::icon(IconName::List, kit::IconSize::INLINE, if !board_mode { p.accent_text } else { p.text_muted }))
-                    .child(self.t("conn.page.layoutList"))
-                    .on_click(act("conn-layout-list", cx)),
-            );
-
-        let transfer_menu = self.transfer_dropdown("launcher-transfer-menu", wide_tools, true, &p, cx);
-        let mut secondary: Vec<AnyElement> = if wide_tools {
-            vec![
-                kit::tool_button("launcher-group-new", Some(IconName::FolderPlus), self.t("ui.group.new"), act("group-new", cx)).small().into_any_element(),
-                kit::tool_button("launcher-open-file", Some(IconName::FolderOpen), self.t("shell.command.openFile"), act("open-file", cx)).small().into_any_element(),
-            ]
-        } else {
-            vec![
-                icon("launcher-group-new", IconName::FolderPlus, "ui.group.new", "group-new", cx),
-                icon("launcher-open-file", IconName::FolderOpen, "shell.command.openFile", "open-file", cx),
-            ]
-        };
-        if total == 0 {
-            secondary.push(icon("launcher-tags", IconName::Tag, "conn.page.manageTags", "tags-manage", cx));
-        }
-        secondary.push(transfer_menu);
+        let width = self.model.layout().content_width as f32;
+        // 放得下时次要动作带文字；放不下时只留图标，名称在提示里。
+        let labelled = width >= HEADER_LABELS_MIN_W;
 
         let focus = self.conn_launcher_focus.clone();
-        let compact_search = self.model.viewport_width >= 820;
-        div()
-            .flex_none()
-            .px(px(m.page_pad))
-            .pt(px(m.page_pad_y))
-            .pb(px(Space::MD))
-            .flex()
-            .flex_col()
-            .gap(px(Space::MD))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(p.line)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(Space::MD))
-                    .when(!self.model.tabs.is_empty() && self.model.viewport_width >= 760, |this| {
-                        this.child(kit::tool_button("conn-back", Some(IconName::ArrowLeft), self.t("ui.page.backWorkspace"), act("back-workspace", cx)).small())
-                    })
-                    .child(kit::title(self.t("connections.page.title"), TypeScale::LG, &p))
-                    .child(
-                        div()
-                            .px(px(Space::SM))
-                            .py(px(1.))
-                            .rounded(px(Radius::TAG))
-                            .bg(p.hover)
-                            .text_size(px(TypeScale::XS))
-                            .text_color(p.text_muted)
-                            .child(SharedString::from(count)),
-                    )
-                    .when(online > 0, |this| {
-                        let online_text = crate::i18n::fill(&self.model.text("conn.page.onlineCount"), &[("count", &online.to_string())]);
-                        this.child(
-                            div()
-                                .px(px(Space::SM))
-                                .py(px(1.))
-                                .rounded(px(Radius::TAG))
-                                .bg(p.ok_soft)
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::XS))
-                                .text_size(px(TypeScale::XS))
-                                .text_color(p.ok)
-                                .child(kit::status_dot(p.ok))
-                                .child(SharedString::from(online_text)),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .children(secondary)
-                    .child(self.launcher_action("conn-new", IconName::Plus, self.t("common.newConnection"), Some(&focus), "conn-new-launcher", true, &p, cx)),
-            )
-            .when(total > 0, |this| {
-                let search_box = if compact_search {
-                    div().w(px(280.)).min_w(px(200.))
-                } else {
-                    div().flex_1().min_w(px(180.))
-                }
-                .child(filter.prefix(kit::input_prefix(IconName::Search, 13., p.text_faint)).cleanable(true));
-                this.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(Space::MD))
-                        .child(search_box)
-                        .child(self.filter_button("conn-filter-engine", IconName::Database, SharedString::from(engine), engine_open, "conn-filter-engine", &p, cx))
-                        .when(filtering, |this| {
-                            this.child(kit::tool_button("conn-filter-clear", Some(IconName::X), self.t("connections.filter.clear"), act("conn-filter-clear", cx)).small())
-                        })
-                        .child(div().flex_1())
-                        .child(layout_toggle),
-                )
-                .child(self.tag_chips(&p, cx))
-            })
-            .into_any_element()
+        let mut header = kit::PageHeader::new("conn-header", self.t("connections.page.title"))
+            .width(width)
+            .badge(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).font_features(kit::tabular_figures()).child(SharedString::from(summary)));
+        if !self.model.tabs.is_empty() {
+            header = header.leading(kit::icon_button("conn-back", IconName::ArrowLeft, self.t("ui.page.backWorkspace"), act("back-workspace", cx)).small());
+        }
+        let mut secondary = vec![
+            ("launcher-group-new", IconName::FolderPlus, "ui.group.new", "group-new"),
+            ("launcher-open-file", IconName::FolderOpen, "shell.command.openFile", "open-file"),
+        ];
+        if total == 0 {
+            secondary.push(("launcher-tags", IconName::Tag, "conn.page.manageTags", "tags-manage"));
+        }
+        for (id, icon, key, command) in secondary {
+            header = if labelled {
+                header.action(kit::tool_button(id, Some(icon), self.t(key), act(command, cx)))
+            } else {
+                header.action(kit::icon_button(id, icon, self.t(key), act(command, cx)).small())
+            };
+        }
+        let header = header
+            .action(self.transfer_dropdown("launcher-transfer-menu", labelled, true, &p, cx))
+            .action(self.launcher_action("conn-new", IconName::Plus, self.t("common.newConnection"), Some(&focus), "conn-new-launcher", true, &p, cx));
+        if total == 0 {
+            return header.into_any_element();
+        }
+
+        let mut toolbar = kit::PageToolbar::new("conn-toolbar", self.t("connections.page.title"))
+            .width(width)
+            .start(div().w(px(SEARCH_W)).max_w_full().child(filter.prefix(kit::input_prefix(IconName::Search, 13., p.text_faint)).cleanable(true)))
+            .start(self.filter_button("conn-filter-engine", IconName::Database, SharedString::from(engine), engine_open, "conn-filter-engine", &p, cx))
+            .start(self.tag_chips(&p, cx));
+        if filtering {
+            toolbar = toolbar.start(kit::tool_button("conn-filter-clear", Some(IconName::X), self.t("connections.filter.clear"), act("conn-filter-clear", cx)));
+        }
+        let toolbar = toolbar.end(kit::segmented_sized(
+            vec![
+                ("conn-layout-list".into(), self.t("conn.page.layoutList"), !board_mode, kit::click(act("conn-layout-list", cx))),
+                ("conn-layout-board".into(), self.t("conn.page.layoutBoard"), board_mode, kit::click(act("conn-layout-board", cx))),
+            ],
+            &p,
+            m.control_h,
+        ));
+        div().flex_none().child(header).child(toolbar).into_any_element()
     }
 
     /// 标签条：全部 + 每个标签（带数量）+ 无标签。点一下按它筛选，再点回到全部。
@@ -263,9 +184,11 @@ impl Workbench {
             let dot = tone.as_deref().map(|tone| kit::env_colors(tone, p).0);
             let aria = SharedString::from(format!("{label} {n}"));
             let chip_id = SharedString::from(format!("conn-tag-{}", if id.is_empty() { "all" } else { &id }));
-            let muted_empty = n == 0 && !on && !id.is_empty();
-            let chip = kit::filter_chip(chip_id, label, Some(aria), dot, Some(n), on, p, act(command, cx));
-            bar = bar.child(div().when(muted_empty, |this| this.opacity(0.62)).child(chip));
+            // 没有连接在用的标签筛不出东西，不占位置；它仍在“管理标签”里。
+            if n == 0 && !on && !id.is_empty() {
+                continue;
+            }
+            bar = bar.child(kit::filter_chip(chip_id, label, Some(aria), dot, Some(n), on, p, act(command, cx)));
         }
         bar.child(kit::tool_button("conn-tag-manage", Some(IconName::Settings2), self.t("conn.page.manageTags"), act("tags-manage", cx)).xsmall()).into_any_element()
     }
@@ -337,7 +260,7 @@ impl Workbench {
         let filtering = !self.model.connections.filter_text.trim().is_empty()
             || self.model.connections.filter_engine.is_some()
             || !self.model.connections.filter_env.is_empty();
-        let cards = self.model.conn_board_cards && self.model.viewport_width >= 720;
+        let cards = self.model.conn_board_cards && self.model.layout().content_width >= 480;
         let mut body = div()
             .id("launcher-scroll")
             .flex()
@@ -347,11 +270,30 @@ impl Workbench {
             .h_full()
             .scroll_area_y()
             .scroll_handle(&self.launcher_scroll)
-            .px(px(if cards { m.page_pad } else { m.page_pad - 6. }))
-            .py(px(if cards { 12. } else { 8. }))
-            .gap(px(if cards { 8. } else { 1. }));
+            .px(px(if cards { m.page_pad_for(self.model.layout().content_width as f32) } else { m.page_pad_for(self.model.layout().content_width as f32) - Space::MD }))
+            .pt(px(Space::SM))
+            .pb(px(m.page_pad_y))
+            .gap(px(if cards { Space::MD } else { Space::ZERO }));
         let mut child_count = 0usize;
         let mut selected_child: Option<usize> = None;
+        match self.model.connections.list_state() {
+            ListState::Loading => {
+                self.model.launcher_reveal = false;
+                let spinner = self.spinners.element("launcher-loading", gpui_kit::component::Size::Small, Some(p.accent), cx);
+                return body
+                    .child(div().id("launcher-loading").test_support().p(px(Space::LG)).child(crate::ui::loading::inline_loading(spinner, self.t("connections.list.loading"), &m, &p)))
+                    .into_any_element();
+            }
+            ListState::Failed => {
+                self.model.launcher_reveal = false;
+                let reason = self.model.connections.list_failure.clone().unwrap_or_default();
+                let retry = kit::secondary_button("launcher-list-retry", Some(IconName::RefreshCw), self.t("common.retry"), act("conn-refresh", cx));
+                return body
+                    .child(div().id("launcher-list-failed").test_support().child(kit::error_state_with_action(self.t("connections.list.failed"), SharedString::from(reason), retry, &p)))
+                    .into_any_element();
+            }
+            ListState::Empty | ListState::Rows => {}
+        }
         if self.model.connections.rows.is_empty() {
             self.model.launcher_reveal = false;
             return body
@@ -364,7 +306,7 @@ impl Workbench {
                         .flex_wrap()
                         .items_center()
                         .gap(px(Space::SM))
-                        .child(kit::primary_button("launcher-empty-new", Some(IconName::Plus), self.t("common.newConnection"), act("conn-new-launcher", cx)))
+                        .child(kit::secondary_button("launcher-empty-new", Some(IconName::Plus), self.t("common.newConnection"), act("conn-new-launcher", cx)))
                         .child(self.transfer_dropdown("launcher-empty-import", true, false, &p, cx)),
                     &p,
                 ))
@@ -384,7 +326,7 @@ impl Workbench {
                 div()
                     .id("launcher-connect-retry")
                     .test_support()
-                    .mx(px(if cards { 0. } else { 6. }))
+                    .mx(px(if cards { Space::ZERO } else { Space::MD }))
                     .mb(px(6.))
                     .px(px(10.))
                     .py(px(7.))
@@ -397,7 +339,9 @@ impl Workbench {
                     .child({
                         let reason = self.model.connections.failures.get(&retry.connection_id).cloned().unwrap_or_default();
                         let head = reason.lines().next().unwrap_or_default().to_owned();
-                        let label = if head.is_empty() {
+                        // 右侧详情已经完整写着原因时，这里只报是哪条连接失败。
+                        let explained = wide && self.model.connections.selected.as_deref() == Some(retry.connection_id.as_str());
+                        let label = if head.is_empty() || explained {
                             format!("{} · {name}", self.model.text("connections.status.error"))
                         } else {
                             format!("{} · {name}: {head}", self.model.text("connections.status.error"))
@@ -438,7 +382,7 @@ impl Workbench {
                 .into_any_element();
         }
         if !recent.is_empty() && !filtering && all.len() > recent.len() + 2 {
-            body = body.child(div().px(px(if cards { 0. } else { 6. })).child(super::chrome::section_label(self.t("connections.launcher.recent"), &p)));
+            body = body.child(div().px(px(if cards { Space::ZERO } else { Space::MD })).child(super::chrome::section_label(self.t("connections.launcher.recent"), &p)));
             child_count += 1;
             if cards {
                 body = body.child(self.launcher_card_grid(&recent, &p, cx, "recent"));
@@ -454,7 +398,7 @@ impl Workbench {
         let shown = |id: &str| all.iter().find(|row| row.saved.id == id).cloned();
         if layout.groups.is_empty() {
             if !recent.is_empty() && !filtering && all.len() > recent.len() + 2 {
-                body = body.child(div().px(px(if cards { 0. } else { 6. })).child(super::chrome::section_label(self.t("connections.launcher.all"), &p)));
+                body = body.child(div().px(px(if cards { Space::ZERO } else { Space::MD })).child(super::chrome::section_label(self.t("connections.launcher.all"), &p)));
                 child_count += 1;
             }
             if cards {
@@ -509,8 +453,8 @@ impl Workbench {
                         .gap(px(Space::MD))
                         .rounded(px(Radius::CONTROL))
                         .border_1()
-                        .border_color(p.line_soft)
-                        .bg(p.sunken.opacity(0.45))
+                        .border_dashed()
+                        .border_color(p.line)
                         .drag_over::<super::explorer::ConnectionDrag>(move |style, _, _, _| style.bg(drop_soft).border_color(drop_border))
                         .on_drop::<super::explorer::ConnectionDrag>(move |drag, _, cx| {
                             let connection = drag.connection.clone();
@@ -628,45 +572,8 @@ impl Workbench {
         let open_label = if connected { "conn.page.open" } else { "connections.page.connect" };
         let has_ssh = row.saved.ssh.is_some();
         let has_tls = row.saved.tls.as_ref().is_some_and(|tls| tls.mode != TlsMode::Off);
-        let failed_reason = self.model.connections.failures.get(&id).and_then(|s| s.lines().next()).map(str::to_owned);
 
-        let status_badge: AnyElement = if status == LinkStatus::Disconnected {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(TypeScale::XS))
-                .text_color(p.text_faint)
-                .child(kit::status_dot(dot))
-                .child(self.model.text(state_key))
-                .into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(Radius::TAG))
-                .bg(match status {
-                    LinkStatus::Connected => p.ok_soft,
-                    LinkStatus::Failed => p.danger_soft,
-                    LinkStatus::Connecting => p.accent_soft,
-                    LinkStatus::Disconnected => p.sunken,
-                })
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(TypeScale::XS))
-                .text_color(match status {
-                    LinkStatus::Connected => p.ok,
-                    LinkStatus::Failed => p.danger,
-                    LinkStatus::Connecting => p.accent_text,
-                    LinkStatus::Disconnected => p.text_muted,
-                })
-                .child(kit::status_dot(dot))
-                .child(self.model.text(state_key))
-                .into_any_element()
-        };
+        let status_badge = launcher_status(status, dot, self.t(state_key), p);
 
         let is_mongo = crate::adapters::adapter(row.saved.engine).meta().workbench() == crate::adapters::Workbench::Mongo;
         let secondary_btn = if is_mongo {
@@ -693,9 +600,6 @@ impl Workbench {
         };
 
         let actions = div()
-            .pt(px(Space::MD))
-            .border_t_1()
-            .border_color(p.line_soft)
             .flex()
             .items_center()
             .gap(px(Space::XS))
@@ -713,11 +617,7 @@ impl Workbench {
             .child(secondary_btn)
             .child(div().flex_1())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XXS))
-                    .when(!selected, |this| this.opacity(0.).group_hover(group.clone(), |style| style.opacity(1.)))
+                kit::row_actions(group.clone(), selected)
                     .child(
                         kit::icon_button(
                             SharedString::from(format!("launcher-edit-{prefix}-{id}")),
@@ -744,7 +644,6 @@ impl Workbench {
                     ),
             );
 
-        let env_ribbon = kit::env_accent_bar(super::chrome::env_tone(&row.saved.env, &self.model.env_tags), p);
         kit::row_states(div().id(SharedString::from(row_id)), p)
             .test_support()
             .group(group)
@@ -764,13 +663,8 @@ impl Workbench {
             .gap(px(Space::MD))
             .rounded(px(Radius::PANEL))
             .border_1()
-            .when(selected, |this| this.border_color(p.accent).bg(p.raised).shadow_sm())
-            .when(!selected, |this| {
-                this.border_color(p.line_soft)
-                    .bg(if p.dark { p.surface } else { p.chrome })
-                    .hover(|style| style.border_color(p.line).bg(p.hover))
-            })
-            .children(env_ribbon)
+            .when(selected, |this| this.border_color(p.line).bg(p.selection))
+            .when(!selected, |this| this.border_color(p.line_soft).hover(|style| style.border_color(p.line).bg(p.hover)))
             .child(
                 div()
                     .flex()
@@ -838,19 +732,6 @@ impl Workbench {
                         )
                     }),
             )
-            .when_some(failed_reason, |this, err| {
-                this.child(
-                    div()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(Radius::CONTROL))
-                        .bg(p.danger_soft)
-                        .truncate()
-                        .text_size(px(TypeScale::XS))
-                        .text_color(p.danger)
-                        .child(SharedString::from(err)),
-                )
-            })
             .child(actions)
             .on_mouse_down(
                 MouseButton::Right,
@@ -875,7 +756,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 一行：徽标 / 名称与标签 / 地址 / 状态；悬停或选中时露出“打开”和“更多”。双击打开。
+    /// 一行：徽标 / 名称与标签 / 地址 / 状态；悬停或选中时出现“打开”和“更多”。双击打开。
     fn launcher_row(&mut self, row: &ConnectionRecord, wide: bool, p: &Palette, cx: &mut Context<Self>, prefix: &'static str) -> AnyElement {
         let m = self.metrics();
         let id = row.saved.id.clone();
@@ -894,12 +775,10 @@ impl Workbench {
         let (select_id, menu_id, open_id, more_id) = (id.clone(), id.clone(), id.clone(), id.clone());
         let connected = status == LinkStatus::Connected;
         let open_label = if connected { "conn.page.open" } else { "connections.page.connect" };
-        let actions = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .when(!selected || wide, |this| this.opacity(0.).group_hover(group.clone(), |style| style.opacity(1.)))
+        // 一行放得下就不换行：同样的高度能多看一倍连接。
+        let list_w = self.model.layout().content_width as f32 - if wide { DETAIL_W } else { Space::ZERO };
+        let single = list_w >= ROW_SINGLE_MIN_W;
+        let actions = kit::row_actions(group.clone(), selected)
             .child(
                 kit::tool_button(SharedString::from(format!("launcher-open-{id}")), Some(if connected { IconName::SquareArrowOutUpRight } else { IconName::Plug }), self.model.text(open_label), cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.perform(&format!("connection:{open_id}"), cx);
@@ -922,44 +801,46 @@ impl Workbench {
             .aria_selected(selected)
             .aria_description(SharedString::from(aware.clone()))
             .when(self.model.menu.is_none(), |this| this.tooltip_text(SharedString::from(aware)))
-            // 两行：名称与环境在上，地址在下。名字长、地址长时各自截断，互不挤占。
-            .h(px(m.row_h * 2. + 4.))
-            .px(px(10.))
+            .h(px(if single { m.row_h + Space::XS } else { m.row_h * 2. - Space::XS }))
+            .px(px(Space::MD))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(if single { Space::LG } else { Space::SM }))
             .rounded(px(Radius::CONTROL))
             .when(selected, |this| this.bg(p.selection))
             .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
-            .child(kit::engine_badge(row.saved.engine.as_str(), 28.))
+            .child(kit::engine_badge(row.saved.engine.as_str(), if single { kit::HitArea::INLINE } else { kit::HitArea::CONTROL }))
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
+                    .when(single, |this| this.items_center().gap(px(Space::LG)))
+                    .when(!single, |this| this.flex_col().gap(px(Space::XXS)))
                     .child(
                         div()
                             .min_w_0()
+                            .when(single, |this| this.w(gpui_kit::relative(0.42)).flex_none())
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(Space::MD))
                             .child(div().min_w_0().flex_shrink(1.).truncate().font_weight(FontWeight::MEDIUM).child(SharedString::from(row.saved.name.clone())))
                             .children(self.env_pill(&row.saved.env, p)),
                     )
-                    .child(div().min_w_0().truncate().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(shown_detail))),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(single, |this| this.flex_1())
+                            .truncate()
+                            .text_size(px(TypeScale::SM))
+                            .when(!single, |this| this.text_size(px(TypeScale::XS)))
+                            .text_color(p.text_muted)
+                            .child(SharedString::from(shown_detail)),
+                    ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(kit::status_dot(dot))
-                    .when(status != LinkStatus::Disconnected, |this| this.child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(self.model.text(state_key)))),
-            )
-            .child(actions)
+            // 状态占固定宽度：各行的地址与状态上下对齐，不随文字长短左右挪。
+            .child(div().flex_none().w(px(STATUS_W)).child(launcher_status(status, dot, self.t(state_key), p)))
+            .child(div().flex_none().w(px(ROW_ACTIONS_W)).flex().justify_end().child(actions))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 this.menu_at = event.position;
                 this.model.connections.selected = Some(menu_id.clone());
@@ -982,8 +863,7 @@ impl Workbench {
 
     /// 详情栏：所选连接的身份、状态（含失败原因与一键重试）、常用操作、分组切换与配置摘要。
     fn connection_detail_panel(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let detail_w = if self.model.viewport_width >= 1080 { DETAIL_W_WIDE } else { DETAIL_W };
-        let mut panel = div().id("conn-detail").test_support().flex_none().w(px(detail_w)).h_full().border_l_1().border_color(p.line_soft).bg(p.chrome).scroll_area_y();
+        let mut panel = div().id("conn-detail").test_support().flex_none().w(px(DETAIL_W)).h_full().border_l_1().border_color(p.line_soft).bg(p.surface).scroll_area_y();
         let Some(row) = self.model.connections.selected.as_ref().and_then(|id| self.model.connections.rows.iter().find(|row| &row.saved.id == id)).cloned() else {
             return panel.child(div().p(px(Space::XL)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t("conn.page.pickHint"))).into_any_element();
         };
@@ -996,9 +876,9 @@ impl Workbench {
         let failure_text = failed.then(|| self.model.connections.failures.get(&id).cloned()).flatten().filter(|s| !s.trim().is_empty());
         let open_id = id.clone();
         let primary = if connected {
-            kit::primary_button("conn-detail-open", Some(IconName::SquareArrowOutUpRight), self.t("conn.page.open"), cx.listener(move |this, _: &ClickEvent, _, cx| this.perform(&format!("connection:{open_id}"), cx)))
+            kit::subtle_button("conn-detail-open", Some(IconName::SquareArrowOutUpRight), self.t("conn.page.open"), cx.listener(move |this, _: &ClickEvent, _, cx| this.perform(&format!("connection:{open_id}"), cx)))
         } else {
-            kit::primary_button("conn-detail-open", Some(IconName::Plug), self.t("connections.page.connect"), cx.listener(move |this, _: &ClickEvent, _, cx| this.perform(&format!("connection:{open_id}"), cx)))
+            kit::subtle_button("conn-detail-open", Some(IconName::Plug), self.t("connections.page.connect"), cx.listener(move |this, _: &ClickEvent, _, cx| this.perform(&format!("connection:{open_id}"), cx)))
         };
         let secondary_action = if crate::adapters::adapter(saved.engine).meta().workbench() == crate::adapters::Workbench::Mongo {
             let mongo_id = id.clone();
@@ -1012,36 +892,27 @@ impl Workbench {
         } else {
             kit::secondary_button("conn-detail-query", Some(IconName::SquareTerminal), self.t("conn.page.newQuery"), act("conn-new-query", cx)).small()
         };
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(6.))
-            .child(primary.small())
-            .child(secondary_action);
-        if connected {
-            actions = actions.child(kit::secondary_button("conn-detail-disconnect", Some(IconName::Unplug), self.t("conn.page.disconnect"), act("conn-disconnect", cx)).small());
-        }
+        // 整页的实心主按钮只有页头的“新建连接”；这里打开/连接用浅底强调，新建查询次之，其余是同一排的轻按钮，删除另放到最下面。
+        let actions = div().flex().flex_wrap().gap(px(Space::SM)).child(primary.small()).child(secondary_action);
         let tools = div()
+            .mx(px(-Space::MD))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(2.))
+            .gap(px(Space::XXS))
             .child(kit::tool_button("conn-detail-edit", Some(IconName::Pencil), self.t("conn.page.edit"), act("conn-edit", cx)).xsmall())
             .child(kit::tool_button("conn-detail-test", Some(IconName::Zap), self.t("conn.page.test"), act("conn-test", cx)).xsmall())
             .child(kit::tool_button("conn-detail-duplicate", Some(IconName::Copy), self.t("conn.page.duplicate"), act("conn-duplicate", cx)).xsmall())
-            .child(div().flex_1())
-            .child(kit::icon_button("conn-detail-delete", IconName::Trash, self.t("conn.page.delete"), act("conn-delete", cx)).xsmall());
+            .when(connected, |this| this.child(kit::tool_button("conn-detail-disconnect", Some(IconName::Unplug), self.t("conn.page.disconnect"), act("conn-disconnect", cx)).xsmall()));
 
         let failure_callout = failure_text.map(|reason| {
             let retry_id = id.clone();
             div()
                 .id("conn-detail-failure")
                 .test_support()
-                .p(px(9.))
+                .p(px(Space::MD))
                 .rounded(px(Radius::CONTROL))
                 .bg(p.danger_soft)
-                .border_1()
-                .border_color(p.danger.opacity(0.28))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1056,9 +927,9 @@ impl Workbench {
                                 .id("conn-detail-failure-scroll")
                                 .flex_1()
                                 .min_w_0()
-                                .max_h(px(88.))
+                                .max_h(px(160.))
                                 .scroll_area_y()
-                                .text_size(px(TypeScale::XS))
+                                .text_size(px(TypeScale::SM))
                                 .text_color(p.danger)
                                 .child(SharedString::from(reason)),
                         ),
@@ -1107,7 +978,7 @@ impl Workbench {
                 facts.push(("conn.page.ssh", saved.ssh.as_ref().map(|ssh| format!("{}@{}:{}", ssh.username, ssh.host, ssh.port)).unwrap_or_else(|| none.clone())));
             }
         }
-        let mut table = div().flex().flex_col().gap(px(8.));
+        let mut table = div().flex().flex_col().gap(px(Space::LG));
         for (key, value) in facts {
             let has_value = value != none;
             // 地址、文件、库名、用户名、SSH 都是会被贴到别处的值：点一下就复制，技术值使用等宽字体。
@@ -1119,7 +990,7 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .when(mono_fact, |this| this.font_family(cx.theme().mono_font_family.clone()).text_size(px(TypeScale::XS)))
+                    .when(mono_fact, |this| this.font_family(cx.theme().mono_font_family.clone()).text_size(px(TypeScale::SM)))
                     .text_color(p.text)
                     .child(kit::copyable(
                         SharedString::from(format!("conn-fact-{key}")),
@@ -1143,26 +1014,13 @@ impl Workbench {
                     .child(SharedString::from(value))
                     .into_any_element()
             };
-            table = table.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(px(TypeScale::SM))
-                    .child(div().flex_none().w(px(72.)).text_color(p.text_muted).child(self.t(key)))
-                    .child(value_cell)
-                    .when(address, |this| {
-                        this.child(
-                            kit::icon_button(
-                                "conn-detail-copy-addr",
-                                IconName::Copy,
-                                self.t("conn.page.copyAddress"),
-                                act("conn-copy-address", cx),
-                            )
-                            .xsmall(),
-                        )
-                    }),
-            );
+            table = table.child(kit::detail_field(
+                self.t(key),
+                div().w_full().min_w_0().min_h(px(kit::HitArea::INLINE)).flex().items_center().gap(px(Space::SM)).text_size(px(TypeScale::SM)).child(value_cell).when(address, |this| {
+                    this.child(kit::icon_button("conn-detail-copy-addr", IconName::Copy, self.t("conn.page.copyAddress"), act("conn-copy-address", cx)).xsmall())
+                }),
+                p,
+            ));
         }
 
         let current_group_id = self.model.group_of(&id).map(str::to_owned);
@@ -1247,13 +1105,10 @@ impl Workbench {
                 })
                 .into_any_element()
         };
-        table = table.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .text_size(px(TypeScale::SM))
-                .child(div().flex_none().w(px(72.)).text_color(p.text_muted).child(self.t("conn.page.group")))
+        let line = || div().w_full().min_w_0().min_h(px(kit::HitArea::INLINE)).flex().items_center().gap(px(Space::SM)).text_size(px(TypeScale::SM));
+        table = table.child(kit::detail_field(
+            self.t("conn.page.group"),
+            line()
                 .child(
                     div()
                         .id("conn-fact-conn.page.group")
@@ -1264,88 +1119,69 @@ impl Workbench {
                         .child(SharedString::from(group_name)),
                 )
                 .child(group_action),
-        );
+            p,
+        ));
+        let tag = match self.env_pill(&saved.env, p) {
+            Some(tag) => tag,
+            None => div().text_color(p.text_faint).child(none.clone()).into_any_element(),
+        };
+        table = table.child(kit::detail_field(
+            self.t("conn.page.tag"),
+            line().child(tag).child(div().flex_1()).child(kit::tool_button("conn-detail-tags", None, self.t("conn.page.manageTags"), act("tags-manage", cx)).xsmall()),
+            p,
+        ));
 
-        let tag = self.env_pill(&saved.env, p);
-        table = table.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .text_size(px(TypeScale::SM))
-                .child(div().flex_none().w(px(72.)).text_color(p.text_muted).child(self.t("conn.page.tag")))
-                .child(match tag {
-                    Some(tag) => tag,
-                    None => div().text_color(p.text_faint).child(none.clone()).into_any_element(),
-                })
-                .child(div().flex_1())
-                .child(kit::tool_button("conn-detail-tags", None, self.t("conn.page.manageTags"), act("tags-manage", cx)).xsmall()),
-        );
-
-        let detail_env_ribbon = kit::env_accent_bar(super::chrome::env_tone(&saved.env, &self.model.env_tags), p);
         panel = panel.child(
             div()
-                .relative()
+                .px(px(Space::XL))
+                .pt(px(Space::LG))
+                .pb(px(Space::XL))
                 .flex()
                 .flex_col()
-                .children(detail_env_ribbon)
+                .gap(px(Space::XL))
                 .child(
                     div()
-                        .p(px(Space::XL))
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap(px(Space::LG))
-                        .border_b_1()
-                        .border_color(p.line_soft)
+                        .child(kit::engine_badge(saved.engine.as_str(), kit::HitArea::CONTROL))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
-                                .gap(px(Space::LG))
-                                .child(kit::engine_badge(saved.engine.as_str(), 36.))
+                                .flex_col()
+                                .gap(px(Space::XXS))
+                                .child(div().flex().font_weight(FontWeight::SEMIBOLD).text_size(px(TypeScale::MD)).child(kit::copyable(
+                                    "conn-detail-name",
+                                    saved.name.clone(),
+                                    SharedString::from(saved.name.clone()),
+                                    self.model.text("ui.copy.name"),
+                                    p,
+                                    window,
+                                    cx,
+                                )))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
                                         .flex()
-                                        .flex_col()
-                                        .gap(px(Space::XS))
-                                        .child(div().flex().font_weight(FontWeight::SEMIBOLD).text_size(px(TypeScale::LG)).child(kit::copyable(
-                                            "conn-detail-name",
-                                            saved.name.clone(),
-                                            SharedString::from(saved.name.clone()),
-                                            self.model.text("ui.copy.name"),
-                                            p,
-                                            window,
-                                            cx,
-                                        )))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(Space::SM))
-                                                .text_size(px(TypeScale::XS))
-                                                .text_color(if failed { p.danger } else { p.text_muted })
-                                                .child(kit::status_dot(dot))
-                                                .child(self.model.text(state_key)),
-                                        ),
+                                        .items_center()
+                                        .gap(px(Space::SM))
+                                        .text_size(px(TypeScale::XS))
+                                        .text_color(if failed { p.danger } else { p.text_muted })
+                                        .child(kit::status_dot(dot))
+                                        .child(self.model.text(state_key)),
                                 ),
-                        )
-                        .children(failure_callout)
-                        .child(actions)
-                        .child(div().pt(px(Space::XS)).border_t_1().border_color(p.line_soft).child(tools)),
+                        ),
                 )
+                .children(failure_callout)
+                .child(div().flex().flex_col().gap(px(Space::MD)).child(actions).child(tools))
+                .child(table)
                 .child(
                     div()
-                        .p(px(Space::XL))
-                        .flex()
-                        .flex_col()
-                        .gap(px(Space::MD))
-                        .child(kit::eyebrow(self.t("ui.conn.section.connection"), p))
-                        .child(table)
-                        .when(!connected, |this| {
-                            this.child(div().pt(px(Space::XS)).text_size(px(TypeScale::XS)).text_color(p.text_faint).child(self.t("conn.page.openHint")))
-                        }),
+                        .pt(px(Space::LG))
+                        .border_t_1()
+                        .border_color(p.line_soft)
+                        .child(div().mx(px(-Space::MD)).flex().child(kit::tool_button("conn-detail-delete", Some(IconName::Trash), self.t("conn.page.delete"), act("conn-delete", cx)).xsmall())),
                 ),
         );
         panel.into_any_element()

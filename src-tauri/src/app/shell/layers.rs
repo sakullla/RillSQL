@@ -1,9 +1,9 @@
-//! 确认层开着时它独占操作：要先处理完，才能切换标签、换侧、搬动标签或改变导出来源。
-//! 用户的每个入口（快捷键、命令、点击、拖动、键盘走位）都先问这里。后台回执不受影响。
+//! 分屏时，确认层开着就不能换侧、搬动标签或改变导出来源：要先处理完。
+//! 单栏里换标签不受影响，确认留在原来的标签上。
 
 use gpui_kit::{App, Context};
 
-use super::model::{same_item_identity, WorkItemKind};
+use super::model::WorkItemKind;
 use super::split::PaneSide;
 use super::view::Workbench;
 use crate::app::AppPage;
@@ -40,74 +40,58 @@ impl Workbench {
             }
             WorkItemKind::Table => self.table_panes.get(&tab.id).is_some_and(|pane| pane.read(cx).awaiting_commit_confirmation()),
             WorkItemKind::Structure => host.structure.read(cx).has_modal_overlay(),
-            WorkItemKind::Admin => host.admin.read(cx).session.preview_open(),
+            WorkItemKind::Admin => host.admin.read(cx).awaiting_confirmation(),
             WorkItemKind::Redis => host.redis.read(cx).confirm_open(),
             WorkItemKind::Mongo => host.mongo.read(cx).confirm_open(),
             WorkItemKind::Overview => false,
         }
     }
 
-    /// 现在离不开当前标签和当前侧。
+    /// 现在离不开当前侧。同一侧里换标签不受影响：确认留在原来的标签上，标签上有“等待执行确认”。
+    /// 窗口太窄合并成一栏时，页面里的确认只属于它的标签，与单栏一样；盖住整个窗口的仍要先处理。
     fn layer_holds(&self, cx: &App) -> bool {
         let work = matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure);
-        self.window_layer_open(cx) || (work && self.side_layer_open(self.model.side(), cx))
+        self.window_layer_open(cx) || (work && self.model.strips_split() && self.side_layer_open(self.model.side(), cx))
     }
 
-    fn refuse_for_layer(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 把此刻能不能换侧告诉模型。打开对象的路很多，都在模型里到同一处激活标签，由那里拦。
+    /// 命令执行前、整理前后各记一次：确认可能在页面自己的事件里打开或关上。
+    pub(super) fn note_layers(&mut self, cx: &App) {
+        let held = self.model.split_on() && self.layer_holds(cx);
+        self.model.hold_side(held);
+    }
+
+    /// 用户要到某一侧去：已经在那里或换过去了返回 true；被确认层拦下返回 false，什么都不动。
+    pub(super) fn reach_side(&mut self, side: PaneSide, cx: &mut Context<Self>) -> bool {
+        self.note_layers(cx);
+        if self.model.side_refused(side) {
+            cx.notify();
+            return false;
+        }
+        if self.model.split_on() && side != self.model.side() {
+            return self.focus_side(side, cx);
+        }
+        true
+    }
+
+    /// 用户点了一个标签：激活它。被拦下时返回 false。
+    pub(super) fn reach_tab(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        self.note_layers(cx);
+        let reached = self.model.activate_item(id);
+        cx.notify();
+        reached
+    }
+
+    /// 搬动标签会同时改变两侧显示的内容，哪一侧有确认都不行。
+    pub(super) fn may_move_tabs(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.window_layer_open(cx) && !PaneSide::BOTH.into_iter().any(|side| self.side_layer_open(side, cx)) {
+            return true;
+        }
         self.model.close_menu();
         self.model.notice_key = Some("shell.split.layerOpen");
         self.model.notice_detail.clear();
         cx.notify();
         false
-    }
-
-    /// 用户要到某一侧去：已经在那里或换过去了返回 true；被确认层拦下返回 false，什么都不动。
-    pub(super) fn reach_side(&mut self, side: PaneSide, cx: &mut Context<Self>) -> bool {
-        if !self.model.split_on() || side == self.model.side() {
-            return true;
-        }
-        if self.layer_holds(cx) {
-            return self.refuse_for_layer(cx);
-        }
-        self.focus_side(side, cx)
-    }
-
-    /// 用户点了一个标签。
-    pub(super) fn reach_tab(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
-        if self.model.active_tab.as_deref() == Some(id) || !self.layer_holds(cx) {
-            return true;
-        }
-        self.refuse_for_layer(cx)
-    }
-
-    /// 搬动标签会同时改变两侧显示的内容，哪一侧有确认都不行。
-    pub(super) fn may_move_tabs(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.layer_holds(cx) && !PaneSide::BOTH.into_iter().any(|side| self.side_layer_open(side, cx)) {
-            return true;
-        }
-        self.refuse_for_layer(cx)
-    }
-
-    /// 离开当前标签或当前侧的命令被确认层拦下。整理状态时接着执行的后台动作不拦。
-    pub(super) fn command_held(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
-        let leaves = matches!(id, "next-tab" | "prev-tab" | "split-move-tab" | "split-focus-other") || id.starts_with("select-tab-") || self.opens_across(id);
-        if !leaves || self.is_settling() || !self.layer_holds(cx) {
-            return false;
-        }
-        !self.refuse_for_layer(cx)
-    }
-
-    /// 要打开的对象已经在另一侧有标签：执行它就等于换侧。
-    fn opens_across(&self, id: &str) -> bool {
-        const OPENERS: [(&str, WorkItemKind); 4] = [
-            ("open-table:", WorkItemKind::Table),
-            ("open-structure-for:", WorkItemKind::Structure),
-            ("open-redis:", WorkItemKind::Redis),
-            ("open-mongo:", WorkItemKind::Mongo),
-        ];
-        let Some((kind, spec)) = OPENERS.into_iter().find_map(|(prefix, kind)| Some((kind, id.strip_prefix(prefix)?))) else { return false };
-        let side = self.model.side();
-        self.model.split_on() && self.model.tabs.iter().any(|tab| tab.side != side && tab.kind == kind && same_item_identity(kind, tab.spec.as_deref(), spec))
     }
 
     /// 导出面板认的那一侧：面板开着时是打开它的那一侧，之后当前侧怎么变都不影响。

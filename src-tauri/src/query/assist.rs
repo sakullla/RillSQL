@@ -532,8 +532,9 @@ pub fn qualified_name(engine: &str, schema: &str, name: &str) -> String {
     }
 }
 
+/// 对象的取样语句：行数上限按方言写（T-SQL 是 TOP）。只写草稿，不执行。
 pub fn browse_sql(engine: &str, schema: &str, name: &str) -> String {
-    format!("SELECT *\nFROM {}\nLIMIT 100;", qualified_name(engine, schema, name))
+    crate::adapters::sample_select_named(engine, &qualified_name(engine, schema, name), 100)
 }
 
 pub fn expand_star(engine: &str, sql: &str, sources: &[CompletionSource], provider: bool) -> TextResult {

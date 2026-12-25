@@ -433,8 +433,10 @@ impl WorkbenchModel {
                 if secondary {
                     self.open_item(WorkItemKind::Structure, spec);
                 } else {
-                    self.pending_column_focus = Some((spec.clone(), hit.name().to_owned()));
-                    self.open_item(WorkItemKind::Table, spec);
+                    let focus = Some((spec.clone(), hit.name().to_owned()));
+                    if self.open_item(WorkItemKind::Table, spec) {
+                        self.pending_column_focus = focus;
+                    }
                 }
             }
             SearchHit::Object { kind: object_kind, .. } => {
@@ -532,6 +534,7 @@ impl WorkbenchModel {
                     label: hit.name().to_owned(),
                     detail: hit.path(),
                     shortcut: None,
+                    blocked: false,
                 }
             })
             .collect()

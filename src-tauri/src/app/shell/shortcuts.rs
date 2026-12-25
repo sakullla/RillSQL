@@ -424,8 +424,9 @@ impl WorkbenchModel {
                     ),
                     _ => check.target.spec(),
                 };
-                self.open_item(check.kind, spec);
-                self.close_overlay_sidebar();
+                if self.open_item(check.kind, spec) {
+                    self.close_overlay_sidebar();
+                }
             }
             Ok(true) => {}
             Ok(false) => {
@@ -449,7 +450,7 @@ impl WorkbenchModel {
 
     /// 固定命令作用的对象。右键时只认被点的那一行；焦点在侧栏时只看侧栏当前行，
     /// 否则只看活动工作项；没有对象就由调用方说明，不借另一边的目标。
-    fn pin_candidate(&self) -> Option<ObjectTarget> {
+    pub(super) fn pin_candidate(&self) -> Option<ObjectTarget> {
         let from_node = |id: &str| {
             let node = self.nav.node(id).filter(|node| node.kind == NavKind::Object)?;
             node.object().filter(|object| object.opens_data())?;

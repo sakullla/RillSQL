@@ -324,6 +324,9 @@ fn catalog_shape_keeps_the_previous_rules() {
     assert_eq!(qualified_object(Engine::Postgres, "shop", "public", "User"), "public.\"User\"");
     assert_eq!(qualified_object(Engine::Sqlserver, "shop", "", "orders"), "orders");
     assert_eq!(sample_select(Engine::Postgres, "public.orders", 100), "SELECT *\nFROM public.orders\nLIMIT 100;");
+    assert_eq!(sample_select(Engine::Sqlserver, "dbo.orders", 100), "SELECT TOP 100 *\nFROM dbo.orders;", "T-SQL 没有 LIMIT");
+    assert_eq!(crate::query::assist::browse_sql("sqlserver", "dbo", "orders"), "SELECT TOP 100 *\nFROM dbo.orders;", "对象树的另一条生成路径也一样");
+    assert_eq!(crate::query::assist::browse_sql("mysql", "", "orders"), "SELECT *\nFROM orders\nLIMIT 100;");
     assert_eq!(sample_select(Engine::Redis, "k", 5), "SELECT *\nFROM k\nLIMIT 5;");
 }
 

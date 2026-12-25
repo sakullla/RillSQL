@@ -378,8 +378,10 @@ impl Workbench {
                 }
             }
             "split-focus-other" => {
-                let side = self.model.side().other();
-                if !self.focus_side(side, cx) {
+                if self.model.split_on() {
+                    let side = self.model.side().other();
+                    self.reach_side(side, cx);
+                } else {
                     self.model.notice_key = Some("shell.split.single");
                     self.model.notice_detail.clear();
                 }

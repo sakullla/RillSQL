@@ -333,6 +333,24 @@ pub fn command_chord(command: &str) -> Option<&'static str> {
     SHORTCUTS.iter().find(|shortcut| shortcut.command == Some(command)).map(Shortcut::chord).filter(|chord| !chord.is_empty())
 }
 
+/// 命令此刻的组合键，按当前平台写好。没有绑定时为 None：提示里不写键，更不能写出厂键。
+pub fn hint(command: &str) -> Option<String> {
+    hint_with(command, global_overrides().as_deref())
+}
+
+fn hint_with(command: &str, overrides: Option<&Overrides>) -> Option<String> {
+    let shortcut = SHORTCUTS.iter().find(|shortcut| shortcut.command == Some(command))?;
+    Some(chord_with(shortcut, cfg!(target_os = "macos"), overrides)).filter(|chord| !chord.is_empty()).map(display_chord)
+}
+
+/// 文字后面跟上命令的组合键；没有绑定时只有文字。
+pub fn with_hint(text: &str, command: &str) -> String {
+    match hint(command) {
+        Some(chord) => format!("{text} · {chord}"),
+        None => text.to_owned(),
+    }
+}
+
 /// 平台无关记法的组合键转成 gpui 的按键串（每个按法一项）。认不出的按法（如 `↑ ↓`、`Alt+1…9`）不产出。
 pub fn keystrokes(chord: &str, mac: bool) -> Vec<String> {
     chord
@@ -1080,6 +1098,44 @@ pub fn group_for_focus(focus: super::FocusTarget) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 出厂键让给别的命令以后，各处提示都不写键。写死的回退键会让人按下去执行另一条命令。
+    #[test]
+    fn an_unbound_command_shows_no_chord_anywhere() {
+        let mac = cfg!(target_os = "macos");
+        let mut taken = Overrides::default();
+        for (owner, chord) in [("toggle-results", "Mod+K"), ("next-tab", "Mod+Shift+F"), ("prev-tab", "Mod+B")] {
+            taken.set(owner, chord, mac);
+        }
+        // 只用纯函数：进程内的绑定表由并行的用例共用，不在这里改。
+        for command in ["command-palette", "format", "sidebar"] {
+            assert_eq!(hint_with(command, Some(&taken)), None, "{command}");
+        }
+        assert_eq!(hint_with("toggle-results", Some(&taken)).as_deref(), Some(display_chord("Mod+K").as_str()));
+        assert_eq!(hint_with("command-palette", None).as_deref(), Some(display_chord("Mod+K").as_str()));
+
+        fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, found);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") || path.ends_with("keymap.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, line) in text.lines().enumerate() {
+                    if line.contains("command_chord(") && (line.contains("unwrap_or(") || line.contains(".or(")) {
+                        found.push(format!("{}:{}", path.display(), at + 1));
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app"), &mut found);
+        assert!(found.is_empty(), "没有绑定时回退到写死的键：{found:?}");
+    }
 
     #[test]
     fn every_registered_binding_parses_and_belongs_to_a_listed_shortcut() {

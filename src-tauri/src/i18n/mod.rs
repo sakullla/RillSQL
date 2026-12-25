@@ -469,6 +469,8 @@ dict! {
     "connections.editor.test.wait" => "第一次连接这台 SSH 跳板机，需要先确认它的身份", "First connection to this SSH jump host; confirm its identity first";
     "connections.editor.test.failed" => "连接失败", "Connection failed";
     "connections.status.connected" => "已连接", "Connected";
+    "connections.list.loading" => "正在读取连接…", "Loading connections…";
+    "connections.list.failed" => "连接清单读取失败", "Could not load connections";
     "connections.status.error" => "连接失败", "Connection failed";
     "connections.deleteDialog.title" => "删除这条连接配置？", "Delete this connection configuration?";
     "connections.deleteDialog.titleNamed" => "删除连接配置“{name}”？", "Delete the connection “{name}”?";
@@ -535,7 +537,7 @@ dict! {
     "catalog.overview.filtered" => "{shown} / {count} 项", "{shown} of {count} items";
     "catalog.overview.filter" => "按名称或注释过滤", "Filter by name or comment";
     "catalog.overview.refresh" => "刷新概览", "Refresh overview";
-    "catalog.overview.statsCached" => "行数、大小与更新时间取自数据库统计，可能滞后", "Rows, sizes and update times come from database statistics and may lag";
+    "catalog.overview.statsCached" => "取自数据库统计，可能滞后", "From database statistics; may lag";
     "catalog.overview.statsMissing" => "统计缺失，只显示名称", "Statistics unavailable, showing names only";
     "catalog.overview.statsUnsupported" => "这个引擎不提供这一层的统计", "This engine has no statistics for this level";
     "catalog.overview.loading" => "正在读取概览…", "Loading overview…";
@@ -543,6 +545,7 @@ dict! {
     "catalog.overview.failed" => "概览读取失败", "Could not load the overview";
     "catalog.overview.connectFailed" => "连接失败", "Connection failed";
     "catalog.overview.empty" => "这里还没有对象", "Nothing here yet";
+    "catalog.overview.emptyHint" => "新建对象后刷新即可看到。", "Refresh after creating an object to see it here.";
     "catalog.overview.noMatch" => "没有匹配的对象", "No matching objects";
     "catalog.overview.open" => "打开概览", "Open overview";
     "catalog.tree.viewStructure" => "查看结构", "View structure";
@@ -1523,6 +1526,9 @@ dict! {
     "ui.compare.changed" => "列差异", "Column changes";
     "shell.command.openExchange" => "导入 / 导出", "Import / export";
     "shell.paletteGroup.queryResult" => "当前查询结果", "Current query result";
+    "shell.palette.needQuery" => "先打开一个查询标签", "Open a query tab first";
+    "shell.palette.needTab" => "先打开一个标签", "Open a tab first";
+    "shell.palette.needSplit" => "现在没有分屏", "The view is not split";
     "shell.palette.exchange.none" => "当前没有可导入导出的表格或结果；先打开表或执行查询。", "Nothing to import or export yet. Open a table or run a query first.";
     "compare.back" => "返回工作项", "Back to the work item";
     "compare.context.carried" => "已带入当前对象：{path}。", "Carried the current object: {path}.";
@@ -2103,7 +2109,7 @@ dict! {
     "ui.group.members" => "个连接", "connections";
     // 设置页的分区导航、写盘反馈与历史页的读取态。
     "ui.settings.nav" => "设置分区", "Settings sections";
-    "ui.settings.navAppearance" => "外观与编辑器", "Appearance & editor";
+    "ui.settings.navAppearance" => "外观", "Appearance";
     "ui.settings.navData" => "数据读取", "Data reading";
     "ui.settings.navLocal" => "本地数据", "Local data";
     "ui.settings.navEditor" => "编辑器", "Editor";
@@ -2205,7 +2211,6 @@ dict! {
     "history.page.loading" => "正在读取历史…", "Reading history…";
     "history.page.loadingSaved" => "正在读取保存的查询…", "Reading saved queries…";
     "history.page.retryLoad" => "重新读取", "Reload";
-    "history.page.keyboardHint" => "键盘", "Keys";
     "ui.palette.scopeAll" => "全部", "All";
     "ui.palette.clearSearch" => "清除搜索", "Clear search";
     "ui.palette.noMatchHint" => "清除搜索词或切换范围以查看全部条目。", "Clear the search or switch scope to see everything.";

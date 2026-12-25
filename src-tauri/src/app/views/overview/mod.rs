@@ -168,6 +168,16 @@ impl OverviewColumn {
         matches!(self, Self::Tables | Self::Rows | Self::Size)
     }
 
+    /// 值取自数据库统计、可能滞后的列。
+    pub fn from_stats(self) -> bool {
+        matches!(self, Self::Rows | Self::Size | Self::Updated)
+    }
+
+    /// 这些行里至少有一行有值；名称列总要显示。
+    pub fn has_data(self, rows: &[StatRow]) -> bool {
+        self == Self::Name || rows.iter().any(|row| !matches!(self.text(row).as_str(), "" | MISSING))
+    }
+
     /// 列宽权重（名称与注释吃剩余宽度）。
     pub fn width(self) -> f32 {
         match self {

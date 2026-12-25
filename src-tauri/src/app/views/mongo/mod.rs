@@ -1652,7 +1652,7 @@ impl MongoPane {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(kit::kbd(kit::shortcut(crate::app::keymap::command_chord("sidebar").unwrap_or("Mod+B")), p))
+                    .children(crate::app::keymap::hint("sidebar").map(|chord| kit::kbd(chord, p)))
                     .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.text("shell.command.toggleSidebar"))),
                 p,
             )

@@ -26,6 +26,10 @@ impl SqlSyntax for SqlserverSyntax {
         format!("SELECT TOP {limit} * FROM {table};")
     }
 
+    fn sample_select(&self, table: &str, limit: usize) -> String {
+        format!("SELECT TOP {limit} *\nFROM {table};")
+    }
+
     /// `[ALL | DISTINCT] [TOP n | TOP (表达式) [PERCENT] [WITH TIES]]`。
     fn skip_select_modifiers<'a>(&self, list: &'a str) -> &'a str {
         let rest = skip_words(list, &["ALL", "DISTINCT"]);

@@ -153,6 +153,8 @@ pub struct ConnectionPage {
     pub recent_ids: Vec<String>,
     /// 连接清单至少成功读到过一次。之前不能断言“某条连接已不存在”。
     pub loaded: bool,
+    /// 最近一次读取连接清单失败的原因；读到清单后清掉。
+    pub list_failure: Option<String>,
     /// 每条连接最近一次连接失败的原因。状态栏的提示会被下一条消息覆盖，
     /// 这里按连接留住，资源管理器在失败的连接下面直接写出原因。连上后清掉。
     pub failures: BTreeMap<String, String>,
@@ -182,7 +184,28 @@ pub fn credential_failure(report: &TestReport) -> Option<bool> {
 }
 
 
+/// 没有行可显示时，连接清单处在哪种状态：正在读、读取失败、确实没有连接。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListState {
+    Loading,
+    Failed,
+    Empty,
+    Rows,
+}
+
 impl ConnectionPage {
+    pub fn list_state(&self) -> ListState {
+        if !self.rows.is_empty() {
+            ListState::Rows
+        } else if self.list_failure.is_some() {
+            ListState::Failed
+        } else if self.loaded {
+            ListState::Empty
+        } else {
+            ListState::Loading
+        }
+    }
+
     pub fn begin(&mut self, tasks: &TaskBoard) -> TaskToken {
         tasks.supersede(OWNER);
         tasks.begin(OWNER)
@@ -193,6 +216,7 @@ impl ConnectionPage {
             TaskOutcome::Current { value, .. } => {
                 self.rows = value;
                 self.loaded = true;
+                self.list_failure = None;
                 true
             }
             TaskOutcome::Stale { .. } | TaskOutcome::Cancelled { .. } => false,

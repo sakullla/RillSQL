@@ -584,17 +584,14 @@ impl Workbench {
         self.object_editor.read(cx).is_open()
     }
 
-    pub(super) fn is_settling(&self) -> bool {
-        self.settling
-    }
-
     /// 导出面板的来源标签。
     pub(super) fn exchange_origin(&self) -> Option<&str> {
         self.exchange_item.as_deref()
     }
 
     pub(super) fn perform_command(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.command_held(id, cx) || self.split_command(id, cx) {
+        self.note_layers(cx);
+        if self.split_command(id, cx) {
             return;
         }
         if id == "explorer-search" {
@@ -1062,8 +1059,10 @@ impl Workbench {
         match &source {
             JumpSource::Tab(id) if self.model.side_of(id).is_none() => return,
             JumpSource::Tab(id) => {
-                if self.model.active_tab.as_deref() != Some(id.as_str()) {
-                    let _ = self.model.activate_item(id);
+                self.note_layers(cx);
+                if self.model.active_tab.as_deref() != Some(id.as_str()) && !self.model.activate_item(id) {
+                    cx.notify();
+                    return;
                 }
             }
             JumpSource::Host(host) => {
@@ -1075,7 +1074,10 @@ impl Workbench {
         match jump {
             GridJump::Open(navigation) => {
                 let Some(origin) = self.model.active_tab().map(|tab| JumpOrigin { tab: tab.id.clone(), label: tab.title.clone() }) else { return };
-                self.model.open_item(WorkItemKind::Table, navigation.spec());
+                if !self.model.open_item(WorkItemKind::Table, navigation.spec()) {
+                    cx.notify();
+                    return;
+                }
                 let Some(tab) = self.model.active_tab.clone() else { return };
                 match self.table_panes.get(&tab).cloned() {
                     Some(pane) => pane.update(cx, |pane, cx| pane.show_reference(navigation.keys, origin, cx)),
@@ -1084,9 +1086,10 @@ impl Workbench {
                 }
             }
             GridJump::Back(tab) => {
-                let _ = self.model.activate_item(&tab);
-                if let Some(pane) = self.active_table_pane(cx) {
-                    pane.update(cx, |pane, _| pane.request_focus());
+                if self.model.activate_item(&tab) {
+                    if let Some(pane) = self.active_table_pane(cx) {
+                        pane.update(cx, |pane, _| pane.request_focus());
+                    }
                 }
             }
         }
@@ -2855,8 +2858,10 @@ impl Workbench {
                         }
                         continue;
                     }
-                    if self.model.active_tab.as_deref() != Some(origin.work_item.as_str()) {
-                        let _ = self.model.activate_item(&origin.work_item);
+                    // 回不到发起的标签就不执行：否则会落到眼前这个标签上。
+                    let there = self.model.active_tab.as_deref() == Some(origin.work_item.as_str());
+                    if !there && self.model.side_of(&origin.work_item).is_some() && !self.model.activate_item(&origin.work_item) {
+                        continue;
                     }
                 }
             }
@@ -4741,7 +4746,9 @@ impl Workbench {
             return;
         }
         self.settling = true;
+        self.note_layers(cx);
         self.settle_body(cx);
+        self.note_layers(cx);
         self.settling = false;
     }
 
