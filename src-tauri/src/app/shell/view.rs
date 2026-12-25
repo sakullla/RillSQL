@@ -550,8 +550,10 @@ impl Workbench {
     /// 编辑器里改成功（或删掉）一个对象后刷新对象树：树里的条目要跟服务器一致。
     fn consume_object_editor(&mut self, cx: &mut Context<Self>) {
         // 管理页的事件行要改整份定义：先取走它的请求，再由同一个编辑器打开。
-        if let Some(request) = self.admin().update(cx, |pane, _| pane.take_object_editor_request()) {
-            self.object_editor.update(cx, |pane, cx| pane.open_request(request, cx));
+        for host in &self.hosts {
+            if let Some(request) = host.admin.update(cx, |pane, _| pane.take_object_editor_request()) {
+                self.object_editor.update(cx, |pane, cx| pane.open_request(request, cx));
+            }
         }
         let Some((connection, database, _kind, name)) = self.object_editor.update(cx, |pane, _| pane.take_changed()) else { return };
         self.model.request_nav_refresh(Some(connection));
@@ -578,8 +580,21 @@ impl Workbench {
         }
     }
 
+    pub(super) fn object_editor_open(&self, cx: &App) -> bool {
+        self.object_editor.read(cx).is_open()
+    }
+
+    pub(super) fn is_settling(&self) -> bool {
+        self.settling
+    }
+
+    /// 导出面板的来源标签。
+    pub(super) fn exchange_origin(&self) -> Option<&str> {
+        self.exchange_item.as_deref()
+    }
+
     pub(super) fn perform_command(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.split_command(id, cx) {
+        if self.command_held(id, cx) || self.split_command(id, cx) {
             return;
         }
         if id == "explorer-search" {
@@ -793,6 +808,11 @@ impl Workbench {
             return;
         }
         if id == "open-exchange" || id.starts_with("exchange-") {
+            let side = self.exchange_side();
+            if side != self.model.side() {
+                self.at_side(side, |this| this.perform_command(id, cx));
+                return;
+            }
             if self.model.close_prompt.is_some() {
                 let _ = self.model.dispatch(id);
                 cx.notify();
@@ -1046,7 +1066,11 @@ impl Workbench {
                     let _ = self.model.activate_item(id);
                 }
             }
-            JumpSource::Host(host) => self.focus_host(*host, cx),
+            JumpSource::Host(host) => {
+                if !self.focus_host(*host, cx) {
+                    return;
+                }
+            }
         }
         match jump {
             GridJump::Open(navigation) => {
@@ -3525,8 +3549,7 @@ impl Workbench {
                             this.schedule_auto_update(cx);
                             this.model.restore_session(&startup.state.session);
                             this.model.column_templates = startup.state.column_templates.clone();
-                            let templates = startup.state.column_templates.clone();
-                            this.structure().update(cx, |pane, _| pane.set_templates(templates));
+                            this.share_templates(cx);
                             if let Some(key) = startup.warning_key {
                                 this.model.notice_key = Some(key);
                                 this.model.startup_warning = Some(startup.warning_detail);
@@ -4097,6 +4120,10 @@ impl Workbench {
     }
 
     fn refresh_exchange_data(&mut self, cx: &mut Context<Self>, include_rows: bool) {
+        self.at_side(self.exchange_side(), |this| this.refresh_exchange_side(cx, include_rows));
+    }
+
+    fn refresh_exchange_side(&mut self, cx: &mut Context<Self>, include_rows: bool) {
         self.sync_exchange_selection();
         let stamp = match self.exchange_kind {
             ExchangeSourceKind::Query => ExchangeStamp::Query(self.exchange_item.clone(), include_rows, self.query().read(cx).exchange_stamp()),

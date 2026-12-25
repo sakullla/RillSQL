@@ -271,7 +271,7 @@ pub struct QueryPane {
     split_axis: HashMap<String, SplitAxis>,
     split_ratios: HashMap<String, f32>,
     split_dragging: bool,
-    /// 观察结果网格的选区统计变化，驱动外壳状态栏实时更新。
+    /// 观察结果网格的选区统计、暂存与写入状态，驱动外壳状态栏与标签实时更新。
     _grid_watch: gpui_kit::Subscription,
     /// 外壳同步过来的环境标签目录，用于将连接环境 ID 解析为语义色调与展示标签。
     /// 公开设置：编辑器字号/配色、查询读取行数、预览上限、对象上限、空值文本。
@@ -289,9 +289,7 @@ pub struct QueryPane {
     marks_seen: HashMap<String, u64>,
     /// 正在重命名的固定结果页签。
     pin_rename: Option<PinRename>,
-    /// 执行计划视图：用户在本会话里选过的视图（画布 / 列表 / 原始），没选过时按节点数取默认；
-    /// 选择跨结果保留。树上选中的节点（前序下标）由画布与列表共享。
-    plan_mode: Option<plan_view::PlanMode>,
+    /// 执行计划树上选中的节点（前序下标），由画布与列表共享。
     plan_selected: usize,
     /// 计划画布的缩放与平移。
     plan_canvas: plan_canvas::CanvasState,
@@ -735,7 +733,6 @@ impl QueryPane {
     pub fn new(services: Arc<AppServices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| GridPane::new(Arc::clone(&services), window, cx));
         // 上次选的计划视图（画布 / 列表 / 原始）：跨会话记住。
-        let remembered_plan_mode = services.state.ui_prefs().get().plan_view.as_deref().and_then(plan_view::PlanMode::parse);
         let weak = cx.entity().downgrade();
         let target_tab_sub = cx.intercept_keystrokes(move |event, window, cx| {
             let key = event.keystroke.key.as_str();
@@ -788,10 +785,12 @@ impl QueryPane {
                 }
             }
         });
-        let last_stats = std::cell::Cell::new(None::<SelectionStats>);
+        let last_seen = std::cell::Cell::new((None::<SelectionStats>, false, false));
         let grid_watch = cx.observe(&grid, move |_, grid, cx| {
-            let stats = grid.read(cx).selection_stats();
-            if last_stats.replace(stats) != stats {
+            let grid = grid.read(cx);
+            // 写入开始、写完与暂存变化也要转告：标签上的未提交、正在写入靠它更新，不等用户再动一下。
+            let seen = (grid.selection_stats(), grid.committing(), grid.uncommitted());
+            if last_seen.replace(seen) != seen {
                 cx.notify();
             }
         });
@@ -882,7 +881,6 @@ impl QueryPane {
             definition_sink: None,
             marks_seen: HashMap::new(),
             pin_rename: None,
-            plan_mode: remembered_plan_mode,
             plan_selected: 0,
             plan_canvas: plan_canvas::CanvasState::default(),
             plan_focus: cx.focus_handle().tab_stop(true),
@@ -1425,6 +1423,11 @@ impl QueryPane {
         self.grid.read(cx).writable()
     }
 
+    /// 结果里的修改正在等用户确认写入；已经确认、正在写入时不算。
+    pub fn awaiting_commit_confirmation(&self, cx: &App) -> bool {
+        self.grid.read(cx).awaiting_commit_confirmation()
+    }
+
     pub fn grid_command(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
         self.grid.update(cx, |grid, cx| grid.command(id, cx))
     }
@@ -1573,7 +1576,6 @@ impl QueryPane {
         // 执行计划视图：切换计划树 / 原始结果、选中计划节点。只改视图状态。
         // 建议跳转、鼠标点节点和树内方向键都只改 plan_selected 这一份选中，并把它滚进视口。
         if let Some(mode) = id.strip_prefix("plan-view:").and_then(plan_view::PlanMode::parse) {
-            self.plan_mode = Some(mode);
             let store = Arc::clone(self.services.state.ui_prefs());
             if let Some((revision, bytes)) = store.update(|prefs| prefs.plan_view = Some(mode.id().to_owned())) {
                 runtime().spawn_blocking(move || {
@@ -3470,7 +3472,9 @@ impl QueryPane {
 
     /// 当前生效的计划视图：会话里选过就用选择，否则多节点画布、单节点列表。
     fn plan_mode_now(&self) -> plan_view::PlanMode {
-        plan_view::PlanMode::resolve(self.plan_mode, self.plan_len)
+        // 选过的视图只在界面偏好里有一份：分屏两侧与重启后都用同一个；没选过时按节点数取默认。
+        let chosen = self.services.state.ui_prefs().get().plan_view.as_deref().and_then(plan_view::PlanMode::parse);
+        plan_view::PlanMode::resolve(chosen, self.plan_len)
     }
 
     /// 计划入口：预估只看不执行；实际执行分析由适配器给出实际分析语句。
@@ -4315,8 +4319,7 @@ impl QueryPane {
                 self.show_diagnostic_page(page, cx);
             }
         }
-        if self.focus_diagnostic {
-            self.focus_diagnostic = false;
+        if std::mem::take(&mut self.focus_diagnostic) && !self.background {
             self.focus_editor = false;
             window.focus(&self.diagnostic_focus, cx);
         }
@@ -5626,7 +5629,8 @@ impl QueryPane {
             self.risk_flash = false;
             return None;
         };
-        if !self.risk_focused {
+        // 确认在另一侧冒出来时先不拿键盘，用户过去以后再给它。
+        if !self.risk_focused && !self.background {
             self.risk_focused = true;
             window.focus(&self.risk_focus, cx);
         }

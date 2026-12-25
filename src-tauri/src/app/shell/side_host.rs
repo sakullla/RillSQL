@@ -64,7 +64,7 @@ impl SideHost {
             query,
             structure,
             admin: cx.new(|_| AdminPane::new(Arc::clone(services))),
-            redis: cx.new(|_| RedisPane::new(Arc::clone(services))),
+            redis: Self::build_redis(services, cx),
             mongo: cx.new(|_| MongoPane::new(Arc::clone(services))),
             applied_tool: None,
             applied_redis: None,
@@ -84,8 +84,9 @@ impl SideHost {
         let export: crate::app::views::grid::ActionSink = Arc::new(move |cx: &mut App| {
             if let Some(owner) = export_owner.upgrade() {
                 owner.update(cx, |view, cx| {
-                    view.focus_host(slot, cx);
-                    view.perform("open-exchange", cx);
+                    if view.focus_host(slot, cx) {
+                        view.perform("open-exchange", cx);
+                    }
                 });
             }
         });
@@ -100,8 +101,9 @@ impl SideHost {
             pane.set_definition_sink(std::rc::Rc::new(move |link: crate::ui::ObjectLink, cx: &mut App| {
                 if let Some(owner) = definition_owner.upgrade() {
                     owner.update(cx, |view, cx| {
-                        view.focus_host(slot, cx);
-                        view.go_to_definition(link, cx);
+                        if view.focus_host(slot, cx) {
+                            view.go_to_definition(link, cx);
+                        }
                     });
                 }
             }));
@@ -120,15 +122,18 @@ impl SideHost {
             pane.set_data_sink(Arc::new(move |cx: &mut App| {
                 if let Some(owner) = data_owner.upgrade() {
                     owner.update(cx, |view, cx| {
-                        view.focus_structure(host, cx);
-                        view.perform("switch-to-data", cx);
+                        if view.focus_structure(host, cx) {
+                            view.perform("switch-to-data", cx);
+                        }
                     });
                 }
             }));
             pane.set_query_sink(Arc::new(move |target: GridTarget, sql: String, cx: &mut App| {
                 if let Some(owner) = struct_query_owner.upgrade() {
                     owner.update(cx, |view, cx| {
-                        view.focus_structure(host, cx);
+                        if !view.focus_structure(host, cx) {
+                            return;
+                        }
                         view.model.open_bound_query(
                             sql,
                             (!target.connection_id.is_empty()).then_some(target.connection_id),
@@ -145,18 +150,27 @@ impl SideHost {
                 }
             }));
             let templates_owner = struct_nav_owner.clone();
-            pane.set_templates_sink(Arc::new(move |templates: crate::ddl::templates::TemplateStore, cx: &mut App| {
+            pane.set_templates_sink(Arc::new(move |change: crate::ddl::templates::TemplateChange, cx: &mut App| {
                 if let Some(owner) = templates_owner.upgrade() {
                     owner.update(cx, |view, cx| {
-                        view.model.column_templates = templates;
+                        view.model.column_templates.apply(change);
                         view.persist_if_needed(cx);
                     });
                 }
+                // 发出改动的结构页还在更新中，等它结束再把结果发给两侧。
+                let owner = templates_owner.clone();
+                cx.defer(move |cx| {
+                    if let Some(owner) = owner.upgrade() {
+                        owner.update(cx, |view, cx| view.share_templates(cx));
+                    }
+                });
             }));
             pane.set_structure_nav_sink(Arc::new(move |target: GridTarget, cx: &mut App| {
                 if let Some(owner) = struct_nav_owner.upgrade() {
                     owner.update(cx, |view, cx| {
-                        view.focus_structure(host, cx);
+                        if !view.focus_structure(host, cx) {
+                            return;
+                        }
                         let spec = ObjectTarget::new(
                             target.connection_id,
                             target.connection_name,
@@ -174,6 +188,26 @@ impl SideHost {
             pane
         });
         structure
+    }
+
+    /// 键空间偏好按连接保存：两侧开着同一条连接时，一侧改了另一侧马上用同一份，之后再存也不会带回旧值。
+    fn build_redis(services: &Arc<AppServices>, cx: &mut Context<Workbench>) -> Entity<RedisPane> {
+        let owner = cx.entity().downgrade();
+        cx.new(|pane_cx| {
+            let origin = pane_cx.entity_id();
+            let mut pane = RedisPane::new(Arc::clone(services));
+            pane.set_prefs_sink(Arc::new(move |connection: &str, prefs, cx: &mut App| {
+                let (owner, connection) = (owner.clone(), connection.to_owned());
+                cx.defer(move |cx| {
+                    let Some(owner) = owner.upgrade() else { return };
+                    let others: Vec<_> = owner.read(cx).hosts.iter().map(|host| host.redis.clone()).filter(|pane| pane.entity_id() != origin).collect();
+                    for pane in others {
+                        pane.update(cx, |pane, cx| pane.adopt_prefs(&connection, &prefs, cx));
+                    }
+                });
+            }));
+            pane
+        })
     }
 }
 
@@ -288,15 +322,30 @@ impl Workbench {
     }
 
     /// 某套宿主里的动作：它那一侧先成为当前侧，动作随后落在那里。
-    pub(super) fn focus_host(&mut self, host: usize, cx: &mut Context<Self>) {
+    /// 返回 false 时没有换过去（当前侧的确认还没处理），动作不能继续，否则会落到别的一侧。
+    pub(super) fn focus_host(&mut self, host: usize, cx: &mut Context<Self>) -> bool {
         let side = self.model.side_of_host(host);
-        self.focus_side(side, cx);
+        self.reach_side(side, cx)
     }
 
     /// 结构页实体换侧时整个搬走，按实体找它现在在哪一侧。
-    pub(super) fn focus_structure(&mut self, structure: EntityId, cx: &mut Context<Self>) {
-        if let Some(host) = self.hosts.iter().position(|host| host.structure.entity_id() == structure) {
-            self.focus_host(host, cx);
+    pub(super) fn focus_structure(&mut self, structure: EntityId, cx: &mut Context<Self>) -> bool {
+        match self.hosts.iter().position(|host| host.structure.entity_id() == structure) {
+            Some(host) => self.focus_host(host, cx),
+            None => false,
+        }
+    }
+
+    /// 常用字段模板只有外壳这一份：启动读回与每次改动之后发给两侧的结构页。
+    pub(super) fn share_templates(&mut self, cx: &mut Context<Self>) {
+        for host in &self.hosts {
+            if host.structure.read(cx).templates() != &self.model.column_templates {
+                let templates = self.model.column_templates.clone();
+                host.structure.update(cx, |pane, cx| {
+                    pane.set_templates(templates);
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -349,6 +398,9 @@ impl Workbench {
     pub(super) fn move_tab(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         // 执行、提交与编辑状态以各页面此刻的为准。
         self.settle(cx);
+        if !self.may_move_tabs(cx) {
+            return false;
+        }
         let Some(tab) = self.model.tabs.iter().find(|tab| tab.id == id).cloned() else { return false };
         let from = self.model.host_of(tab.side);
         let block = self.model.move_block(id).or_else(|| self.carry_tab(&tab, from, cx).err());
@@ -511,8 +563,11 @@ impl Workbench {
                 self.restore_focus(window, cx);
             }
             cx.notify();
+        } else if across && !self.reach_side(side.other(), cx) {
+            // 当前侧的确认还没处理：键盘送回去。
+            self.side_keyboard = SIDE_KEYBOARD_FRAMES;
+            self.restore_focus(window, cx);
         } else if across {
-            self.focus_side(side.other(), cx);
             self.side_keyboard = 0;
             self.side_seen = side.other();
         }

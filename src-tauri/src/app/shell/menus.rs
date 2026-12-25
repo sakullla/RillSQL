@@ -116,7 +116,7 @@ fn chord_for(id: &'static str) -> Option<&'static str> {
 
 /// 快速打开的行内快捷键：与菜单同源（快捷键注册表），不另编一份。
 pub(super) fn command_chord(id: &str) -> Option<&'static str> {
-    crate::app::keymap::command_chord(id).or_else(|| crate::app::keymap::shortcut(id).map(|shortcut| shortcut.chord()))
+    crate::app::keymap::command_chord(id).or_else(|| crate::app::keymap::shortcut(id).map(|shortcut| shortcut.chord()).filter(|chord| !chord.is_empty()))
 }
 
 /// 连接行菜单的第一项跟着连接状态走：已连接时是“断开连接”，否则是“连接”。

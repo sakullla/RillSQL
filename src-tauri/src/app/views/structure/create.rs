@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::adapters::ddl::{ddl_named, types_named, TableOptionSpec};
 use crate::adapters::registry;
-use crate::ddl::templates::{is_builtin_id, ColumnTemplate, TemplateColumn, TemplateProblem, BUILTIN};
+use crate::ddl::templates::{is_builtin_id, ColumnTemplate, TemplateChange, TemplateColumn, TemplateProblem, BUILTIN};
 use crate::ddl::{DefaultMode, DefaultSpec};
 use crate::i18n::{self, Locale};
 use crate::ui::kit::{self, FieldSpec, Palette, Radius, TypeScale};
@@ -513,9 +513,10 @@ impl StructurePane {
 
     // ---- 模板管理 ----
 
-    fn emit_templates(&self, cx: &mut Context<Self>) {
+    /// 自己这份已经改好，把同一处改动交给外壳保存并发给另一侧。
+    fn emit_templates(&self, change: TemplateChange, cx: &mut Context<Self>) {
         if let Some(sink) = self.templates_sink.clone() {
-            sink(self.templates.clone(), cx);
+            sink(change, cx);
         }
     }
 
@@ -681,13 +682,13 @@ impl StructurePane {
         let Some(draft) = self.template_manager.as_ref().and_then(|manager| manager.draft.clone()) else {
             return Ok(());
         };
-        let result = self.templates.upsert(draft);
+        let result = self.templates.upsert(draft.clone());
         if let Some(manager) = self.template_manager.as_mut() {
             manager.problem = result.err();
             manager.saved = result.is_ok();
         }
         if result.is_ok() {
-            self.emit_templates(cx);
+            self.emit_templates(TemplateChange::Upsert(draft), cx);
         }
         result
     }
@@ -701,20 +702,20 @@ impl StructurePane {
                     manager.saved = false;
                 }
             }
-            self.emit_templates(cx);
+            self.emit_templates(TemplateChange::Remove(id.to_owned()), cx);
         }
     }
 
     pub fn move_template(&mut self, id: &str, delta: isize, cx: &mut Context<Self>) {
         if self.templates.move_by(id, delta) {
-            self.emit_templates(cx);
+            self.emit_templates(TemplateChange::Move { id: id.to_owned(), delta }, cx);
         }
     }
 
     pub fn toggle_builtin_hidden(&mut self, id: &str, cx: &mut Context<Self>) {
         let hidden = self.templates.is_hidden(id);
         self.templates.set_hidden(id, !hidden);
-        self.emit_templates(cx);
+        self.emit_templates(TemplateChange::Hide { id: id.to_owned(), hidden: !hidden }, cx);
     }
 
     /// 常用字段管理面板：左侧模板列表（内置可隐藏，用户模板可排序/删除），右侧编辑所选用户模板。
@@ -878,6 +879,7 @@ impl StructurePane {
         Some(
             div()
                 .id("structure-templates-scrim")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(p.scrim)

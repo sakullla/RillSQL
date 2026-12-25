@@ -221,6 +221,7 @@ dict! {
     "shell.split.editing" => "单元格里的输入还不能保存为修改，改好或按 Esc 放弃后再移动标签。", "The value being edited is not valid yet. Fix it or press Esc, then move the tab.";
     "shell.split.structureDirty" => "另一侧的结构页还有未应用的改动，先应用或放弃再移过去。", "The structure page on the other side has unapplied changes. Apply or discard them first.";
     "shell.split.documentOpen" => "另一侧正在编辑文档，先保存或关闭再移过去。", "A document is being edited on the other side. Save or close it first.";
+    "shell.split.layerOpen" => "先处理当前打开的确认或面板，再切换标签或左右两侧。", "Finish the open confirmation or panel before switching tabs or sides.";
     "shell.split.merged" => "窗口太窄，两侧先合并显示；加宽后会并排。", "The window is too narrow, so both sides are merged. Widen it to see them side by side.";
     "shell.command.toggleSidebar" => "显示 / 隐藏资源管理器", "Show / hide the explorer";
     "shell.command.themeLight" => "切换到浅色主题", "Switch to light theme";
@@ -2155,6 +2156,7 @@ dict! {
     "ui.settings.keyChord" => "新组合键", "New shortcut";
     "ui.settings.keyChordHint" => "写法如 Ctrl+Alt+R；Mod 在 macOS 是 ⌘、其它平台是 Ctrl；多个按法用“ / ”分隔。", "Write it like Ctrl+Alt+R; Mod is ⌘ on macOS and Ctrl elsewhere; separate alternatives with \" / \".";
     "ui.settings.keyChordPlaceholder" => "如 Mod+Alt+R", "e.g. Mod+Alt+R";
+    "ui.settings.keyUnbound" => "未绑定：默认的 {chord} 已用于“{owner}”", "Not bound: the default {chord} is used by \"{owner}\"";
     "ui.settings.keyNotRebindable" => "不可改绑", "Not rebindable";
     "ui.settings.keyOnlyInput" => "由输入框内建处理，改绑会抢走输入。", "Handled inside the text input; rebinding it would take typing away.";
     "ui.settings.keyOnlyTable" => "由表格自己处理按键，改绑会抢走单元格移动与编辑。", "Handled by the grid itself; rebinding it would take cell navigation and editing away.";

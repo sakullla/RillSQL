@@ -1714,7 +1714,13 @@ fn custom_templates_are_managed_saved_and_shared_by_create_and_alter_menus(cx: &
     cx.update(|cx| {
         pane.update(cx, |pane, _| {
             let store_saved = store_saved.clone();
-            pane.set_templates_sink(std::sync::Arc::new(move |templates, _| store_saved.lock().unwrap().push(templates)));
+            pane.set_templates_sink(std::sync::Arc::new(move |change, _| {
+                // 与外壳一样：把交出来的这一处改动套到上一份上。
+                let mut saves = store_saved.lock().unwrap();
+                let mut templates: TemplateStore = saves.last().cloned().unwrap_or_default();
+                assert!(templates.apply(change), "交出来的都是真的改动");
+                saves.push(templates);
+            }));
         })
     });
     // 打开管理面板，新建“审计字段”两字段模板并保存。

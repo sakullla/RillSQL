@@ -26,6 +26,8 @@ mod foreign_jump;
 mod query_focus;
 mod query_workspace;
 mod split;
+mod split_layers;
+mod split_sync;
 mod table_focus;
 
 fn services_at(dir: &std::path::Path) -> Arc<AppServices> {
@@ -15034,17 +15036,24 @@ fn column_templates_restore_on_boot_and_persist_after_edit(cx: &mut gpui_kit::Te
     assert!(restored, "启动时恢复模板并下发给结构页");
 
     // 结构页里新增一个模板：经 sink 交回外壳并写盘。
-    let mut edited = seeded.clone();
-    edited.upsert(audit("操作人")).unwrap();
     let structure = cx.update(|cx| view.read(cx).structure().clone());
-    let edited_for_pane = edited.clone();
-    cx.update(|cx| {
+    let edited = cx.update(|cx| {
         structure.update(cx, |pane, cx| {
-            pane.set_templates(edited_for_pane);
             pane.open_template_manager();
+            pane.new_template();
+            pane.write_draft(8, "操作人".into());
+            pane.write_draft(50_000, "created_user_id".into());
+            pane.write_draft(60_000, "bigint".into());
+            pane.save_template(cx).unwrap();
+            let edited = pane.templates().clone();
             pane.toggle_builtin_hidden("builtin:uuid", cx);
+            edited
         })
     });
+    // 除了生成的 id，新模板与直接构造的一份完全相同，原有的那份不变。
+    let mut wanted = seeded.clone();
+    wanted.upsert(ColumnTemplate { id: edited.custom[1].id.clone(), ..audit("操作人") }).unwrap();
+    assert_eq!(edited, wanted);
     let mut expected = edited.clone();
     expected.set_hidden("builtin:uuid", true);
     let path = services.state.path().to_path_buf();
@@ -18380,6 +18389,72 @@ fn rebinding_block_comment_drops_its_fixed_alias(cx: &mut gpui_kit::TestAppConte
         assert!(action.partial_eq(&crate::app::ToggleBlockComment), "新键解析成了 {}", action.name());
     })
     .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 出厂键被用户早先的改绑占着的命令：设置页、帮助面板与命令面板都看得出它现在没有绑定，
+/// 设置页说明被谁占着；真的按下去执行的是用户改绑的那条。
+#[gpui_kit::test]
+fn a_command_without_a_binding_says_so_in_the_settings(cx: &mut gpui_kit::TestAppContext) {
+    let _interface_locale = InterfaceLocaleGuard::new();
+    let dir = std::env::temp_dir().join(format!("rillsql-shell-unbound-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (window, view) = open_workbench(cx, services_at(&dir), false);
+    let store = crate::state::keybindings::global().expect("应用启动后绑定表已安装");
+    let mut overrides = crate::app::keymap::Overrides::default();
+    for mac in [true, false] {
+        overrides.set("toggle-sidebar", "Mod+\\", mac);
+    }
+    let _memory_only = store.use_memory_only(overrides.clone());
+    cx.update(|cx| crate::app::keymap::apply_with(cx, Some(&overrides)));
+    assert_eq!(crate::app::keymap::command_chord("split-move-tab"), None, "没有绑定就不给出组合键");
+    for locale in ["zh", "en"] {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.perform(&format!("locale-{locale}"), cx);
+                view.perform("settings", cx);
+                view.perform("settings-section-editor", cx);
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let note = window.find("keybinding-unbound-split-move-tab").label().unwrap_or_default().to_owned();
+            let (state, owner) = if locale == "zh" { ("未绑定", "资源管理器") } else { ("Not bound", "explorer") };
+            assert!(note.contains(state) && note.to_lowercase().contains(owner), "{locale}: {note}");
+            assert!(window.try_find("keybinding-unbound-split-focus-other").is_none(), "有绑定的不标");
+            assert!(window.try_find("keybinding-unbound-toggle-sidebar").is_none());
+        })
+        .unwrap();
+    }
+    // 写回出厂键：说明被谁占着，不能装作保存成功。
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.perform("keybinding-edit-split-move-tab", cx);
+            assert_eq!(view.model.keybindings.chord(), "", "从没有绑定开始录入");
+            view.model.keybindings.set_chord("Mod+\\".into());
+            view.perform("keybinding-save", cx);
+            assert_eq!(view.model.keybindings.problem, Some(crate::state::KeybindingProblem::ConflictCommand("toggle-sidebar".into())));
+            view.perform("keybinding-cancel", cx);
+            view.perform("activity-workspace", cx);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let open = view.read(cx).model.shell.sidebar_open;
+        window.press("secondary-\\", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).model.shell.sidebar_open, !open, "按下去是用户改绑的命令");
+        view.update(cx, |view, cx| {
+            view.perform("help", cx);
+            view.perform("help-group-all", cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("help-row-split-move-tab").visible());
+        assert!(window.find("help-unbound-split-move-tab").label().unwrap_or_default().contains("Not bound"), "帮助面板同样标出");
+    })
+    .unwrap();
+    // 不把这里的绑定留给同一个应用里的后续用例。
+    cx.update(|cx| crate::app::keymap::apply_with(cx, None));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

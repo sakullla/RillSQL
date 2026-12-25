@@ -218,7 +218,9 @@ impl Workbench {
         for pane in self.table_panes.values() {
             pane.update(cx, |grid, cx| grid.sync_connection_read_only(cx));
         }
-        self.query().update(cx, |pane, cx| pane.sync_grid_read_only(cx));
+        for host in &self.hosts {
+            host.query.update(cx, |pane, cx| pane.sync_grid_read_only(cx));
+        }
     }
 
     /// 当前密度的尺寸指标；绘制只读这一处。
@@ -673,8 +675,12 @@ impl Workbench {
                     // 先换到这一侧，再让里面的控件处理这次按下：命令、菜单与选择都落在点中的这一侧。
                     // 铺在最上面而不是挂在卡片上：页签、遮罩等控件会挡住它们下面的祖先，只有画在它们之上才收得到；
                     // 它自己不挡鼠标，又在菜单、弹层之下，点浮在这一侧上方的别处菜单不会误换侧。
-                    .child(div().absolute().inset_0().capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                        this.focus_side(side, cx);
+                    .child(div().absolute().inset_0().capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                        if !this.reach_side(side, cx) {
+                            // 换不过去时这次按下也不能算数：里面的控件会把动作落到仍是当前侧的那一边。
+                            cx.stop_propagation();
+                            window.prevent_default();
+                        }
                     }))),
             )
             .into_any_element()
@@ -3266,6 +3272,9 @@ impl Workbench {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if !this.reach_tab(&id, cx) {
+                    return;
+                }
                 let _ = this.model.activate_item(&id);
                 // 双击预览标签把它转为固定标签；双击查询标签就地重命名（R14，不触发任何破坏性操作）。
                 if event.click_count() >= 2 {
@@ -3500,7 +3509,7 @@ impl Workbench {
 
     /// 标签列表里选中一项：切到这个标签，查询标签把焦点交回编辑器。
     pub(super) fn pick_tab(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.model.activate_item(id) {
+        if !self.reach_tab(id, cx) || !self.model.activate_item(id) {
             return;
         }
         if self.model.tool == WorkTool::Query {
@@ -8007,6 +8016,7 @@ impl Workbench {
                 let id = shortcut.id;
                 let shown = keymap::display_chord_for(shortcut.chord_for(mac), mac);
                 let rebindable = shortcut.rebindable();
+                let unbound = self.unbound_note(shortcut, mac);
                 let editing = draft_id.as_deref() == Some(id);
                 let mut row = div()
                     .id(SharedString::from(format!("keybinding-row-{id}")))
@@ -8029,11 +8039,12 @@ impl Workbench {
                             .flex_col()
                             .gap(px(Space::XXS))
                             .child(div().font_weight(FontWeight::MEDIUM).child(self.t(shortcut.label_key)))
+                            .children(unbound.clone().map(|note| unbound_text(format!("keybinding-unbound-{id}"), note, p)))
                             .when(!rebindable, |this| {
                                 this.child(div().text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t(keymap::display_only_reason(shortcut))))
                             }),
                     )
-                    .child(kit::kbd(shown, p));
+                    .when(unbound.is_none(), |this| this.child(kit::kbd(shown, p)));
                 if rebindable {
                     row = row.child(
                         div()
@@ -8186,6 +8197,15 @@ impl Workbench {
             );
         }
         column.into_any_element()
+    }
+
+    /// 出厂键让给了用户的改绑、现在没有绑定的命令：说明默认是哪个键、被哪条命令用着。
+    fn unbound_note(&self, shortcut: &crate::app::keymap::Shortcut, mac: bool) -> Option<SharedString> {
+        use crate::app::keymap;
+        let owner = keymap::yielded_to(shortcut, mac, keymap::global_overrides().as_deref())?;
+        let chord = keymap::display_chord_for(shortcut.factory_chord_for(mac), mac);
+        let owner = self.model.text(owner.label_key);
+        Some(i18n::fill(&self.model.text("ui.settings.keyUnbound"), &[("chord", &chord), ("owner", &owner)]).into())
     }
 
     /// 快捷键被拒绝的原因文字：冲突对象在注册表里时换成条目名称，而不是内部 id。
@@ -8678,9 +8698,23 @@ impl Workbench {
                             .into_any_element(),
                         None => div().flex_1().min_w_0().child(label.clone()).into_any_element(),
                     };
-                    let key = match key_hit {
-                        Some((start, end)) => kit::kbd_element(help_hit_text(format!("help-key-match-{}", shortcut.id), &shown, start, end, &p), &p),
-                        None => kit::kbd(shown, &p),
+                    let unbound = self.unbound_note(shortcut, mac);
+                    let name = match unbound.clone() {
+                        Some(note) => div()
+                            .flex_1()
+                            .min_w_0()
+                            .py(px(Space::XS))
+                            .flex()
+                            .flex_col()
+                            .child(div().flex().child(name))
+                            .child(unbound_text(format!("help-unbound-{}", shortcut.id), note, &p))
+                            .into_any_element(),
+                        None => name,
+                    };
+                    let key = match (key_hit, unbound) {
+                        (_, Some(_)) => div().into_any_element(),
+                        (Some((start, end)), None) => kit::kbd_element(help_hit_text(format!("help-key-match-{}", shortcut.id), &shown, start, end, &p), &p),
+                        (None, None) => kit::kbd(shown, &p),
                     };
                     list = list.child(
                         div()
@@ -9832,6 +9866,8 @@ impl Workbench {
             .id("exchange-backdrop")
             .absolute()
             .inset_0()
+            // 点面板外只关面板，不会同时点到下面的标签或另一侧。
+            .occlude()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 entity.update(cx, |this, cx| {
                     this.model.exchange_open = false;
@@ -9904,6 +9940,19 @@ fn highlight_label(id: &str, label: &SharedString, start: usize, end: usize, p: 
                 .child(hit),
         )
         .child(div().flex_1().min_w_0().truncate().child(tail))
+        .into_any_element()
+}
+
+/// 没有绑定的快捷键：写明原因，可换行。
+fn unbound_text(id: String, note: SharedString, p: &Palette) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .aria_label(note.clone())
+        .min_w_0()
+        .text_size(px(TypeScale::SM))
+        .text_color(p.warn)
+        .child(note)
         .into_any_element()
 }
 

@@ -525,7 +525,9 @@ impl QueryPane {
                         let grid = pane.grid.clone();
                         let label = SharedString::from(i18n::text(locale, key));
                         let chord = crate::app::keymap::shortcut(if command == "grid-find-toggle" { "grid-find" } else { command })
-                            .map(|shortcut| SharedString::from(crate::app::keymap::display_chord(shortcut.chord())));
+                            .map(|shortcut| shortcut.chord())
+                            .filter(|chord| !chord.is_empty())
+                            .map(|chord| SharedString::from(crate::app::keymap::display_chord(chord)));
                         menu.item(
                             PopupMenuItem::element(move |_, cx| {
                                 let p = Palette::of(cx);

@@ -2342,6 +2342,9 @@ pub(super) const SPLIT_SCENES: &[(&str, &[&str])] = &[
     ("split-transaction", &["workbench-content"]),
     ("split-redis", &["workbench-content"]),
     ("split-mongo", &["workbench-content"]),
+    ("split-risk", &["workbench-content", "query-act-cancel-risks"]),
+    ("split-shortcut-taken", &["settings-page", "keybinding-unbound-split-move-tab"]),
+    ("split-shortcut-help", &["help-unbound-split-move-tab"]),
 ];
 
 pub(super) fn split_cells() -> [UxCell; 5] {
@@ -3109,6 +3112,14 @@ async fn scene(
             }
         });
     }
+    let taken = name.starts_with("split-shortcut").then(|| {
+        let mut taken = crate::app::keymap::Overrides::default();
+        for mac in [true, false] {
+            taken.set("toggle-results", "Mod+\\", mac);
+        }
+        crate::state::keybindings::global().map(|store| store.use_memory_only(taken))
+    });
+    ensure!(!matches!(taken, Some(None)), "{stem}: 快捷键表没有安装");
     match name {
         "welcome-first-run" => stage.edit(cx, |view, _| {
             view.model.connections.rows.clear();
@@ -3463,6 +3474,23 @@ async fn scene(
                 .then_some(())
                 .ok_or_else(|| format!("{stem}: 没有按宽度并排或合并"))?;
         }
+        // 一侧在等风险确认时想切到另一侧：留在原处，状态栏说明原因。
+        "split-risk" => {
+            stage.open_table(cx, ORDERS_SPEC).await?;
+            stage.edit(cx, |view, cx| open_query(view, cx, "shop-main", "shop-main", "main", "sqlite", "DELETE FROM orders;"));
+            stage.until(cx, "编辑器文本", |view, cx| view.query_editor_text(cx) == "DELETE FROM orders;").await?;
+            stage.act(cx, &["split-move-tab", "run-script"]);
+            stage.until(cx, "风险确认", |view, cx| view.query().read(cx).awaiting_risk_confirmation()).await?;
+            stage.act(cx, &["split-focus-other"]);
+            let held = cx.update(|cx| view.read(cx).model.notice_key == Some("shell.split.layerOpen") && view.read(cx).query().read(cx).awaiting_risk_confirmation());
+            ensure!(held, "{stem}: 确认开着时换了侧");
+        }
+        // 用户早先把新命令的出厂键改绑给了别的命令。
+        "split-shortcut-taken" => {
+            stage.act(cx, &["settings", "settings-section-editor"]);
+            stage.scroll_to(cx, "settings-page", "keybinding-unbound-split-move-tab").await?;
+        }
+        "split-shortcut-help" => stage.act(cx, &["help", "help-group:global"]),
         other => return Err(format!("未知页面场景：{other}")),
     }
     let ids = SCENES.iter().chain(SPLIT_SCENES).find(|(scene, _)| *scene == name).map(|(_, ids)| *ids).unwrap_or_default();

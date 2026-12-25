@@ -449,9 +449,41 @@ impl RedisPane {
         }
     }
 
+    pub fn set_prefs_sink(&mut self, sink: PrefsSink) {
+        self.prefs_sink = Some(sink);
+    }
+
+    #[cfg(test)]
+    pub fn prefs(&self) -> &KeyspacePrefs {
+        &self.prefs
+    }
+
+    /// 与在偏好面板里填好分隔符再点保存相同。
+    #[cfg(test)]
+    pub fn save_prefs_for_test(&mut self, separators: &str, cx: &mut Context<Self>) {
+        self.command("redis-prefs-toggle", cx);
+        self.sep_input = separators.to_owned();
+        self.command("redis-prefs-save", cx);
+    }
+
+    /// 另一侧改了同一条连接的偏好：跟着用新的，不另外写盘。
+    pub fn adopt_prefs(&mut self, connection_id: &str, prefs: &KeyspacePrefs, cx: &mut Context<Self>) {
+        if self.connection_id != connection_id || self.prefs == *prefs {
+            return;
+        }
+        self.prefs_revision += 1;
+        self.prefs = prefs.clone();
+        self.invalidate_rows();
+        cx.notify();
+    }
+
     pub(super) fn persist_prefs(&mut self, cx: &mut Context<Self>) {
         if self.connection_id.is_empty() {
             return;
+        }
+        self.prefs_revision += 1;
+        if let Some(sink) = self.prefs_sink.clone() {
+            sink(&self.connection_id, self.prefs.clone(), cx);
         }
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();

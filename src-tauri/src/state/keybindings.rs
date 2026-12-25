@@ -1,7 +1,8 @@
 //! 用户自定义快捷键（R5）：只存「与出厂绑定不同的那几条」，单独存放在 `keybindings.json`，
 //! 与 `app-state.json` 同目录。绑定是用户数据，不参与中英文翻译，也不含任何连接或行数据。
 //! 读盘只在第一次访问时发生：文件不存在、损坏或版本不认识时按空覆盖层处理，原文件不动；
-//! 单条非法（未知条目、只展示条目、组合键无法解析、与别的条目冲突）时只丢掉那一条。
+//! 单条非法（未知条目、只展示条目、组合键无法解析、文件里两条写着同一个按键）时只丢掉那一条。
+//! 与出厂键相同不算非法：改绑是用户先定下的，后来才用上这个键的命令让出来（见 `keymap::chord_with`）。
 //! 保存与恢复默认先写盘再改内存：写失败时内存与文件都不变，界面可以把原因显示出来并让用户重试。
 
 use std::path::{Path, PathBuf};
@@ -194,12 +195,13 @@ impl KeybindingStore {
         if keymap::shortcut(id).is_none() {
             return Err(KeybindingProblem::Unknown(id.to_owned()));
         }
-        if inner.overrides.chord(id, mac).is_none() {
+        // 没有改绑、出厂键却被别的改绑占着时也要恢复：用户点的就是这一条。
+        if inner.overrides.chord(id, mac).is_none() && keymap::collision(id, mac, &inner.overrides).is_none() {
             return Ok(Vec::new());
         }
         let mut next = (*inner.overrides).clone();
         next.remove(id, mac);
-        let revoked = resolve_collisions(&mut next, mac);
+        let revoked = revoke_occupants(id, &mut next, mac);
         self.commit(&mut inner, next)?;
         Ok(revoked)
     }
@@ -250,9 +252,15 @@ fn read_overrides(path: &Path) -> Overrides {
     }
     let mut kept = Overrides::default();
     for (mac, table) in [(true, file.mac), (false, file.other)] {
+        let mut seen = std::collections::BTreeSet::new();
         for (id, chord) in table {
-            // 逐条按已经留下的覆盖层校验：手改过的文件里互相冲突的两条只留先到的那条。
-            let Ok(normalized) = keymap::validate_override(&id, &chord, mac, &kept) else { continue };
+            let Ok(normalized) = keymap::stored_override(&id, &chord, mac) else { continue };
+            // 只和文件里别的条目比：手改过的文件里写着同一个按键的两条只留先到的那条。
+            let keys = keymap::canonical_keys(&normalized, mac);
+            if keys.iter().any(|key| seen.contains(key)) {
+                continue;
+            }
+            seen.extend(keys);
             if keymap::is_factory_chord(&id, &normalized, mac) {
                 continue;
             }
@@ -262,17 +270,21 @@ fn read_overrides(path: &Path) -> Overrides {
     kept
 }
 
-/// 逐个撤销占着同一按键的改绑，直到覆盖层 `layer` 里不再有两条条目注册同一个按键。
-/// 每一步只撤销有覆盖的一方，所以链条一定终止（出厂层本身没有冲突）。
-fn resolve_collisions(layer: &mut Overrides, mac: bool) -> Vec<String> {
+/// `id` 回到出厂组合键：撤销占着它的改绑，被撤销的那条回到出厂键后再看它的，一路撤到头。
+/// 只沿着这条链走：别处让位给改绑的命令与这次恢复无关，那些改绑不动。
+/// 每一步都撤掉一条覆盖，所以一定终止（出厂层本身没有冲突）。
+fn revoke_occupants(id: &str, layer: &mut Overrides, mac: bool) -> Vec<String> {
     let mut revoked = Vec::new();
-    while let Some((left, right)) = keymap::layer_collision(mac, layer) {
-        // 两条里谁有改绑就撤销谁；都没有改绑说明是注册表自身的冲突，这里没有可撤销的东西。
-        let Some(target) = [left, right].into_iter().find(|id| layer.chord(id, mac).is_some()) else {
-            break;
-        };
-        layer.remove(target, mac);
-        revoked.push(target.to_owned());
+    let mut restored = vec![id.to_owned()];
+    while let Some(current) = restored.pop() {
+        while let Some(ChordProblem::Command(occupant)) = keymap::collision(&current, mac, layer) {
+            if layer.chord(&occupant, mac).is_none() {
+                break;
+            }
+            layer.remove(&occupant, mac);
+            revoked.push(occupant.clone());
+            restored.push(occupant);
+        }
     }
     revoked
 }
@@ -496,6 +508,122 @@ mod tests {
         let kept: Vec<&str> = table.table(false).keys().map(String::as_str).collect();
         assert_eq!(kept, ["command-palette"], "同键的两条只留一条");
         assert_eq!(keymap::collision("command-palette", false, &table), None, "保留下来的那条不与别的条目同键");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 与 `id` 的绑定在给定覆盖层下真正占着的按键。
+    fn bound(id: &str, mac: bool, overrides: &Overrides) -> Vec<String> {
+        keymap::pairs_of_with(keymap::shortcut(id).unwrap(), mac, Some(overrides)).into_iter().map(|(key, _)| key).collect()
+    }
+
+    /// v0.14.0 写下的文件：那时没有分屏命令，`Mod+\` 与 `Shift+F6` 都可以改绑。
+    /// 升级后读取、再保存别的命令、重启，两个平台的改绑都在；新命令让出出厂键，不和它们抢。
+    #[test]
+    fn rebinds_saved_before_the_split_commands_survive_the_upgrade() {
+        let dir = temp_dir("v0-14-0");
+        let old = r#"{
+  "version": 1,
+  "mac": {
+    "format": "Shift+F6",
+    "run-current": "Mod+\\"
+  },
+  "other": {
+    "explain": "Mod+Alt+9",
+    "format": "Shift+F6",
+    "run-current": "Mod+\\"
+  }
+}
+"#;
+        let path = dir.join(KEYBINDINGS_FILE);
+        std::fs::write(&path, old).unwrap();
+        let store = KeybindingStore::new(&dir);
+        let check = |store: &KeybindingStore, when: &str| {
+            let layer = store.overrides();
+            for mac in [true, false] {
+                let modifier = if mac { "cmd" } else { "ctrl" };
+                assert_eq!(layer.chord("run-current", mac), Some("Mod+\\"), "{when} mac={mac}");
+                assert_eq!(layer.chord("format", mac), Some("Shift+F6"), "{when} mac={mac}");
+                assert!(bound("run-current", mac, &layer).iter().any(|key| key.ends_with('\\')), "{when}: {modifier}-\\ 仍是执行当前语句");
+                assert!(bound("format", mac, &layer).iter().any(|key| key == "shift-f6"), "{when} mac={mac}");
+                for id in ["split-move-tab", "split-focus-other"] {
+                    assert_eq!(keymap::chord_with(keymap::shortcut(id).unwrap(), mac, Some(&layer)), "", "{when}: {id} 让出出厂键 mac={mac}");
+                    assert!(bound(id, mac, &layer).is_empty(), "{when}: {id} 不注册绑定 mac={mac}");
+                }
+            }
+            assert_eq!(layer.chord("explain", false), Some("Mod+Alt+9"), "{when}");
+        };
+        check(&store, "升级后");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "读取不改写用户的文件");
+
+        store.set_for("quick-open", "Mod+Alt+8", false).unwrap();
+        check(&store, "再保存一条以后");
+        let reopened = KeybindingStore::new(&dir);
+        check(&reopened, "重启以后");
+        assert_eq!(reopened.overrides().chord("quick-open", false), Some("Mod+Alt+8"));
+
+        // 恢复不相干的命令时，也不顺手撤销用户的改绑。
+        assert!(reopened.reset_for("quick-open", false).unwrap().is_empty());
+        check(&reopened, "恢复别的命令以后");
+        // 用户明确要恢复让出了键的那条：占用方的改绑撤销并报告，与别的命令一样。
+        assert_eq!(reopened.reset_for("split-focus-other", true).unwrap(), ["format"]);
+        assert_eq!(keymap::chord_with(keymap::shortcut("split-focus-other").unwrap(), true, Some(&reopened.overrides())), "Shift+F6");
+        assert_eq!(reopened.overrides().chord("run-current", true), Some("Mod+\\"), "不相干的改绑不动");
+        // 用户让出这个键以后，新命令自动拿回出厂键。
+        reopened.reset_for("run-current", false).unwrap();
+        let layer = reopened.overrides();
+        assert_eq!(keymap::chord_with(keymap::shortcut("split-move-tab").unwrap(), false, Some(&layer)), "Mod+\\");
+        assert_eq!(bound("split-move-tab", false, &layer).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 今后再加出厂键也一样：任何一条命令的出厂键若是用户早就改绑走的，用户的改绑都留着。
+    #[test]
+    fn any_factory_chord_gives_way_to_an_existing_rebind() {
+        let mut checked = 0;
+        for newcomer in keymap::SHORTCUTS {
+            for mac in [true, false] {
+                let chord = newcomer.factory_chord_for(mac);
+                // 当时就不允许改绑的按键（普通字符、输入框内建、按不出来的写法）不会出现在旧文件里。
+                let keys = keymap::keystrokes(chord, mac);
+                if keys.is_empty() || keys.iter().any(|key| !key.contains('-') && !key.starts_with('f') || keymap::INPUT_KEYS.contains(&key.as_str())) {
+                    continue;
+                }
+                let dir = temp_dir("newcomer");
+                let owner = if newcomer.id == "toggle-results" { "quick-open" } else { "toggle-results" };
+                let table = serde_json::json!({ owner: chord });
+                let empty = serde_json::json!({});
+                let (on_mac, elsewhere) = if mac { (&table, &empty) } else { (&empty, &table) };
+                std::fs::write(dir.join(KEYBINDINGS_FILE), serde_json::json!({ "version": 1, "mac": on_mac, "other": elsewhere }).to_string()).unwrap();
+                let what = format!("{} 的 {chord} mac={mac}", newcomer.id);
+                let store = KeybindingStore::new(&dir);
+                store.set_for("show-error-details", "Mod+Alt+7", mac).unwrap();
+                let layer = KeybindingStore::new(&dir).overrides();
+                let kept = layer.chord(owner, mac).unwrap_or_else(|| panic!("{what}: 改绑丢了"));
+                assert_eq!(keymap::keystrokes(kept, mac), keys, "{what}");
+                let mine = bound(owner, mac, &layer);
+                assert!(!mine.is_empty(), "{what}");
+                for other in keymap::SHORTCUTS.iter().filter(|other| other.id != owner) {
+                    let theirs = bound(other.id, mac, &layer);
+                    assert!(!theirs.iter().any(|key| mine.contains(key)), "{what}: {} 还占着同一个键", other.id);
+                }
+                checked += 1;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        assert!(checked > 40, "真的核对了大多数条目：{checked}");
+    }
+
+    /// 两条改绑互换位置写进文件：读取不看先后，两条都留下。
+    #[test]
+    fn a_key_handed_over_between_two_rebinds_is_read_in_any_order() {
+        let dir = temp_dir("handover");
+        let store = KeybindingStore::new(&dir);
+        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
+        // `autocomplete` 排在 `command-palette` 之前读到，占的却是后者让出来的键。
+        store.set_for("autocomplete", "Mod+K", false).unwrap();
+        let layer = KeybindingStore::new(&dir).overrides();
+        assert_eq!(layer.chord("autocomplete", false), Some("Mod+K"));
+        assert_eq!(layer.chord("command-palette", false), Some("Mod+Alt+K"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

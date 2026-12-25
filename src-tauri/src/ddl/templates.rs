@@ -106,6 +106,15 @@ pub struct TemplateStore {
     pub hidden: Vec<String>,
 }
 
+/// 对模板的一处改动。结构页只交出改了什么，由持有唯一一份模板的外壳套用，别处同时做的改动不会被盖掉。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemplateChange {
+    Upsert(ColumnTemplate),
+    Remove(String),
+    Move { id: String, delta: isize },
+    Hide { id: String, hidden: bool },
+}
+
 pub const BUILTIN_TIMESTAMPS: &str = "builtin:timestamps";
 pub const BUILTIN_SOFT_DELETE: &str = "builtin:softDelete";
 pub const BUILTIN_STATUS_REMARK: &str = "builtin:statusRemark";
@@ -206,6 +215,20 @@ impl TemplateStore {
         }
         self.custom.swap(index, next as usize);
         true
+    }
+
+    /// 套用一处改动，返回是否真的变了。
+    pub fn apply(&mut self, change: TemplateChange) -> bool {
+        match change {
+            TemplateChange::Upsert(template) => self.upsert(template).is_ok(),
+            TemplateChange::Remove(id) => self.remove(&id),
+            TemplateChange::Move { id, delta } => self.move_by(&id, delta),
+            TemplateChange::Hide { id, hidden } => {
+                let changed = self.is_hidden(&id) != hidden;
+                self.set_hidden(&id, hidden);
+                changed
+            }
+        }
     }
 
     /// 校验模板：名称非空且不与其它用户模板重名，至少一个字段，字段名非空、不重名，类型非空。

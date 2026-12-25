@@ -10,6 +10,7 @@ mod conn_page;
 mod danger;
 pub(crate) mod explorer;
 pub(crate) mod jobs;
+mod layers;
 pub(crate) mod layout;
 mod menus;
 mod model;

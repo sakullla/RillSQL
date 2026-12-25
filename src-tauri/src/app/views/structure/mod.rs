@@ -24,7 +24,7 @@ use crate::ddl::naming::{IndexNaming, index_name_limit};
 use crate::adapters::ddl::types_named;
 use crate::ddl::sql::{default_problem, existing_default, valid_name, valid_type};
 use crate::ddl::model::{EnumSetDraft, EnumSetKind, GeneratedColumnDraft, PartitionDraft, PartitionMethod};
-use crate::ddl::templates::{ColumnTemplate, TemplateStore};
+use crate::ddl::templates::{ColumnTemplate, TemplateChange, TemplateStore};
 use crate::ddl::{
     Action, ColumnDraft, DdlEngine, DefaultSpec, ForeignKeyDraft, IndexColumnDraft, IndexDraft, IndexKind, Plan, Request, Snapshot, TableOptions,
     fk_sql_for_display, index_sql_for_display, preview_plan,
@@ -857,7 +857,7 @@ impl StructureSession {
 type DataSink = Arc<dyn Fn(&mut App)>;
 type QuerySink = Arc<dyn Fn(GridTarget, String, &mut App)>;
 type StructureNavSink = Arc<dyn Fn(GridTarget, &mut App)>;
-type TemplatesSink = Arc<dyn Fn(TemplateStore, &mut App)>;
+type TemplatesSink = Arc<dyn Fn(TemplateChange, &mut App)>;
 
 pub struct StructurePane {
     pub session: StructureSession,
@@ -911,7 +911,7 @@ pub struct StructurePane {
     data_sink: Option<DataSink>,
     query_sink: Option<QuerySink>,
     structure_nav_sink: Option<StructureNavSink>,
-    /// 常用字段模板（外壳在启动时下发；改动后经 `templates_sink` 交回外壳保存）。
+    /// 常用字段模板的副本：外壳在启动与每次改动后下发，这里的改动经 `templates_sink` 逐处交回。
     templates: TemplateStore,
     templates_sink: Option<TemplatesSink>,
     /// 常用字段管理面板（打开时为 Some）。
@@ -1085,7 +1085,7 @@ impl StructurePane {
         self.templates_sink = Some(sink);
     }
 
-    /// 外壳下发保存的常用字段模板（启动恢复）。
+    /// 外壳下发保存的常用字段模板（启动恢复，或任何一侧改动之后）。
     pub fn set_templates(&mut self, templates: TemplateStore) {
         self.templates = templates;
     }
@@ -1701,7 +1701,7 @@ impl StructurePane {
         }
     }
 
-    fn write_draft(&mut self, key: u32, value: String) {
+    pub(crate) fn write_draft(&mut self, key: u32, value: String) {
         let group = key / 10_000;
         let index = (key % 10_000) as usize;
         let changed = match group {
@@ -5953,6 +5953,7 @@ impl StructurePane {
 
         let dialog = div()
             .id("structure-preview-scrim")
+            .occlude()
             .test_support()
             .absolute()
             .inset_0()

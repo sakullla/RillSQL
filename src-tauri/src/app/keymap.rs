@@ -141,11 +141,48 @@ pub fn global_overrides() -> Option<std::sync::Arc<Overrides>> {
 
 /// 一条快捷键在指定平台、给定覆盖层下的生效组合键。覆盖的组合键做成 `&'static str`（去重后常驻），
 /// 这样命令面板、菜单与面板这些读点不用跟着改返回类型。
+///
+/// 出厂键已经是别的命令的改绑时让出来：用户先改绑、应用后来才给新命令加上同一个出厂键也一样。
+/// 让完一个按法都不剩就是空串，表示现在没有绑定。
 pub fn chord_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> &'static str {
-    match overrides.and_then(|overrides| overrides.chord(shortcut.id, mac)) {
-        Some(chord) => intern(chord.to_owned()),
-        None => shortcut.factory_chord_for(mac),
+    let factory = shortcut.factory_chord_for(mac);
+    let Some(overrides) = overrides else { return factory };
+    if let Some(chord) = overrides.chord(shortcut.id, mac) {
+        return intern(chord.to_owned());
     }
+    let claimed = claimed_keys(shortcut.id, mac, overrides);
+    let taken = |variant: &str| keystrokes(variant, mac).iter().any(|key| claimed.contains(&canonical_key(key)));
+    if claimed.is_empty() || !factory.split(" / ").any(taken) {
+        return factory;
+    }
+    intern(factory.split(" / ").filter(|variant| !taken(variant)).collect::<Vec<_>>().join(" / "))
+}
+
+/// 除 `id` 以外，各条改绑占着的按键。
+fn claimed_keys(id: &str, mac: bool, overrides: &Overrides) -> BTreeSet<String> {
+    overrides
+        .table(mac)
+        .iter()
+        .filter(|(owner, _)| owner.as_str() != id)
+        .filter_map(|(owner, chord)| Some((shortcut(owner)?, chord)))
+        .flat_map(|(owner, chord)| {
+            let bound = binding_pairs_with(owner, chord, mac, true).into_iter().map(|(key, _)| key);
+            bound.chain(keystrokes(chord, mac).iter().map(|key| canonical_key(key))).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// 出厂键被改绑占走、现在一个绑定都没有的命令：返回占着它的那一条。
+pub fn yielded_to(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> Option<&'static Shortcut> {
+    let overrides = overrides?;
+    if overrides.chord(shortcut.id, mac).is_some() || shortcut.factory_chord_for(mac).is_empty() || !chord_with(shortcut, mac, Some(overrides)).is_empty() {
+        return None;
+    }
+    let factory: Vec<String> = keystrokes(shortcut.factory_chord_for(mac), mac).iter().map(|key| canonical_key(key)).collect();
+    overrides.table(mac).iter().find_map(|(owner, chord)| {
+        let holds = keystrokes(chord, mac).iter().any(|key| factory.contains(&canonical_key(key)));
+        if holds { self::shortcut(owner) } else { None }
+    })
 }
 
 /// 只展示条目不可重绑的原因文案键：按键由组件或输入框自己处理，改绑会抢走它们。
@@ -291,8 +328,9 @@ pub fn shortcut(id: &str) -> Option<&'static Shortcut> {
 }
 
 /// 命令的组合键（当前平台）：命令面板、菜单与快速打开都从这里取。
+/// 出厂键已经让给用户改绑的命令没有组合键。
 pub fn command_chord(command: &str) -> Option<&'static str> {
-    SHORTCUTS.iter().find(|shortcut| shortcut.command == Some(command)).map(Shortcut::chord)
+    SHORTCUTS.iter().find(|shortcut| shortcut.command == Some(command)).map(Shortcut::chord).filter(|chord| !chord.is_empty())
 }
 
 /// 平台无关记法的组合键转成 gpui 的按键串（每个按法一项）。认不出的按法（如 `↑ ↓`、`Alt+1…9`）不产出。
@@ -357,7 +395,13 @@ pub fn bindings_of_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overr
 /// 一条快捷键当前生效的 `(按键串, 绑定)` 对。
 pub fn pairs_of_with(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) -> Vec<(String, KeyBinding)> {
     let overridden = overrides.is_some_and(|overrides| overrides.chord(shortcut.id, mac).is_some());
-    binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac, overridden)
+    let mut pairs = binding_pairs_with(shortcut, chord_with(shortcut, mac, overrides), mac, overridden);
+    if let Some(overrides) = overrides.filter(|_| !overridden) {
+        // 有的绑定函数另带固定别名（块注释的 ⌘? / Ctrl+?），别名同样让给改绑。
+        let claimed = claimed_keys(shortcut.id, mac, overrides);
+        pairs.retain(|(key, _)| !claimed.contains(key));
+    }
+    pairs
 }
 
 /// 一条快捷键按给定组合键生成的 `(按键串, 绑定)` 对；`overridden` 为真时用改绑专用的绑定函数。
@@ -393,14 +437,23 @@ fn binding_pairs_with(shortcut: &Shortcut, chord: &str, mac: bool, overridden: b
 /// 一条绑定真正注册的按键串（gpui 记法）：绑定函数可能不按传入的组合键生成，
 /// 冲突校验与遮蔽旧绑定都要按它实际占着的按键来算。
 fn binding_keys(binding: &KeyBinding) -> String {
-    let os = if cfg!(target_os = "macos") {
+    let os = host_os();
+    binding.keystrokes().iter().map(|keystroke| keystroke.inner().unparse(os)).collect::<Vec<_>>().join(" ")
+}
+
+/// 同一个按键的唯一写法：修饰键的先后不同（`shift-alt-l` 与 `alt-shift-l`）也能比出相同。
+fn canonical_key(key: &str) -> String {
+    gpui_kit::Keystroke::parse(intern(key.to_owned())).map_or_else(|_| key.to_owned(), |keystroke| keystroke.unparse(host_os()))
+}
+
+fn host_os() -> gpui_kit::OperatingSystem {
+    if cfg!(target_os = "macos") {
         gpui_kit::OperatingSystem::Mac
     } else if cfg!(target_os = "windows") {
         gpui_kit::OperatingSystem::Windows
     } else {
         gpui_kit::OperatingSystem::Linux
-    };
-    binding.keystrokes().iter().map(|keystroke| keystroke.inner().unparse(os)).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// 指定平台上应用注册的全部按键绑定。
@@ -501,11 +554,12 @@ pub fn apply_with(cx: &mut gpui_kit::App, overrides: Option<&Overrides>) {
     cx.bind_keys(added);
 }
 
-/// 保存或恢复之后，条目 `shortcut` 在覆盖层 `layer` 下真正注册出去的按键串
+/// 条目 `shortcut` 在覆盖层 `layer` 下要占的按键串，出厂键不让位
 /// （只有真正生成绑定的按键才算占用；只展示的条目如果一条绑定都不生成就不占按键）。
+/// 录入与恢复默认按它判断相撞：让位只照顾已经存在的改绑，不替用户悄悄收回一条出厂绑定。
 fn registered_keys(shortcut: &Shortcut, mac: bool, layer: &Overrides) -> BTreeSet<String> {
-    let overridden = layer.chord(shortcut.id, mac).is_some();
-    binding_pairs_with(shortcut, chord_with(shortcut, mac, Some(layer)), mac, overridden).into_iter().map(|(key, _)| key).collect()
+    let custom = layer.chord(shortcut.id, mac);
+    binding_pairs_with(shortcut, custom.unwrap_or(shortcut.factory_chord_for(mac)), mac, custom.is_some()).into_iter().map(|(key, _)| key).collect()
 }
 
 /// 把 `id` 改绑到 `chord` 之后的覆盖层：写回出厂组合键等于移除这条覆盖，其余情况是记录新组合键。
@@ -522,7 +576,7 @@ pub fn layer_after(id: &str, chord: &str, mac: bool, current: &Overrides) -> Ove
 /// 不变式：覆盖层 `layer` 里不能有两条条目注册同一个按键（否则后注册的那条赢，另一条静默失效）。
 /// 返回与 `id` 相撞的那一条与原因：可重绑的命令是 [`ChordProblem::Command`]，
 /// 只展示但确实绑定按键的条目是 [`ChordProblem::Display`]；没有相撞时为 None。
-/// 改绑、写回出厂组合键、单项恢复默认与读盘都走这一个判定。
+/// 单项恢复默认按它找占用方；录入走 [`validate_override`]，已经让位的出厂键在那里不算占用。
 pub fn collision(id: &str, mac: bool, layer: &Overrides) -> Option<ChordProblem> {
     collision_in(SHORTCUTS, id, mac, layer)
 }
@@ -541,11 +595,11 @@ pub fn collision_in(shortcuts: &[Shortcut], id: &str, mac: bool, layer: &Overrid
             let taken = registered_keys(other, mac, layer);
             mine.iter().any(|key| taken.contains(key))
         })
-        .map(|other| if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) })
+        .map(taken_by)
 }
 
 /// 覆盖层 `layer` 里第一组注册了同一个按键的两条条目（按注册表顺序），没有相撞时为 None。
-/// 单项恢复默认用它找到占用方并逐个撤销其改绑，直到这一层不再有两条条目同键。
+/// 出厂键不让位地比较，所以让位中的命令也会列出来；只用来核对恢复默认的结果。
 pub fn layer_collision(mac: bool, layer: &Overrides) -> Option<(&'static str, &'static str)> {
     layer_collision_in(SHORTCUTS, mac, layer)
 }
@@ -779,6 +833,71 @@ fn occupied_keys(shortcut: &Shortcut, mac: bool, overrides: Option<&Overrides>) 
 /// 拒绝时说明对象：另一个可重绑命令、只展示条目、输入框内建按键，或不含修饰键的普通字符键。
 /// 这条条目自己的出厂按键与当前生效按键不算冲突：写回同一个组合键等于没有改动。
 pub fn validate_override(id: &str, chord: &str, mac: bool, current: &Overrides) -> Result<String, ChordProblem> {
+    let (normalized, keys) = parse_override(id, chord, mac)?;
+    // 保存之后的覆盖层：写回出厂组合键等于移除这条覆盖。
+    let next = layer_after(id, &normalized, mac, current);
+    let yielded = shortcut(id).and_then(|shortcut| yielded_to(shortcut, mac, Some(current)));
+    if next == *current && yielded.is_none() {
+        // 写回当前生效的组合键：覆盖层没有任何变化。
+        return Ok(normalized);
+    }
+    // 不变式：保存之后不能有两条条目注册同一个按键（单按法、多按法、写回出厂组合键都适用）。
+    // 已经让位给这条命令的出厂键不算占用。
+    let mine = shortcut(id).map(|shortcut| registered_keys(shortcut, mac, &next)).unwrap_or_default();
+    for other in SHORTCUTS.iter().filter(|other| other.id != id) {
+        if pairs_of_with(other, mac, Some(current)).iter().any(|(key, _)| mine.contains(key)) {
+            return Err(taken_by(other));
+        }
+    }
+    // 选一个新组合键时的既有规则；出厂组合键豁免（出厂绑定本来就有与输入框内建重叠的按键，
+    // 例如 Mod+Enter；也有一眼看过去没有修饰键的 ?）。
+    if !is_factory_chord(id, &normalized, mac) {
+        reject_plain(&normalized, &keys)?;
+        for other in SHORTCUTS.iter().filter(|other| other.id != id) {
+            let taken = occupied_keys(other, mac, Some(current));
+            if keys.iter().any(|key| taken.contains(key)) {
+                return Err(taken_by(other));
+            }
+        }
+        reject_input(&keys)?;
+    }
+    Ok(normalized)
+}
+
+/// 读回一条保存过的改绑：只看它自己站不站得住，不和别的条目的出厂键比。
+/// 保存时已经比过；之后新增的出厂键与它相撞，让位的是出厂键。
+pub fn stored_override(id: &str, chord: &str, mac: bool) -> Result<String, ChordProblem> {
+    let (normalized, keys) = parse_override(id, chord, mac)?;
+    if !is_factory_chord(id, &normalized, mac) {
+        reject_plain(&normalized, &keys)?;
+        reject_input(&keys)?;
+    }
+    Ok(normalized)
+}
+
+/// 归一后的组合键在这个平台上的按键，写法统一，可以直接互相比较。
+pub fn canonical_keys(chord: &str, mac: bool) -> Vec<String> {
+    keystrokes(chord, mac).iter().map(|key| canonical_key(key)).collect()
+}
+
+fn taken_by(other: &Shortcut) -> ChordProblem {
+    if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) }
+}
+
+fn reject_plain(normalized: &str, keys: &[String]) -> Result<(), ChordProblem> {
+    let plain = keys.iter().filter_map(|key| gpui_kit::Keystroke::parse(intern(key.clone())).ok()).any(|keystroke| is_plain_character(&keystroke));
+    if plain { Err(ChordProblem::PlainKey(normalized.to_owned())) } else { Ok(()) }
+}
+
+fn reject_input(keys: &[String]) -> Result<(), ChordProblem> {
+    match keys.iter().find(|key| INPUT_KEYS.contains(&key.as_str())) {
+        Some(key) => Err(ChordProblem::Input(key.clone())),
+        None => Ok(()),
+    }
+}
+
+/// 条目可以改绑、组合键认得出：返回归一后的写法与它在这个平台上的按键串。
+fn parse_override(id: &str, chord: &str, mac: bool) -> Result<(String, Vec<String>), ChordProblem> {
     let Some(shortcut) = shortcut(id) else {
         return Err(ChordProblem::Unknown(id.to_owned()));
     };
@@ -790,43 +909,13 @@ pub fn validate_override(id: &str, chord: &str, mac: bool, current: &Overrides) 
     if keys.is_empty() {
         return Err(ChordProblem::Unparsable(normalized));
     }
-    let mut parsed = Vec::new();
     for key in &keys {
         let keystroke = gpui_kit::Keystroke::parse(intern(key.clone())).map_err(|_| ChordProblem::Unparsable(normalized.clone()))?;
         if !known_key(&keystroke) {
             return Err(ChordProblem::Unparsable(normalized.clone()));
         }
-        parsed.push(keystroke);
     }
-    // 保存之后的覆盖层：写回出厂组合键等于移除这条覆盖。
-    let next = layer_after(id, &normalized, mac, current);
-    if next == *current {
-        // 写回当前生效的组合键：覆盖层没有任何变化。
-        return Ok(normalized);
-    }
-    // 不变式：保存之后不能有两条条目注册同一个按键（单按法、多按法、写回出厂组合键都适用）。
-    if let Some(problem) = collision(id, mac, &next) {
-        return Err(problem);
-    }
-    // 选一个新组合键时的既有规则；出厂组合键豁免（出厂绑定本来就有与输入框内建重叠的按键，
-    // 例如 Mod+Enter；也有一眼看过去没有修饰键的 ?）。
-    if !is_factory_chord(id, &normalized, mac) {
-        if parsed.iter().any(is_plain_character) {
-            return Err(ChordProblem::PlainKey(normalized.clone()));
-        }
-        for other in SHORTCUTS.iter().filter(|other| other.id != id) {
-            let taken = occupied_keys(other, mac, Some(current));
-            if keys.iter().any(|key| taken.contains(key)) {
-                return Err(if other.rebindable() { ChordProblem::Command(other.id.to_owned()) } else { ChordProblem::Display(other.id.to_owned()) });
-            }
-        }
-        for key in &keys {
-            if INPUT_KEYS.contains(&key.as_str()) {
-                return Err(ChordProblem::Input(key.clone()));
-            }
-        }
-    }
-    Ok(normalized)
+    Ok((normalized, keys))
 }
 
 /// 组合键的显示：macOS 用 ⌃⌥⇧⌘ 符号，其它平台写 Ctrl/Alt/Shift。
@@ -1377,6 +1466,32 @@ mod tests {
                 assert!(is_factory_chord(shortcut.id, &normalized, mac), "{} 归一成 {normalized}，与出厂 {factory} 不是同一组按键", shortcut.id);
             }
         }
+    }
+
+    /// 出厂键让位只让撞上的那一个按法：其余按法照常；固定别名也让；修饰键写法的先后不影响比较。
+    #[test]
+    fn a_factory_chord_yields_only_the_variant_that_is_taken() {
+        let keys = |id: &str, mac: bool, layer: &Overrides| pairs_of_with(shortcut(id).unwrap(), mac, Some(layer)).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        let mut layer = Overrides::default();
+        layer.set("explain", "Ctrl+Shift+Z", false);
+        assert_eq!(chord_with(shortcut("redo").unwrap(), false, Some(&layer)), "Ctrl+Y");
+        assert!(yielded_to(shortcut("redo").unwrap(), false, Some(&layer)).is_none(), "还有一个按法，不算没有绑定");
+        assert_eq!(chord_with(shortcut("redo").unwrap(), true, Some(&layer)), "Mod+Shift+Z", "另一个平台不受影响");
+
+        let mut layer = Overrides::default();
+        layer.set("explain", "Ctrl+?", false);
+        assert_eq!(chord_with(shortcut("toggle-block-comment").unwrap(), false, Some(&layer)), "Mod+Shift+/");
+        assert_eq!(keys("toggle-block-comment", false, &layer).len(), 1, "别名让出去，主键还在");
+
+        let mut layer = Overrides::default();
+        layer.set("explain", "Shift+Alt+L", false);
+        assert_eq!(chord_with(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)), "");
+        assert!(keys("reveal-active-tab", false, &layer).is_empty());
+        assert_eq!(yielded_to(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)).map(|owner| owner.id), Some("explain"));
+        // 自己改绑到别处以后不再是“没有绑定”。
+        layer.set("reveal-active-tab", "Mod+Alt+6", false);
+        assert_eq!(chord_with(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)), "Mod+Alt+6");
+        assert!(yielded_to(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)).is_none());
     }
 
     /// R5：只展示条目都有原因文案，四个分组与外壳各有一条。

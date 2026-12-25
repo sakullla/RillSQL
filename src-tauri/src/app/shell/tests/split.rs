@@ -10,30 +10,30 @@ use crate::app::views::grid::GridPane;
 use crate::app::views::query::QueryPane;
 use crate::transaction::TransactionState;
 
-type Pane = gpui_kit::Entity<GridPane>;
-type Win = gpui_kit::AnyWindowHandle;
-type Cx = gpui_kit::TestAppContext;
+pub(super) type Pane = gpui_kit::Entity<GridPane>;
+pub(super) type Win = gpui_kit::AnyWindowHandle;
+pub(super) type Cx = gpui_kit::TestAppContext;
 
-const LEFT_ROWS: &str = "SELECT id, label FROM item ORDER BY id";
+pub(super) const LEFT_ROWS: &str = "SELECT id, label FROM item ORDER BY id";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page {
+pub(super) enum Page {
     Query,
     Table,
 }
 
-struct Two {
-    window: Win,
-    view: Shell,
-    dir: std::path::PathBuf,
+pub(super) struct Two {
+    pub window: Win,
+    pub view: Shell,
+    pub dir: std::path::PathBuf,
 }
 
-fn connection(side: PaneSide, same: bool) -> &'static str {
+pub(super) fn connection(side: PaneSide, same: bool) -> &'static str {
     if side == PaneSide::Left || same { "west" } else { "east" }
 }
 
 /// 两个库各有 `item(id, label)`，标签带库名；`note` 表供同一条连接的两侧各开一张。
-fn workbench(cx: &mut Cx, width: f32) -> Two {
+pub(super) fn workbench(cx: &mut Cx, width: f32) -> Two {
     cx.executor().allow_parking();
     let dir = std::env::temp_dir().join(format!("rillsql-shell-split-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -70,21 +70,21 @@ fn workbench(cx: &mut Cx, width: f32) -> Two {
 }
 
 impl Two {
-    fn act<R>(&self, cx: &mut Cx, run: impl FnOnce(&mut super::super::view::Workbench, &mut gpui_kit::Context<super::super::view::Workbench>) -> R) -> R {
+    pub fn act<R>(&self, cx: &mut Cx, run: impl FnOnce(&mut super::super::view::Workbench, &mut gpui_kit::Context<super::super::view::Workbench>) -> R) -> R {
         cx.update(|cx| self.view.update(cx, run))
     }
 
-    fn perform(&self, cx: &mut Cx, id: &str) {
+    pub fn perform(&self, cx: &mut Cx, id: &str) {
         self.act(cx, |view, cx| view.perform(id, cx));
         self.frames(cx);
     }
 
-    fn frames(&self, cx: &mut Cx) {
+    pub fn frames(&self, cx: &mut Cx) {
         frame(cx, self.window);
         frame(cx, self.window);
     }
 
-    fn wait(&self, cx: &mut Cx, what: &str, done: impl Fn(&super::super::view::Workbench, &gpui_kit::App) -> bool) {
+    pub fn wait(&self, cx: &mut Cx, what: &str, done: impl Fn(&super::super::view::Workbench, &gpui_kit::App) -> bool) {
         if !pump_until(cx, self.window, &self.view, done) {
             let sides = PaneSide::BOTH.map(|side| self.facts(cx, side));
             panic!("{what}\n当前{:?}\n左 {}\n右 {}", self.side(cx), sides[0], sides[1]);
@@ -92,7 +92,7 @@ impl Two {
         self.frames(cx);
     }
 
-    fn open(&self, cx: &mut Cx, page: Page, connection: &str, table: &str) -> String {
+    pub fn open(&self, cx: &mut Cx, page: Page, connection: &str, table: &str) -> String {
         match page {
             Page::Table => {
                 self.perform(cx, &format!("open-table:{connection}|{connection}|main||{table}|sqlite|dev"));
@@ -111,7 +111,7 @@ impl Two {
     }
 
     /// 左右各开一个标签并分屏，当前侧停在 `current`。返回（左标签, 右标签）。
-    fn split(&self, cx: &mut Cx, left: Page, right: Page, same: bool, current: PaneSide) -> (String, String) {
+    pub fn split(&self, cx: &mut Cx, left: Page, right: Page, same: bool, current: PaneSide) -> (String, String) {
         let first = self.open(cx, left, "west", "item");
         let second = self.open(cx, right, connection(PaneSide::Right, same), if same { "note" } else { "item" });
         self.perform(cx, "split-move-tab");
@@ -125,39 +125,39 @@ impl Two {
     }
 
     /// 像用户那样点这一侧的当前标签。
-    fn focus(&self, cx: &mut Cx, side: PaneSide) {
+    pub fn focus(&self, cx: &mut Cx, side: PaneSide) {
         let id = self.act(cx, |view, _| view.model.active_on(side).map(|tab| tab.id.clone())).expect("这一侧有标签");
         self.click_in(cx, side, &format!("tab-{id}"));
         assert_eq!(self.side(cx), side);
     }
 
-    fn click_in(&self, cx: &mut Cx, side: PaneSide, id: &str) {
+    pub fn click_in(&self, cx: &mut Cx, side: PaneSide, id: &str) {
         let id = gpui_kit::SharedString::from(id.to_owned());
         cx.update_window(self.window, |_, window, cx| window.within(card(side)).click(id, cx)).unwrap();
         self.frames(cx);
     }
 
-    fn side(&self, cx: &mut Cx) -> PaneSide {
+    pub fn side(&self, cx: &mut Cx) -> PaneSide {
         self.act(cx, |view, _| view.model.side())
     }
 
-    fn active(&self, cx: &mut Cx) -> Option<String> {
+    pub fn active(&self, cx: &mut Cx) -> Option<String> {
         self.act(cx, |view, _| view.model.active_tab.clone())
     }
 
-    fn pane(&self, cx: &mut Cx, tab: &str) -> Pane {
+    pub fn pane(&self, cx: &mut Cx, tab: &str) -> Pane {
         self.act(cx, |view, _| view.table_panes_for(tab)).expect("表网格")
     }
 
-    fn query(&self, cx: &mut Cx, side: PaneSide) -> gpui_kit::Entity<QueryPane> {
+    pub fn query(&self, cx: &mut Cx, side: PaneSide) -> gpui_kit::Entity<QueryPane> {
         self.act(cx, |view, _| view.host_at(side).query.clone())
     }
 
-    fn state(&self, cx: &mut Cx, connection: &str) -> TransactionState {
+    pub fn state(&self, cx: &mut Cx, connection: &str) -> TransactionState {
         self.act(cx, |view, _| view.services.connections.transaction_snapshot(connection).map_or(TransactionState::Idle, |snapshot| snapshot.state))
     }
 
-    fn label(&self, connection: &str, table: &str, id: i64) -> String {
+    pub fn label(&self, connection: &str, table: &str, id: i64) -> String {
         let path = self.dir.join(format!("{connection}.sqlite"));
         let sql = format!("SELECT label FROM {table} WHERE id = {id}");
         std::thread::spawn(move || {
@@ -174,7 +174,7 @@ impl Two {
     }
 
     /// 一侧此刻的全部可观察状态：动作落在另一侧时这一份必须一个字都不变。
-    fn facts(&self, cx: &mut Cx, side: PaneSide) -> String {
+    pub fn facts(&self, cx: &mut Cx, side: PaneSide) -> String {
         self.act(cx, |view, cx| {
             let Some(tab) = view.model.active_on(side).cloned() else { return "没有标签".to_owned() };
             let body = match tab.kind {
@@ -193,18 +193,18 @@ impl Two {
         })
     }
 
-    fn done(self, cx: &mut Cx) {
+    pub fn done(self, cx: &mut Cx) {
         cx.update_window(self.window, |_, window, _| window.remove_window()).unwrap();
         cx.run_until_parked();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-fn leak(sql: String) -> &'static str {
+pub(super) fn leak(sql: String) -> &'static str {
     Box::leak(sql.into_boxed_str())
 }
 
-fn card(side: PaneSide) -> &'static str {
+pub(super) fn card(side: PaneSide) -> &'static str {
     match side {
         PaneSide::Left => "pane-left",
         PaneSide::Right => "pane-right",
@@ -976,7 +976,16 @@ fn store_actions(cx: &mut Cx, redis: bool, same: bool, side: PaneSide) {
         two.focus(cx, side);
         two.perform(cx, id);
         if leave {
-            two.focus(cx, other);
+            let confirming = two.act(cx, |view, cx| if redis { view.host_at(side).redis.read(cx).confirm_open() } else { view.host_at(side).mongo.read(cx).confirm_open() });
+            if confirming {
+                // 删除还在等确认：点另一侧不会换过去，确认也不会丢。
+                let tab = two.act(cx, |view, _| view.model.active_on(other).map(|tab| tab.id.clone())).unwrap();
+                two.click_in(cx, other, &format!("tab-{tab}"));
+                assert_eq!(two.side(cx), side, "{what}: {id} 先处理确认");
+                assert_eq!(two.act(cx, |view, _| view.model.notice_key), Some("shell.split.layerOpen"), "{what}: {id}");
+            } else {
+                two.focus(cx, other);
+            }
         }
         two.wait(cx, &format!("{what} 换侧={leave} {id}"), |view, cx| idle(view, cx, side));
         assert_eq!(facts(cx, other), before, "{what} 换侧={leave}: {id}");

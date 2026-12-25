@@ -1483,6 +1483,11 @@ impl GridPane {
         self.session.preview_open()
     }
 
+    /// 变更预览在等用户确认写入；已经确认、正在写入时不算。
+    pub fn awaiting_commit_confirmation(&self) -> bool {
+        self.session.preview_open() && !self.committing
+    }
+
     /// 表格上盖着弹层（变更预览或单元格展开编辑）：画在别处的同一组工具也要挡住。
     pub fn covered(&self) -> bool {
         self.session.preview_open() || self.expand.is_some()
@@ -5744,8 +5749,8 @@ impl GridPane {
         // 按钮带计数徽标并说明“显示的不是全部行”，免得把筛过的结果当成全部数据。
         // 查找按钮的徽标只计整表关键字；筛选条件由筛选按钮自己的徽标说明，同一个数不在两处重复（R14）。
         let active = self.find_badge_count();
-        let find_tip = SharedString::from(match crate::app::keymap::shortcut("grid-find") {
-            Some(shortcut) => format!("{}  {}", i18n::text(locale, "grid.find.toggle"), crate::app::keymap::display_chord(shortcut.chord())),
+        let find_tip = SharedString::from(match crate::app::keymap::shortcut("grid-find").map(|shortcut| shortcut.chord()).filter(|chord| !chord.is_empty()) {
+            Some(chord) => format!("{}  {}", i18n::text(locale, "grid.find.toggle"), crate::app::keymap::display_chord(chord)),
             None => i18n::text(locale, "grid.find.toggle"),
         });
         let find_button = kit::icon_button("grid-find-toggle", IconName::Search, t("grid.action.search"), pane_click(entity, "grid-find-toggle"))

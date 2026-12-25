@@ -346,6 +346,9 @@ struct ContextMenuState {
     items: Vec<ContextItem>,
 }
 
+/// 键空间偏好改了：（连接, 新的一份）交给外壳转给另一侧。
+pub type PrefsSink = Arc<dyn Fn(&str, KeyspacePrefs, &mut gpui_kit::App)>;
+
 pub struct RedisPane {
     services: Arc<AppServices>,
     locale: Locale,
@@ -367,6 +370,9 @@ pub struct RedisPane {
     page: Page,
     topology: Topology,
     prefs: KeyspacePrefs,
+    /// 偏好在这里或另一侧改过几次：晚到的读取结果不能盖掉更新的值。
+    prefs_revision: u64,
+    prefs_sink: Option<PrefsSink>,
     prefs_open: bool,
     sep_input: String,
     cap_input: String,
@@ -534,6 +540,8 @@ impl RedisPane {
             page: Page::Keys,
             topology: Topology::default(),
             prefs: KeyspacePrefs::default(),
+            prefs_revision: 0,
+            prefs_sink: None,
             prefs_open: false,
             sep_input: String::new(),
             cap_input: String::new(),
@@ -999,13 +1007,16 @@ impl RedisPane {
         }
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
+        let revision = self.prefs_revision;
         self.scan.running = true;
         self.run_bg(
             cx,
             async move { crate::application::redis::load_prefs(connections.as_ref(), &connection_id).await },
-            |pane, prefs, cx| {
+            move |pane, prefs, cx| {
                 pane.scan.running = false;
-                pane.prefs = prefs;
+                if pane.prefs_revision == revision {
+                    pane.prefs = prefs;
+                }
                 pane.invalidate_rows();
                 pane.refresh_keyspace_counts(cx);
                 pane.scan_from_start(cx);
