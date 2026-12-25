@@ -142,6 +142,10 @@ impl RedisPane {
         if page == Page::Nodes && !self.topology.cluster {
             return;
         }
+        if self.page != page {
+            // 上一页的错误不带到这一页。
+            self.diag.error.clear();
+        }
         self.page = page;
         if page == Page::Console {
             // 切到控制台就可以直接打字。
@@ -171,14 +175,15 @@ impl RedisPane {
                     async move { crate::application::redis::slowlog(connections.as_ref(), &connection_id, node, 128).await },
                     |pane, result, _| {
                         pane.diag.busy = false;
-                        pane.diag.slow_loaded = true;
+                        // 读失败不算读过：换页回来会重读，页面也不会把失败画成没有数据。
+                        pane.diag.slow_loaded |= result.is_ok();
                         pane.read_back(Verifying::Page(Page::Slowlog), result.is_ok());
                         match result {
                             Ok(entries) => {
                                 pane.diag.slowlog = entries;
                                 pane.sort_slowlog();
                             }
-                            Err(message) => pane.diag.error = message,
+                            Err(message) => pane.diag_failed(Page::Slowlog, message),
                         }
                     },
                 );
@@ -190,10 +195,10 @@ impl RedisPane {
                     async move { crate::application::redis::info(connections.as_ref(), &connection_id, node).await },
                     |pane, result, _| {
                         pane.diag.busy = false;
-                        pane.diag.info_loaded = true;
+                        pane.diag.info_loaded |= result.is_ok();
                         match result {
                             Ok(sections) => pane.diag.info = sections,
-                            Err(message) => pane.diag.error = message,
+                            Err(message) => pane.diag_failed(Page::Info, message),
                         }
                     },
                 );
@@ -205,11 +210,11 @@ impl RedisPane {
                     async move { crate::application::redis::clients(connections.as_ref(), &connection_id, node).await },
                     |pane, result, _| {
                         pane.diag.busy = false;
-                        pane.diag.clients_loaded = true;
+                        pane.diag.clients_loaded |= result.is_ok();
                         pane.read_back(Verifying::Page(Page::Clients), result.is_ok());
                         match result {
                             Ok(clients) => pane.diag.clients = clients,
-                            Err(message) => pane.diag.error = message,
+                            Err(message) => pane.diag_failed(Page::Clients, message),
                         }
                     },
                 );
@@ -225,18 +230,25 @@ impl RedisPane {
                     },
                     |pane, result, _| {
                         pane.diag.busy = false;
-                        pane.diag.nodes_loaded = true;
+                        pane.diag.nodes_loaded |= result.is_ok();
                         match result {
                             Ok((topology, sizes)) => {
                                 pane.topology = topology;
                                 pane.diag.node_sizes = sizes;
                             }
-                            Err(message) => pane.diag.error = message,
+                            Err(message) => pane.diag_failed(Page::Nodes, message),
                         }
                     },
                 );
             }
             _ => {}
+        }
+    }
+
+    /// 读取失败只写在自己那一页上：已经换到别的页时不留错误，回来会重读。
+    fn diag_failed(&mut self, page: Page, message: String) {
+        if self.page == page {
+            self.diag.error = message;
         }
     }
 

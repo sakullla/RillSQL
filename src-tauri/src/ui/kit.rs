@@ -1384,17 +1384,6 @@ pub fn sunken(p: &Palette) -> gpui_kit::Div {
     div().bg(p.sunken).border_1().border_color(p.line_soft).rounded(px(Radius::PANEL))
 }
 
-/// 等宽数字。行号、计数、耗时、分值走这里，避免位数变化时左右跳动。
-pub fn metric_value(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
-    div()
-        .text_size(px(TypeScale::SM))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text)
-        .font_features(tabular_figures())
-        .child(text.into())
-        .into_any_element()
-}
-
 pub fn tabular_figures() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
@@ -2668,6 +2657,25 @@ impl RenderOnce for SwitchVisual {
     }
 }
 
+/// 可点的开关：滑块加名称，Tab 可到，空格或回车切换。
+pub fn switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, p: &Palette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+    let label = label.into();
+    interactive_states(div().id(id), p, false)
+        .test_support()
+        .role(gpui_kit::Role::Switch)
+        .aria_label(label.clone())
+        .aria_selected(on)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(Space::MD))
+        .rounded(px(Radius::CONTROL))
+        .child(switch_visual(on, p))
+        .child(div().text_size(px(TypeScale::SM)).text_color(p.text).child(label))
+        .on_click(on_click)
+        .into_any_element()
+}
+
 /// 统一一体式步进器：`[ - | 数值 | + ]` 合并在一个精致边框容器内。
 #[allow(clippy::too_many_arguments)]
 pub fn stepper(
@@ -2967,6 +2975,31 @@ pub fn form_row(label: impl Into<SharedString>, control: impl IntoElement, p: &P
         .into_any_element()
 }
 
+// ---------------------------------------------------------------- 弹层焦点
+
+/// 页内弹层（确认、新建、预览）开合时的焦点：打开那一刻记下原来在哪，关掉后还回去。
+/// 每帧在画弹层之前调用一次 [`ReturnFocus::track`]。
+#[derive(Default)]
+pub struct ReturnFocus {
+    open: bool,
+    from: Option<FocusHandle>,
+}
+
+impl ReturnFocus {
+    /// `fallback`：打开前没有焦点时还到哪里。弹层里的操作已经把焦点放到别处时不抢。
+    pub fn track(&mut self, open: bool, fallback: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
+        if open == self.open {
+            return;
+        }
+        self.open = open;
+        if open {
+            self.from = window.focused(cx);
+        } else if let Some(handle) = self.from.take().or_else(|| fallback.cloned()) {
+            window.focus(&handle, cx);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 页面构件
 
 /// 列表行尾的操作：当前行一直显示，其余行悬停时才出现。
@@ -2987,6 +3020,86 @@ pub fn detail_field(label: impl Into<SharedString>, value: impl IntoElement, p: 
         .gap(px(Space::XXS))
         .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(label.into()))
         .child(value)
+}
+
+/// 静态表格的表头：与表数据同一写法，内容底色、正文色加粗、下方一条线。左右内边距与各列由调用方给。
+pub fn table_head(id: impl Into<ElementId>, m: &Metrics, p: &Palette) -> impl gpui_kit::ParentElement + gpui_kit::StatefulInteractiveElement + gpui_kit::Styled + IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(m.grid_row_h()))
+        .border_b_1()
+        .border_color(p.line)
+        .text_size(px(TypeScale::SM))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text)
+}
+
+/// 表格下方的改动栏：状态在左，放弃、预览等动作在右。结构、对象编辑等页与表数据的改动栏同一写法。
+/// 窄窗口折行时，落到第二行的按钮仍靠右。
+pub fn change_bar(id: impl Into<ElementId>, page_pad: f32, m: &Metrics, p: &Palette) -> impl gpui_kit::ParentElement + gpui_kit::StatefulInteractiveElement + gpui_kit::Styled + IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .w_full()
+        .min_h(px(m.toolbar_h()))
+        .px(px(page_pad))
+        .py(px(Space::XS))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(Space::MD))
+        .bg(p.surface)
+        .border_t_1()
+        .border_color(p.line_soft)
+}
+
+/// 只读的代码与原文：收进去一档的底色，没有外框。
+pub fn code_block(p: &Palette) -> gpui_kit::Div {
+    div().w_full().min_w_0().bg(p.sunken).rounded(px(Radius::CONTROL)).px(px(Space::LG)).py(px(Space::MD)).text_size(px(TypeScale::SM)).text_color(p.text)
+}
+
+/// 紧凑的键值行：名称在左、值在右，一项一行，不套卡片。
+pub fn fact_row(label: impl Into<SharedString>, value: impl Into<SharedString>, p: &Palette) -> gpui_kit::Div {
+    fact_row_toned(label, value, None, p)
+}
+
+/// 同 [`fact_row`]，异常的值用提醒色。
+pub fn fact_row_toned(label: impl Into<SharedString>, value: impl Into<SharedString>, tone: Option<Hsla>, p: &Palette) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(Space::LG))
+        .py(px(Space::XXS))
+        .text_size(px(TypeScale::SM))
+        .child(div().flex_none().text_color(p.text_muted).child(label.into()))
+        .child(div().min_w_0().truncate().text_color(tone.unwrap_or(p.text)).font_features(tabular_figures()).child(value.into()))
+}
+
+/// 一格键值所占的宽度；页面按它决定排几列。
+const FACT_COL_W: f32 = 210.;
+
+/// 紧凑的指标区：键值行按可用宽度排成一到四列，不套卡片。每项是（名称、值、提醒色）。
+pub fn fact_grid(items: Vec<(SharedString, SharedString, Option<Hsla>)>, width: f32, p: &Palette) -> gpui_kit::Div {
+    let columns = ((width / FACT_COL_W) as usize).clamp(1, 4);
+    let rows = items.len().div_ceil(columns).max(1);
+    let mut grid = div().w_full().flex().items_start().gap(px(Space::XXL * 1.5));
+    // 按列往下排：相邻的指标挨在一起，一列里名称与值各自对齐。
+    for column in items.chunks(rows) {
+        let facts = column.iter().map(|(label, value, tone)| fact_row_toned(label.clone(), value.clone(), *tone, p));
+        grid = grid.child(div().flex_1().flex_basis(px(0.)).min_w_0().flex().flex_col().children(facts));
+    }
+    // 最后几列没有内容时占住宽度，前面的列不会被拉宽。
+    let filled = items.chunks(rows).count();
+    grid.children((filled..columns).map(|_| div().flex_1().flex_basis(px(0.)).min_w_0()))
 }
 
 /// 页面标题栏：可选返回入口、标题、说明与状态标签在左，动作在右。
@@ -3113,14 +3226,13 @@ pub struct PageToolbar {
     label: SharedString,
     start: Vec<AnyElement>,
     end: Vec<AnyElement>,
-    divided: bool,
     width: Option<f32>,
 }
 
 impl PageToolbar {
     /// `label` 是读屏用的工具栏名称。
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), label: label.into(), start: Vec::new(), end: Vec::new(), divided: false, width: None }
+        Self { id: id.into(), label: label.into(), start: Vec::new(), end: Vec::new(), width: None }
     }
 
     pub fn start(mut self, item: impl IntoElement) -> Self {
@@ -3138,18 +3250,10 @@ impl PageToolbar {
         self.width = Some(width);
         self
     }
-
-    /// 下方直接接表格或列表时画一条分隔线；其余情况靠留白。
-    #[allow(dead_code)] // 结构、管理等页面接入时使用。
-    pub fn divided(mut self) -> Self {
-        self.divided = true;
-        self
-    }
 }
 
 impl RenderOnce for PageToolbar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = Palette::of(cx);
         let m = Metrics::of(cx).for_viewport(self.width.unwrap_or_else(|| f32::from(window.viewport_size().width)));
         let group = |items: Vec<AnyElement>| div().min_w_0().max_w_full().flex().flex_wrap().items_center().gap(px(Space::SM)).children(items);
         div()
@@ -3168,7 +3272,6 @@ impl RenderOnce for PageToolbar {
             .justify_between()
             .gap_x(px(Space::LG))
             .gap_y(px(Space::XS))
-            .when(self.divided, |this| this.border_b_1().border_color(p.line))
             .child(group(self.start))
             .when(!self.end.is_empty(), |this| this.child(group(self.end)))
     }
@@ -3201,7 +3304,7 @@ impl FormField {
     }
 
     /// 错误同时有图标和文字，不只靠颜色；有错误时说明仍保留。
-    #[allow(dead_code)] // 结构、管理等页面接入时使用。
+    #[allow(dead_code)] // 需要就地报错的表单使用。
     pub fn error(mut self, error: Option<impl Into<SharedString>>) -> Self {
         self.error = error.map(Into::into);
         self
@@ -3254,28 +3357,44 @@ impl FormField {
     }
 }
 
-/// 分组表单：组标题与说明在上，各项平铺在页面底色上，只用一条细线分隔，不套外框。
+/// 分组表单：组标题在上，各项平铺在页面底色上，只用一条细线分隔，不套外框。
 #[derive(IntoElement)]
 pub struct FormSection {
     id: SharedString,
     title: SharedString,
-    description: Option<SharedString>,
-    fields: Vec<FormField>,
+    action: Option<AnyElement>,
+    rows: Vec<Vec<FormField>>,
+    extra: Vec<AnyElement>,
 }
+
+/// 同一行里每个输入项的最小宽度：窄于它就折到下一行。
+const FORM_CELL_MIN_W: f32 = 150.;
 
 impl FormSection {
     pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), title: title.into(), description: None, fields: Vec::new() }
+        Self { id: id.into(), title: title.into(), action: None, rows: Vec::new(), extra: Vec::new() }
     }
 
-    #[allow(dead_code)] // 结构、管理等页面接入时使用。
-    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
-        self.description = Some(description.into());
+    /// 标题右侧的动作，每组最多一个。
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
         self
     }
 
     pub fn field(mut self, field: FormField) -> Self {
-        self.fields.push(field);
+        self.rows.push(vec![field]);
+        self
+    }
+
+    /// 并排的一行输入项，放不下时折行。
+    pub fn row(mut self, fields: Vec<FormField>) -> Self {
+        self.rows.push(fields);
+        self
+    }
+
+    /// 表单项之外的内容（清单、空状态），排在最后。
+    pub fn extra(mut self, extra: impl IntoElement) -> Self {
+        self.extra.push(extra.into_any_element());
         self
     }
 }
@@ -3285,13 +3404,17 @@ impl RenderOnce for FormSection {
         let p = Palette::of(cx);
         let m = Metrics::of(cx);
         let mut body = div().w_full().min_w_0().flex().flex_col();
-        for (index, field) in self.fields.into_iter().enumerate() {
-            body = body.child(
-                div()
-                    .py(px(m.space(Space::MD)))
-                    .when(index > 0, |this| this.border_t_1().border_color(p.line_soft))
-                    .child(field.render(&p)),
-            );
+        for (index, mut fields) in self.rows.into_iter().enumerate() {
+            let row = div().py(px(m.space(Space::MD))).when(index > 0, |this| this.border_t_1().border_color(p.line_soft));
+            body = body.child(if fields.len() == 1 {
+                row.child(fields.remove(0).render(&p))
+            } else {
+                row.flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(Space::LG))
+                    .children(fields.into_iter().map(|field| div().flex_1().min_w(px(FORM_CELL_MIN_W)).child(field.render(&p))))
+            });
         }
         div()
             .id(ElementId::Name(self.id))
@@ -3306,12 +3429,21 @@ impl RenderOnce for FormSection {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(Space::XXS))
-                    .child(title(self.title, TypeScale::MD, &p))
-                    .when_some(self.description, |this, text| this.child(muted(text, &p))),
+                    .items_center()
+                    .gap(px(Space::LG))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(Space::XXS))
+                            .child(title(self.title, TypeScale::MD, &p)),
+                    )
+                    .children(self.action.map(|action| div().flex_none().child(action))),
             )
             .child(body)
+            .children(self.extra)
     }
 }
 
@@ -4964,14 +5096,12 @@ mod page_tests {
                 ))
                 .start(count("tools-filter", cx))
                 .end(count("tools-refresh", cx))
-                .end(count("tools-more", cx))
-                .divided();
+                .end(count("tools-more", cx));
             let toggle = interactive(div().id("switch"), &p, false).test_support().child(switch_visual(self.on, &p)).on_click(cx.listener(|this: &mut Self, _, _, cx| {
                 this.on = !this.on;
                 cx.notify();
             }));
             let form = FormSection::new("form", "Connection")
-                .description("Used the next time this connection opens.")
                 .field(
                     FormField::stacked("form-host", "Host", div().id("host-control").test_support().w_full().h(px(m.control_h)))
                         .hint("Host name or address")

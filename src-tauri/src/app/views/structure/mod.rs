@@ -147,16 +147,14 @@ fn extract_index_target_expr(sql: Option<&str>) -> String {
 /// 字段、索引、外键三张列表共用一份几何（S8.4：复用结果网格的表头、行高与列宽规范）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TableSpec {
-    header_h: f32,
     row_h: f32,
     pad_x: f32,
 }
 
 impl TableSpec {
-    const PAD_X: f32 = 12.;
-
-    fn of(m: kit::Metrics) -> Self {
-        Self { header_h: m.row_h, row_h: m.row_h, pad_x: Self::PAD_X }
+    /// `page_pad` 是页边距：表格铺满页面，首列文字与页头对齐。
+    fn of(m: kit::Metrics, page_pad: f32) -> Self {
+        Self { row_h: m.grid_row_h(), pad_x: page_pad }
     }
 }
 
@@ -188,6 +186,17 @@ impl FieldWidths {
     const GAP: f32 = 6.;
     const PAD_LEFT: f32 = 12.;
     const PAD_RIGHT: f32 = 8.;
+
+    /// 一行实际的左右内边距：标记槽退到页边距里，名称才与页头、表头对齐。
+    fn row_pads(page_pad: f32) -> (f32, f32) {
+        ((page_pad - browse::NAME_INSET).max(kit::Space::XS), page_pad)
+    }
+
+    /// 页面宽度里能分给各列的部分（含本结构自己算进去的 `PAD_LEFT` 与 `PAD_RIGHT`）。
+    fn room(content_width: f32, page_pad: f32) -> f32 {
+        let (left, right) = Self::row_pads(page_pad);
+        (content_width - left - right + Self::PAD_LEFT + Self::PAD_RIGHT).max(0.)
+    }
 
     fn wide() -> Self {
         Self {
@@ -269,6 +278,10 @@ impl FieldWidths {
         self
     }
 }
+
+/// DDL 预览里行号槽的宽度，与等宽字符的大致宽度，只用来估算折行后的高度。
+const DDL_GUTTER_W: f32 = 64.;
+const DDL_CHAR_W: f32 = 7.8;
 
 const FIELDS_TABLE: [ColumnSpec; 4] = [
     ColumnSpec { key: "structure.field.column", weight: 2., min_w: 96. },
@@ -942,8 +955,6 @@ pub struct StructurePane {
     pending_focus_pane: bool,
     /// 由外壳 Workbench 托管全窗口遮罩与浮层（独立渲染测试时保持 false）。
     shell_overlay_host: bool,
-    /// 外壳同步的环境标签目录，用于解析表结构页顶头的自定义环境色调与本地化名称。
-    env_tags: Vec<crate::connections::model::EnvTag>,
 }
 
 impl StructurePane {
@@ -1008,7 +1019,6 @@ impl StructurePane {
             preview_focused: false,
             pending_focus_pane: false,
             shell_overlay_host: false,
-            env_tags: Vec::new(),
         }
     }
 
@@ -1313,19 +1323,6 @@ impl StructurePane {
 
     pub fn set_locale(&mut self, locale: Locale) {
         self.session.locale = locale;
-    }
-
-    pub fn remember_env_tags(&mut self, tags: Vec<crate::connections::model::EnvTag>) -> bool {
-        if self.env_tags == tags {
-            return false;
-        }
-        self.env_tags = tags;
-        true
-    }
-
-    /// 按外壳一致的 `EnvTag` 规则将连接环境 ID 解析为 `(tone, label)`；空、`none` 或未定制的 `local` 返回 `None`。
-    fn resolve_env_display(&self, env: &str) -> Option<(String, String)> {
-        resolve_env_display_for(env, &self.env_tags, self.session.locale)
     }
 
     pub fn load_error_text(&self) -> String {
@@ -2425,16 +2422,22 @@ impl StructurePane {
         .into_any_element()
     }
 
+    /// 按这一侧的宽度取的尺寸指标：分屏时页边距不看整个窗口。
+    pub(super) fn page_metrics(&self, cx: &App) -> kit::Metrics {
+        kit::Metrics::of(cx).for_viewport(if self.content_width > 0. { self.content_width } else { f32::MAX })
+    }
+
     fn has_definition(&self) -> bool {
         self.snapshot.as_ref().map(|snapshot| !definition_text(snapshot).0.trim().is_empty()).unwrap_or(false)
     }
 
     fn list_card(&self, entity: &Entity<StructurePane>, section: Section, p: &Palette, cx: &App) -> AnyElement {
         let locale = self.session.locale;
-        let spec = TableSpec::of(kit::Metrics::of(cx));
+        let metrics = self.page_metrics(cx);
+        let spec = TableSpec::of(metrics, metrics.page_pad);
         let mono = cx.theme().mono_font_family.clone();
         let rows = self.list_rows(section, locale, &mono, p);
-        structure_table(entity, table_columns(section), rows, spec, p, locale)
+        structure_table(entity, table_columns(section), rows, spec, &metrics, p, locale)
     }
 
     fn list_rows(&self, section: Section, locale: Locale, mono: &SharedString, p: &Palette) -> Vec<RowSpec> {
@@ -2659,7 +2662,8 @@ impl StructurePane {
         let locale = self.session.locale;
         let text = |key: &str| i18n::text(locale, key);
         let mono = cx.theme().mono_font_family.clone();
-        let spec = TableSpec::of(kit::Metrics::of(cx));
+        let metrics = self.page_metrics(cx);
+        let spec = TableSpec::of(metrics, metrics.page_pad);
         let rows: Vec<RowSpec> = snapshot
             .incoming
             .iter()
@@ -2748,9 +2752,9 @@ impl StructurePane {
                 .test_support()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .child(kit::eyebrow(heading, p))
-                .child(kit::card(p).overflow_hidden().child(structure_table(entity, &INCOMING_FK_TABLE, rows, spec, p, locale)))
+                .gap(px(kit::Space::XS))
+                .child(div().px(px(metrics.page_pad)).child(kit::title(heading, TypeScale::MD, p)))
+                .child(structure_table(entity, &INCOMING_FK_TABLE, rows, spec, &metrics, p, locale))
                 .into_any_element(),
         )
     }
@@ -3024,46 +3028,7 @@ impl StructurePane {
         };
         let tip = SharedString::from(format!("{} · {}", i18n::text(locale, "structure.action.preview"), kit::shortcut("Mod+Enter")));
         if !self.preview_button_visible() {
-            return Some(
-                div()
-                    .id("structure-actions")
-                    .test_support()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(metrics.page_pad))
-                    .py(px(kit::Space::SM))
-                    .border_t_1()
-                    .border_color(p.line_soft)
-                    .bg(p.chrome)
-                    // 操作提示写成键位 + 短语，一眼能扫到，不再是一整句说明文。
-                    .child({
-                        let key = |label: &str, text: &str| {
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(kit::Space::XS))
-                                .child(kit::kbd(kit::shortcut(label), p))
-                                .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(t(text)))
-                        };
-                        div()
-                            .id("structure-browse-hint")
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(kit::Space::LG))
-                            .tooltip_text(t("structure.columns.browseHint"))
-                            .child(key("Enter", "structure.hint.edit"))
-                            .child(key("Delete", "structure.hint.delete"))
-                            .child(key("Mod+Enter", "structure.hint.preview"))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(t("structure.hint.more")))
-                    })
-                    .into_any_element(),
-            );
+            return None;
         }
         let button = if section == Section::Danger {
             kit::danger_button("structure-preview", Some(IconName::Eye), t("structure.action.preview"), click)
@@ -3120,22 +3085,11 @@ impl StructurePane {
             div().flex_1().min_w_0().child(kit::muted(t("structure.action.hint"), p)).into_any_element()
         };
         Some(
-            div()
-                .id("structure-actions")
-                .test_support()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(kit::Space::MD))
-                .px(px(metrics.page_pad))
-                .py(px(kit::Space::SM))
-                .border_t_1()
-                .border_color(p.line_soft)
-                .bg(if pending > 0 { p.warn_soft } else { p.chrome })
+            kit::change_bar("structure-actions", metrics.page_pad, &metrics, p)
                 .child(status_node)
                 .when(pending > 0, |this| {
                     let owner = entity.clone();
-                    this.child(kit::tool_button("structure-reset-draft", Some(IconName::Undo2), t("structure.changes.discard"), move |_, _, cx| {
+                    this.child(kit::tool_button("structure-reset-draft", None, t("structure.changes.discard"), move |_, _, cx| {
                         owner.update(cx, |pane, cx| {
                             pane.reset_draft();
                             cx.notify();
@@ -3317,21 +3271,8 @@ enum RowAction {
     OpenTable { schema: String, table: String },
 }
 
-fn structure_table(entity: &Entity<StructurePane>, columns: &[ColumnSpec], rows: Vec<RowSpec>, spec: TableSpec, p: &Palette, locale: Locale) -> AnyElement {
-    let mut head = div()
-        .id("structure-table-head")
-        .test_support()
-        .flex()
-        .flex_none()
-        .px(px(spec.pad_x))
-        .h(px(spec.header_h))
-        .items_center()
-        .bg(p.chrome)
-        .border_b_1()
-        .border_color(p.line_soft)
-        .text_size(px(TypeScale::XS))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.text_faint);
+fn structure_table(entity: &Entity<StructurePane>, columns: &[ColumnSpec], rows: Vec<RowSpec>, spec: TableSpec, metrics: &kit::Metrics, p: &Palette, locale: Locale) -> AnyElement {
+    let mut head = kit::table_head("structure-table-head", metrics, p).px(px(spec.pad_x));
     for column in columns {
         head = head.child(table_cell(*column, div().truncate().child(SharedString::from(i18n::text(locale, column.key)))));
     }
@@ -3349,7 +3290,7 @@ fn structure_table(entity: &Entity<StructurePane>, columns: &[ColumnSpec], rows:
         head = head.child(div().w(px(quick_w)).flex_none());
     }
     let mut body = div().flex().flex_col();
-    for (row_index, row) in rows.into_iter().enumerate() {
+    for row in rows {
         let owner = entity.clone();
         let quick = quick_of(&row.menu);
         let entries = row.menu;
@@ -3372,7 +3313,7 @@ fn structure_table(entity: &Entity<StructurePane>, columns: &[ColumnSpec], rows:
             .items_center()
             .border_b_1()
             .border_color(p.line_soft)
-            .when(row_index % 2 == 1, |this| this.bg(p.zebra))
+            .text_size(px(TypeScale::SM))
             .when(row.dim, |this| this.opacity(0.5))
             .hover(|style| style.bg(p.hover))
             .child(cells)
@@ -3748,6 +3689,13 @@ impl StructurePane {
         self.preview(cx);
     }
 
+    /// 行内编辑框：放在与表数据同高的行里，比行矮一档，上下留出间隙。
+    fn cell_input(&mut self, key: u32, value: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let height = kit::Metrics::of(cx).grid_row_h() - kit::Space::XS;
+        let state = self.draft_fields.bind_plain_enter(key, value, FieldSpec { placeholder, masked: false }, window, cx, on_draft, create::on_draft_enter);
+        kit::text_input(SharedString::from(format!("structure-draft-{key}")), &state, placeholder.to_owned()).small().h(px(height)).into_any_element()
+    }
+
     fn draft_input(&mut self, key: u32, value: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.draft_fields.bind(key, value, FieldSpec { placeholder, masked: false }, window, cx, on_draft);
         kit::text_input(SharedString::from(format!("structure-draft-{key}")), &state, placeholder.to_owned()).small().into_any_element()
@@ -3853,15 +3801,17 @@ impl StructurePane {
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let entity = cx.entity();
-        let metrics = kit::Metrics::of(cx);
+        let metrics = self.page_metrics(cx);
         let create = self.session.mode == StructureMode::Create;
         let readonly_view = self.session.object_kind == "view" && !create;
         if readonly_view {
             return div().into_any_element();
         }
         let engine = self.session.target.engine.clone();
-        let row_h = metrics.row_h;
-        let content_w = (self.content_width - 2. * metrics.page_pad).max(0.);
+        // 新建表每行都是输入框：行比浏览时高一档，上下两行的输入框才不贴在一起。
+        let row_h = metrics.row_h + kit::Space::XS;
+        let pad = metrics.page_pad;
+        let content_w = if self.content_width > 0. { FieldWidths::room(self.content_width, pad) } else { 0. };
         let widths = FieldWidths::of(content_w, create).with_comment(content_w, create && self.shows_column_comments());
         let mut editor = div().flex().flex_col().gap(px(kit::Space::SM));
         let mut browse_cols = browse::BrowseColumns::of(content_w, self.show_all_columns);
@@ -3871,56 +3821,23 @@ impl StructurePane {
         }
         let hides_columns = !create && (self.show_all_columns || browse::BrowseColumns::hides_any(content_w));
 
-        let mut toolbar_has_presets = false;
         let issues = self.draft_issues();
         if create {
             let name_placeholder = i18n::text(locale, "structure.create.tableNamePlaceholder");
             let name = self.draft_input_enter(4, &self.session.table_name.clone(), &name_placeholder, window, cx);
-            let add_top_entity = entity.clone();
-            let presets_btn = self.templates_button(&entity);
             let name_issue = create::table_issue(&issues)
                 .filter(|_| !self.session.table_name.trim().is_empty() || self.session.kept_columns.len() > 1)
                 .map(|issue| create::issue_line("structure-table-name-issue", &issue.text, &p));
-            let mut create_card = kit::card(&p)
-                .p(px(metrics.card_pad()))
-                .flex()
-                .flex_col()
-                .gap(px(kit::Space::MD))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_end()
-                        .gap(px(kit::Space::LG))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(200.))
-                                .max_w(px(380.))
-                                .flex()
-                                .flex_col()
-                                .child(kit::form_row(t("structure.action.createTable"), name, &p))
-                                .children(name_issue),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(kit::Space::SM))
-                                .child(presets_btn)
-                                .child(kit::secondary_button("structure-add-column-top", Some(IconName::Plus), t("structure.field.addColumn"), move |_, _, cx| {
-                                    add_top_entity.update(cx, |pane, cx| {
-                                        pane.add_column();
-                                        cx.notify();
-                                    });
-                                })),
-                        ),
-                );
-            if let Some(options) = self.table_options_panel(&entity, &p, window, cx) {
-                create_card = create_card.child(options);
-            }
-            editor = editor.child(create_card);
-            editor = editor.child(kit::muted(t("structure.create.keyboardHint"), &p));
+            let options = self.table_options_panel(&entity, &p, window, cx);
+            editor = editor.child(
+                div()
+                    .px(px(pad))
+                    .flex()
+                    .flex_col()
+                    .gap(px(kit::Space::MD))
+                    .child(div().w_full().max_w(px(ControlSize::PICKER_MAX_W)).child(kit::form_row(t("structure.create.tableName"), name, &p)).children(name_issue))
+                    .children(options),
+            );
         } else {
             let total_cols = self.session.kept_columns.len();
             let pending = self.pending_changes();
@@ -3934,9 +3851,7 @@ impl StructurePane {
                 cx,
                 |this: &mut Self, field, value, _| this.set_field(field, value),
             );
-            let show_toolbar = total_cols >= 5 || !filter_val.is_empty() || self.only_changed_columns || pending > 0 || hides_columns;
-            toolbar_has_presets = show_toolbar && content_w >= 560.;
-            if show_toolbar {
+            {
                 let clear_entity = entity.clone();
                 let changed_entity = entity.clone();
                 let add_top_entity = entity.clone();
@@ -3959,15 +3874,16 @@ impl StructurePane {
                     div()
                         .id("structure-columns-toolbar")
                         .test_support()
+                        .px(px(pad))
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(kit::Space::MD))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(160.))
-                                .max_w(px(280.))
+                                .min_w(px(ControlSize::FORM_MIN_W))
+                                .max_w(px(ControlSize::PICKER_MIN_W))
                                 .h(px(metrics.control_h))
                                 .px(px(8.))
                                 .rounded(px(Radius::CONTROL))
@@ -4019,7 +3935,7 @@ impl StructurePane {
                             )
                         })
                         .child(div().flex_1())
-                        .when(content_w >= 560., |this| this.child(presets_btn))
+                        .child(presets_btn)
                         .child(kit::secondary_button("structure-add-column-top", Some(IconName::Plus), t("structure.field.addColumn"), move |_, _, cx| {
                             add_top_entity.update(cx, |pane, cx| {
                                 pane.add_column();
@@ -4031,7 +3947,7 @@ impl StructurePane {
         }
 
         // 主键条：PRIMARY KEY (a, b)，可拖动调整主键顺序；新建表与已有表都显示。
-        editor = editor.child(self.primary_key_strip(&entity, &p, cx));
+        editor = editor.child(div().px(px(pad)).child(self.primary_key_strip(&entity, &p, cx)));
 
         if !create {
             // 已有表：先读后改。虚拟列表只渲染可见行，点哪一行就只编辑哪一行。
@@ -4052,13 +3968,13 @@ impl StructurePane {
                     });
                 });
                 return editor
-                    .child(kit::card(&p).overflow_hidden().child(kit::no_match_state_with_action(
+                    .child(kit::no_match_state_with_action(
                         IconName::Search,
                         t("structure.columns.noMatch"),
                         t("structure.columns.noMatchHint"),
                         clear_btn,
                         &p,
-                    )))
+                    ))
                     .into_any_element();
             }
             // 正在编辑的那一行下面挂 ENUM/SET 候选值与生成列定义：这两个形态需要多行输入，
@@ -4067,7 +3983,7 @@ impl StructurePane {
                 .editing_row
                 .and_then(|index| self.session.kept_columns.get(index).cloned().map(|column| (index, column)))
                 .and_then(|(index, column)| self.column_special_editor(index, &column, &engine, &p, window, cx));
-            let browser = self.column_browser(visible, browse_cols, !toolbar_has_presets, window, cx);
+            let browser = self.column_browser(visible, browse_cols, cx);
             return match detail {
                 Some(panel) => editor
                     .flex_1()
@@ -4078,30 +3994,19 @@ impl StructurePane {
             };
         }
 
-        let head = div()
-            .id("structure-table-head")
-            .test_support()
-            .flex()
-            .flex_none()
-            .h(px(row_h))
-            .items_center()
+        let (pad_left, pad_right) = FieldWidths::row_pads(pad);
+        let head = kit::table_head("structure-table-head", &metrics, &p)
             .gap(px(FieldWidths::GAP))
-            .pl(px(FieldWidths::PAD_LEFT))
-            .pr(px(FieldWidths::PAD_RIGHT))
-            .bg(p.chrome)
-            .border_b_1()
-            .border_color(p.line_soft)
-            .text_size(px(TypeScale::XS))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text_faint)
+            .pl(px(pad_left))
+            .pr(px(pad_right))
             .child(div().flex_1().min_w_0().overflow_hidden().pl(px(browse::NAME_INSET)).truncate().child(t("structure.field.column")))
             .child(div().w(px(widths.kind)).flex_none().child(t("structure.field.type")))
-            .child(div().w(px(widths.nullable)).flex_none().flex().justify_center().child(t("ui.structure.nullable")))
+            .child(div().w(px(widths.nullable)).flex_none().flex().justify_center().child(t("ui.structure.nullableHead")))
             .child(div().w(px(widths.default)).flex_none().child(t("ui.structure.default")))
             .when(widths.comment > 0., |this| this.child(div().w(px(widths.comment)).flex_none().child(t("structure.field.comment"))))
             .when(create, |this| {
-                this.child(div().w(px(widths.primary)).flex_none().flex().justify_center().child(t("structure.field.primary")))
-                    .child(div().w(px(widths.auto)).flex_none().flex().justify_center().child(t("structure.field.auto")))
+                this.child(div().w(px(widths.primary)).flex_none().flex().justify_center().child(t("ui.structure.primaryHead")))
+                    .child(div().w(px(widths.auto)).flex_none().flex().justify_center().child(t("ui.structure.autoHead")))
                     .child(div().w(px(widths.moves)).flex_none())
             })
             .child(div().w(px(widths.drop)).flex_none());
@@ -4124,15 +4029,13 @@ impl StructurePane {
                     cx.notify();
                 });
             });
-            editor = editor.child(
-                kit::card(&p).overflow_hidden().child(kit::no_match_state_with_action(
-                    IconName::Search,
-                    t("structure.columns.noMatch"),
-                    t("structure.columns.noMatchHint"),
-                    clear_btn,
-                    &p,
-                )),
-            );
+            editor = editor.child(kit::no_match_state_with_action(
+                IconName::Search,
+                t("structure.columns.noMatch"),
+                t("structure.columns.noMatchHint"),
+                clear_btn,
+                &p,
+            ));
             return editor.into_any_element();
         }
 
@@ -4149,22 +4052,23 @@ impl StructurePane {
             }
         }
         let add_entity = entity.clone();
+        let presets = self.templates_button(&entity);
         let add = div()
             .id("structure-add-column-row")
+            .test_support()
             .flex()
             .items_center()
-            .h(px(row_h + kit::Space::XS))
-            .px(px(kit::Space::SM))
-            .border_t_1()
-            .border_color(p.line_soft)
-            .bg(p.chrome)
+            .gap(px(kit::Space::XS))
+            .px(px(pad - kit::Space::MD))
+            .py(px(kit::Space::XS))
             .child(kit::tool_button("structure-add-column", Some(IconName::Plus), t("structure.field.addColumn"), move |_, _, cx| {
                 add_entity.update(cx, |pane, cx| {
                     pane.add_column();
                     cx.notify();
                 });
-            }));
-        editor = editor.child(kit::card(&p).overflow_hidden().flex().flex_col().child(head).child(rows).child(add));
+            }))
+            .child(presets);
+        editor = editor.child(div().flex().flex_col().child(head).child(rows).child(add));
 
         if create {
             let live_sql = self.live_composer_sql();
@@ -4180,18 +4084,17 @@ impl StructurePane {
                 div()
                     .id("structure-create-live-sql")
                     .test_support()
+                    .px(px(pad))
                     .flex()
                     .flex_col()
                     .gap(px(kit::Space::SM))
-                    .child(kit::eyebrow(t("structure.create.sqlPreview"), &p))
+                    .child(kit::title(t("structure.create.sqlPreview"), TypeScale::SM, &p))
                     .child(
-                        kit::sunken(&p)
+                        kit::code_block(&p)
                             .id("structure-create-live-sql-scroll")
-                            .p(px(kit::Space::LG))
                             .max_h(px(180.))
                             .scroll_area_y()
                             .font_family(mono)
-                            .text_size(px(TypeScale::SM))
                             .text_color(if live_sql.is_some() { p.text } else { p.text_faint })
                             .child(preview_content),
                     ),
@@ -4254,7 +4157,11 @@ impl StructurePane {
                 .unwrap_or_default()
         });
 
-        let name = self.draft_input_enter(10_000 + index as u32, &column.name, "name", window, cx);
+        let name = if create {
+            self.draft_input_enter(10_000 + index as u32, &column.name, "name", window, cx)
+        } else {
+            self.cell_input(10_000 + index as u32, &column.name, "name", window, cx)
+        };
         // ENUM/SET 的类型写法由候选值生成，不再让人在类型框里手写：这里只显示形态与候选值个数，
         // 候选值本身在行下面的面板里编辑。
         let kind: AnyElement = match column.enum_set.as_ref() {
@@ -4268,7 +4175,8 @@ impl StructurePane {
                 .tooltip_text(t("structure.enumTypePreview"))
                 .child(SharedString::from(format!("{} · {}", state.kind.keyword(), state.values.len())))
                 .into_any_element(),
-            None => self.draft_input_enter(20_000 + index as u32, &column.type_name, default_column_type(engine), window, cx),
+            None if create => self.draft_input_enter(20_000 + index as u32, &column.type_name, default_column_type(engine), window, cx),
+            None => self.cell_input(20_000 + index as u32, &column.type_name, default_column_type(engine), window, cx),
         };
         // 已有字段的注释本轮只读（修改注释不在需求内）：编辑行里仍以文本显示，悬停看全文。
         let comment_input = (widths.comment > 0.).then(|| {
@@ -4448,6 +4356,9 @@ impl StructurePane {
         // 联合主键时在名称旁标出这一列在主键里的序号。
         let pk_badge = self.primary_key_position(index).filter(|_| self.primary_key_order().len() > 1);
         let menu_owner = entity.clone();
+        let (pad_left, pad_right) = FieldWidths::row_pads(self.page_metrics(cx).page_pad);
+        // 新建表里每一行都是新增：整表铺绿底和色条没有信息量，只有修改已有表时才标。
+        let (bar, row_tint) = if create { (None, None) } else { (bar, row_tint) };
 
         let mut row = div()
             .id(SharedString::from(format!("structure-row-columns-{index}")))
@@ -4458,8 +4369,8 @@ impl StructurePane {
             .gap(px(FieldWidths::GAP))
             .relative()
             .h(px(row_h))
-            .pl(px(FieldWidths::PAD_LEFT))
-            .pr(px(FieldWidths::PAD_RIGHT))
+            .pl(px(pad_left))
+            .pr(px(pad_right))
             .border_b_1()
             .border_color(p.line_soft)
             .when_some(row_tint, |this, tint| this.bg(tint))
@@ -4841,13 +4752,7 @@ impl StructurePane {
                 }
                 if let Some(sql) = self.live_composer_sql() {
                     form = form.child(
-                        kit::sunken(&p)
-                            .px(px(10.))
-                            .py(px(8.))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(TypeScale::SM))
-                            .text_color(p.text_muted)
-                            .child(SharedString::from(sql)),
+                        kit::code_block(&p).font_family(cx.theme().mono_font_family.clone()).child(receipt::highlighted_sql(&sql, cx)),
                     );
                 }
                 form
@@ -5050,13 +4955,7 @@ impl StructurePane {
                 form = form.child(div().flex().flex_wrap().gap(px(8.)).child(delete_button).child(update_button));
                 if let Some(sql) = self.live_composer_sql() {
                     form = form.child(
-                        kit::sunken(&p)
-                            .px(px(10.))
-                            .py(px(8.))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(TypeScale::SM))
-                            .text_color(p.text_muted)
-                            .child(SharedString::from(sql)),
+                        kit::code_block(&p).font_family(cx.theme().mono_font_family.clone()).child(receipt::highlighted_sql(&sql, cx)),
                     );
                 }
                 form
@@ -5135,7 +5034,10 @@ impl StructurePane {
                 let open_sql = sql.clone();
                 let lines = sql.lines().count().max(1) as f32;
                 let available = (f32::from(window.viewport_size().height) - 300.).max(240.);
-                let height = (lines * 20. + 24.).clamp(160., available);
+                // 自动折行后的行数：短定义不留一大块空白，长定义仍在框内滚动。
+                let per_line = ((self.content_width.max(kit::ModalWidth::CONFIRM) - 2. * metrics.page_pad - DDL_GUTTER_W) / DDL_CHAR_W).max(1.);
+                let wrapped: f32 = sql.lines().map(|line| (line.chars().count() as f32 / per_line).ceil().max(1.)).sum();
+                let height = (wrapped * 20. + 44.).clamp(84., available);
                 let copied = self.ddl_copied;
                 let owner = cx.entity();
                 let query_sink = self.query_sink.clone();
@@ -5198,7 +5100,7 @@ impl StructurePane {
                     ));
                 form = form
                     .child(toolbar)
-                    .child(div().h(px(height)).rounded(px(Radius::CONTROL)).border_1().border_color(p.line_soft).overflow_hidden().child(viewer));
+                    .child(div().h(px(height)).overflow_hidden().child(viewer));
                 if !missing.is_empty() {
                     let sep = match locale {
                         Locale::ZhCn => "、",
@@ -5207,16 +5109,7 @@ impl StructurePane {
                     let localized_items = missing.iter().map(|item| localize_missing_item(item, locale)).collect::<Vec<_>>().join(sep);
                     let notice = i18n::fill(&i18n::text(locale, "structure.meta.rebuiltHint"), &[("items", &localized_items)]);
                     form = form.child(
-                        kit::sunken(&p)
-                            .flex()
-                            .items_start()
-                            .gap(px(kit::Space::MD))
-                            .px(px(kit::Space::LG))
-                            .py(px(kit::Space::MD))
-                            .text_size(px(TypeScale::XS))
-                            .text_color(p.text_muted)
-                            .child(kit::icon(IconName::Info, kit::IconSize::INLINE, p.text_muted))
-                            .child(div().flex_1().min_w_0().child(SharedString::from(notice))),
+                        kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(notice), None, &p),
                     );
                 }
                 if let Some(snap) = &self.snapshot {
@@ -5230,8 +5123,7 @@ impl StructurePane {
                         for (idx, trig) in snap.triggers.iter().enumerate() {
                             let trig_sql = trig.sql.clone();
                             trig_list = trig_list.child(
-                                kit::card(&p)
-                                    .p(px(kit::Space::MD))
+                                div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(kit::Space::XS))
@@ -5255,20 +5147,17 @@ impl StructurePane {
                                     )
                                     .when(!trig.sql.trim().is_empty(), |this| {
                                         this.child(
-                                            kit::sunken(&p)
+                                            kit::code_block(&p)
                                                 .id(SharedString::from(format!("structure-trigger-sql-{idx}")))
                                                 .max_h(px(120.))
                                                 .scroll_area_y()
-                                                .p(px(kit::Space::SM))
                                                 .font_family(mono.clone())
-                                                .text_size(px(TypeScale::XS))
-                                                .text_color(p.text)
                                                 .child(receipt::highlighted_sql(&trig.sql, cx)),
                                         )
                                     }),
                             );
                         }
-                        form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::eyebrow(heading, &p)).child(trig_list));
+                        form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::title(heading, TypeScale::MD, &p)).child(trig_list));
                     }
                     if !snap.views.is_empty() {
                         let heading = SharedString::from(i18n::fill(
@@ -5279,7 +5168,7 @@ impl StructurePane {
                         for dep in &snap.views {
                             view_chips = view_chips.child(kit::pill(SharedString::from(dep.name.clone()), p.text, p.hover));
                         }
-                        form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::eyebrow(heading, &p)).child(view_chips));
+                        form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::title(heading, TypeScale::MD, &p)).child(view_chips));
                     }
                 }
                 form
@@ -5522,6 +5411,8 @@ impl StructurePane {
                     }),
             );
         }
+        // 页签自带左右内边距：往外让出同样的宽度，首个页签的文字与标题对齐。
+        let tab_inset = kit::Space::MD + kit::Space::XXS;
         let tabs = div()
             .id("structure-tabs")
             .test_support()
@@ -5529,8 +5420,11 @@ impl StructurePane {
             .w_full()
             // 滚动条例外：页签栏单行横向滚动，不占高度绘制滚动条。
             .overflow_x_scroll()
+            .px(px((metrics.page_pad - tab_inset).max(kit::Space::ZERO)))
             .flex()
             .items_center()
+            .border_b_1()
+            .border_color(p.line)
             .child(tabs_track);
 
         let title = if self.session.mode == StructureMode::Create {
@@ -5635,11 +5529,9 @@ impl StructurePane {
         });
 
         let show_meta_pills = existing && !compact_header;
+        // 连接、库与环境在顶部的目标行：这里只留对象名与结构自己的统计。
         let meta_pills: Vec<AnyElement> = if show_meta_pills {
             let mut pills = Vec::new();
-            if let Some((tone, label)) = self.resolve_env_display(&self.session.target.environment) {
-                pills.push(kit::env_tag(&tone, SharedString::from(label), &p));
-            }
             if let Some(snap) = &self.snapshot {
                 if snap.kind == "view" {
                     let key = if snap.materialized { "structure.meta.materializedView" } else { "structure.meta.view" };
@@ -5661,74 +5553,10 @@ impl StructurePane {
             }
             pills
         } else {
-            self.resolve_env_display(&self.session.target.environment)
-                .filter(|_| existing)
-                .map(|(tone, label)| vec![kit::env_tag(&tone, SharedString::from(label), &p)])
-                .unwrap_or_default()
+            Vec::new()
         };
 
-        let banner_text = SharedString::from(self.session.display_banner());
-        let title_row: AnyElement = if existing {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(kit::Space::SM))
-                .min_w_0()
-                .child(kit::copyable(
-                    "structure-copy-name",
-                    self.session.target.table.clone(),
-                    kit::title(title.clone(), TypeScale::LG, &p),
-                    i18n::text(locale, "ui.copy.name"),
-                    &p,
-                    window,
-                    cx,
-                ))
-                .children(meta_pills)
-                .into_any_element()
-        } else {
-            kit::title(title.clone(), TypeScale::LG, &p)
-        };
-
-        let table_comment = self.snapshot.as_ref().and_then(|snap| snap.table_comment.clone()).filter(|c| !c.trim().is_empty());
-        let banner_row: AnyElement = if existing {
-            div()
-                .id("structure-banner")
-                .flex()
-                .items_center()
-                .gap(px(kit::Space::SM))
-                .min_w_0()
-                .text_size(px(TypeScale::SM))
-                .text_color(p.text_muted)
-                .child(kit::copyable(
-                    "structure-copy-path",
-                    qualified.clone(),
-                    banner_text.clone(),
-                    i18n::fill(&i18n::text(locale, "ui.copy.path"), &[("name", &qualified)]),
-                    &p,
-                    window,
-                    cx,
-                ))
-                .when_some(table_comment, |this, comment| {
-                    this.child(div().text_color(p.text_faint).child("·")).child(
-                        div()
-                            .id("structure-table-comment")
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.text_faint)
-                            .tooltip_text(SharedString::from(comment.clone()))
-                            .child(SharedString::from(comment)),
-                    )
-                })
-                .into_any_element()
-        } else {
-            div()
-                .id("structure-banner")
-                .text_size(px(TypeScale::SM))
-                .text_color(p.text_muted)
-                .truncate()
-                .child(banner_text)
-                .into_any_element()
-        };
+        let table_comment = self.snapshot.as_ref().and_then(|snap| snap.table_comment.clone()).filter(|c| existing && !c.trim().is_empty());
 
         let refresh_btn = existing.then(|| {
             let owner = entity.clone();
@@ -5749,6 +5577,26 @@ impl StructurePane {
                 .into_any_element()
             }
         });
+        let mut header = kit::PageHeader::new("structure-header", title).width(effective_w);
+        for pill in meta_pills {
+            header = header.badge(pill);
+        }
+        if let Some(comment) = table_comment {
+            header = header.subtitle(comment);
+        }
+        if let Some(button) = refresh_btn {
+            header = header.action(button);
+        }
+        if let Some(sink) = self.data_sink.clone().filter(|_| existing) {
+            header = header.action(if compact_header {
+                kit::icon_button("structure-open-data", IconName::Table, t("ui.table.switchData"), move |_, _, cx| sink(cx)).into_any_element()
+            } else {
+                kit::tool_button("structure-open-data", Some(IconName::Table), t("ui.table.switchData"), move |_, _, cx| sink(cx)).into_any_element()
+            });
+        }
+        if let Some(more) = more {
+            header = header.action(more);
+        }
 
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let mut column = div()
@@ -5799,68 +5647,21 @@ impl StructurePane {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id("structure-header")
-                    .test_support()
-                    .flex_none()
-                    .px(px(metrics.page_pad))
-                    .pt(px(kit::Space::MD))
-                    .pb_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(kit::Space::XS))
-                    .bg(p.chrome)
-                    .border_b_1()
-                    .border_color(p.line_soft)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(kit::Space::MD))
-                            .child(kit::engine_badge(&self.session.target.engine, kit::IconSize::RAIL))
-                            .child(div().flex_1().min_w_0().flex().flex_col().child(title_row).child(banner_row))
-                            .children(refresh_btn)
-                            .when_some(
-                                self.data_sink
-                                    .clone()
-                                    .filter(|_| self.session.mode != StructureMode::Create && !self.session.target.table.is_empty()),
-                                |this, sink| {
-                                    if compact_header {
-                                        this.child(
-                                            kit::icon_button("structure-open-data", IconName::Table, t("ui.table.switchData"), move |_, _, cx| {
-                                                sink(cx);
-                                            }),
-                                        )
-                                    } else {
-                                        this.child(kit::tool_button("structure-open-data", Some(IconName::Table), t("ui.table.switchData"), move |_, _, cx| {
-                                            sink(cx);
-                                        }))
-                                    }
-                                },
-                            )
-                            .children(more),
-                    )
-                    .child(tabs),
-            );
+            .child(header)
+            .when(self.session.visible_sections().len() > 1, |this| this.child(tabs));
 
+        let pad = metrics.page_pad;
+        let inset = move |child: AnyElement| div().px(px(pad)).child(child);
         let mut body = div().flex().flex_col().gap(px(metrics.section_gap()));
         if !self.session.note.is_empty() {
-            body = body.child(
-                kit::sunken(&p)
-                    .px(px(kit::Space::LG))
-                    .py(px(kit::Space::MD))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .child(SharedString::from(self.session.note())),
-            );
+            body = body.child(inset(kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(self.session.note()), None, &p).into_any_element()));
         }
         if !self.session.preview_open() {
-            body = body.children(self.unverified_notice("structure", &entity, &p));
+            body = body.children(self.unverified_notice("structure", &entity, &p).map(inset));
         }
         // 逐步回执：成功、部分成功、被拦下都逐条列出 label、SQL、状态与原始 message。
         if let Some(receipt) = self.session.receipt() {
-            body = body.child(receipt::panel("structure", receipt, &p, self.session.locale));
+            body = body.child(inset(receipt::panel("structure", receipt, &p, self.session.locale)));
         }
         let readonly_view = self.session.object_kind == "view" && self.session.mode != StructureMode::Create;
         let editing_columns = section == Section::Columns && self.form_visible() && !readonly_view;
@@ -5876,7 +5677,7 @@ impl StructurePane {
                 let owner = entity.clone();
                 let label = if section == Section::Indexes { t("structure.index.new") } else { t("structure.fk.new") };
                 body = body.child(
-                    div().flex().items_center().child(div().flex_1()).child(kit::secondary_button(
+                    div().px(px(pad)).flex().items_center().child(div().flex_1()).child(kit::secondary_button(
                         "structure-composer-toggle",
                         Some(if self.composer_open { IconName::X } else { IconName::Plus }),
                         if self.composer_open { t("common.cancel") } else { label },
@@ -5902,14 +5703,14 @@ impl StructurePane {
             let mut form = form;
             if ddl_direct || danger_direct || partitions_direct {
                 if let Some(form) = form.take() {
-                    body = body.child(div().id("structure-composer").test_support().child(form));
+                    body = body.child(div().id("structure-composer").test_support().px(px(pad)).child(form));
                 }
             } else {
-                body = body.child(kit::card(&p).overflow_hidden().child(self.overview(&entity, &p, cx)));
+                body = body.child(self.overview(&entity, &p, cx));
             }
             if section == Section::Columns && readonly_view {
                 if let Some(form) = form.take() {
-                    body = body.child(form);
+                    body = body.child(inset(form));
                 }
             } else if let Some(form) = form.filter(|_| !composer_section || self.composer_open) {
                 let heading = match section {
@@ -5926,11 +5727,12 @@ impl StructurePane {
                     div()
                         .id("structure-composer")
                         .test_support()
+                        .px(px(pad))
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
-                        .child(kit::eyebrow(heading, &p))
-                        .child(kit::card(&p).p(px(metrics.card_pad())).child(form)),
+                        .gap(px(kit::Space::MD))
+                        .child(kit::title(heading, TypeScale::MD, &p))
+                        .child(form),
                 );
             }
             if section == Section::ForeignKeys {
@@ -5945,8 +5747,7 @@ impl StructurePane {
                 .test_support()
                 .flex_1()
                 .min_h_0()
-                .px(px(metrics.page_pad))
-                .py(px(kit::Space::MD))
+                .pt(px(kit::Space::MD))
                 .flex()
                 .flex_col()
                 .child(body.flex_1().min_h_0())
@@ -5958,7 +5759,6 @@ impl StructurePane {
                 .flex_1()
                 .min_h_0()
                 .scroll_area_y()
-                .px(px(metrics.page_pad))
                 .py(px(kit::Space::MD))
                 .flex()
                 .flex_col()
@@ -6345,46 +6145,6 @@ impl StructurePane {
     }
 }
 
-fn resolve_env_display_for(
-    env: &str,
-    env_tags: &[crate::connections::model::EnvTag],
-    locale: Locale,
-) -> Option<(String, String)> {
-    let trimmed = env.trim();
-    if trimmed.is_empty() || trimmed == crate::connections::model::ENV_NONE {
-        return None;
-    }
-    let matched = env_tags.iter().find(|tag| tag.id == trimmed);
-    if matched.is_none() && trimmed.eq_ignore_ascii_case("local") {
-        return None;
-    }
-    let tone = matched
-        .map(|tag| tag.tone.trim())
-        .filter(|tone| !tone.is_empty())
-        .unwrap_or(trimmed)
-        .to_owned();
-    let label = matched
-        .map(|tag| tag.label.trim())
-        .filter(|label| !label.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let builtin = match trimmed.to_ascii_lowercase().as_str() {
-                "prod" | "production" => Some("ui.conn.env.prod"),
-                "test" | "staging" => Some("ui.conn.env.test"),
-                "dev" | "development" => Some("ui.conn.env.dev"),
-                _ => None,
-            };
-            if let Some(key) = builtin {
-                i18n::text(locale, key)
-            } else {
-                let key = format!("ui.conn.env.{trimmed}");
-                let value = i18n::text(locale, &key);
-                if value == key { trimmed.to_owned() } else { value }
-            }
-        });
-    Some((tone, label))
-}
-
 mod browse;
 mod create;
 mod primary_key;
@@ -6424,30 +6184,5 @@ mod transaction_note_tests {
         assert_eq!(execution_note(&executed(false, true, false)), Note::Key("structure.execute.committed"));
         assert_eq!(execution_note(&executed(false, false, true)), Note::Key("structure.execute.implicitCommit"));
         assert_eq!(execution_note(&executed(false, false, false)), Note::Key("structure.preview.done"));
-    }
-
-    #[test]
-    fn structure_header_env_display_uses_localized_builtin_and_custom_env_tags() {
-        assert_eq!(
-            resolve_env_display_for("dev", &[], Locale::ZhCn),
-            Some(("dev".to_owned(), i18n::text(Locale::ZhCn, "ui.conn.env.dev")))
-        );
-        assert_eq!(
-            resolve_env_display_for("prod", &[], Locale::ZhCn),
-            Some(("prod".to_owned(), i18n::text(Locale::ZhCn, "ui.conn.env.prod")))
-        );
-        assert_eq!(resolve_env_display_for("local", &[], Locale::ZhCn), None);
-        assert_eq!(resolve_env_display_for(crate::connections::model::ENV_NONE, &[], Locale::ZhCn), None);
-        assert_eq!(
-            resolve_env_display_for("dev", &[], Locale::En),
-            Some(("dev".to_owned(), i18n::text(Locale::En, "ui.conn.env.dev")))
-        );
-
-        let tags = vec![
-            crate::connections::model::EnvTag { id: "t7-live".into(), label: "线上主库".into(), tone: "prod".into(), position: 1 },
-            crate::connections::model::EnvTag { id: "staging".into(), label: "预发".into(), tone: "info".into(), position: 2 },
-        ];
-        assert_eq!(resolve_env_display_for("t7-live", &tags, Locale::ZhCn), Some(("prod".to_owned(), "线上主库".to_owned())));
-        assert_eq!(resolve_env_display_for("staging", &tags, Locale::ZhCn), Some(("info".to_owned(), "预发".to_owned())));
     }
 }

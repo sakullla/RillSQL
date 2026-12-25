@@ -32,7 +32,7 @@ pub type BindFn = fn(&'static str, bool) -> Option<KeyBinding>;
 pub const EDITOR_CONTEXT: &str = "Input && mode == editor";
 
 /// 快捷键面板的分组（顺序即面板左侧导航顺序），文案键为 `ui.help.<group>`。
-pub const GROUPS: [&str; 5] = ["global", "editor", "table", "explorer", "keyspace"];
+pub const GROUPS: [&str; 6] = ["global", "editor", "table", "structure", "explorer", "keyspace"];
 
 pub struct Shortcut {
     pub id: &'static str,
@@ -190,6 +190,7 @@ pub fn display_only_reason(shortcut: &Shortcut) -> &'static str {
     match shortcut.group {
         "editor" => "ui.settings.keyOnlyInput",
         "table" => "ui.settings.keyOnlyTable",
+        "structure" => "ui.settings.keyOnlyStructure",
         "explorer" => "ui.settings.keyOnlyExplorer",
         "keyspace" => "ui.settings.keyOnlyKeyspace",
         _ => "ui.settings.keyOnlyShell",
@@ -298,6 +299,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new("grid-set-empty", "table", "Mod+Shift+Backspace", "grid.value.setEmpty"),
     Shortcut::new("grid-set-default", "table", "Mod+Shift+D", "grid.value.setDefault"),
     Shortcut::new("grid-next-cell", "table", "Tab / Shift+Tab", "shell.shortcuts.nextCell"),
+    // 结构页的按键由页面自己处理，这里只登记用于面板展示：原来写在页底和新建表上方的提示都在这里。
+    Shortcut::new("structure-edit", "structure", "Enter / F2", "shell.shortcuts.structureEdit"),
+    Shortcut::new("structure-drop", "structure", "Delete", "shell.shortcuts.structureDrop"),
+    Shortcut::new("structure-preview", "structure", "Mod+Enter", "shell.shortcuts.structurePreview"),
+    Shortcut::new("structure-next-field", "structure", "Enter", "shell.shortcuts.structureNextField"),
+    Shortcut::new("structure-move", "structure", "Alt+↑ / Alt+↓", "shell.shortcuts.structureMove"),
+    Shortcut::new("structure-primary", "structure", "Alt+P", "shell.shortcuts.structurePrimary"),
+    Shortcut::new("structure-nullable", "structure", "Alt+N", "shell.shortcuts.structureNullable"),
+    Shortcut::new("structure-auto", "structure", "Alt+A", "shell.shortcuts.structureAuto"),
+    Shortcut::new("structure-dismiss", "structure", "Esc", "shell.shortcuts.structureDismiss"),
     Shortcut::new("explorer-move", "explorer", "↑ ↓", "shell.shortcuts.explorerMove"),
     Shortcut::new("explorer-expand", "explorer", "← →", "shell.shortcuts.explorerExpand"),
     Shortcut::new("explorer-open", "explorer", "Enter", "shell.shortcuts.explorerOpen"),
@@ -1077,11 +1088,11 @@ pub fn chord_match(shortcut: &Shortcut, query: &str, mac: bool) -> Option<(usize
     Some((0, shown.len()))
 }
 
-/// 键空间工作台打开时预选的分组：除编辑器、表格、对象树以外的焦点都落到键空间分组。
-pub fn group_for_workbench(focus: super::FocusTarget, keyspace: bool) -> &'static str {
-    match group_for_focus(focus) {
-        "global" if keyspace => "keyspace",
-        group => group,
+/// 有自己分组的工作台（键空间、结构）打开时预选它：编辑器、表格、对象树的焦点仍归各自的分组。
+pub fn group_for_workbench(focus: super::FocusTarget, workbench: Option<&'static str>) -> &'static str {
+    match (group_for_focus(focus), workbench) {
+        ("global", Some(group)) => group,
+        (group, _) => group,
     }
 }
 
@@ -1173,11 +1184,11 @@ mod tests {
             }
         }
         assert!(crate::i18n::static_text(crate::i18n::Locale::En, "ui.help.keyspace").is_some());
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Editor, true), "editor", "编辑器焦点仍预选编辑器");
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Sidebar, true), "explorer");
-        assert_ne!(group_for_workbench(super::super::FocusTarget::Editor, false), "keyspace");
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Palette, true), "keyspace", "键空间工作台预选键空间分组");
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Palette, false), "global");
+        assert_eq!(group_for_workbench(super::super::FocusTarget::Editor, Some("keyspace")), "editor", "编辑器焦点仍预选编辑器");
+        assert_eq!(group_for_workbench(super::super::FocusTarget::Sidebar, Some("structure")), "explorer");
+        assert_ne!(group_for_workbench(super::super::FocusTarget::Editor, None), "keyspace");
+        assert_eq!(group_for_workbench(super::super::FocusTarget::Palette, Some("keyspace")), "keyspace", "键空间工作台预选键空间分组");
+        assert_eq!(group_for_workbench(super::super::FocusTarget::Palette, None), "global");
     }
 
     #[test]

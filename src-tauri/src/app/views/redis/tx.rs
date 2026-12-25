@@ -84,6 +84,8 @@ impl RedisPane {
     pub(super) fn transaction_command(&mut self, id: &str) -> bool {
         let Some(tx) = self.transaction() else { return matches!(id, "redis-tx-exec" | "redis-tx-discard" | "redis-tx-ack") };
         let word = match id {
+            // 等回执的时候，谁也不能再结束它一次。
+            "redis-tx-exec" | "redis-tx-discard" | "redis-tx-ack" if tx.executing => return true,
             "redis-tx-exec" if tx.multi && !tx.lost => "EXEC",
             "redis-tx-discard" if !tx.lost => if tx.multi { "DISCARD" } else { "UNWATCH" },
             "redis-tx-ack" => {
@@ -165,7 +167,10 @@ impl RedisPane {
             let label = SharedString::from(self.text(key));
             if primary { kit::primary_button(id, None, label, click) } else { kit::secondary_button(id, None, label, click) }
         };
-        let (tone, text) = if tx.lost {
+        let (tone, text) = if tx.executing {
+            // 会话断开了也一样：可能已经执行，只有最终回执说了算。
+            (kit::BannerTone::Warn, fill("redis.tx.executing"))
+        } else if tx.lost {
             (kit::BannerTone::Danger, self.lost_text(&tx))
         } else if tx.multi {
             let refused = if tx.refused { format!("\n{}", self.text("redis.tx.refused")) } else { String::new() };
@@ -173,7 +178,7 @@ impl RedisPane {
         } else {
             (kit::BannerTone::Warn, format!("{}\n{}", fill("redis.tx.watching"), self.text("redis.tx.scope")))
         };
-        let queued = (!tx.lost && !tx.queued.is_empty()).then(|| {
+        let queued = (!tx.lost && !tx.executing && !tx.queued.is_empty()).then(|| {
             div()
                 .id("redis-tx-queued")
                 .test_support()
@@ -184,7 +189,7 @@ impl RedisPane {
                 .text_color(p.text_muted)
                 .child(SharedString::from(tx.queued.iter().enumerate().map(|(index, line)| format!("{}. {line}", index + 1)).collect::<Vec<_>>().join("\n")))
         });
-        let buttons = div().flex().flex_wrap().gap(px(kit::Space::SM)).map(|row| {
+        let buttons = (!tx.executing).then(|| div().flex().flex_wrap().gap(px(kit::Space::SM)).map(|row| {
             if tx.lost {
                 row.child(button("redis-tx-ack", "redis.tx.ack", true))
             } else if tx.multi {
@@ -192,7 +197,7 @@ impl RedisPane {
             } else {
                 row.child(button("redis-tx-discard", "redis.tx.unwatch", false))
             }
-        });
+        }));
         Some(
             div()
                 .id("redis-transaction")
@@ -206,7 +211,7 @@ impl RedisPane {
                 .pt(px(kit::Space::SM))
                 .child(kit::banner(tone, if tx.lost { IconName::CircleAlert } else { IconName::Clock }, text, None, p))
                 .children(queued)
-                .child(buttons)
+                .children(buttons)
                 .into_any_element(),
         )
     }

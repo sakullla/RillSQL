@@ -560,20 +560,19 @@ fn offline_services(name: &str) -> (std::sync::Arc<crate::application::AppServic
 #[test]
 fn structure_lists_share_one_row_height_and_fit_the_narrowest_window() {
     for metrics in [kit::Metrics::compact(), kit::Metrics::standard(), kit::Metrics::relaxed()] {
-        let spec = TableSpec::of(metrics);
-        assert_eq!(spec.header_h, metrics.row_h, "表头高取 row_h");
-        assert_eq!(spec.row_h, metrics.row_h, "行高取 row_h，不再各表 +2");
-        assert_eq!(spec.pad_x, TableSpec::PAD_X, "三张表共用同一左右内边距");
+        let spec = TableSpec::of(metrics, metrics.page_pad);
+        assert_eq!(spec.row_h, metrics.grid_row_h(), "行高与表数据相同");
+        assert_eq!(spec.pad_x, metrics.page_pad, "首列文字与页头对齐");
         for section in [Section::Columns, Section::Indexes, Section::ForeignKeys] {
             let columns = table_columns(section);
             assert!(columns.len() >= 3, "{section:?} 至少要能显示标识、内容与状态列");
             let total: f32 = columns.iter().map(|column| column.min_w).sum();
-            let available = 640. - 2. * metrics.page_pad - 2. * spec.pad_x;
+            let available = 640. - 2. * spec.pad_x;
             assert!(total <= available, "{section:?}: 最小列宽之和 {total} 超过 640 宽可用的 {available}");
             assert!(columns.iter().all(|column| column.weight > 0.), "{section:?}: 每列都要能伸缩");
         }
     }
-    assert_ne!(TableSpec::of(kit::Metrics::compact()).row_h, TableSpec::of(kit::Metrics::standard()).row_h);
+    assert_ne!(TableSpec::of(kit::Metrics::compact(), 0.).row_h, TableSpec::of(kit::Metrics::standard(), 0.).row_h);
 }
 
 #[test]
@@ -650,8 +649,8 @@ fn primary_action_stays_outside_the_scrolled_body_at_every_width(cx: &mut gpui_k
             f32::from(button.origin.y) >= f32::from(body.origin.y + body.size.height) - 0.5,
             "{width}: 主操作不能落在滚动内容里"
         );
-        let expected = cx.update(|cx| kit::Metrics::of(cx).row_h);
-        assert!((f32::from(row_h.size.height) - expected).abs() < 0.5, "{width}: 行高应为 Metrics::row_h {expected}");
+        let expected = cx.update(|cx| kit::Metrics::of(cx).grid_row_h());
+        assert!((f32::from(row_h.size.height) - expected).abs() < 0.5, "{width}: 行高与表数据相同，应为 {expected}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -691,7 +690,7 @@ fn structure_lists_follow_density_in_both_themes(cx: &mut gpui_kit::TestAppConte
     let (services, dir) = offline_services("density");
     for dark in [false, true] {
         for metrics in [kit::Metrics::compact(), kit::Metrics::standard()] {
-            let expected = metrics.row_h;
+            let expected = metrics.grid_row_h();
             cx.update(|cx| {
                 gpui_kit::init(cx);
                 kit::apply_theme(dark, cx);
@@ -1848,7 +1847,7 @@ fn columns_browse_virtualized_and_edit_one_row_at_a_time(cx: &mut gpui_kit::Test
     let (services, dir) = offline_services("browse");
     let (window, pane) = open_pane(cx, 1100., 800., move || pane_with_snapshot(services, 300));
 
-    let (first, last, rows, inputs, preview, hint, comment_head) = cx
+    let (first, last, rows, inputs, preview, bar, comment_head) = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let rows = (0..300).filter(|ix| window.try_find(SharedString::from(format!("structure-row-columns-{ix}"))).is_some()).count();
@@ -1858,7 +1857,7 @@ fn columns_browse_virtualized_and_edit_one_row_at_a_time(cx: &mut gpui_kit::Test
                 rows,
                 window.try_find("structure-draft-10000").is_some(),
                 window.try_find("structure-preview").is_some(),
-                window.try_find("structure-browse-hint").is_some(),
+                window.try_find("structure-actions").is_some(),
                 window.try_find("structure-head-comment").is_some(),
             )
         })
@@ -1866,7 +1865,7 @@ fn columns_browse_virtualized_and_edit_one_row_at_a_time(cx: &mut gpui_kit::Test
     assert!(first && !last, "虚拟列表只渲染可见行");
     assert!(rows > 5 && rows < 60, "300 个字段只渲染了 {rows} 行");
     assert!(!inputs, "浏览态没有输入控件");
-    assert!(!preview && hint, "没有改动时不显示预览按钮，只有只读说明");
+    assert!(!preview && !bar, "没有改动时底部什么都不显示，按键说明在快捷键面板");
     assert!(comment_head, "宽窗口里注释列始终可见");
 
     // 点击第 3 行进入编辑：只有这一行变成输入控件。
@@ -3279,9 +3278,9 @@ fn ddl_sql_highlighting_tracks_all_theme_presets_and_utf8_boundaries(cx: &mut gp
     }
 }
 
-/// 字段少的表不出现中下部大面积空洞：添加字段行紧贴最后一行，页头与下划线子页签正常渲染，DDL 预览与弹窗可用。
+/// 字段少的表：铺满页面、没有多余的底栏，页头与下划线子页签正常渲染，DDL 预览与弹窗可用。
 #[gpui_kit::test]
-fn small_table_columns_card_avoids_sparse_void_and_renders_chrome_header_and_ddl(cx: &mut gpui_kit::TestAppContext) {
+fn small_tables_fill_the_page_without_an_idle_footer(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::test::TestWindowExt;
     let (services, dir) = offline_services("studio-compact");
     let (window, pane) = open_pane(cx, 1100., 800., move || pane_with_snapshot(services, 3));
@@ -3293,15 +3292,13 @@ fn small_table_columns_card_avoids_sparse_void_and_renders_chrome_header_and_ddl
         assert!(window.try_find("structure.section.columns").is_some(), "字段子页签应渲染");
         assert!(window.try_find("structure.section.ddl").is_some(), "DDL 子页签应渲染");
         assert!(window.try_find("structure-pk-strip").is_some(), "主键条应渲染");
-        assert!(window.try_find("structure-actions").is_some(), "底部状态/操作条应渲染");
+        assert!(window.try_find("structure-actions").is_none(), "没有改动时不占底部一行");
 
-        let last_row = window.find("structure-row-columns-2").bounds();
-        let add_row = window.find("structure-add-column-row").bounds();
-        let gap = f32::from(add_row.origin.y) - f32::from(last_row.origin.y + last_row.size.height);
-        assert!(
-            (-1. ..=24.).contains(&gap),
-            "3 字段表添加行应紧贴最后一行，不能留大块空白: last_row={last_row:?}, add_row={add_row:?}, gap={gap}"
-        );
+        assert!(window.find("structure-add-column-top").visible(), "添加字段在工具栏里");
+        // 字段名与页头标题、表头左对齐。
+        let title = window.find("structure-header-title").bounds().origin.x;
+        let head = window.find("structure-table-head").bounds();
+        assert!(head.origin.x < title && window.find("structure-row-columns-2").bounds().origin.x == head.origin.x, "表格铺满页面");
 
         // 切到 DDL 子页并确认预览弹窗使用语法高亮 DDL。
         window.click("structure.section.ddl", cx);

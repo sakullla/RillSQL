@@ -3,8 +3,8 @@
 //! 只能带着归属来取，别的标签、键浏览、写入与批量都拿不到它。登记在连接服务上，不随会话句柄走：
 //! 会话断开、重连或改配置之后，这里仍记得哪个标签有过事务，标为失效，直到用户确认。
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use redis::aio::MultiplexedConnection;
 
@@ -30,7 +30,7 @@ pub struct TxView {
     pub refused: bool,
     /// 连接没有了：事务已经作废，排队的命令没有执行。等用户确认。
     pub lost: bool,
-    /// EXEC 已经发出、结果还没回来：这时谁也不能替它结束事务。
+    /// EXEC 已经发出、结果还没回来：这时谁也不能替它结束事务，会话断开了也不能说它没有执行。
     pub executing: bool,
 }
 
@@ -46,6 +46,8 @@ struct Entry {
     id: u64,
     view: TxView,
     conn: Option<MultiplexedConnection>,
+    /// 等 EXEC 回执期间会话没有了：不再无限等下去。
+    dropped: Arc<tokio::sync::Notify>,
 }
 
 /// 事务里要用的连接，和这次事务的编号：迟到的结果不会改到下一次事务上。
@@ -53,6 +55,7 @@ pub(crate) struct Held {
     pub id: u64,
     pub conn: RedisConn,
     pub view: TxView,
+    pub dropped: Arc<tokio::sync::Notify>,
 }
 
 type Key = (String, String);
@@ -60,6 +63,15 @@ type Key = (String, String);
 #[derive(Default)]
 pub struct Transactions {
     inner: Mutex<(u64, HashMap<Key, Entry>)>,
+    /// MULTI / WATCH 已经发出、回执还没回来的标签。标签关掉或会话断开时划掉，迟到的回执就登记不上。
+    opening: Mutex<Opening>,
+}
+
+#[derive(Default)]
+struct Opening {
+    waiting: HashMap<u64, Key>,
+    /// 已经关掉的标签：命令可能还没走到占号这一步。代次不会重复使用，所以记下就不再放行。
+    closed: HashSet<String>,
 }
 
 fn key(connection: &str, owner: &str) -> Key {
@@ -69,6 +81,10 @@ fn key(connection: &str, owner: &str) -> Key {
 impl Transactions {
     fn with<R>(&self, run: impl FnOnce(&mut (u64, HashMap<Key, Entry>)) -> R) -> R {
         run(&mut self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn opening<R>(&self, run: impl FnOnce(&mut Opening) -> R) -> R {
+        run(&mut self.opening.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn view(&self, connection: &str, owner: &str) -> Option<TxView> {
@@ -91,15 +107,38 @@ impl Transactions {
     pub(crate) fn held(&self, connection: &str, owner: &str) -> Option<Held> {
         self.with(|(_, entries)| {
             let entry = entries.get(&key(connection, owner))?;
-            Some(Held { id: entry.id, conn: RedisConn::Single(entry.conn.clone()?), view: entry.view.clone() })
+            Some(Held { id: entry.id, conn: RedisConn::Single(entry.conn.clone()?), view: entry.view.clone(), dropped: Arc::clone(&entry.dropped) })
         })
     }
 
-    pub(crate) fn begin(&self, connection: &str, owner: &str, db: u8, multi: bool, conn: MultiplexedConnection) {
-        self.with(|(seq, entries)| {
+    /// 要发 MULTI / WATCH 了：先占个号，回执回来时凭号登记。标签已经关掉时没有号，命令不要发。
+    pub(crate) fn opening_for(&self, connection: &str, owner: &str) -> Option<u64> {
+        let id = self.with(|(seq, _)| {
             *seq += 1;
-            entries.insert(key(connection, owner), Entry { id: *seq, view: TxView { db, multi, ..TxView::default() }, conn: Some(conn) });
+            *seq
         });
+        self.opening(|opening| {
+            if opening.closed.contains(owner) {
+                return None;
+            }
+            opening.waiting.insert(id, key(connection, owner));
+            Some(id)
+        })
+    }
+
+    /// 没有开始成。
+    pub(crate) fn not_opened(&self, id: u64) {
+        self.opening(|opening| opening.waiting.remove(&id));
+    }
+
+    /// 回执回来了：标签和会话都还在才登记。返回 `false` 时连接由调用方放手，服务器随之丢掉这个空事务。
+    pub(crate) fn begin(&self, id: u64, db: u8, multi: bool, conn: MultiplexedConnection) -> bool {
+        // 划号与登记在同一把锁里：中间插不进关标签。
+        self.opening(|opening| {
+            let Some(key) = opening.waiting.remove(&id) else { return false };
+            self.with(|(_, entries)| entries.insert(key, Entry { id, view: TxView { db, multi, ..TxView::default() }, conn: Some(conn), dropped: Arc::default() }));
+            true
+        })
     }
 
     pub(crate) fn update(&self, id: u64, change: impl FnOnce(&mut TxView)) {
@@ -126,9 +165,15 @@ impl Transactions {
     }
 
     /// 会话断开、换掉或配置改了：这条连接上的事务全部失效。
+    /// EXEC 已经发出的除外：它可能已经执行，以最终回执为准。
     pub(crate) fn lose_all(&self, connection: &str) {
+        self.opening(|opening| opening.waiting.retain(|_, (id, _)| id != connection));
         self.with(|(_, entries)| {
             for (_, entry) in entries.iter_mut().filter(|((id, _), _)| id == connection) {
+                if entry.view.executing {
+                    entry.dropped.notify_one();
+                    continue;
+                }
                 entry.view.lost = true;
                 entry.conn = None;
             }
@@ -142,6 +187,10 @@ impl Transactions {
 
     /// 标签没有了：它名下的事务一并放手，不管在哪条连接上。
     pub fn forget_owner(&self, owner: &str) {
+        self.opening(|opening| {
+            opening.waiting.retain(|_, (_, held)| held != owner);
+            opening.closed.insert(owner.to_owned());
+        });
         self.with(|(_, entries)| entries.retain(|(_, held), _| held != owner));
     }
 }

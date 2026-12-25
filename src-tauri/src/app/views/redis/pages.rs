@@ -5,11 +5,15 @@ use crate::ui::kit::{ControlSize, IconSize, ScrollAreaExt as _, Space};
 use crate::ui::read_table::{ReadColumn, ReadTable};
 use super::*;
 
+/// 信息表的分组列与指标列宽。
+const INFO_GROUP_W: f32 = 120.;
+const INFO_KEY_W: f32 = 260.;
+
 impl RedisPane {
     // ------------------------------------------------------------------ 顶栏
 
     pub(super) fn render_top_bar(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>) -> AnyElement {
-        // 左侧一个区块：引擎徽标 + 连接名（+ 生产标记）与逻辑库 / 集群范围合在一起，读作“在哪个库上工作”。
+        // 连接名与环境在上方的上下文栏；这里只留逻辑库选择（集群时是主节点数）。
         let scope = if self.topology.cluster {
             let masters = self.topology.masters().len();
             div()
@@ -31,32 +35,7 @@ impl RedisPane {
         } else {
             self.render_db_button(p, m, entity)
         };
-        let identity = div()
-            .id("redis-identity")
-            .test_support()
-            .flex_none()
-            .h(px(m.bar_h()))
-            .pl(px(Space::SM))
-            .pr(px(Space::XXS))
-            .flex()
-            .items_center()
-            .gap(px(Space::SM))
-            .child(kit::engine_badge(crate::adapters::workbench_badge_id(crate::adapters::Workbench::Redis), IconSize::RAIL))
-            .child(
-                div()
-                    .id("redis-connection-name")
-                    .test_support()
-                    .max_w(px(ControlSize::PICKER_MIN_W * 0.8))
-                    .truncate()
-                    .text_size(px(TypeScale::SM))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .tooltip_text(SharedString::from(self.connection_name.clone()))
-                    .child(SharedString::from(self.connection_name.clone())),
-            )
-            .when(self.prod_target, |this| this.child(kit::pill(SharedString::from(self.text("redis.prod.badge")), p.danger, p.danger_soft)))
-            .child(div().flex_none().w(px(1.)).h(px(IconSize::CONTROL)).bg(p.line_soft))
-            .child(scope);
+        let identity = div().id("redis-identity").test_support().flex_none().h(px(m.bar_h())).flex().items_center().child(scope);
         let tab_scroll = self.tab_scroll.clone();
         let mut tabs = div()
             .id("redis-page-tabs")
@@ -135,8 +114,7 @@ impl RedisPane {
             .relative()
             .flex_1()
             .min_w(px(0.))
-            .when(self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| this.flex_none().w_full().h(px(m.bar_h())))
-            .when(self.viewport_w >= kit::NARROW_PAGE_WIDTH, |this| this.h_full())
+            .h_full()
             .overflow_hidden()
             .flex()
             .items_end()
@@ -151,9 +129,7 @@ impl RedisPane {
                         .bottom_0()
                         .left_0()
                         .w(px(Space::LG))
-                        .bg(p.chrome.opacity(0.85))
-                        .border_l_2()
-                        .border_color(p.accent.opacity(0.75)),
+                        .bg(p.surface.opacity(0.85)),
                 )
             })
             .when(overflow_right, |this| {
@@ -166,31 +142,27 @@ impl RedisPane {
                         .bottom_0()
                         .right_0()
                         .w(px(Space::LG))
-                        .bg(p.chrome.opacity(0.85))
-                        .border_r_2()
-                        .border_color(p.accent.opacity(0.75)),
+                        .bg(p.surface.opacity(0.85)),
                 )
             });
         div()
             .id("redis-top-bar")
             .test_support()
             .flex_none()
-            .when(self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| this.flex_wrap().py(px(Space::XS)))
-            .when(self.viewport_w >= kit::NARROW_PAGE_WIDTH, |this| this.h(px(m.bar_h() + Space::SM)))
+            .h(px(m.bar_h() + Space::SM))
             .px(px(m.pane_pad()))
             .flex()
             .items_center()
             .gap(px(Space::MD))
             .border_b_1()
             .border_color(p.line_soft)
-            .bg(p.chrome)
+            .bg(p.surface)
             .child(identity)
             .when(self.topology.fallback.is_some(), |this| {
                 this.child(div().id("redis-cluster-fallback").test_support().child(kit::pill(SharedString::from(self.text("redis.cluster.fallbackChip")), p.warn, p.warn_soft)))
             })
-            .when(self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| this.child(self.render_status(p)))
             .child(tabs_wrap)
-            .when(self.viewport_w >= kit::NARROW_PAGE_WIDTH, |this| this.child(self.render_status(p)))
+            .child(self.render_status(p))
             .into_any_element()
     }
 
@@ -208,8 +180,35 @@ impl RedisPane {
             Page::Console => self.render_console(p, m, entity, window, cx),
             Page::Keys => div().into_any_element(),
         };
-        let error = (!self.diag.error.is_empty()).then(|| {
-            div().px(px(m.pane_pad())).pt(px(Space::MD)).child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, self.diag.error.clone(), None, p))
+        // 还没有读到过内容时失败：整页说明原因并给重试，不画成“没有数据”。已有内容时保留内容，上面加一条提示。
+        let failed = !self.diag.error.is_empty();
+        let blank = failed && !self.diag.busy && self.diag_unread();
+        let retry = |primary: bool| {
+            let command = if self.page == Page::BigKeys { "redis-big-start" } else { "redis-diag-refresh" };
+            let entity = entity.clone();
+            let click = move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| entity.update(cx, |pane, cx| pane.command(command, cx));
+            let label = SharedString::from(self.text("common.retry"));
+            if primary {
+                kit::secondary_button("redis-diag-retry", Some(IconName::RefreshCw), label, click).into_any_element()
+            } else {
+                kit::tool_button("redis-diag-retry", Some(IconName::RefreshCw), label, click).small().into_any_element()
+            }
+        };
+        let body = if blank {
+            let reason = SharedString::from(self.diag.error.clone());
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .p(px(m.pane_pad()))
+                .child(kit::error_state_with_action(SharedString::from(self.text("redis.diag.failed")), reason, retry(true), p))
+                .into_any_element()
+        } else {
+            body
+        };
+        let error = (failed && !blank).then(|| {
+            // 订阅、发布与控制台各有自己的按钮，不在提示里再放一个重试。
+            let action = (!matches!(self.page, Page::PubSub | Page::Console)).then(|| retry(false));
+            div().px(px(m.pane_pad())).pt(px(Space::MD)).child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, self.diag.error.clone(), action, p))
         });
         div()
             .id(SharedString::from(format!("redis-diag-{}", self.page.id())))
@@ -222,6 +221,36 @@ impl RedisPane {
             .bg(p.surface)
             .children(error)
             .child(body)
+            .into_any_element()
+    }
+
+    /// 当前诊断页还没有读到过内容。
+    fn diag_unread(&self) -> bool {
+        match self.page {
+            Page::Slowlog => !self.diag.slow_loaded,
+            Page::Info => !self.diag.info_loaded,
+            Page::Clients => !self.diag.clients_loaded,
+            Page::Nodes => !self.diag.nodes_loaded,
+            Page::BigKeys => self.diag.big.is_empty(),
+            Page::PubSub | Page::Console | Page::Keys => false,
+        }
+    }
+
+    /// 场景与测试等真实数据读完：当前诊断页已经读到内容，且没有还在进行的读取。
+    #[cfg(test)]
+    pub(crate) fn diag_ready(&self) -> bool {
+        !self.diag.busy && !self.diag.big_running && self.diag.error.is_empty() && !self.diag_unread()
+    }
+
+    /// 读完但没有内容：说明 + 刷新，代替一张空表。
+    fn diag_empty(&self, id: &'static str, icon: IconName, heading: &str, detail: &str, p: &Palette, m: &kit::Metrics) -> AnyElement {
+        div()
+            .id(id)
+            .test_support()
+            .flex_1()
+            .min_h(px(0.))
+            .p(px(m.pane_pad()))
+            .child(kit::empty_state(icon, SharedString::from(self.text(heading)), SharedString::from(self.text(detail)), p))
             .into_any_element()
     }
 
@@ -256,15 +285,23 @@ impl RedisPane {
             .flex()
             .items_center()
             .gap(px(Space::MD))
-            .border_b_1()
-            .border_color(p.line_soft)
-            .when_some(hint, |this, hint| this.child(div().flex_none().max_w(px(420.)).truncate().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(hint))))
+            .when_some(hint, |this, hint| {
+                let full = SharedString::from(hint);
+                this.child(div().id("redis-diag-hint").min_w(px(0.)).flex_shrink(1.).truncate().text_size(px(TypeScale::SM)).text_color(p.text_muted).tooltip_text(full.clone()).child(full))
+            })
             .child(div().flex_1().min_w(px(0.)).child(nodes))
             .when(self.diag.busy, |this| this.child(kit::inline_loading(SharedString::from(self.text("redis.diag.loading")), m, p)));
         for item in actions {
             bar = bar.child(item);
         }
         bar
+    }
+
+    /// 一张诊断表里可伸缩那一列的宽度：其余各列合计 `fixed`，剩下的都给它。
+    /// 按 40 一档变化：拖动窗口时不必每一帧都换列。
+    fn stretch_col(&self, fixed: f32, min: f32, max: f32) -> f32 {
+        let room = self.viewport_w - fixed - Space::XXL - kit::SCROLLBAR_GUTTER;
+        ((room / 40.).floor() * 40.).clamp(min, max)
     }
 
     /// 一张诊断表占满剩余高度。
@@ -300,26 +337,32 @@ impl RedisPane {
             self.text("redis.slowlog.hint")
         };
         let toolbar = self.diag_toolbar(p, m, entity, Some(hint), true, vec![sort_time, sort_duration, refresh, reset]);
-        if !self.diag.slow_loaded && self.diag.busy {
+        if !self.diag.slow_loaded {
             return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(div().p(px(m.pane_pad())).child(kit::skeleton_state(6, m, p))).into_any_element();
         }
         let cluster = self.topology.cluster;
+        // 集群里客户端后面还跟着节点地址。
+        let client_w = if cluster { 260. } else { 150. };
+        let command_w = self.stretch_col(48. + 130. + 90. + client_w, 120., f32::MAX);
         let stamp = {
             let rows: Vec<(i64, i64, i64, &str, &str, &str)> =
                 self.diag.slowlog.iter().map(|e| (e.id, e.at, e.micros, e.command.as_str(), e.client.as_str(), e.node.as_str())).collect();
-            hash_of(&(rows, cluster, self.diag.slow_loaded))
+            hash_of(&(rows, cluster, self.diag.slow_loaded, command_w as i32))
         };
-        let empty = SharedString::from(if self.diag.slow_loaded { self.text("redis.slowlog.empty") } else { self.text("redis.diag.loading") });
+        if self.diag.slowlog.is_empty() {
+            let empty = self.diag_empty("redis-slowlog-rows", IconName::Clock, "redis.slowlog.empty", "redis.slowlog.emptyHint", p, m);
+            return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(empty).into_any_element();
+        }
         let table = self.table_slot(
             "slowlog",
             stamp,
             move |this| {
                 let columns = vec![
-                    ReadColumn::new("#").width(56.).right(),
-                    ReadColumn::new(this.text("redis.slowlog.time")).width(140.),
-                    ReadColumn::new(this.text("redis.slowlog.duration")).width(100.).right(),
-                    ReadColumn::new(this.text("redis.slowlog.command")).width(360.).mono(),
-                    ReadColumn::new(this.text("redis.slowlog.client")).width(170.),
+                    ReadColumn::new("#").width(48.).right(),
+                    ReadColumn::new(this.text("redis.slowlog.time")).width(130.),
+                    ReadColumn::new(this.text("redis.slowlog.duration")).width(90.).right(),
+                    ReadColumn::new(this.text("redis.slowlog.command")).width(command_w).mono(),
+                    ReadColumn::new(this.text("redis.slowlog.client")).width(client_w),
                 ];
                 let rows = this
                     .diag
@@ -333,7 +376,7 @@ impl RedisPane {
                     .collect();
                 (columns, rows)
             },
-            Some(empty),
+            None,
             window,
             cx,
         );
@@ -343,38 +386,24 @@ impl RedisPane {
     fn render_info(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let refresh = icon_btn("redis-diag-refresh", IconName::RefreshCw, &self.text("redis.tab.refresh"), entity).into_any_element();
         let toolbar = self.diag_toolbar(p, m, entity, None, false, vec![refresh]);
-        if !self.diag.info_loaded && self.diag.info.is_empty() && self.diag.busy {
+        if !self.diag.info_loaded && self.diag.info.is_empty() {
             return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(div().p(px(m.pane_pad())).child(kit::skeleton_state(8, m, p))).into_any_element();
         }
         let metrics = crate::adapters::redis::diag::key_metrics(&self.diag.info);
-        // 顶部关键指标卡片（异常指标用警告色提醒，如碎片率 > 1.5 或驱逐键 > 0）。
-        let mut cards = div().flex().flex_wrap().gap(px(Space::MD)).px(px(m.pane_pad())).py(px(Space::MD));
-        for (label, value) in metrics {
-            let warn = (label == "redis.info.evicted" && value.parse::<u64>().is_ok_and(|n| n > 0))
-                || (label == "redis.info.fragmentation" && value.parse::<f64>().is_ok_and(|r| r > 1.5));
-            cards = cards.child(
-                kit::card(p)
-                    .min_w(px(ControlSize::PICKER_MIN_W / 2.))
-                    .px(px(Space::MD))
-                    .py(px(Space::MD))
-                    .when(warn, |this| this.border_color(p.warn.opacity(0.45)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(Space::XXS))
-                    .child(kit::eyebrow(SharedString::from(self.text(label)), p))
-                    .child(if warn {
-                        div()
-                            .text_size(px(TypeScale::LG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_features(kit::tabular_figures())
-                            .text_color(p.warn)
-                            .child(SharedString::from(value))
-                            .into_any_element()
-                    } else {
-                        kit::metric_value(SharedString::from(value), p).into_any_element()
-                    }),
-            );
+        if self.diag.info.is_empty() {
+            let empty = self.diag_empty("redis-info-empty", IconName::Gauge, "redis.info.empty", "redis.info.emptyHint", p, m);
+            return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(empty).into_any_element();
         }
+        // 关键指标：键值行排成几列（异常指标用警告色提醒，如碎片率 > 1.5 或驱逐键 > 0）。
+        let facts = metrics
+            .into_iter()
+            .map(|(label, value)| {
+                let warn = (label == "redis.info.evicted" && value.parse::<u64>().is_ok_and(|n| n > 0))
+                    || (label == "redis.info.fragmentation" && value.parse::<f64>().is_ok_and(|r| r > 1.5));
+                (SharedString::from(self.text(label)), SharedString::from(value), warn.then_some(p.warn))
+            })
+            .collect();
+        let facts = div().id("redis-info-facts").test_support().flex_none().px(px(m.pane_pad())).pb(px(Space::LG)).child(kit::fact_grid(facts, self.viewport_w, p));
         // 分组筛选芯片 + 搜索框。
         let hint = self.text("redis.info.filter");
         let query_input = self.redis_input(Field::InfoQuery, "redis-info-filter", "redis.info.filter", &hint, window, cx);
@@ -420,15 +449,17 @@ impl RedisPane {
             .filter(|(group, key, value)| query.is_empty() || [group, key, value].iter().any(|text| text.to_lowercase().contains(&query)))
             .map(|(group, key, value)| vec![SharedString::from(group), SharedString::from(key), SharedString::from(value)])
             .collect();
-        let empty = if self.diag.info.is_empty() { None } else { Some(SharedString::from(self.text("redis.info.noMatch"))) };
+        let empty = Some(SharedString::from(self.text("redis.info.noMatch")));
+        // 值列占满剩余宽度：放得下就不出横向滚动条。
+        let value_w = self.stretch_col(INFO_GROUP_W + INFO_KEY_W, 160., f32::MAX);
         let table = self.table_slot(
             "info",
-            hash_of(&rows),
+            hash_of(&(&rows, value_w as i32)),
             move |this| {
                 let columns = vec![
-                    ReadColumn::new(this.text("redis.info.group")).width(140.),
-                    ReadColumn::new(this.text("redis.info.key")).width(280.).mono(),
-                    ReadColumn::new(this.text("redis.info.value")).width(420.).mono(),
+                    ReadColumn::new(this.text("redis.info.group")).width(INFO_GROUP_W),
+                    ReadColumn::new(this.text("redis.info.key")).width(INFO_KEY_W).mono(),
+                    ReadColumn::new(this.text("redis.info.value")).width(value_w).mono(),
                 ];
                 (columns, rows)
             },
@@ -461,18 +492,12 @@ impl RedisPane {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(cards.flex_none())
+            .child(facts)
             .child(filter)
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .mx(px(m.pane_pad()))
-                    .mb(px(m.pane_pad()))
-                    .border_1()
-                    .border_color(p.line_soft)
-                    .rounded(px(Radius::CONTROL))
-                    .overflow_hidden()
                     .child(table),
             )
             .into_any_element()
@@ -480,26 +505,16 @@ impl RedisPane {
 
     fn render_big_keys(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut actions = vec![
-            div()
-                .flex()
-                .items_center()
-                .gap(px(Space::SM))
-                .child(kit::switch_visual(self.diag.big_memory, p))
-                .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(self.text("redis.bigkeys.memory"))))
-                .id("redis-big-memory")
-                .test_support()
-                .role(gpui_kit::Role::Switch)
-                .aria_label(SharedString::from(self.text("redis.bigkeys.memory")))
-                .cursor_pointer()
-                .on_click(cmd_click(entity, "redis-big-memory"))
-                .into_any_element(),
+            kit::switch("redis-big-memory", self.text("redis.bigkeys.memory"), self.diag.big_memory, p, cmd_click(entity, "redis-big-memory")).into_any_element(),
         ];
         if self.diag.big_running {
             actions.push(action("redis-big-cancel", Some(IconName::CircleStop), &self.text("common.cancel"), Kind::Secondary, entity).small().into_any_element());
-        } else {
-            actions.push(action("redis-big-start", Some(IconName::Play), &self.text("redis.bigkeys.start"), Kind::Primary, entity).small().into_any_element());
+        } else if !self.diag.big.is_empty() {
+            // 还没有结果时“开始扫描”在正文的说明下面，工具条不重复放。
+            actions.push(action("redis-big-start", Some(IconName::RefreshCw), &self.text("redis.bigkeys.start"), Kind::Secondary, entity).small().into_any_element());
         }
-        let toolbar = self.diag_toolbar(p, m, entity, None, false, actions);
+        let hint = (!self.diag.big.is_empty()).then(|| self.text("redis.bigkeys.openHint"));
+        let toolbar = self.diag_toolbar(p, m, entity, hint, false, actions);
         let progress = (self.diag.big_running || self.diag.big_scanned > 0).then(|| {
             let text = match self.diag.big_total {
                 Some(total) => i18n::fill(&self.text("redis.scan.progress"), &[("n", &self.diag.big_scanned.to_string()), ("total", &total.to_string())]),
@@ -514,14 +529,15 @@ impl RedisPane {
             let empty = kit::empty_state_with_action(IconName::ChartBar, SharedString::from(heading), SharedString::from(self.text("redis.bigkeys.hint")), start, p);
             return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).children(progress).child(div().id("redis-big-rows").test_support().flex_1().child(empty)).into_any_element();
         }
-        let stamp = hash_of(&self.diag.big.iter().map(|item| (item.key.as_str(), item.key_type.as_str(), item.size, item.memory)).collect::<Vec<_>>());
+        let key_w = self.stretch_col(44. + 70. + 110. + 100., 200., 480.);
+        let stamp = hash_of(&(self.diag.big.iter().map(|item| (item.key.as_str(), item.key_type.as_str(), item.size, item.memory)).collect::<Vec<_>>(), key_w as i32));
         let table = self.table_slot(
             "bigkeys",
             stamp,
-            |this| {
+            move |this| {
                 let columns = vec![
                     ReadColumn::new("#").width(44.).right(),
-                    ReadColumn::new(this.text("redis.key.name")).width(320.).mono(),
+                    ReadColumn::new(this.text("redis.key.name")).width(key_w).mono(),
                     ReadColumn::new(this.text("redis.new.type")).width(70.),
                     ReadColumn::new(this.text("redis.bigkeys.size")).width(110.).right(),
                     ReadColumn::new(this.text("redis.bigkeys.memoryCol")).width(100.).right(),
@@ -543,8 +559,7 @@ impl RedisPane {
             window,
             cx,
         );
-        let hint = div().flex_none().px(px(m.pane_pad())).py(px(Space::XS)).text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(self.text("redis.bigkeys.openHint")));
-        div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).children(progress).child(hint).child(Self::table_area("redis-big-rows", table)).into_any_element()
+        div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).children(progress).child(Self::table_area("redis-big-rows", table)).into_any_element()
     }
 
     fn render_clients(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -580,8 +595,12 @@ impl RedisPane {
         .disabled(selected.is_none())
         .into_any_element();
         let toolbar = self.diag_toolbar(p, m, entity, Some(self.text("redis.clients.hint")), true, vec![refresh, kill]);
-        if !self.diag.clients_loaded && self.diag.clients.is_empty() && self.diag.busy {
+        if !self.diag.clients_loaded && self.diag.clients.is_empty() {
             return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(div().p(px(m.pane_pad())).child(kit::skeleton_state(6, m, p))).into_any_element();
+        }
+        if self.diag.clients.is_empty() {
+            let empty = self.diag_empty("redis-client-rows", IconName::Unplug, "redis.clients.empty", "redis.clients.emptyHint", p, m);
+            return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(empty).into_any_element();
         }
         let filter_hint = self.text("redis.clients.filter");
         let query_input = self.redis_input(Field::ClientsQuery, "redis-clients-filter", "redis.clients.filter", &filter_hint, window, cx);
@@ -589,12 +608,10 @@ impl RedisPane {
         let filter_bar = div()
             .flex_none()
             .px(px(m.pane_pad()))
-            .py(px(Space::SM))
+            .pb(px(Space::SM))
             .flex()
             .items_center()
             .gap(px(Space::SM))
-            .border_b_1()
-            .border_color(p.line_soft)
             .child(
                 div().w(px(ControlSize::PICKER_MIN_W)).max_w_full().child(
                     kit::text_input("redis-clients-filter", &query_input, self.text("redis.clients.filter"))
@@ -605,10 +622,14 @@ impl RedisPane {
             )
             .child(div().text_size(px(TypeScale::XS)).font_features(kit::tabular_figures()).text_color(p.text_muted).child(SharedString::from(count_note)));
         let cluster = self.topology.cluster;
+        // 窄窗口收一收名称与命令列，一屏放得下就不出横向滚动条；只在跨过这一档时换列宽，不打断选中。
+        let narrow = self.viewport_w < 800.;
         let format_secs = |raw: &str| match raw.parse::<i64>() {
             Ok(secs) if secs >= 60 => short_ttl(secs.saturating_mul(1000)),
             _ => format!("{raw}s"),
         };
+        // 最后一列占满剩余宽度，命令名不必截断。
+        let cmd_w = self.stretch_col(if narrow { 56. + 144. + 100. + 76. + 60. + 40. } else { 56. + 170. + 120. + 76. + 60. + 40. }, 84., if cluster { 480. } else { 320. });
         let stamp = hash_of(&(
             self.diag
                 .clients_rows
@@ -618,24 +639,22 @@ impl RedisPane {
                 .collect::<Vec<_>>(),
             cluster,
             self.diag.clients_loaded,
+            narrow,
+            cmd_w as i32,
         ));
-        let empty = if self.diag.clients.is_empty() {
-            Some(SharedString::from(self.text("redis.clients.empty")))
-        } else {
-            Some(SharedString::from(self.text("redis.clients.noMatch")))
-        };
+        let empty = Some(SharedString::from(self.text("redis.clients.noMatch")));
         let table = self.table_slot(
             "clients",
             stamp,
             move |this| {
                 let columns = vec![
-                    ReadColumn::new("id").width(64.).right(),
-                    ReadColumn::new(this.text("redis.clients.addr")).width(170.).mono(),
-                    ReadColumn::new(this.text("redis.clients.name")).width(120.),
-                    ReadColumn::new(this.text("redis.clients.age")).width(70.).right(),
-                    ReadColumn::new(this.text("redis.clients.idle")).width(70.).right(),
-                    ReadColumn::new("db").width(44.).right(),
-                    ReadColumn::new(this.text("redis.clients.cmd")).width(200.).mono(),
+                    ReadColumn::new("id").width(56.).right(),
+                    ReadColumn::new(this.text("redis.clients.addr")).width(if narrow { 144. } else { 170. }).mono(),
+                    ReadColumn::new(this.text("redis.clients.name")).width(if narrow { 100. } else { 120. }),
+                    ReadColumn::new(this.text("redis.clients.age")).width(76.).right(),
+                    ReadColumn::new(this.text("redis.clients.idle")).width(60.).right(),
+                    ReadColumn::new("db").width(40.).right(),
+                    ReadColumn::new(this.text("redis.clients.cmd")).width(cmd_w).mono(),
                 ];
                 let rows = this
                     .diag
@@ -779,11 +798,10 @@ impl RedisPane {
             .items_center()
             .gap(px(Space::SM))
             .border_t_1()
-            .border_color(p.line)
-            .bg(p.chrome)
+            .border_color(p.line_soft)
             .child(div().w(px(180.)).child(kit::text_input("redis-pub-channel", &pub_channel, self.text("redis.pubsub.channel")).small()))
             .child(div().flex_1().min_w(px(160.)).child(kit::text_input("redis-pub-message", &pub_message, self.text("redis.pubsub.message")).small()))
-            .child(action("redis-pub-send", Some(IconName::Send), &self.text("redis.pubsub.publish"), Kind::Primary, entity).small());
+            .child(action("redis-pub-send", Some(IconName::Send), &self.text("redis.pubsub.publish"), if self.diag.sub_running { Kind::Primary } else { Kind::Secondary }, entity).small());
         div().flex_1().min_h(px(0.)).flex().flex_col().child(subscribe).child(body).child(publish).into_any_element()
     }
 
@@ -796,35 +814,17 @@ impl RedisPane {
         let covered_slots: usize = self.topology.nodes.iter().filter(|n| n.master).map(|n| n.slot_total() as usize).sum();
         let total_keys: Option<u64> = (!self.diag.node_sizes.is_empty()).then(|| self.diag.node_sizes.iter().map(|(_, n)| *n).sum());
         let slot_warn = masters > 0 && covered_slots < 16384;
-        let summary_card = |label: String, value: String, tone: Option<gpui_kit::Hsla>| {
-            kit::card(p)
-                .min_w(px(ControlSize::PICKER_MIN_W / 2.))
-                .px(px(Space::MD))
-                .py(px(Space::MD))
-                .flex()
-                .flex_col()
-                .gap(px(Space::XXS))
-                .child(kit::eyebrow(SharedString::from(label), p))
-                .child(
-                    div()
-                        .text_size(px(TypeScale::LG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .font_features(kit::tabular_figures())
-                        .text_color(tone.unwrap_or(p.text))
-                        .child(SharedString::from(value)),
-                )
-        };
-        let summary = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .gap(px(Space::MD))
-            .px(px(m.pane_pad()))
-            .py(px(Space::MD))
-            .child(summary_card(self.text("redis.nodes.summaryNodes"), total_nodes.to_string(), None))
-            .child(summary_card(self.text("redis.nodes.summaryMasters"), format!("{masters} / {replicas}"), None))
-            .child(summary_card(self.text("redis.nodes.summarySlots"), format!("{covered_slots} / 16384"), slot_warn.then_some(p.warn)))
-            .child(summary_card(self.text("redis.nodes.summaryKeys"), total_keys.map(|n| n.to_string()).unwrap_or_else(|| "—".to_owned()), None));
+        if self.topology.nodes.is_empty() && !self.diag.nodes_loaded {
+            return div().flex_1().min_h(px(0.)).flex().flex_col().child(toolbar).child(div().p(px(m.pane_pad())).child(kit::skeleton_state(6, m, p))).into_any_element();
+        }
+        let fact = |key: &str, value: String, tone: Option<gpui_kit::Hsla>| (SharedString::from(self.text(key)), SharedString::from(value), tone);
+        let facts = vec![
+            fact("redis.nodes.summaryNodes", total_nodes.to_string(), None),
+            fact("redis.nodes.summaryMasters", format!("{masters} / {replicas}"), None),
+            fact("redis.nodes.summarySlots", format!("{covered_slots} / 16384"), slot_warn.then_some(p.warn)),
+            fact("redis.nodes.summaryKeys", total_keys.map(|n| n.to_string()).unwrap_or_else(|| "—".to_owned()), None),
+        ];
+        let summary = div().flex_none().px(px(m.pane_pad())).pb(px(Space::LG)).child(kit::fact_grid(facts, self.viewport_w, p));
         let rows: Vec<Vec<String>> = self
             .topology
             .nodes
@@ -870,25 +870,28 @@ pub(super) fn progress_bar(text: &str, ratio: f32, running: bool, p: &Palette) -
     div()
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(Space::XS))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(Space::SM))
                 .text_size(px(TypeScale::XS))
                 .font_features(kit::tabular_figures())
                 .text_color(p.text_muted)
                 .child(kit::status_dot(if running { p.warn } else { p.ok }))
                 .child(div().min_w(px(0.)).truncate().child(SharedString::from(text.to_owned()))),
         )
-        .child(
-            div()
-                .h(px(3.))
-                .w_full()
-                .rounded_full()
-                .bg(p.sunken)
-                .child(div().h_full().rounded_full().bg(p.accent).w(gpui_kit::relative(ratio.clamp(0., 1.)))),
-        )
+        // 进度条只在读取时画；读完后文字已经写明结果。
+        .when(running, |this| {
+            this.child(
+                div()
+                    .h(px(3.))
+                    .w_full()
+                    .rounded_full()
+                    .bg(p.sunken)
+                    .child(div().h_full().rounded_full().bg(p.accent).w(gpui_kit::relative(ratio.clamp(0., 1.)))),
+            )
+        })
         .into_any_element()
 }

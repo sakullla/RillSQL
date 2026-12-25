@@ -915,19 +915,11 @@ impl CanvasView<'_> {
             // 工具条上的点击不开始平移拖拽。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(kit::tool_button("plan-canvas-fit", Some(IconName::Maximize), t("query.plan.canvas.fit"), act("plan-canvas:fit")).tooltip(t("query.plan.canvas.fit")))
-            .child(kit::tool_button("plan-canvas-reset", None, t("query.plan.canvas.reset"), act("plan-canvas:reset")).tooltip(t("query.plan.canvas.resetTip")))
             .child(kit::icon_button("plan-canvas-zoom-out", IconName::Minus, t("query.plan.canvas.zoomOut"), act("plan-canvas:out")).tooltip(t("query.plan.canvas.zoomOut")))
+            // 缩放比例就是复位按钮，与关系图一致：点一下回到 100%。
             .child(
-                div()
-                    .id("plan-canvas-zoom")
-                    .test_support()
-                    .min_w(px(Space::XXL * 1.75))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(TypeScale::XS))
-                    .font_features(kit::tabular_figures())
-                    .text_color(p.text_muted)
-                    .child(SharedString::from(format!("{}%", (zoom * 100.).round() as i32))),
+                kit::tool_button("plan-canvas-reset", None, SharedString::from(format!("{}%", (zoom * 100.).round() as i32)), act("plan-canvas:reset"))
+                    .tooltip(t("query.plan.canvas.resetTip")),
             )
             .child(kit::icon_button("plan-canvas-zoom-in", IconName::Plus, t("query.plan.canvas.zoomIn"), act("plan-canvas:in")).tooltip(t("query.plan.canvas.zoomIn")));
 

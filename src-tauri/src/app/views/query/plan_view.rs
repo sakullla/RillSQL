@@ -342,7 +342,6 @@ impl PlanView<'_> {
                 .gap(px(Space::XXS))
                 .px(px(Space::MD))
                 .py(px(Space::SM))
-                .bg(p.chrome)
                 .border_b_1()
                 .border_color(p.line_soft);
             for (at, (issue, object)) in findings.iter().enumerate() {
@@ -390,17 +389,16 @@ impl PlanView<'_> {
             div()
                 .flex_none()
                 .min_w(px(min_tree_w))
-                .h(px(self.metrics.row_h))
+                .h(px(self.metrics.grid_row_h()))
                 .px(px(Space::LG))
                 .flex()
                 .items_center()
                 .gap(px(Space::MD))
                 .border_b_1()
-                .border_color(p.line_soft)
-                .bg(p.chrome)
-                .text_size(px(TypeScale::XS))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_muted)
+                .border_color(p.line)
+                .text_size(px(TypeScale::SM))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
                 .child(div().flex_1().min_w_0().child(t("query.plan.colOperation")))
                 .when(show_share, |this| this.child(div().w(px(COL_SHARE_W)).flex_none().child(share_col_label.clone())))
                 .when(has_actual_time, |this| this.child(div().w(px(COL_TIME_W)).flex_none().flex().justify_end().child(t("query.plan.actualTime"))))
@@ -446,7 +444,7 @@ impl PlanView<'_> {
                 .gap(px(Space::MD))
                 .border_b_1()
                 .border_color(p.line_soft)
-                .when(is_selected, |this| this.bg(p.selection).border_l_2().border_color(p.accent))
+                .when(is_selected, |this| this.bg(p.selection))
                 .when(!is_selected, |this| this.hover(|style| style.bg(p.hover)))
                 .on_click(move |_, window, cx| {
                     // 点节点：焦点交给树（之后方向键接着走），选中走与建议、键盘同一条命令。
@@ -622,7 +620,7 @@ impl PlanView<'_> {
             tree = tree.child(row);
         }
 
-        // 详情面板：节点标题与徽标 -> 2 列指标网格 -> 访问/索引/条件卡片 -> 原始属性清单。
+        // 详情面板：当前节点名称与徽标 -> 指标键值列表 -> 条件 -> 原始属性清单。
         let node = lines.get(selected).map(|line| line.node);
         let mut detail = div()
             .id("query-plan-detail")
@@ -630,10 +628,11 @@ impl PlanView<'_> {
             .aria_label(SharedString::from(node_label(&lines, selected)))
             .scroll_area_y()
             .p(px(Space::LG))
+            // 值靠右对齐：让开滚动条，数字不被压住。
+            .pr(px(Space::LG + kit::SCROLLBAR_GUTTER))
             .flex()
             .flex_col()
-            .gap(px(Space::MD))
-            .bg(p.chrome)
+            .gap(px(Space::LG))
             // 窄窗口：详情面板最多占正文的一半并可收缩（内部滚动），不能独占剩余高度——
             // 否则计划树与画布被挤成 0 高度，R6 的节点徽标全部不可见。
             .when(self.narrow, |this| {
@@ -642,23 +641,6 @@ impl PlanView<'_> {
             .when(!self.narrow, |this| this.flex_none().w(px(DETAIL_W)).h_full().border_l_1())
             .border_color(p.line_soft);
         if let Some(node) = node {
-            let metric_card = |label: SharedString, value: String| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(Space::MD))
-                    .py(px(Space::SM))
-                    .rounded(px(Radius::CONTROL))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.line_soft)
-                    .flex()
-                    .flex_col()
-                    .gap(px(Space::XXS))
-                    .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(label))
-                    .child(div().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD).font_features(kit::tabular_figures()).text_color(p.text).child(SharedString::from(value)))
-            };
-
             let share = (lines.len() > 1)
                 .then(|| if use_time_share { cost_share(node.actual_time_ms, total_time) } else { cost_share(node.cost, total_cost) })
                 .flatten()
@@ -670,8 +652,11 @@ impl PlanView<'_> {
                     .flex()
                     .flex_col()
                     .gap(px(Space::XS))
-                    .child(div().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(SharedString::from(node.op.clone())))
-                    .when_some(node.object.clone(), |this, object| this.child(div().font_family(self.mono.clone()).text_size(px(TypeScale::SM)).text_color(p.accent_text).child(SharedString::from(object))))
+                    .child(kit::muted(t("query.plan.currentNode"), p))
+                    // 标题与计划树、画布卡片同一个名字；操作名不同时另起一行。
+                    .child(kit::title(SharedString::from(node.title()), TypeScale::MD, p))
+                    .when(node.op != node.title(), |this| this.child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(node.op.clone()))))
+                    .when_some(node.object.clone().filter(|object| *object != node.title()), |this, object| this.child(div().font_family(self.mono.clone()).text_size(px(TypeScale::SM)).text_color(p.accent_text).child(SharedString::from(object))))
                     .when(has_badges, |this| {
                         let mut pills = div().flex().flex_wrap().gap(px(Space::XS)).pt(px(Space::XXS));
                         if let Some(access) = &node.access_type {
@@ -688,7 +673,7 @@ impl PlanView<'_> {
                     }),
             );
 
-            // 2 列指标网格：按优先级收集当前节点具备的数字指标。
+            // 键值列表：按优先级收集当前节点具备的数字指标，一项一行。
             let mut metrics_items: Vec<(SharedString, String)> = Vec::new();
             if let Some(cost) = node.cost {
                 metrics_items.push((t("query.plan.cost"), cost_text(cost)));
@@ -712,91 +697,29 @@ impl PlanView<'_> {
                 metrics_items.push((t("query.plan.filtered"), percent_text(filtered)));
             }
 
-            if !metrics_items.is_empty() {
-                let mut grid = div().flex().flex_col().gap(px(Space::SM));
-                for pair in metrics_items.chunks(2) {
-                    let mut pair_row = div().flex().gap(px(Space::SM));
-                    for (label, value) in pair {
-                        pair_row = pair_row.child(metric_card(label.clone(), value.clone()));
-                    }
-                    if pair.len() == 1 {
-                        pair_row = pair_row.child(div().flex_1().min_w_0());
-                    }
-                    grid = grid.child(pair_row);
-                }
-                detail = detail.child(grid);
+            if let Some(key) = &node.key_used {
+                metrics_items.push((t("query.plan.keyUsed"), key.clone()));
             }
-
-            // 访问 / 索引 / 条件高亮卡片。
+            if !metrics_items.is_empty() {
+                let facts = metrics_items.into_iter().map(|(label, value)| kit::fact_row(label, value, p));
+                detail = detail.child(div().id("query-plan-facts").test_support().flex().flex_col().gap(px(Space::XXS)).children(facts));
+            }
             let clean_detail = trimmed_detail(node);
-            let show_access_card = node.access_type.is_some() || node.key_used.is_some() || !clean_detail.is_empty();
-            if show_access_card {
-                let mut card = div()
-                    .p(px(Space::MD))
-                    .rounded(px(Radius::CONTROL))
-                    .bg(p.sunken)
-                    .border_1()
-                    .border_color(p.line_soft)
-                    .flex()
-                    .flex_col()
-                    .gap(px(Space::SM));
-                if let Some(access) = &node.access_type {
-                    let (fg, bg) = access_type_colors(access, p);
-                    card = card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(Space::SM))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(t("query.plan.accessType")))
-                            .child(kit::pill(SharedString::from(access.clone()), fg, bg)),
-                    );
-                }
-                if let Some(key) = &node.key_used {
-                    card = card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(Space::SM))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(t("query.plan.keyUsed")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(Space::XS))
-                                    .min_w_0()
-                                    .child(div().truncate().font_family(self.mono.clone()).text_size(px(TypeScale::XS)).text_color(p.text).child(SharedString::from(key.clone())))
-                                    .when(node.covering_index, |this| this.child(kit::pill(t("query.plan.coveringIndex"), p.ok, p.ok_soft))),
-                            ),
-                    );
-                }
-                if !clean_detail.is_empty() {
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(Space::XXS))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(t("query.plan.condition")))
-                            .child(div().font_family(self.mono.clone()).text_size(px(TypeScale::XS)).text_color(p.text).child(SharedString::from(clean_detail))),
-                    );
-                }
-                detail = detail.child(card);
+            if !clean_detail.is_empty() {
+                detail = detail.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(Space::XS))
+                        .child(kit::muted(t("query.plan.condition"), p))
+                        .child(kit::code_block(p).px(px(Space::MD)).font_family(self.mono.clone()).child(SharedString::from(clean_detail))),
+                );
             }
 
             if !node.props.is_empty() {
-                let mut props = div().flex().flex_col().gap(px(Space::SM)).pt(px(Space::MD)).border_t_1().border_color(p.line_soft).child(
-                    div().text_size(px(TypeScale::XS)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_muted).child(t("query.plan.rawProps")),
-                );
+                let mut props = div().flex().flex_col().gap(px(Space::MD)).pt(px(Space::LG)).border_t_1().border_color(p.line_soft).child(kit::title(t("query.plan.rawProps"), TypeScale::SM, p));
                 for (key, value) in &node.props {
-                    props = props.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(Space::XXS))
-                            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(key.clone())))
-                            .child(div().font_family(self.mono.clone()).text_size(px(TypeScale::XS)).text_color(p.text).child(SharedString::from(value.clone()))),
-                    );
+                    props = props.child(kit::detail_field(SharedString::from(key.clone()), div().font_family(self.mono.clone()).text_size(px(TypeScale::SM)).child(SharedString::from(value.clone())), p));
                 }
                 detail = detail.child(props);
             }

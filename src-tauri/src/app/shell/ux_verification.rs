@@ -3069,9 +3069,9 @@ impl Stage<'_> {
     async fn compare(&self, cx: &mut gpui_kit::AsyncApp) -> Result<(), String> {
         self.act(cx, &["compare", "compare-refresh"]);
         self.until_visible(cx, "compare-sources").await?;
-        t9_wait(cx, 400).await;
+        self.until(cx, "可对比的连接", |view, cx| view.compare.read(cx).has_choices(&["shop-main", "demo-uat"])).await?;
         self.act(cx, &["compare-baseline:shop-main", "compare-target:demo-uat"]);
-        t9_wait(cx, 200).await;
+        self.until_visible(cx, "compare-database:target-field").await?;
         Ok(())
     }
 }
@@ -3320,7 +3320,7 @@ async fn scene(
             stage.open_redis(cx, "console").await?;
             // 前面场景留下的事务不混进来。
             let owner = cx.update(|cx| view.read(cx).redis().read(cx).item().to_owned());
-            fixture.services.connections.redis_transactions().forget_owner(&owner);
+            fixture.services.connections.redis_transactions().take("cache", &owner);
             for line in ["MULTI", "SET cart:1003:note paid", "INCR stats:orders"] {
                 stage.edit(cx, |view, cx| view.redis().update(cx, |pane, _| pane.set_command(line)));
                 let before = cx.update(|cx| view.read(cx).redis().read(cx).console_log().len());
@@ -3341,18 +3341,16 @@ async fn scene(
         }
         "redis-slowlog" | "redis-info" | "redis-clients" => {
             stage.open_redis(cx, &name["redis-".len()..]).await?;
-            t9_wait(cx, 600).await;
+            stage.until(cx, "诊断页数据", |view, cx| view.redis().read(cx).diag_ready()).await?;
         }
         "redis-bigkeys" => {
             stage.open_redis(cx, "bigkeys").await?;
             stage.act(cx, &["redis-big-memory", "redis-big-start"]);
-            t9_wait(cx, 900).await;
+            stage.until(cx, "大键扫描结果", |view, cx| view.redis().read(cx).diag_ready()).await?;
         }
         "redis-pubsub" => {
             stage.open_redis(cx, "pubsub").await?;
-            // 刚打开时面板还会重置一次诊断页状态，落定后再输入。
-            ux_render(window, cx, 2).await?;
-            t9_wait(cx, 400).await;
+            stage.until_visible(cx, "redis-sub-channels").await?;
             window
                 .update(cx, |_, window, cx| {
                     window.click("redis-sub-channels", cx);
@@ -3361,6 +3359,18 @@ async fn scene(
                     window.render_frame(cx);
                 })
                 .map_err(|error| error.to_string())?;
+            // 刚打开时面板还会重置一次诊断页状态：输入没留住就再填一次，直到面板自己记下频道。
+            stage
+                .poll(cx, 5, |_, cx| {
+                    view.read(cx).redis().clone().update(cx, |pane, cx| {
+                        let kept = pane.sub_channels() == "orders";
+                        if !kept {
+                            pane.set_sub_channels("orders", cx);
+                        }
+                        kept
+                    })
+                })
+                .await?;
             stage.act(cx, &["redis-sub-start"]);
             // 复制按钮悬停才显示，认消息行上的频道按钮。
             stage.until_visible(cx, "redis-pubsub-fill-channel:3").await?;

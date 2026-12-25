@@ -450,6 +450,21 @@ impl TableDelegate for ReadDelegate {
         }
     }
 
+    fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let spec = &self.columns[col_ix];
+        div()
+            .size_full()
+            .px(px(Space::MD))
+            .flex()
+            .items_center()
+            .when(spec.align_right, |this| this.justify_end())
+            .text_size(px(TypeScale::SM))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(p.text)
+            .child(div().min_w_0().truncate().child(spec.title.clone()))
+    }
+
     fn render_td(&mut self, row_ix: usize, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
         let spec = &self.columns[col_ix];
@@ -860,6 +875,7 @@ impl Render for ReadTable {
             )
             .with_priority(3)
         });
+        let row_h = px(kit::Metrics::of(cx).grid_row_h());
         div()
             .id("read-table")
             .test_support()
@@ -871,7 +887,13 @@ impl Render for ReadTable {
                 this.click_scroll_x = (event.button == MouseButton::Left).then(|| this.table.read(cx).horizontal_scroll_handle.offset().x);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
-            .child(DataTable::new(&self.table).stripe(true).bordered(false))
+            .child(
+                // 与表数据同一套行高、表头与分隔线：不画斑马纹，空白处也就没有条纹。
+                gpui_kit::component::Sizable::with_size(DataTable::new(&self.table), gpui_kit::component::Size::Size(row_h))
+                    .header_row_height(row_h)
+                    .stripe(false)
+                    .bordered(false),
+            )
             .children(menu)
     }
 }

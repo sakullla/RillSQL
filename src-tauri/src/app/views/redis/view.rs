@@ -52,7 +52,9 @@ fn type_display(kind: &str, pane: &RedisPane) -> String {
 }
 
 /// 键行的类型圆点：颜色与顶部类型筛选的圆点一致，类型全名在无障碍标签和悬停里。
-const TYPE_DOT: f32 = 8.;
+const TYPE_DOT: f32 = 6.;
+/// 库概览的内容宽度上限。
+const OVERVIEW_MAX_W: f32 = 720.;
 /// 键列表行右侧留白：让开浮动滚动条拇指（ADR-8 的 gutter），计数和 TTL 不被压住。
 const KEY_ROW_PR: f32 = kit::SCROLLBAR_GUTTER + Space::SM;
 
@@ -61,14 +63,22 @@ fn type_dot(kind: &str, p: &Palette) -> AnyElement {
     div().flex_none().size(px(TYPE_DOT)).rounded_full().bg(color).into_any_element()
 }
 
-/// 键行、模板行与详情头的类型标签：固定宽度的短名（STR / HASH / LIST…），颜色与类型筛选的圆点一致，
-/// 一列里上下对齐，比圆点更容易一眼认出类型。
+/// 键行、模板行与详情头的类型标签：固定宽度的「色点 + 短名」（STR / HASH / LIST…），
+/// 颜色只在点上，和类型筛选一致；短名用次要文字色，一列里上下对齐。
 pub(super) fn type_tag(kind: &str, m: &kit::Metrics, p: &Palette) -> AnyElement {
     div()
         .id("redis-type-tag")
         .test_support()
         .flex_none()
-        .child(kit::type_badge(SharedString::from(tables::type_short_label(kind)), type_tone(kind), m, p))
+        .w(px(ControlSize::BADGE_W))
+        .h(px(m.badge_h()))
+        .flex()
+        .items_center()
+        .gap(px(Space::XS))
+        .text_size(px(TypeScale::XS))
+        .text_color(p.text_muted)
+        .child(type_dot(kind, p))
+        .child(div().min_w(px(0.)).truncate().child(SharedString::from(tables::type_short_label(kind))))
         .into_any_element()
 }
 
@@ -227,6 +237,8 @@ impl Render for RedisPane {
         let narrow = viewport_w < kit::NARROW_PAGE_WIDTH;
         let show_keys = self.keys_visible(viewport_w);
         let keys_page = self.page == Page::Keys;
+        let fallback = self.key_focus.clone();
+        self.dialog_return.track(self.new_open || self.confirm.is_some(), fallback.as_ref(), window, cx);
         let top_bar = self.render_top_bar(&p, &m, &entity);
         let diag_page = if keys_page { None } else { Some(stack_frame(|| self.render_diag_page(&p, &m, &entity, window, cx))) };
 
@@ -325,8 +337,7 @@ impl Render for RedisPane {
                     .px(px(m.pane_pad()))
                     .h(px(m.bar_h()))
                     .border_b_1()
-                    .border_color(p.line)
-                    .bg(p.chrome)
+                    .border_color(p.line_soft)
                     .child(action("redis-nav-toggle", Some(toggle_icon), &toggle_label, Kind::Tool, &entity))
                     .when(!show_keys, |this| {
                         this.child(
@@ -363,7 +374,7 @@ impl Render for RedisPane {
                         div()
                             .w(px(1.))
                             .h_full()
-                            .bg(if dragging { p.accent } else { p.line })
+                            .bg(if dragging { p.accent } else { p.line_soft })
                             .group_hover("redis-splitter", |s| s.bg(p.accent.opacity(0.65))),
                     )
                     .on_mouse_down(
@@ -524,9 +535,7 @@ impl RedisPane {
             .pb(px(Space::MD))
             .flex()
             .flex_col()
-            .gap(px(Space::MD))
-            .border_b_1()
-            .border_color(p.line)
+            .gap(px(Space::SM))
             .child(search)
             .children(prefs)
             .child(self.render_type_bar(p, entity))
@@ -542,7 +551,6 @@ impl RedisPane {
             .h_full()
             .flex()
             .flex_col()
-            .bg(p.chrome)
             .when(narrow, |this| this.w_full().min_w(px(0.)))
             .when(!narrow, |this| this.flex_none().w(px(side_w)))
             .child(header)
@@ -650,7 +658,7 @@ impl RedisPane {
                 .bg(if progress.failed > 0 { p.warn_soft } else { p.sunken })
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(Space::MD))
                 .child(div().flex_1().min_w(px(0.)).child(super::pages::progress_bar(&text, ratio, !progress.finished, p)))
                 .child(button)
                 .into_any_element(),
@@ -671,13 +679,14 @@ impl RedisPane {
             .aria_label(SharedString::from(format!("{} db{}", self.text("redis.db.switch"), self.database)))
             .aria_expanded(open)
             .tooltip_text(SharedString::from(self.text("redis.db.switch")))
-            .h(px(m.chip_h()))
+            .h(px(m.control_h))
             .px(px(Space::SM))
+            .ml(px(-Space::SM))
             .flex()
             .items_center()
             .gap(px(Space::XS))
-            .rounded(px(Radius::TAG))
-            // 在连接区块里：不再单独画边框，展开时用强调底色，平时悬停变亮。
+            .rounded(px(Radius::CONTROL))
+            // 平时只有文字，悬停浮出底色，展开时用强调底色。
             .when(open, |this| this.bg(p.accent_soft).text_color(p.accent_text))
             .when(!open, |this| this.text_color(p.text).hover(|s| s.bg(p.hover)))
             .text_size(px(TypeScale::XS))
@@ -1117,7 +1126,7 @@ impl RedisPane {
                     .text_color(p.text)
                     .hover(|style| style.bg(p.hover))
                     .child(kit::icon(if *open { IconName::ChevronDown } else { IconName::ChevronRight }, IconSize::INLINE, p.text_faint))
-                    .child(kit::icon(if *open { IconName::FolderOpen } else { IconName::Folder }, IconSize::INLINE, p.accent_text))
+                    .child(kit::icon(if *open { IconName::FolderOpen } else { IconName::Folder }, IconSize::INLINE, p.text_muted))
                     .child(div().flex_1().min_w(px(0.)).truncate().font_weight(FontWeight::MEDIUM).child(SharedString::from(segment.clone())))
                     .child(
                         div()
@@ -1254,9 +1263,8 @@ impl RedisPane {
                     .items_center()
                     .gap(px(Space::SM))
                     .rounded(px(Radius::CONTROL))
-                    .border_l_2()
-                    .when(selected, |this| this.border_color(p.accent).bg(p.selection))
-                    .when(!selected, |this| this.border_color(gpui_kit::transparent_black()).hover(|style| style.bg(p.hover)))
+                    .when(selected, |this| this.bg(p.selection))
+                    .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
                     .child(type_tag(&key.key_type, &m, &p))
                     .child(
                         div()
@@ -1286,7 +1294,6 @@ impl RedisPane {
                                     .test_support()
                                     .flex_none()
                                     .text_color(if gone { p.text_faint } else { p.text })
-                                    .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
                                     .child(SharedString::from(shown.last.clone())),
                             ),
                     )
@@ -1345,12 +1352,10 @@ impl RedisPane {
             .flex_none()
             .min_h(px(m.bar_h()))
             .px(px(m.pane_pad()))
-            .py(px(4.))
+            .py(px(Space::XS))
             .flex()
             .items_center()
-            .gap(px(6.))
-            .border_t_1()
-            .border_color(p.line);
+            .gap(px(Space::SM));
         if scan_failed && !self.keys.is_empty() {
             return bar
                 .child(kit::icon(IconName::CircleAlert, 13., p.danger))
@@ -1467,7 +1472,7 @@ impl RedisPane {
         let expiring = self.keys.iter().filter(|key| key.ttl_ms.is_some_and(|ttl| ttl >= 0)).count();
         let templates = self.templates();
         let total = self.scan.total.map(|n| n as usize).unwrap_or(read).max(read);
-        let section = |title: String| div().text_size(px(TypeScale::XS)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_muted).child(SharedString::from(title));
+        let section = |title: String| kit::title(SharedString::from(title), TypeScale::SM, p);
 
         // 类型分布：一条按比例着色的条，下面是可点的图例。
         let mut bar = div().h(px(8.)).w_full().flex().rounded(px(Radius::TAG)).overflow_hidden().bg(p.sunken);
@@ -1484,15 +1489,13 @@ impl RedisPane {
                     .test_support()
                     .role(gpui_kit::Role::Button)
                     .aria_label(SharedString::from(format!("{} {n}", self.text(key))))
-                    .h(px(28.))
+                    .h(px(m.control_h))
                     .px(px(Space::SM))
                     .flex()
                     .items_center()
                     .gap(px(Space::SM))
                     .rounded(px(Radius::CONTROL))
-                    .border_1()
-                    .border_color(p.line_soft)
-                    .hover(|s| s.bg(p.hover).border_color(p.line))
+                    .hover(|s| s.bg(p.hover))
                     .text_size(px(TypeScale::SM))
                     .child(type_dot(kind, p))
                     .child(div().text_color(p.text).child(SharedString::from(self.text(key))))
@@ -1516,7 +1519,7 @@ impl RedisPane {
                     .role(gpui_kit::Role::Button)
                     .aria_label(SharedString::from(group.template.clone()))
                     .tooltip_text(SharedString::from(self.text("redis.tpl.filter")))
-                    .h(px(30.))
+                    .h(px(m.row_h))
                     .px(px(Space::SM))
                     .flex()
                     .items_center()
@@ -1540,47 +1543,24 @@ impl RedisPane {
             );
         }
 
-        let stat_card = |label: String, value: String, tone: Option<gpui_kit::Hsla>| {
-            kit::card(p)
-                .flex_1()
-                .min_w(px(ControlSize::PICKER_MIN_W / 2.))
-                .px(px(Space::LG))
-                .py(px(Space::MD))
-                .flex()
-                .flex_col()
-                .gap(px(Space::XXS))
-                .child(kit::eyebrow(SharedString::from(label), p))
-                .child(
-                    div()
-                        .text_size(px(TypeScale::LG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .font_features(kit::tabular_figures())
-                        .text_color(tone.unwrap_or(p.text))
-                        .child(SharedString::from(value)),
-                )
-        };
         let persistent = read.saturating_sub(expiring);
-        let stats = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(Space::MD))
-            .child(stat_card(self.text("redis.overview.total"), total.to_string(), None))
-            .child(stat_card(self.text("redis.overview.read"), read.to_string(), None))
-            .child(stat_card(self.text("redis.overview.expiring"), expiring.to_string(), (expiring > 0).then_some(p.info)))
-            .child(stat_card(self.text("redis.overview.neverExpire"), persistent.to_string(), None));
+        let fact = |key: &str, value: usize| (SharedString::from(self.text(key)), SharedString::from(value.to_string()), None);
+        let stats = kit::fact_grid(
+            vec![
+                fact("redis.overview.total", total),
+                fact("redis.overview.read", read),
+                fact("redis.overview.expiring", expiring),
+                fact("redis.overview.neverExpire", persistent),
+            ],
+            (self.viewport_w - self.sidebar_w).clamp(0., OVERVIEW_MAX_W),
+            p,
+        );
         let heading = if self.topology.cluster {
             i18n::fill(&self.text("redis.overview.cluster"), &[("n", &self.topology.masters().len().to_string())])
         } else {
             format!("db{}", self.database)
         };
         let console = action("redis-console", Some(IconName::SquareTerminal), &self.text("redis.page.console"), Kind::Secondary, entity).into_any_element();
-        let quick_pages = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(Space::SM))
-            .child(action("redis-page:info", Some(IconName::Gauge), &self.text("redis.page.info"), Kind::Tool, entity).small())
-            .child(action("redis-page:slowlog", Some(IconName::Clock), &self.text("redis.page.slowlog"), Kind::Tool, entity).small())
-            .child(action("redis-page:bigkeys", Some(IconName::ChartBar), &self.text("redis.page.bigkeys"), Kind::Tool, entity).small());
         div()
             .id("redis-overview")
             .test_support()
@@ -1589,7 +1569,7 @@ impl RedisPane {
             .scroll_area_y()
             .child(
                 div()
-                    .max_w(px(720.))
+                    .max_w(px(OVERVIEW_MAX_W))
                     .px(px(m.pane_pad() * 2.))
                     .py(px(Space::XL))
                     .flex()
@@ -1614,8 +1594,7 @@ impl RedisPane {
                     )
                     .child(stats)
                     .child(div().flex().flex_col().gap(px(Space::SM)).child(section(self.text("redis.overview.types"))).child(bar).child(legend))
-                    .when(!groups.is_empty(), |this| this.child(div().flex().flex_col().gap(px(Space::XS)).child(section(self.text("redis.overview.patterns"))).child(patterns)))
-                    .child(quick_pages),
+                    .when(!groups.is_empty(), |this| this.child(div().flex().flex_col().gap(px(Space::XS)).child(section(self.text("redis.overview.patterns"))).child(patterns))),
             )
             .into_any_element()
     }
@@ -1651,10 +1630,7 @@ impl RedisPane {
             .flex_none()
             .flex()
             .items_center()
-            .p(px(Space::XXS))
             .gap(px(Space::XXS))
-            .rounded(px(Radius::CONTROL))
-            .bg(p.sunken)
             .child(icon_btn("redis-refresh-key", IconName::RefreshCw, &self.text("redis.tab.refresh"), entity));
         if !overflow {
             actions = actions
@@ -1705,20 +1681,12 @@ impl RedisPane {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(Space::XS))
-                .text_size(px(TypeScale::XS))
-                .text_color(p.text_muted)
+                .aria_label(SharedString::from(type_label))
                 .child(type_tag(&type_name, m, p))
-                .child(SharedString::from(type_label))
         });
 
-        let (ttl_fg, ttl_bg) = if urgent {
-            (p.warn, p.warn_soft)
-        } else if expiring {
-            (p.info, p.accent_soft)
-        } else {
-            (p.text_muted, p.sunken)
-        };
+        // 只有快到期时才着色；其余和旁边的元信息同一个颜色，悬停浮出底色说明可以点。
+        let ttl_fg = if urgent { p.warn } else { p.text_muted };
         let ttl_chip = kit::interactive_states(div().id("redis-ttl-chip"), p, false)
             .test_support()
             .role(gpui_kit::Role::Button)
@@ -1730,11 +1698,10 @@ impl RedisPane {
             .items_center()
             .gap(px(Space::XS))
             .rounded(px(Radius::TAG))
-            .bg(ttl_bg)
             .text_color(ttl_fg)
             .text_size(px(TypeScale::XS))
             .font_features(kit::tabular_figures())
-            .hover(|s| s.opacity(0.85))
+            .hover(|s| s.bg(p.hover))
             .child(kit::icon(if expiring { IconName::Timer } else { IconName::Infinity }, IconSize::INLINE, ttl_fg))
             .child(SharedString::from(describe_ttl(self.locale, ttl_ms)))
             .on_click(cmd_click(entity, "redis-ttl-toggle"));
@@ -1746,11 +1713,9 @@ impl RedisPane {
                 .test_support()
                 .flex_none()
                 .h(px(m.chip_h()))
-                .px(px(Space::SM))
+                .px(px(Space::XS))
                 .flex()
                 .items_center()
-                .rounded(px(Radius::TAG))
-                .bg(p.sunken)
                 .text_size(px(TypeScale::XS))
                 .font_features(kit::tabular_figures())
                 .text_color(p.text_muted)
@@ -1809,9 +1774,9 @@ impl RedisPane {
             .pb(px(Space::MD))
             .flex()
             .flex_col()
-            .gap(px(Space::SM))
+            .gap(px(Space::XS))
             .border_b_1()
-            .border_color(p.line)
+            .border_color(p.line_soft)
             .child(title)
             .child(meta)
             .children(progress)
@@ -1821,18 +1786,14 @@ impl RedisPane {
     fn edit_bar(p: &Palette, m: &kit::Metrics) -> gpui_kit::Div {
         div()
             .flex_none()
-            .mx(px(m.pane_pad()))
-            .mt(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(Radius::PANEL))
-            .bg(p.sunken)
-            .border_1()
+            .px(px(m.pane_pad()))
+            .py(px(Space::SM))
+            .border_b_1()
             .border_color(p.line_soft)
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap(px(Space::MD))
     }
 
     fn render_ttl_bar(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2093,7 +2054,8 @@ impl RedisPane {
             None => i18n::fill(&self.text("redis.count.loadedOnly"), &[("n", &total_loaded.to_string())]),
         };
         let count_text = if self.hash_query.trim().is_empty() {
-            loaded
+            // 全部读完时右边已经写了“已全部加载 n 项”，左边不再重复。
+            if detail.next.is_none() && total_loaded > 0 { String::new() } else { loaded }
         } else {
             format!("{} · {loaded}", i18n::fill(&self.text("redis.count.matched"), &[("n", &self.entry_rows.len().to_string())]))
         };
@@ -2121,8 +2083,6 @@ impl RedisPane {
             .gap(px(Space::XS))
             .px(px(Space::MD))
             .py(px(Space::SM))
-            .border_b_1()
-            .border_color(p.line_soft)
             .child(
                 div().flex_1().min_w(px(0.)).child(
                     kit::text_input("redis-hash-filter", &query, self.text("redis.entry.filter"))
@@ -2157,8 +2117,6 @@ impl RedisPane {
             .gap(px(Space::SM))
             .px(px(Space::MD))
             .h(px(m.bar_h()))
-            .border_t_1()
-            .border_color(p.line_soft)
             .child(
                 div()
                     .flex_1()
@@ -2266,7 +2224,7 @@ impl RedisPane {
             .flex()
             .justify_center()
             .cursor_col_resize()
-            .child(div().w(px(DIVIDER_W)).h_full().bg(if dragging { p.accent } else { p.line }).group_hover("redis-value-splitter", |s| s.bg(p.accent.opacity(0.65))))
+            .child(div().w(px(DIVIDER_W)).h_full().bg(if dragging { p.accent } else { p.line_soft }).group_hover("redis-value-splitter", |s| s.bg(p.accent.opacity(0.65))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -2418,8 +2376,7 @@ impl RedisPane {
             .flex_none()
             .px(px(Space::MD))
             .py(px(Space::SM))
-            .bg(p.sunken)
-            .border_b_1()
+            .border_y_1()
             .border_color(p.line_soft)
             .flex()
             .flex_col()
@@ -2437,7 +2394,6 @@ impl RedisPane {
                 .test_support()
                 .flex_1()
                 .p(px(Space::XL))
-                .bg(p.chrome)
                 .child(kit::empty_state(
                     IconName::PanelRight,
                     SharedString::from(self.text("redis.inspector.pickHeading")),
@@ -2637,7 +2593,8 @@ impl RedisPane {
             .aria_label(SharedString::from(self.status_line()))
             .flex_shrink(1.)
             .min_w(px(16.))
-            .max_w(px(280.))
+            // 窄窗口先让给页签，完整提示在悬停里。
+            .max_w(px(if self.viewport_w < kit::NARROW_PAGE_WIDTH { 120. } else { 280. }))
             .min_h(px(16.))
             .flex()
             .items_center()
@@ -2745,10 +2702,8 @@ impl RedisPane {
                         .px(px(Space::SM))
                         .py(px(Space::XS))
                         .rounded(px(Radius::CONTROL))
-                        .border_1()
-                        .border_color(p.line)
-                        .bg(p.chrome)
-                        .hover(|s| s.bg(p.hover).border_color(p.line_strong))
+                        .bg(p.sunken)
+                        .hover(|s| s.bg(p.hover))
                         .font_family(mono.clone())
                         .text_size(px(TypeScale::XS))
                         .text_color(p.text)
@@ -2906,7 +2861,7 @@ impl RedisPane {
                         .px(px(8.))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(Space::MD))
                         .rounded(px(Radius::CONTROL))
                         .when(selected, |s| s.bg(p.selection))
                         .when(!selected, |s| s.hover(|h| h.bg(p.hover)))
@@ -2985,8 +2940,7 @@ impl RedisPane {
                     .flex()
                     .flex_col()
                     .border_t_1()
-                    .border_color(p.line)
-                    .bg(p.chrome)
+                    .border_color(p.line_soft)
                     .children(popup)
                     .child(input_row)
                     .child(hint_row),
@@ -3064,12 +3018,10 @@ impl RedisPane {
                     .test_support()
                     .max_h(px(140.))
                     .scroll_area_y()
-                    .px(px(10.))
-                    .py(px(8.))
+                    .px(px(Space::MD))
+                    .py(px(Space::MD))
                     .rounded(px(Radius::CONTROL))
                     .bg(p.sunken)
-                    .border_1()
-                    .border_color(p.line_soft)
                     .font_family(mono)
                     .text_size(px(TypeScale::SM))
                     .text_color(p.text)

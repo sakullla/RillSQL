@@ -395,7 +395,7 @@ impl StructurePane {
                 })
             })
             .child(kit::icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 13., p.text_muted))
-            .child(kit::eyebrow(t("structure.options.title"), p))
+            .child(kit::muted(t("structure.options.title"), p))
             .when(!open && !summary.is_empty(), |this| this.child(kit::muted(SharedString::from(summary.join(" · ")), p)));
         let mut panel = div().id("structure-table-options").test_support().flex().flex_col().gap(px(8.)).child(header);
         if !open {
@@ -459,7 +459,7 @@ impl StructurePane {
                     .child(div().text_size(px(TypeScale::SM)).font_family(cx.theme().mono_font_family.clone()).child(label)),
             );
         }
-        let mut options_body = kit::sunken(p).p(px(kit::Space::MD)).flex().flex_col().gap(px(kit::Space::MD)).child(grid);
+        let mut options_body = div().flex().flex_col().gap(px(kit::Space::MD)).child(grid);
         if spec.comment {
             let placeholder = i18n::text(locale, "structure.options.commentHint");
             let comment = self.draft_input(7, &options.comment, &placeholder, window, cx);
@@ -1027,7 +1027,7 @@ impl StructurePane {
             .text_color(p.text_faint)
             .child(div().w(px(130.)).flex_none().child(t("structure.field.column")))
             .child(div().w(px(130.)).flex_none().child(t("structure.field.type")))
-            .child(div().w(px(44.)).flex_none().flex().justify_center().child(t("ui.structure.nullable")))
+            .child(div().w(px(44.)).flex_none().flex().justify_center().child(t("ui.structure.nullableHead")))
             .child(div().w(px(170.)).flex_none().child(t("ui.structure.default")))
             .child(div().flex_1().min_w(px(80.)).child(t("structure.field.comment")))
             .child(div().w(px(70.)).flex_none());
@@ -1201,7 +1201,7 @@ impl StructurePane {
 }
 
 /// 回车回调：交给新建表页的焦点流转。
-fn on_draft_enter(this: &mut StructurePane, key: u32, _: &mut Context<StructurePane>) {
+pub(super) fn on_draft_enter(this: &mut StructurePane, key: u32, _: &mut Context<StructurePane>) {
     this.draft_enter(key);
 }
 

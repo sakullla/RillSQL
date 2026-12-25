@@ -2,6 +2,7 @@
 
 pub mod commands;
 mod data;
+pub mod english;
 pub(crate) mod model;
 mod read;
 pub(crate) mod structure;

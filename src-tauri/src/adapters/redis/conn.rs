@@ -482,6 +482,45 @@ impl RedisHandle {
         self.open_db(db.to_string()).await.map(RedisConn::Single)
     }
 
+    /// 集群里会一直等待的命令：在键所在的主节点上单独开一条连接执行，用完就丢，不占共用连接。
+    /// 只有服务器明确没执行（槽搬走、节点还没就绪）才再发，断线不重发。
+    pub async fn wait_on_node(&self, key: &str, cmd: &Cmd) -> redis::RedisResult<Value> {
+        let slot = cluster::key_slot(key);
+        let mut moved: Option<(String, bool)> = None;
+        let mut attempt = 0;
+        loop {
+            let (addr, asking) = match moved.take() {
+                Some(target) => target,
+                None => {
+                    let owner = |topology: Topology| cluster::node_for_slot(&topology.nodes, slot).map(ClusterNode::addr);
+                    // 第一次用已知的节点表；被拒之后重读。
+                    let known = if attempt == 0 { owner(self.topology()) } else { None };
+                    let addr = match known {
+                        Some(addr) => addr,
+                        None => owner(self.refresh_topology().await?).ok_or_else(|| client_error("没有节点负责这个键所在的槽"))?,
+                    };
+                    (addr, false)
+                }
+            };
+            let mut conn = self.node_target(&addr).await?.conn;
+            if asking {
+                let _: Value = redis::cmd("ASKING").query_async(&mut conn).await?;
+            }
+            let err = match cmd.query_async::<Value>(&mut conn).await {
+                Err(err) if refused(&err) => err,
+                settled => return settled,
+            };
+            attempt += 1;
+            if attempt >= CLUSTER_ATTEMPTS {
+                return Err(err);
+            }
+            match err.redirect_node() {
+                Some((addr, _)) => moved = Some((addr.to_owned(), err.kind() == redis::ErrorKind::Ask)),
+                None => before_resend(attempt).await,
+            }
+        }
+    }
+
     /// Pub/Sub 专用连接：订阅态的连接不能再发普通命令，所以每次另开。
     pub async fn pubsub(&self) -> redis::RedisResult<redis::aio::PubSub> {
         if let Some(client) = &self.client {

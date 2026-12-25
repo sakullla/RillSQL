@@ -754,11 +754,6 @@ pub fn quote_ident_named(engine: &str, name: &str) -> String {
     }
 }
 
-/// 专项工作台（Redis / Mongo）顶栏徽标使用的引擎 id。
-pub fn workbench_badge_id(workbench: Workbench) -> &'static str {
-    registry::workbench_engine(workbench).map(|engine| adapter(engine).meta().id()).unwrap_or_default()
-}
-
 /// 门面：按引擎名（id 或别名，大小写不敏感）判断是否关系型；认不出的名字按关系型处理。
 pub fn is_relational_named(engine: &str) -> bool {
     registry::parse_loose(engine).is_none_or(|engine| adapter(engine).capabilities().relational)

@@ -190,6 +190,8 @@ pub struct FormatViewer {
     code_view: bool,
     /// 只读代码视图（结构页 DDL）：不显示格式切换条，只留编辑器本身。
     code_only: bool,
+    /// 调用方自己有保存按钮：不再画“应用”，免得同一屏两个提交入口。
+    apply_hidden: bool,
     wrap: bool,
     collapsed: BTreeSet<String>,
     /// 折叠状态的版本：树缓存按它失效。
@@ -256,6 +258,7 @@ impl FormatViewer {
             locale: spec.locale,
             code_view: detected != DataFormat::Json,
             code_only: false,
+            apply_hidden: false,
             wrap: true,
             collapsed: BTreeSet::new(),
             collapsed_rev: 0,
@@ -291,7 +294,6 @@ impl FormatViewer {
     }
 
     /// 测试用：放大编辑器里真正接键盘的代码编辑器（换行、⌘F 查找、全选复制都在它身上）。
-    #[cfg(test)]
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
     }
@@ -459,6 +461,18 @@ impl FormatViewer {
     /// 隐藏格式切换与操作条，只保留代码编辑器；调用方自己提供复制等操作。
     pub fn set_code_only(&mut self, code_only: bool, cx: &mut Context<Self>) {
         self.code_only = code_only;
+        cx.notify();
+    }
+
+    /// JSON 在树与代码之间切换；从空白写起的场合直接给代码。
+    pub fn set_code_view(&mut self, code: bool, cx: &mut Context<Self>) {
+        self.code_view = code;
+        cx.notify();
+    }
+
+    /// 调用方自己提供保存按钮时隐藏“应用”。
+    pub fn set_apply_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.apply_hidden = hidden;
         cx.notify();
     }
 
@@ -756,7 +770,7 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
         );
         actions = actions.child(icon("format-discard", IconName::Undo2, viewer.text("format.action.discard"), false, |this, cx| this.discard(cx)));
     }
-    if viewer.mode == EditMode::Editable {
+    if viewer.mode == EditMode::Editable && !viewer.apply_hidden {
         let apply_target = entity.clone();
         let commit = move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
             apply_target.update(cx, |this, cx| {

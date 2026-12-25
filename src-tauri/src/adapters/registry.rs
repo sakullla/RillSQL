@@ -82,11 +82,6 @@ pub fn url_schemes() -> impl Iterator<Item = super::UrlScheme> {
     ENGINES.into_iter().flat_map(|engine| adapter(engine).meta().url_schemes().iter().copied())
 }
 
-/// 使用某种专项工作台的引擎（徽标等按它取元数据）。
-pub fn workbench_engine(workbench: super::Workbench) -> Option<Engine> {
-    ENGINES.into_iter().find(|engine| adapter(*engine).meta().workbench() == workbench)
-}
-
 /// 新建连接、以及无从推断引擎时的默认引擎。
 pub const DEFAULT_ENGINE: Engine = Engine::Postgres;
 

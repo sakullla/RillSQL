@@ -295,18 +295,24 @@ pub fn expand_command(word: &str, args: &[String]) -> (String, Vec<String>) {
     (command, parts)
 }
 
+/// 用户写的命令拆成发给服务器的样子。
+pub fn command(word: &str, args: &[String]) -> redis::Cmd {
+    let (command, args) = expand_command(word, args);
+    let mut cmd = redis::cmd(command.as_str());
+    for arg in &args {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
 /// 执行一条命令并结构化返回。调用方必须先通过 guard_invocation。
 pub async fn run_command(
     conn: &mut super::conn::RedisConn,
     word: &str,
     args: &[String],
 ) -> Result<RespReply, redis::RedisError> {
-    let (command, args) = expand_command(word, args);
-    let mut cmd = redis::cmd(command.as_str());
-    for arg in &args {
-        cmd.arg(arg);
-    }
-    if command.eq_ignore_ascii_case("EXEC") {
+    let cmd = command(word, args);
+    if word.trim().eq_ignore_ascii_case("EXEC") {
         return Ok(classify_reply(&exec_reply(conn, &cmd).await?));
     }
     let value: redis::Value = cmd.query_async(conn).await?;

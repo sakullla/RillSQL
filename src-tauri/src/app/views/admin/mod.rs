@@ -6,11 +6,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window, div, px, relative,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, TestSupportExt as _, Window, div, px,
 };
 
-use crate::ui::kit::{self, FieldSpec, Fields, Palette, Radius, TypeScale};
+use crate::ui::kit::{self, FieldSpec, Fields, Palette, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
 
 use crate::application::AppServices;
@@ -418,6 +418,8 @@ pub struct AdminPane {
     pub connect_request: Option<String>,
     /// 要打开对象编辑器的目标（事件行上的“编辑”或“新建事件”）；由外壳取走后编辑。
     object_editor_request: Option<crate::app::views::object_editor::EditorRequest>,
+    /// 预览弹层关掉后把焦点还给点“预览 SQL”的地方。
+    preview_return: kit::ReturnFocus,
 }
 
 impl AdminPane {
@@ -429,6 +431,7 @@ impl AdminPane {
     pub fn new(services: Arc<AppServices>) -> Self {
         Self {
             side_w: None,
+            preview_return: kit::ReturnFocus::default(),
             session: AdminSession::new(GridTarget::default()),
             services,
             fields: Fields::default(),
@@ -593,9 +596,6 @@ impl AdminPane {
     pub fn choose(&mut self, kind: &str) {
         if self.held() {
             return;
-        }
-        if kind == "foreign" {
-            self.session.foreign_keys = !self.session.foreign_keys;
         }
         self.session.apply_draft(kind);
     }
@@ -885,79 +885,95 @@ impl AdminPane {
         }
     }
 
-    fn admin_field(&mut self, field: &'static str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn admin_field(&mut self, field: &'static str, label: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> kit::FormField {
         let value = self.value_of(field);
+        let label = i18n::text(self.session.locale, label);
         let state = self.fields.bind(field, &value, FieldSpec { placeholder, masked: false }, window, cx, |this: &mut Self, field, value, _| this.set_value(field, value));
-        div().flex_1().min_w(px(kit::ControlSize::FORM_MIN_W)).child(kit::text_input(SharedString::from(format!("admin-field-{field}")), &state, placeholder.to_owned()).small()).into_any_element()
+        let input = kit::text_input(SharedString::from(format!("admin-field-{field}")), &state, label.clone()).small();
+        kit::FormField::stacked(format!("admin-row-{field}"), label, input)
+    }
+
+    /// 设定目标状态的两选一（开 / 关、启用 / 停用）：选的是要改成什么，不是现在什么样。
+    #[allow(clippy::too_many_arguments)]
+    fn admin_switch(&self, ids: [&'static str; 2], labels: [&str; 2], on: bool, set: fn(&mut AdminSession, bool), metrics: &kit::Metrics, entity: &Entity<Self>, p: &Palette) -> AnyElement {
+        let locale = self.session.locale;
+        let item = |index: usize| {
+            let (owner, value) = (entity.clone(), index == 0);
+            (
+                SharedString::from(ids[index]),
+                SharedString::from(i18n::text(locale, labels[index])),
+                on == value,
+                kit::click(move |_, _, cx| {
+                    owner.update(cx, |pane, cx| {
+                        if !pane.held() {
+                            set(&mut pane.session, value);
+                            pane.session.cancel();
+                        }
+                        cx.notify();
+                    })
+                }),
+            )
+        };
+        kit::segmented_sized(vec![item(0), item(1)], p, metrics.control_h)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn op_card(
+/// 一节管理操作：标题与唯一的预览按钮在上，输入项在下，不套卡片。
+struct OpSection {
     id: &'static str,
     kind: &'static str,
-    icon: IconName,
     title: SharedString,
-    inputs: Vec<AnyElement>,
-    inventory: Vec<String>,
-    // 读过清单而这节是空的时，块内给出的下一步（图标、标题键、说明键）；读取中或离线时为 None。
-    empty: Option<(IconName, &'static str, &'static str)>,
-    entity: &Entity<AdminPane>,
-    locale: Locale,
-    p: &Palette,
-) -> AnyElement {
-    let entity = entity.clone();
-    let has_inputs = !inputs.is_empty();
-    let mut row = div().flex().flex_wrap().items_center().gap(px(8.));
-    for input in inputs {
-        row = row.child(input);
-    }
-    let preview = kit::secondary_button(id, Some(IconName::Eye), SharedString::from(i18n::text(locale, "structure.action.preview")), move |_, _, cx| {
-        entity.update(cx, |pane, cx| {
-            pane.choose(kind);
-            pane.preview(cx);
-        });
-    })
-    .accessibility_label(title.clone());
-    let mut card = kit::card(p)
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(kit::Space::MD))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(kit::icon(icon, kit::IconSize::CONTROL, p.accent_text))
-                .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(preview),
-        );
-    if has_inputs {
-        card = card.child(row);
-    }
-    if row_has_children(&inventory) {
-        let mut list = div().flex().flex_wrap().gap(px(6.));
-        for item in inventory {
-            list = list.child(kit::pill(SharedString::from(item), p.text_muted, p.hover));
-        }
-        card = card.child(list);
-    } else if let Some((icon, heading, detail)) = empty {
-        // 空的不是整页而是这一节：空态放在本节里，下一句就说清怎么把它填上，表单与预览入口仍在下方。
-        card = card.child(
-            div().id(SharedString::from(format!("{id}-empty"))).test_support().child(kit::empty_state(
-                icon,
-                SharedString::from(i18n::text(locale, heading)),
-                SharedString::from(i18n::text(locale, detail)),
-                p,
-            )),
-        );
-    }
-    card.into_any_element()
+    rows: Vec<Vec<kit::FormField>>,
+    extra: Vec<AnyElement>,
 }
 
-fn row_has_children(items: &[String]) -> bool {
-    !items.is_empty()
+impl OpSection {
+    fn new(id: &'static str, kind: &'static str, title: SharedString) -> Self {
+        Self { id, kind, title, rows: Vec::new(), extra: Vec::new() }
+    }
+
+    fn row(mut self, fields: Vec<kit::FormField>) -> Self {
+        self.rows.push(fields);
+        self
+    }
+
+    fn extra(mut self, extra: impl IntoElement) -> Self {
+        self.extra.push(extra.into_any_element());
+        self
+    }
+
+    /// 读过清单而这节是空的：在本节里说明怎么填上，表单与预览入口照旧。
+    fn empty(self, show: bool, icon: IconName, heading: &str, detail: &str, locale: Locale, p: &Palette) -> Self {
+        if !show {
+            return self;
+        }
+        let id = SharedString::from(format!("{}-empty", self.id));
+        self.extra(div().id(id).test_support().ml(px(-kit::Space::LG)).child(kit::empty_state(icon, i18n::text(locale, heading), i18n::text(locale, detail), p)))
+    }
+
+    fn render(self, entity: &Entity<AdminPane>, locale: Locale) -> AnyElement {
+        let (entity, kind) = (entity.clone(), self.kind);
+        let preview = kit::secondary_button(self.id, Some(IconName::Eye), SharedString::from(i18n::text(locale, "structure.action.preview")), move |_, _, cx| {
+            entity.update(cx, |pane, cx| {
+                pane.choose(kind);
+                pane.preview(cx);
+            });
+        })
+        .accessibility_label(self.title.clone());
+        let mut section = kit::FormSection::new(format!("{}-section", self.id), self.title).action(preview);
+        for row in self.rows {
+            section = section.row(row);
+        }
+        for extra in self.extra {
+            section = section.extra(extra);
+        }
+        section.into_any_element()
+    }
+}
+
+/// 已有对象的名称，写成一行说明；没有时不写。
+fn listed_names(key: &str, names: &[String], locale: Locale) -> Option<String> {
+    (!names.is_empty()).then(|| i18n::fill(&i18n::text(locale, key), &[("names", &names.join(if locale == Locale::ZhCn { "、" } else { ", " }))]))
 }
 
 use crate::ui::kit::stack_frame;
@@ -970,6 +986,7 @@ impl Render for AdminPane {
         }
         let p = Palette::of(cx);
         let metrics = kit::Metrics::of(cx).for_viewport(self.side_w.unwrap_or_else(|| f32::from(window.viewport_size().width)));
+        self.preview_return.track(self.session.open, None, window, cx);
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let sections = self.session.sections();
@@ -980,172 +997,181 @@ impl Render for AdminPane {
         let ready = inventory.probed;
         // 只有读过清单的已连接目标才谈得上"这一节是空的"；离线目标另走连接空态。
         let listed = ready && inventory.connected;
-        let empty = move |icon: IconName, heading: &'static str, detail: &'static str| listed.then_some((icon, heading, detail));
-        let mut cards = div().flex().flex_col().gap(px(12.));
+        let hinted = |field: kit::FormField, hint: Option<String>| match hint {
+            Some(hint) => field.hint(hint),
+            None => field,
+        };
+        let names = |items: &[String]| listed_names("admin.existing", items, locale);
+        let mut cards = div().flex().flex_col().gap(px(kit::Space::XXL));
         cards = stack_frame(|| {
         let mut cards = cards;
         if sections.maintenance {
-            cards = cards.child(op_card("admin-vacuum", "vacuum", IconName::BrushCleaning, t("admin.action.vacuum"), Vec::new(), Vec::new(), None, &entity, locale, &p));
-            let target = self.admin_field("reindex", &i18n::text(locale, "ui.conn.optional"), window, cx);
-            cards = cards.child(op_card("admin-reindex", "reindex", IconName::ListRestart, t("admin.action.reindex"), vec![target], Vec::new(), None, &entity, locale, &p));
+            cards = cards.child(OpSection::new("admin-vacuum", "vacuum", t("admin.action.vacuum")).render(&entity, locale));
+            let target = self.admin_field("reindex", "admin.field.reindex", "orders", window, cx).hint(i18n::text(locale, "admin.field.reindexHint"));
+            cards = cards.child(OpSection::new("admin-reindex", "reindex", t("admin.action.reindex")).row(vec![target]).render(&entity, locale));
         }
         if sections.settings {
             let mut pragma_bits = Vec::new();
-            if !inventory.journal_mode.is_empty() {
-                pragma_bits.push(format!("journal_mode {}", inventory.journal_mode));
-            }
             if !inventory.user_version.is_empty() {
                 pragma_bits.push(format!("user_version {}", inventory.user_version));
             }
-            if let Some(enabled) = inventory.foreign_keys_on {
-                pragma_bits.push(format!("foreign_keys {}", if enabled { "ON" } else { "OFF" }));
+            if !inventory.journal_mode.is_empty() {
+                pragma_bits.push(format!("journal_mode {}", inventory.journal_mode));
             }
-            let value = self.admin_field("pragma_value", "user_version", window, cx);
+            let value = hinted(self.admin_field("pragma_value", "admin.field.pragma", "1", window, cx), listed_names("admin.current", &pragma_bits, locale));
+            let current = inventory.foreign_keys_on.map(|on| vec![if on { "ON" } else { "OFF" }.to_owned()]).unwrap_or_default();
+            let foreign = self.admin_switch(
+                ["admin-foreign-on", "admin-foreign-off"],
+                ["admin.foreign.on", "admin.foreign.off"],
+                self.session.foreign_keys,
+                |session, on| session.foreign_keys = on,
+                &metrics,
+                &entity,
+                &p,
+            );
+            let foreign = hinted(kit::FormField::inline("admin-row-foreign", i18n::text(locale, "admin.field.foreign"), foreign), listed_names("admin.current", &current, locale));
             cards = cards
-                .child(op_card("admin-pragma", "pragma", IconName::SlidersHorizontal, t("admin.action.pragma"), vec![value], pragma_bits, None, &entity, locale, &p))
-                .child(op_card(
-                    "admin-foreign",
-                    "foreign",
-                    IconName::Link,
-                    SharedString::from(format!("{} · {}", i18n::text(locale, "admin.action.foreignKeys"), if self.session.foreign_keys { "ON" } else { "OFF" })),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    &entity,
-                    locale,
-                    &p,
-                ));
+                .child(OpSection::new("admin-pragma", "pragma", t("admin.action.pragma")).row(vec![value]).render(&entity, locale))
+                .child(OpSection::new("admin-foreign", "foreign", t("admin.action.foreignKeys")).row(vec![foreign]).render(&entity, locale));
         }
         if sections.attached {
-            let path = self.admin_field("attach_path", "/path/to/other.sqlite", window, cx);
-            let name = self.admin_field("attach_name", "other", window, cx);
-            cards = cards.child(op_card(
-                "admin-attach",
-                "attach",
-                IconName::Paperclip,
-                t("admin.action.attach"),
-                vec![path, name],
-                inventory.attached.clone(),
-                empty(IconName::Paperclip, "admin.empty.attached", "admin.empty.attachedHint"),
-                &entity,
-                locale,
-                &p,
-            ));
+            let path = self.admin_field("attach_path", "admin.field.attachPath", "/path/to/other.sqlite", window, cx);
+            let name = hinted(self.admin_field("attach_name", "admin.field.attachName", "other", window, cx), names(&inventory.attached));
+            cards = cards.child(
+                OpSection::new("admin-attach", "attach", t("admin.action.attach"))
+                    .row(vec![path, name])
+                    .empty(listed && inventory.attached.is_empty(), IconName::Paperclip, "admin.empty.attached", "admin.empty.attachedHint", locale, &p)
+                    .render(&entity, locale),
+            );
         }
         if sections.sequences {
-            let name = self.admin_field("sequence", "orders_id_seq", window, cx);
-            let start = self.admin_field("sequence_start", "1", window, cx);
-            let step = self.admin_field("sequence_step", "1", window, cx);
-            let min_value = self.admin_field("sequence_min", "1", window, cx);
-            let max_value = self.admin_field("sequence_max", "1", window, cx);
-            let mut picks = div().flex().flex_wrap().gap(px(6.));
-            for (index, choice) in inventory.sequence_choices.iter().enumerate() {
-                let pick_entity = entity.clone();
-                picks = picks.child(kit::secondary_button(SharedString::from(format!("admin-pick-seq-{index}")), None, SharedString::from(choice.name.clone()), move |_, _, cx| {
-                    pick_entity.update(cx, |pane, cx| {
-                        pane.pick_sequence(index);
-                        cx.notify();
-                    });
-                }));
+            let name = self.admin_field("sequence", "admin.field.sequence", "orders_id_seq", window, cx);
+            let start = self.admin_field("sequence_start", "admin.field.start", "1", window, cx);
+            let step = self.admin_field("sequence_step", "admin.field.step", "1", window, cx);
+            let min_value = self.admin_field("sequence_min", "admin.field.min", "1", window, cx);
+            let max_value = self.admin_field("sequence_max", "admin.field.max", "9999999", window, cx);
+            let mut section = OpSection::new("admin-sequence", "sequence", t("admin.action.sequence"));
+            if !inventory.sequence_choices.is_empty() {
+                // 点一个序列，把它现在的定义填进下面各项。
+                let mut picks = div().flex().flex_wrap().gap(px(kit::Space::SM));
+                for (index, choice) in inventory.sequence_choices.iter().enumerate() {
+                    let pick_entity = entity.clone();
+                    let picked = self.session.sequence_name == choice.name;
+                    picks = picks.child(
+                        kit::secondary_button(SharedString::from(format!("admin-pick-seq-{index}")), None, SharedString::from(choice.name.clone()), move |_, _, cx| {
+                            pick_entity.update(cx, |pane, cx| {
+                                pane.pick_sequence(index);
+                                cx.notify();
+                            });
+                        })
+                        .small()
+                        .selected(picked),
+                    );
+                }
+                section = section.row(vec![kit::FormField::stacked("admin-row-pick-seq", i18n::text(locale, "admin.field.pickSequence"), picks)]);
             }
-            cards = cards.child(picks).child(op_card(
-                "admin-sequence",
-                "sequence",
-                IconName::ListOrdered,
-                t("admin.action.sequence"),
-                vec![name, start, step, min_value, max_value],
-                inventory.sequences.clone(),
-                empty(IconName::ListOrdered, "admin.empty.sequences", "admin.empty.sequencesHint"),
-                &entity,
-                locale,
-                &p,
-            ));
+            cards = cards.child(
+                section
+                    .row(vec![name, start, step])
+                    .row(vec![min_value, max_value])
+                    .empty(listed && inventory.sequences.is_empty(), IconName::ListOrdered, "admin.empty.sequences", "admin.empty.sequencesHint", locale, &p)
+                    .render(&entity, locale),
+            );
         }
         cards
         });
         cards = stack_frame(|| {
         let mut cards = cards;
         if sections.events {
-            let name = self.admin_field("event", "event_name", window, cx);
-            let mut toggles = div().flex().flex_wrap().gap(px(6.));
+            let new_event_entity = entity.clone();
+            let new_event = kit::tool_button("admin-event-new", Some(IconName::Plus), t("admin.event.new"), move |_, _, cx| {
+                new_event_entity.update(cx, |pane, cx| {
+                    pane.request_object_editor(crate::catalog::model::ObjectKind::Event, String::new());
+                    cx.notify();
+                });
+            });
+            let mut list = div().flex().flex_col();
             for (index, choice) in inventory.event_choices.iter().enumerate() {
                 let toggle_entity = entity.clone();
-                let label = SharedString::from(format!("{} · {}", choice.name, if choice.enabled { "ENABLED" } else { "DISABLED" }));
-                toggles = toggles.child(kit::secondary_button(SharedString::from(format!("admin-event-toggle-{index}")), None, label, move |_, _, cx| {
-                    toggle_entity.update(cx, |pane, cx| pane.toggle_event(index, cx));
-                }));
                 // 启停之外还要改定义：交给统一对象编辑器，不在这里再拼一套 ALTER EVENT 表单。
                 let edit_entity = entity.clone();
                 let event_name = choice.name.clone();
-                toggles = toggles.child(kit::icon_button(
-                    SharedString::from(format!("admin-event-edit-{index}")),
-                    IconName::SquarePen,
-                    t("objectEditor.title"),
-                    move |_, _, cx| {
-                        let name = event_name.clone();
-                        edit_entity.update(cx, |pane, cx| {
-                            pane.request_object_editor(crate::catalog::model::ObjectKind::Event, name);
-                            cx.notify();
-                        });
-                    },
-                ));
+                let (state, color) = if choice.enabled { ("admin.event.on", p.ok) } else { ("admin.event.off", p.text_muted) };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("admin-event-row-{index}")))
+                        .test_support()
+                        .min_h(px(metrics.grid_row_h()))
+                        .flex()
+                        .items_center()
+                        .gap(px(kit::Space::LG))
+                        .border_b_1()
+                        .border_color(p.line_soft)
+                        .text_size(px(TypeScale::SM))
+                        .child(div().flex_1().min_w_0().truncate().child(SharedString::from(choice.name.clone())))
+                        .child(div().flex_none().text_color(color).child(t(state)))
+                        .child(
+                            kit::tool_button(
+                                SharedString::from(format!("admin-event-toggle-{index}")),
+                                None,
+                                t(if choice.enabled { "objectEditor.disable" } else { "objectEditor.enable" }),
+                                move |_, _, cx| toggle_entity.update(cx, |pane, cx| pane.toggle_event(index, cx)),
+                            )
+                            .small(),
+                        )
+                        .child(
+                            kit::tool_button(SharedString::from(format!("admin-event-edit-{index}")), None, t("admin.event.edit"), move |_, _, cx| {
+                                let name = event_name.clone();
+                                edit_entity.update(cx, |pane, cx| {
+                                    pane.request_object_editor(crate::catalog::model::ObjectKind::Event, name);
+                                    cx.notify();
+                                });
+                            })
+                            .small(),
+                        ),
+                );
             }
-            let new_event_entity = entity.clone();
-            toggles = toggles.child(kit::secondary_button(
-                "admin-event-new",
-                Some(IconName::Plus),
-                t("objectEditor.event"),
-                move |_, _, cx| {
-                    new_event_entity.update(cx, |pane, cx| {
-                        pane.request_object_editor(crate::catalog::model::ObjectKind::Event, String::new());
-                        cx.notify();
-                    });
-                },
-            ));
-            cards = cards.child(toggles).child(op_card(
-                "admin-event",
-                "event",
-                IconName::CalendarClock,
-                t("admin.action.event"),
-                vec![name],
-                inventory.events.clone(),
-                empty(IconName::CalendarClock, "admin.empty.events", "admin.empty.eventsHint"),
+            let name = self.admin_field("event", "admin.field.event", "purge_carts", window, cx);
+            let enable = self.admin_switch(
+                ["admin-event-on", "admin-event-off"],
+                ["admin.event.enable", "admin.event.disable"],
+                self.session.event_enabled,
+                |session, on| session.event_enabled = on,
+                &metrics,
                 &entity,
-                locale,
                 &p,
-            ));
+            );
+            let enable = kit::FormField::stacked("admin-row-event-enabled", i18n::text(locale, "admin.field.eventState"), div().flex().child(enable));
+            let mut section = OpSection::new("admin-event", "event", t("admin.action.event")).row(vec![name, enable]);
+            if !inventory.event_choices.is_empty() {
+                section = section.extra(list);
+            }
+            cards = cards.child(
+                section
+                    .extra(div().flex().child(new_event))
+                    .empty(listed && inventory.events.is_empty(), IconName::CalendarClock, "admin.empty.events", "admin.empty.eventsHint", locale, &p)
+                    .render(&entity, locale),
+            );
         }
         if sections.enums {
-            let name = self.admin_field("enum", "status", window, cx);
-            let value = self.admin_field("enum_value", "value", window, cx);
-            cards = cards.child(op_card(
-                "admin-enum",
-                "enum",
-                IconName::Braces,
-                t("catalog.kind.enum"),
-                vec![name, value],
-                inventory.enums.clone(),
-                empty(IconName::Braces, "admin.empty.enums", "admin.empty.enumsHint"),
-                &entity,
-                locale,
-                &p,
-            ));
+            let name = hinted(self.admin_field("enum", "admin.field.enum", "order_status", window, cx), names(&inventory.enums));
+            let value = self.admin_field("enum_value", "admin.field.enumValue", "refunded", window, cx);
+            cards = cards.child(
+                OpSection::new("admin-enum", "enum", t("admin.section.enum"))
+                    .row(vec![name, value])
+                    .empty(listed && inventory.enums.is_empty(), IconName::Braces, "admin.empty.enums", "admin.empty.enumsHint", locale, &p)
+                    .render(&entity, locale),
+            );
         }
         if sections.domains {
-            let name = self.admin_field("domain", "domain", window, cx);
-            let value = self.admin_field("domain_default", "DEFAULT", window, cx);
-            cards = cards.child(op_card(
-                "admin-domain",
-                "domain",
-                IconName::SlidersHorizontal,
-                t("catalog.kind.domain"),
-                vec![name, value],
-                inventory.domains.clone(),
-                empty(IconName::SlidersHorizontal, "admin.empty.domains", "admin.empty.domainsHint"),
-                &entity,
-                locale,
-                &p,
-            ));
+            let name = hinted(self.admin_field("domain", "admin.field.domain", "email_address", window, cx), names(&inventory.domains));
+            let value = self.admin_field("domain_default", "admin.field.domainDefault", "'none'", window, cx);
+            cards = cards.child(
+                OpSection::new("admin-domain", "domain", t("admin.section.domain"))
+                    .row(vec![name, value])
+                    .empty(listed && inventory.domains.is_empty(), IconName::SlidersHorizontal, "admin.empty.domains", "admin.empty.domainsHint", locale, &p)
+                    .render(&entity, locale),
+            );
         }
         // 分区读取失败：与其它页面同一套错误态（原因 + 当场可点的重试），不再自绘一张危险色卡片。
         for (index, fault) in inventory.faults.iter().enumerate() {
@@ -1164,25 +1190,23 @@ impl Render for AdminPane {
             );
         }
         if sections.extensions || sections.partitions {
-            let mut card = kit::card(&p).p(px(14.)).flex().flex_col().gap(px(10.)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().flex_none().size(px(30.)).rounded(px(Radius::PANEL)).bg(p.accent_soft).flex().items_center().justify_center().child(kit::icon(IconName::Gauge, 15., p.accent_text)))
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(t("admin.section.extras"))),
-            );
-            let items: Vec<String> = inventory.extensions.iter().chain(inventory.partitions.iter()).cloned().collect();
-            if !items.is_empty() {
-                let mut list = div().flex().flex_wrap().gap(px(6.));
-                for name in items {
-                    list = list.child(kit::pill(SharedString::from(name), p.text_muted, p.hover));
+            // 只读清单：引擎报告了什么就列什么。
+            let mut section = kit::FormSection::new("admin-extras", t("admin.section.extras"));
+            for (id, label, items) in [("admin-row-extensions", "admin.field.extensions", &inventory.extensions), ("admin-row-partitions", "admin.section.partitions", &inventory.partitions)] {
+                if !items.is_empty() {
+                    let mut list = div().flex().flex_col().gap(px(kit::Space::XS)).text_size(px(TypeScale::SM));
+                    for name in items {
+                        list = list.child(SharedString::from(name.clone()));
+                    }
+                    section = section.field(kit::FormField::stacked(id, i18n::text(locale, label), list));
                 }
-                card = card.child(list);
-            } else if listed {
-                card = card.child(div().id("admin-extras-empty").test_support().child(kit::empty_state(IconName::Gauge, t("admin.empty.extras"), t("admin.empty.extrasHint"), &p)));
             }
-            cards = cards.child(card);
+            if listed && inventory.extensions.is_empty() && inventory.partitions.is_empty() {
+                section = section.extra(
+                    div().id("admin-extras-empty").test_support().ml(px(-kit::Space::LG)).child(kit::empty_state(IconName::Gauge, t("admin.empty.extras"), t("admin.empty.extrasHint"), &p)),
+                );
+            }
+            cards = cards.child(section);
         }
         if sections == AdminSections::default() {
             // 没有数据库级操作也是一句"下一步"：换成能出现的引擎，而不是一块空白。
@@ -1191,49 +1215,30 @@ impl Render for AdminPane {
         cards
         });
         let header = stack_frame(|| {
-            div()
-                    .flex_none()
-                    .px(px(metrics.page_pad))
-                    .pt(px(metrics.page_pad_y))
-                    .pb(px(metrics.pane_pad()))
-                    .flex().flex_wrap()
-                    .items_center()
-                    .gap(px(kit::Space::MD))
-                    .border_b_1()
-                    .border_color(p.line)
-                    .child(kit::engine_badge(&self.session.target.engine, 30.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(kit::title(t("ui.tool.admin"), TypeScale::LG, &p))
-                            .child(div().id("admin-banner").truncate().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(self.session.display_banner()))),
-                    )
-                    // 同一个位置：读取中换成一行转圈，读完换回来源说明。探测有可见加载态，表头也不会因插入而抖动。
-                    .when(probing, |header| {
-                        header.child(div().id("admin-probing").test_support().max_w(px(320.)).child(kit::inline_loading(t("admin.probe.loading"), &metrics, &p)))
-                    })
-                    .when(!probing, |header| {
-                        header.child(div().id("admin-source").text_size(px(TypeScale::XS)).text_color(p.text_faint).max_w(px(320.)).truncate().child(SharedString::from(inventory.source_text(locale))))
-                    })
-                    .child(kit::tool_button("admin-refresh", Some(IconName::RefreshCw), t("admin.action.refresh"), {
-                        let entity = entity.clone();
-                        move |_, _, cx| entity.update(cx, |pane, cx| pane.refresh(cx))
-                    }))
-                    .when(!inventory.connected, |header| {
-                        let entity = entity.clone();
-                        header.child(kit::primary_button("admin-connect", None, t("admin.action.connect"), move |_, _, cx| {
-                            entity.update(cx, |pane, cx| {
-                                if !pane.session.target.connection_id.is_empty() {
-                                    pane.connect_request = Some(pane.session.target.connection_id.clone());
-                                }
-                                cx.notify();
-                            });
-                        }))
-                    })
-                    .into_any_element()
+            // 目标（连接、库、环境）在顶部目标行，这里只写页面名和读取状态。
+            let mut header = kit::PageHeader::new("admin-header", t("ui.tool.admin"));
+            if let Some(width) = self.side_w {
+                header = header.width(width);
+            }
+            if probing {
+                header = header.badge(div().id("admin-probing").test_support().child(kit::inline_loading(t("admin.probe.loading"), &metrics, &p)));
+            }
+            header = header.action(kit::tool_button("admin-refresh", Some(IconName::RefreshCw), t("admin.action.refresh"), {
+                let entity = entity.clone();
+                move |_, _, cx| entity.update(cx, |pane, cx| pane.refresh(cx))
+            }));
+            if !inventory.connected {
+                let entity = entity.clone();
+                header = header.action(kit::secondary_button("admin-connect", None, t("admin.action.connect"), move |_, _, cx| {
+                    entity.update(cx, |pane, cx| {
+                        if !pane.session.target.connection_id.is_empty() {
+                            pane.connect_request = Some(pane.session.target.connection_id.clone());
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+            header.into_any_element()
         });
         let mut column = div().id("admin-pane").relative().size_full().flex().flex_col().child(header);
         let note = self.session.note.text(locale);
@@ -1288,11 +1293,13 @@ impl Render for AdminPane {
                     .flex_1()
                     .min_h_0()
                     .scroll_area_y()
-                    .p(px(metrics.page_pad))
+                    .px(px(metrics.page_pad))
+                    .pt(px(kit::Space::MD))
+                    .pb(px(metrics.page_pad))
                     .child(
                         div()
-                            .max_w(px(760.))
-                            .mx_auto()
+                            .w_full()
+                            .max_w(px(kit::ModalWidth::WIDE))
                             .flex()
                             .flex_col()
                             .gap(px(metrics.section_gap()))
@@ -1313,23 +1320,9 @@ impl Render for AdminPane {
             // 没有 danger 级风险的管理操作也给一句"确认后立即执行、数据库不提供撤销"。
             let dangerous = self.session.preview_dangerous();
             div().occlude().absolute().inset_0().bg(p.scrim).flex().items_center().justify_center().child(
-                    div()
-                        .id("admin-preview-dialog")
-                        .role(gpui_kit::Role::Dialog)
-                        .aria_label(t("structure.preview.title"))
-                        .occlude()
-                        .w(px(600.))
-                        .max_w(relative(0.92))
-                        .max_h(relative(0.92))
+                    kit::modal_surface("admin-preview-dialog", t("structure.preview.title"), kit::ModalWidth::PREVIEW, &p)
                         .p(px(metrics.card_pad()))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.line)
-                        .rounded(px(Radius::PANEL))
-                        .shadow_lg()
+                        .gap(px(kit::Space::LG))
                         .child(kit::title(t("structure.preview.title"), TypeScale::LG, &p))
                         .child(
                             div()
@@ -1343,16 +1336,16 @@ impl Render for AdminPane {
                                         .gap(px(kit::Space::MD))
                                         .child(kit::muted(SharedString::from(self.session.display_banner()), &p))
                                         .child(kit::muted(SharedString::from(self.session.preview_target()), &p))
-                                        .when(!self.session.preview_risks().is_empty(), |this| {
-                                            let mut risks = div().flex().flex_col().gap(px(4.));
-                                            for (level, text) in self.session.preview_risks() {
-                                                let (fg, bg) = if level == "danger" { (p.danger, p.danger_soft) } else if level == "warn" { (p.warn, p.warn_soft) } else { (p.text_muted, p.hover) };
-                                                risks = risks.child(div().px(px(10.)).py(px(6.)).rounded(px(Radius::PANEL)).bg(bg).text_color(fg).text_size(px(TypeScale::SM)).child(SharedString::from(text)));
-                                            }
-                                            this.child(risks)
-                                        })
+                                        .children(self.session.preview_risks().into_iter().map(|(level, text)| {
+                                            let tone = match level.as_str() {
+                                                "danger" => kit::BannerTone::Danger,
+                                                "warn" => kit::BannerTone::Warn,
+                                                _ => kit::BannerTone::Info,
+                                            };
+                                            kit::banner(tone, if tone == kit::BannerTone::Info { IconName::Info } else { IconName::TriangleAlert }, text, None, &p)
+                                        }))
                                         .when(!self.session.preview_rule().is_empty(), |this| this.child(kit::muted(SharedString::from(self.session.preview_rule()), &p)))
-                                        .when(!blocked.is_empty(), |this| this.child(div().px(px(12.)).py(px(8.)).rounded(px(Radius::PANEL)).bg(p.danger_soft).text_color(p.danger).text_size(px(TypeScale::SM)).child(SharedString::from(blocked.join(" ")))))
+                                        .when(!blocked.is_empty(), |this| this.child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, blocked.join(" "), None, &p)))
                                         .children(dialog_unknown)
                                         .when(executing, |this| {
                                             this.child(div().id("admin-preview-running").test_support().child(kit::inline_loading(t("writes.executing"), &metrics, &p)))
@@ -1364,25 +1357,19 @@ impl Render for AdminPane {
                                             div()
                                                 .id(if dangerous { "admin-preview-danger" } else { "admin-preview-irreversible" })
                                                 .test_support()
-                                                .px(px(12.))
-                                                .py(px(8.))
-                                                .rounded(px(Radius::PANEL))
-                                                .bg(if dangerous { p.danger_soft } else { p.warn_soft })
-                                                .text_color(if dangerous { p.danger } else { p.warn })
-                                                .text_size(px(TypeScale::SM))
-                                                .child(t(if dangerous { "admin.preview.danger" } else { "admin.preview.irreversible" })),
+                                                .child(kit::banner(
+                                                    if dangerous { kit::BannerTone::Danger } else { kit::BannerTone::Warn },
+                                                    IconName::TriangleAlert,
+                                                    t(if dangerous { "admin.preview.danger" } else { "admin.preview.irreversible" }),
+                                                    None,
+                                                    &p,
+                                                )),
                                         )
                                         .child(
-                                            div()
+                                            kit::code_block(&p)
                                                 .id("admin-preview-sql")
-                                                .p(px(12.))
-                                                .rounded(px(Radius::PANEL))
-                                                .bg(p.chrome)
-                                                .border_1()
-                                                .border_color(p.line)
                                                 .font_family(cx.theme().mono_font_family.clone())
-                                                .text_size(px(TypeScale::SM))
-                                                .child(SharedString::from(self.session.preview_sql().join("\n"))),
+                                                .child(receipt::highlighted_sql(&self.session.preview_sql().join("\n"), cx)),
                                         ),
                                 ),
                         )
@@ -1635,6 +1622,7 @@ mod tests {
         pane.type_into("attach_name", "other");
         pane.choose("attach");
         assert!(matches!(pane.session.operation, AdminOp::Attach { .. }));
+        pane.session.foreign_keys = false;
         pane.choose("foreign");
         assert!(matches!(pane.session.operation, AdminOp::SetForeignKeys { enabled: false }));
         let mut snapshot = Snapshot::bare(DdlEngine::Postgres, "app", "public", "orders");

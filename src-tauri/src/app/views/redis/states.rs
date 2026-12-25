@@ -440,7 +440,7 @@ fn hash_detail(fields: &[&str], next: Option<&str>) -> RedisKeyDetail {
 }
 
 /// R12：详情头分两层（标题行：键名 + 复制、右侧一组图标操作；元信息行：类型标签、TTL、条数、内存、编码），
-/// 顶栏把连接名与逻辑库合成一个区块；条目表首列按内容量宽（上限 360），值列填满；空集合与只读条目都用统一状态块。
+/// 顶栏只留逻辑库选择；条目表首列按内容量宽（上限 360），值列填满；空集合与只读条目都用统一状态块。
 #[gpui_kit::test]
 fn detail_header_layers_and_entry_table_widths_follow_content(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::test::TestWindowExt;
@@ -476,7 +476,7 @@ fn detail_header_layers_and_entry_table_widths_follow_content(cx: &mut gpui_kit:
     assert!(meta.origin.y >= title.origin.y + title.size.height - gpui_kit::px(0.5), "元信息行在标题行下面：{title:?} {meta:?}");
     assert!(copy && actions, "标题行有复制键名与一组键操作");
     assert!(tag && memory && encoding, "元信息行给类型标签、内存与编码");
-    assert!(db && name, "连接名与逻辑库在同一个区块");
+    assert!(db && !name, "页内只留逻辑库选择，连接名在上下文栏");
     assert!(all, "一次读完的集合页脚说明已全部加载");
     let inspector = cx.update(|cx| pane.read(cx).entry_viewer.as_ref().map(|viewer| viewer.read(cx).format()));
     assert_eq!(inspector, Some(crate::ui::DataFormat::Json), "宽屏默认展开右栏，JSON 值按格式化视图显示");

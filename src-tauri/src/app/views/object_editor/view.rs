@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -26,9 +26,12 @@ use crate::connections::model::Engine;
 use crate::ddl::model::{TriggerEvent, TriggerTiming};
 use crate::i18n::{self, Locale};
 use crate::ui::kit::ScrollAreaExt as _;
-use crate::ui::kit::{self, FieldSpec, Fields, Palette, Radius, Space, TypeScale};
+use crate::ui::kit::{self, FieldSpec, Fields, Palette, Radius, Space, Tip as _, TypeScale};
 
 use super::{editable, title_key, EditorVerb, ObjectEditorSession};
+
+/// 并排输入项的最小宽度：窄窗口里折成一列。
+const FIELD_MIN_W: f32 = 150.;
 
 /// 打开编辑器时要知道的目标：哪个连接、哪个库、哪类对象、叫什么。
 pub struct EditorRequest {
@@ -86,6 +89,10 @@ pub struct ObjectEditorPane {
     body_editor: Option<Entity<EditorState>>,
     body_sync: String,
     body_sub: Option<Subscription>,
+    /// 参数一行一个，要用多行输入：单行输入框会吃掉换行，把几个参数连成一个。
+    params_editor: Option<Entity<TextareaState>>,
+    params_sync: String,
+    params_sub: Option<Subscription>,
     focus: Option<FocusHandle>,
     focused_on_open: bool,
     previous_focus: Option<FocusHandle>,
@@ -117,6 +124,9 @@ impl ObjectEditorPane {
             body_editor: None,
             body_sync: String::new(),
             body_sub: None,
+            params_editor: None,
+            params_sync: String::new(),
+            params_sub: None,
             focus: None,
             focused_on_open: false,
             previous_focus: None,
@@ -173,9 +183,16 @@ impl ObjectEditorPane {
         self.executing = false;
         self.session.cancel();
         self.session.note.clear();
+        self.reset_editors();
+    }
+
+    fn reset_editors(&mut self) {
         self.body_editor = None;
         self.body_sync.clear();
         self.body_sub = None;
+        self.params_editor = None;
+        self.params_sync.clear();
+        self.params_sub = None;
     }
 
     /// 在窗口上下文里关闭编辑器，并立即把焦点归还给打开模态前的控件。
@@ -202,6 +219,7 @@ impl ObjectEditorPane {
             engine: request.engine,
             kind: request.kind,
             name: request.name.trim().to_owned(),
+            unread: !new_object,
             ..ObjectEditorSession::default()
         };
         self.open = true;
@@ -212,9 +230,7 @@ impl ObjectEditorPane {
         self.previewing = false;
         self.executing = false;
         self.loading = !new_object;
-        self.body_editor = None;
-        self.body_sync.clear();
-        self.body_sub = None;
+        self.reset_editors();
         if !new_object {
             self.load(cx);
         }
@@ -291,7 +307,8 @@ impl ObjectEditorPane {
                         this.verified();
                     }
                     match result {
-                        Ok(detail) if seed_form => {
+                        // 还没读到过定义时，任何一次读回都要填表单：不能让空表单顶着已有对象的名字。
+                        Ok(detail) if seed_form || this.session.unread => {
                             // 首次打开：读回的结构化状态填进表单；主体由编辑器在下一帧按模型同步。
                             this.session.seed(&detail);
                         }
@@ -358,6 +375,26 @@ impl ObjectEditorPane {
             }
         }));
         self.body_editor = Some(editor.clone());
+        editor
+    }
+
+    fn ensure_params_editor(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        if let Some(editor) = self.params_editor.clone() {
+            return editor;
+        }
+        let initial = self.session.params.clone();
+        let placeholder = SharedString::from(label.to_owned());
+        let editor = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).default_value(initial));
+        self.params_sync = self.session.params.clone();
+        self.params_sub = Some(cx.subscribe(&editor, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = state.read(cx).value().to_string();
+                if this.session.params != text {
+                    Self::on_field(this, "params", text, cx);
+                }
+            }
+        }));
+        self.params_editor = Some(editor.clone());
         editor
     }
 
@@ -554,31 +591,28 @@ impl ObjectEditorPane {
         let locale = self.session.locale;
         let title = SharedString::from(i18n::text(locale, title_key(self.session.kind)));
         let close_owner = entity.clone();
-        let mut head = div()
+        // 改已有对象时标题带上对象名；库名是目标，写在后面。
+        let existing = self.session.is_edit() || self.session.unread;
+        let mut place = Vec::new();
+        if existing {
+            place.push(self.session.name.trim().to_owned());
+        }
+        if !self.session.database.is_empty() {
+            place.push(self.session.database.clone());
+        }
+        let place = SharedString::from(place.join(" · "));
+        let head = div()
             .id("object-editor-header")
             .test_support()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(Space::SM))
+            .gap(px(Space::MD))
             .px(px(metrics.card_pad()))
-            .py(px(Space::MD))
-            .bg(p.chrome)
-            .border_b_1()
-            .border_color(p.line_soft)
-            .child(kit::icon(IconName::Code, kit::IconSize::CONTROL, p.accent))
-            .child(kit::title(title, TypeScale::LG, p));
-        if !self.session.database.is_empty() {
-            head = head.child(kit::pill(SharedString::from(self.session.database.clone()), p.text_muted, p.sunken));
-        }
-        if self.session.is_edit() {
-            head = head.child(kit::chip(
-                SharedString::from(i18n::text(locale, "ui.structure.existing")),
-                kit::ChipTone::Neutral,
-                metrics,
-                p,
-            ));
-        }
+            .pt(px(Space::LG))
+            .pb(px(Space::MD))
+            .child(kit::title(title, TypeScale::LG, p))
+            .child(div().id("object-editor-target").test_support().min_w_0().truncate().text_size(px(TypeScale::SM)).text_color(p.text_muted).tooltip_text(place.clone()).child(place));
         head.child(div().flex_1().min_w_0())
             .child(
                 kit::icon_button(
@@ -618,13 +652,29 @@ impl ObjectEditorPane {
         let value = self.session.field(key);
         let p = Palette::of(cx);
         let state = self.fields.bind(key, &value, FieldSpec { placeholder, masked: false }, window, cx, Self::on_field);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(Space::XXS))
-            .child(kit::muted(label, &p))
-            .child(kit::text_input(SharedString::from(format!("object-editor-field-{key}")), &state, placeholder.to_owned()).small())
-            .into_any_element()
+        let input = kit::text_input(SharedString::from(format!("object-editor-field-{key}")), &state, label.clone()).small();
+        div().flex_1().min_w(px(FIELD_MIN_W)).child(kit::form_row(label, input, &p)).into_any_element()
+    }
+
+    fn params_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::of(cx);
+        let label = i18n::text(self.session.locale, "objectEditor.params");
+        let value = self.session.params.clone();
+        let editor = self.ensure_params_editor("IN name VARCHAR(64)", window, cx);
+        if self.params_sync != value {
+            self.params_sync = value.clone();
+            if editor.read(cx).value().as_ref() != value {
+                editor.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+            }
+        }
+        // 至少两行，看得出能写多个；多了在框里滚动。
+        let rows = value.lines().count().clamp(2, 6) as f32;
+        let height = rows * kit::line_height(TypeScale::MD) + Space::LG;
+        kit::form_row(
+            label.clone(),
+            div().id("object-editor-params").test_support().child(Textarea::new(&editor).small().h(px(height)).aria_label(label)),
+            &p,
+        )
     }
 
     fn body_field(&mut self, label: SharedString, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -634,25 +684,24 @@ impl ObjectEditorPane {
         let editor = self.ensure_body_editor(window, cx);
         // 模型改过主体（读回、换种类、换目标）就推给编辑器；模型没变时不碰输入框，免得冲掉刚打的字。
         kit::sync_editor(&editor, &mut self.body_sync, &value, window, cx);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(Space::XXS))
-            .child(kit::muted(label, &p))
-            .child(
-                kit::sunken(&p)
-                    .id("object-editor-body")
-                    .test_support()
-                    .h(px(Space::XXL * 8.))
-                    .p(px(Space::SM))
-                    .child(
-                        Editor::new(&editor)
-                            .h(relative(1.))
-                            .bordered(false)
-                            .aria_label(SharedString::from(i18n::text(locale, "objectEditor.bodyAria"))),
-                    ),
-            )
-            .into_any_element()
+        kit::form_row(
+            label,
+            div()
+                .id("object-editor-body")
+                .test_support()
+                .h(px(Space::XXL * 8.))
+                .border_1()
+                .border_color(p.line)
+                .rounded(px(Radius::CONTROL))
+                .overflow_hidden()
+                .child(
+                    Editor::new(&editor)
+                        .h(relative(1.))
+                        .bordered(false)
+                        .aria_label(SharedString::from(i18n::text(locale, "objectEditor.bodyAria"))),
+                ),
+            &p,
+        )
     }
 
     /// 开关只改草稿：任何一次点击都作废上一次预览，语句仍由计划层重新生成。
@@ -670,16 +719,9 @@ impl ObjectEditorPane {
         cx.notify();
     }
 
-    fn toggle(&self, id: &'static str, on: bool, label: SharedString, entity: &Entity<Self>, toggle: EditorToggle) -> AnyElement {
+    fn toggle(&self, id: &'static str, on: bool, label: SharedString, entity: &Entity<Self>, toggle: EditorToggle, p: &Palette) -> AnyElement {
         let owner = entity.clone();
-        let click = move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
-            owner.update(cx, |pane, cx| pane.apply_toggle(toggle, cx));
-        };
-        if on {
-            kit::primary_button(id, None, label, click).small().into_any_element()
-        } else {
-            kit::subtle_button(id, None, label, click).small().into_any_element()
-        }
+        kit::switch(id, label, on, p, move |_, _, cx| owner.update(cx, |pane, cx| pane.apply_toggle(toggle, cx)))
     }
 
     fn event_form(&mut self, entity: &Entity<Self>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -709,35 +751,35 @@ impl ObjectEditorPane {
             p,
             metrics.control_h,
         );
-        form = form.child(schedule);
+        form = form.child(kit::form_row(i18n::text(locale, "objectEditor.schedule"), schedule, p));
         if one_time {
             form = form.child(self.field("at", SharedString::from(i18n::text(locale, "objectEditor.at")), "2026-01-01 00:00:00", window, cx));
         } else {
-            let mut recurring = div().flex().items_end().gap(px(Space::SM));
+            let mut recurring = div().flex().flex_wrap().items_end().gap(px(Space::LG));
             recurring = recurring.child(self.field("every", SharedString::from(i18n::text(locale, "objectEditor.every")), "1", window, cx));
             recurring = recurring.child(self.field("unit", SharedString::from(i18n::text(locale, "objectEditor.unit")), "DAY", window, cx));
+            recurring = recurring.child(self.field("starts", SharedString::from(i18n::text(locale, "objectEditor.starts")), "2026-01-01 00:00:00", window, cx));
+            recurring = recurring.child(self.field("ends", SharedString::from(i18n::text(locale, "objectEditor.ends")), "2030-01-01 00:00:00", window, cx));
             form = form.child(recurring);
-            let mut window_row = div().flex().items_end().gap(px(Space::SM));
-            window_row = window_row.child(self.field("starts", SharedString::from(i18n::text(locale, "objectEditor.starts")), "2026-01-01 00:00:00", window, cx));
-            window_row = window_row.child(self.field("ends", SharedString::from(i18n::text(locale, "objectEditor.ends")), "2030-01-01 00:00:00", window, cx));
-            form = form.child(window_row);
         }
         let enabled = self.session.enabled;
         let preserve = self.session.preserve;
-        let mut flags = div().flex().flex_wrap().items_center().gap(px(Space::SM));
+        let mut flags = div().flex().flex_wrap().items_center().gap_x(px(Space::XXL)).gap_y(px(Space::MD));
         flags = flags.child(self.toggle(
             "object-editor-enabled",
             enabled,
-            SharedString::from(i18n::text(locale, "objectEditor.enable")),
+            SharedString::from(i18n::text(locale, "objectEditor.enabled")),
             entity,
             EditorToggle::Enabled,
+            p,
         ));
         flags = flags.child(self.toggle(
             "object-editor-preserve",
             preserve,
-            SharedString::from(i18n::text(locale, "objectEditor.preserve")),
+            SharedString::from(i18n::text(locale, "objectEditor.preserveOn")),
             entity,
             EditorToggle::Preserve,
+            p,
         ));
         form = form.child(flags);
         let comment_label = i18n::text(locale, "structure.field.comment");
@@ -748,12 +790,7 @@ impl ObjectEditorPane {
                 div()
                     .id("object-editor-scheduler-off")
                     .test_support()
-                    .p(px(Space::MD))
-                    .rounded(px(Radius::PANEL))
-                    .bg(p.warn_soft)
-                    .text_color(p.warn)
-                    .text_size(px(TypeScale::SM))
-                    .child(SharedString::from(i18n::text(locale, "objectEditor.schedulerOff"))),
+                    .child(kit::banner(kit::BannerTone::Warn, IconName::TriangleAlert, i18n::text(locale, "objectEditor.schedulerOff"), None, p)),
             );
         }
         form.into_any_element()
@@ -764,13 +801,7 @@ impl ObjectEditorPane {
         let function = self.session.kind == ObjectKind::Function;
         let mut form = div().flex().flex_col().gap(px(Space::MD));
         form = form.child(self.field("name", SharedString::from(i18n::text(locale, "catalog.overview.name")), "e.g. total_orders", window, cx));
-        form = form.child(self.field(
-            "params",
-            SharedString::from(i18n::text(locale, "structure.type.params")),
-            "IN name VARCHAR(64)",
-            window,
-            cx,
-        ));
+        form = form.child(self.params_field(window, cx));
         if function {
             form = form.child(self.field("returns", SharedString::from(i18n::text(locale, "objectEditor.returns")), "BIGINT", window, cx));
         }
@@ -784,7 +815,7 @@ impl ObjectEditorPane {
         form = form.child(self.field("name", SharedString::from(i18n::text(locale, "catalog.overview.name")), "e.g. audit_orders", window, cx));
         form = form.child(self.field(
             "table",
-            SharedString::from(i18n::text(locale, "compare.table.namePlaceholder")),
+            SharedString::from(i18n::text(locale, "objectEditor.table")),
             "orders",
             window,
             cx,
@@ -831,7 +862,11 @@ impl ObjectEditorPane {
             })
             .collect();
         let events = kit::segmented_sized(event_items, &p, metrics.control_h);
-        form = form.child(div().flex().flex_wrap().items_center().gap(px(Space::MD)).child(timing).child(events));
+        form = form.child(kit::form_row(
+            i18n::text(locale, "objectEditor.fires"),
+            div().flex().flex_wrap().items_center().gap(px(Space::MD)).child(timing).child(events),
+            &p,
+        ));
         form = form.child(self.body_field(SharedString::from(i18n::text(locale, "objectEditor.triggerBody")), window, cx));
         form.into_any_element()
     }
@@ -856,7 +891,6 @@ impl ObjectEditorPane {
                 .gap(px(Space::SM))
                 .px(px(metrics.card_pad()))
                 .py(px(Space::MD))
-                .bg(p.chrome)
                 .border_t_1()
                 .border_color(p.line_soft)
                 .child(kit::secondary_button(
@@ -886,7 +920,7 @@ impl ObjectEditorPane {
             left = left.child(kit::danger_soft_button(
                 "object-editor-drop",
                 Some(IconName::Trash),
-                SharedString::from(i18n::text(locale, "structure.section.danger")),
+                SharedString::from(i18n::text(locale, super::drop_key(self.session.kind))),
                 move |_, _, cx| owner.update(cx, |pane, cx| pane.preview_with(EditorVerb::Drop, cx)),
             ));
         }
@@ -924,12 +958,15 @@ impl ObjectEditorPane {
                     })
                 },
             ))
-            .child(kit::primary_button(
-                "object-editor-preview",
-                Some(IconName::Eye),
-                SharedString::from(i18n::text(locale, "structure.action.preview")),
-                move |_, _, cx| preview_owner.update(cx, |pane, cx| pane.preview_with(EditorVerb::Save, cx)),
-            ));
+            // 没读到定义时没有可保存的内容，按钮也不出现。
+            .when(self.form_ready(), |this| {
+                this.child(kit::primary_button(
+                    "object-editor-preview",
+                    Some(IconName::Eye),
+                    SharedString::from(i18n::text(locale, "structure.action.preview")),
+                    move |_, _, cx| preview_owner.update(cx, |pane, cx| pane.preview_with(EditorVerb::Save, cx)),
+                ))
+            });
         div()
             .id("object-editor-footer")
             .test_support()
@@ -940,12 +977,48 @@ impl ObjectEditorPane {
             .gap(px(Space::SM))
             .px(px(metrics.card_pad()))
             .py(px(Space::MD))
-            .bg(p.chrome)
             .border_t_1()
             .border_color(p.line_soft)
             .child(left)
             .child(div().flex_1().min_w_0())
             .child(right)
+            .into_any_element()
+    }
+
+    /// 表单可以编辑：新建的草稿，或已经读到非空定义的对象。
+    fn form_ready(&self) -> bool {
+        !self.session.unread && !self.session.hollow()
+    }
+
+    /// 已有对象的定义读不到或是空的：说明原因并能重新读取，不拿空表单顶替。
+    fn unread_state(&self, entity: &Entity<Self>, metrics: &kit::Metrics, p: &Palette, locale: Locale) -> AnyElement {
+        if self.loading {
+            return div().id("object-editor-loading").test_support().child(kit::loading_state(i18n::text(locale, "objectEditor.loading"), p)).into_any_element();
+        }
+        let owner = entity.clone();
+        let retry = kit::secondary_button("object-editor-retry", Some(IconName::RefreshCw), i18n::text(locale, "admin.action.retry"), move |_, _, cx| {
+            owner.update(cx, |pane, cx| {
+                pane.load(cx);
+                cx.notify();
+            })
+        });
+        if self.session.unread {
+            let kind = i18n::text(locale, title_key(self.session.kind));
+            let heading = i18n::fill(&i18n::text(locale, "objectEditor.loadFailed"), &[("kind", &kind), ("name", self.session.name.trim())]);
+            let reason = crate::ddl::english::localize(&self.session.detail_error, locale);
+            return div()
+                .id("object-editor-detail-error")
+                .test_support()
+                .flex()
+                .flex_col()
+                .child(kit::error_state_with_action(heading, format!("{reason}\n{}", i18n::text(locale, "objectEditor.loadFailedHint")), retry, p))
+                .into_any_element();
+        }
+        let _ = metrics;
+        div()
+            .id("object-editor-empty")
+            .test_support()
+            .child(kit::empty_state_with_action(IconName::FileCode, i18n::text(locale, "objectEditor.empty"), i18n::text(locale, "objectEditor.emptyHint"), retry, p))
             .into_any_element()
     }
 
@@ -958,40 +1031,25 @@ impl ObjectEditorPane {
                 div()
                     .id("object-editor-replace-risk")
                     .test_support()
-                    .p(px(Space::MD))
-                    .rounded(px(Radius::PANEL))
-                    .bg(p.danger_soft)
-                    .text_color(p.danger)
-                    .text_size(px(TypeScale::SM))
-                    .child(SharedString::from(i18n::text(locale, "objectEditor.replaceRisk"))),
+                    .child(kit::banner(kit::BannerTone::Danger, IconName::TriangleAlert, i18n::text(locale, "objectEditor.replaceRisk"), None, p)),
             );
             any = true;
         }
         for risk in &plan.risks {
-            let (fg, bg) = if risk.level == "danger" {
-                (p.danger, p.danger_soft)
-            } else if risk.level == "warn" {
-                (p.warn, p.warn_soft)
-            } else {
-                (p.text_muted, p.hover)
+            let tone = match risk.level.as_str() {
+                "danger" => kit::BannerTone::Danger,
+                "warn" => kit::BannerTone::Warn,
+                _ => kit::BannerTone::Info,
             };
-            rows = rows.child(
-                div()
-                    .px(px(Space::SM))
-                    .py(px(Space::XXS))
-                    .rounded(px(Radius::PANEL))
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_size(px(TypeScale::SM))
-                    .child(SharedString::from(crate::ddl::english::localize(&risk.text, locale))),
-            );
+            let icon = if tone == kit::BannerTone::Info { IconName::Info } else { IconName::TriangleAlert };
+            rows = rows.child(kit::banner(tone, icon, crate::ddl::english::localize(&risk.text, locale), None, p));
             any = true;
         }
         any.then(|| rows.into_any_element())
     }
 
     fn preview_panel(&self, p: &Palette, locale: Locale, cx: &App) -> AnyElement {
-        let mut panel = kit::card(p).p(px(Space::MD)).flex().flex_col().gap(px(Space::SM));
+        let mut panel = div().flex().flex_col().gap(px(Space::MD));
         if let Some(plan) = self.session.plan.as_ref() {
             if !plan.rule.is_empty() {
                 panel = panel.child(kit::muted(SharedString::from(crate::ddl::english::localize(&plan.rule, locale)), p));
@@ -1005,25 +1063,17 @@ impl ObjectEditorPane {
                     div()
                         .id("object-editor-blocked")
                         .test_support()
-                        .p(px(Space::MD))
-                        .rounded(px(Radius::PANEL))
-                        .bg(p.danger_soft)
-                        .text_color(p.danger)
-                        .text_size(px(TypeScale::SM))
-                        .child(SharedString::from(blocked.join(" "))),
+                        .child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, blocked.join(" "), None, p)),
                 );
             }
             let mono = cx.theme().mono_font_family.clone();
             for step in &plan.steps {
                 panel = panel.child(
-                    kit::sunken(p)
+                    kit::code_block(p)
                         .id(SharedString::from(format!("object-editor-sql-{}", step.label)))
                         .max_h(px(Space::XXL * 8.))
                         .scroll_area_y()
-                        .p(px(Space::SM))
                         .font_family(mono.clone())
-                        .text_size(px(TypeScale::SM))
-                        .text_color(p.text)
                         .child(crate::app::views::structure::receipt::highlighted_sql(&step.sql, cx)),
                 );
             }
@@ -1056,29 +1106,34 @@ impl ObjectEditorPane {
         let mut body = div().p(px(metrics.card_pad())).flex().flex_col().gap(px(metrics.section_gap()));
         if self.session.plan.is_some() {
             body = body.child(self.preview_panel(&p, locale, cx));
-        } else if self.session.is_edit() {
-            // 编辑时对象名是身份，不在这里改：改名要新建再删旧的，不偷偷替换。
-            body = body.child(kit::muted(SharedString::from(self.session.name.clone()), &p));
+        } else if !self.form_ready() {
+            body = body.child(self.unread_state(&entity, &metrics, &p, locale));
         } else {
-            body = body.child(self.kind_choices(&entity, &p, &metrics, locale));
-        }
-        if self.loading {
-            body = body.child(kit::inline_loading(i18n::text(locale, "ui.structure.loading"), &metrics, &p));
-        }
-        if !self.session.detail_error.is_empty() {
-            body = body.child(
-                div()
-                    .id("object-editor-detail-error")
-                    .test_support()
-                    .p(px(Space::MD))
-                    .rounded(px(Radius::PANEL))
-                    .bg(p.danger_soft)
-                    .text_color(p.danger)
-                    .text_size(px(TypeScale::SM))
-                    .child(SharedString::from(crate::ddl::english::localize(&self.session.detail_error, locale))),
-            );
-        }
-        if self.session.plan.is_none() {
+            if !self.session.is_edit() {
+                body = body.child(self.kind_choices(&entity, &p, &metrics, locale));
+            }
+            if self.loading {
+                body = body.child(kit::inline_loading(i18n::text(locale, "objectEditor.loading"), &metrics, &p));
+            }
+            // 执行后读回现状失败：表单还是用户提交的那份，只说明原因并能再读一次。
+            if !self.session.detail_error.is_empty() {
+                let owner = entity.clone();
+                let retry = kit::secondary_button("object-editor-retry", Some(IconName::RefreshCw), i18n::text(locale, "admin.action.retry"), move |_, _, cx| {
+                    owner.update(cx, |pane, cx| {
+                        pane.refresh_detail(cx);
+                        cx.notify();
+                    })
+                })
+                .small()
+                .into_any_element();
+                let reason = crate::ddl::english::localize(&self.session.detail_error, locale);
+                body = body.child(
+                    div()
+                        .id("object-editor-detail-error")
+                        .test_support()
+                        .child(kit::banner_selectable(kit::BannerTone::Danger, IconName::CircleAlert, "object-editor-detail-text", reason, Some(retry), &p)),
+                );
+            }
             body = body.child(match self.session.kind {
                 ObjectKind::Event => self.event_form(&entity, &p, window, cx),
                 ObjectKind::Function | ObjectKind::Procedure => self.routine_form(window, cx),
@@ -1109,13 +1164,10 @@ impl ObjectEditorPane {
         }
         if !self.session.note.is_empty() {
             body = body.child(
-                kit::sunken(&p)
+                div()
                     .id("object-editor-note")
                     .test_support()
-                    .p(px(Space::MD))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .child(SharedString::from(crate::ddl::english::localize(&self.session.note, locale))),
+                    .child(kit::banner(kit::BannerTone::Info, IconName::Info, crate::ddl::english::localize(&self.session.note, locale), None, &p)),
             );
         }
         if let Some(receipt) = self.receipt_panel(&p, locale) {

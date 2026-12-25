@@ -262,6 +262,25 @@ const ISOLATED_COMMANDS: &[&str] = &[
     "BZPOPMAX", "BZMPOP", "XREAD", "XREADGROUP",
 ];
 
+/// 会一直等到有数据或超时的命令，和它要等的第一个键。不带 BLOCK 的 XREAD 立即返回，不算。
+fn waits_on<'a>(head: &str, args: &'a [String]) -> Option<&'a str> {
+    let streams = |from: usize| {
+        let options = args.get(from..)?;
+        let at = options.iter().position(|arg| arg.eq_ignore_ascii_case("STREAMS"))?;
+        options[..at].iter().any(|arg| arg.eq_ignore_ascii_case("BLOCK")).then(|| options.get(at + 1))?
+    };
+    match head {
+        "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" | "BLMOVE" | "BRPOPLPUSH" => args.first(),
+        // 超时、键数、键……
+        "BLMPOP" | "BZMPOP" => args.get(2),
+        "XREAD" => streams(0),
+        // GROUP 组名 消费者：组名可能就叫 STREAMS。
+        "XREADGROUP" => streams(3),
+        _ => None,
+    }
+    .map(String::as_str)
+}
+
 /// 事务连接已经断开。
 fn lost_text(queued: usize) -> String {
     format!("事务连接已断开，事务作废：排队的 {queued} 条命令没有执行，这一条也没有。先确认事务已结束，再继续。")
@@ -283,6 +302,22 @@ pub async fn discard_transaction(service: &Service, connection_id: &str, owner: 
     Ok(Some(view))
 }
 
+/// 会话已经断开之后，还等 EXEC 的回执多久。网络断得不干净时回执永远不会来，不能让标签一直关不掉。
+const EXEC_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 等 EXEC 的回执。会话还在就一直等；会话没有了再等 `grace`，仍没有就当断线，由调用方按结果未知处理。
+async fn exec_receipt<T>(reply: impl std::future::Future<Output = redis::RedisResult<T>>, dropped: &tokio::sync::Notify, grace: std::time::Duration) -> redis::RedisResult<T> {
+    tokio::pin!(reply);
+    tokio::select! {
+        biased;
+        settled = &mut reply => return settled,
+        () = dropped.notified() => {}
+    }
+    tokio::time::timeout(grace, reply)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "连接已断开，EXEC 的回执没有回来").into()))
+}
+
 /// 在标签自己的事务连接上执行。这里的命令不重发，也不会改到别的连接上执行。
 async fn exec_in_transaction(
     service: &Service,
@@ -293,9 +328,11 @@ async fn exec_in_transaction(
     args: &[String],
 ) -> Result<ExecOutcome, WriteError> {
     let book = service.redis_transactions();
-    let crate::adapters::redis::transactions::Held { id, mut conn, view } = held;
+    let crate::adapters::redis::transactions::Held { id, mut conn, view, dropped } = held;
     book.update(id, |view| view.executing = head == "EXEC");
-    match exec::run_command(&mut conn, &word, args).await {
+    let sent = exec::run_command(&mut conn, &word, args);
+    let settled = if head == "EXEC" { exec_receipt(sent, &dropped, EXEC_GRACE).await } else { sent.await };
+    match settled {
         Ok(reply) => {
             let queued = view.multi && reply.kind == "status" && reply.text.as_deref() == Some("QUEUED");
             match head {
@@ -369,6 +406,9 @@ pub async fn exec(service: &Service, connection_id: &str, owner: &str, db: u8, c
     if let Some(view) = view.as_ref().filter(|view| view.lost) {
         return Err(lost_text(view.queued.len()).into());
     }
+    if view.as_ref().is_some_and(|view| view.executing) {
+        return Err("EXEC 已经发出，结果还没回来，这一条没有发送。".to_owned().into());
+    }
     let fail = |err: redis::RedisError| {
         note_io(&health, &err);
         WriteError::Failed(err.to_string())
@@ -395,19 +435,35 @@ pub async fn exec(service: &Service, connection_id: &str, owner: &str, db: u8, c
         if owner.is_empty() {
             return Err("事务要在一个打开的标签里开始。".to_owned().into());
         }
-        let conn = handle.open_transaction(db).await.map_err(fail)?;
+        let Some(opening) = book.opening_for(connection_id, owner) else {
+            return Err("标签已关闭，事务没有开始。".to_owned().into());
+        };
+        let begun = async {
+            let conn = handle.open_transaction(db).await?;
+            let reply = exec::run_command(&mut RedisConn::Single(conn.clone()), &word, &args).await?;
+            // 断开可能正好落在占号之前。
+            if handle.is_closed() {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+            }
+            Ok((conn, reply))
+        };
         // 没有成功就没有开始：连接随手放掉，不留登记。
-        let reply = exec::run_command(&mut RedisConn::Single(conn.clone()), &word, &args).await.map_err(fail)?;
-        if handle.is_closed() {
-            return Err("连接已断开，事务没有开始。".to_owned().into());
+        let (conn, reply) = begun.await.map_err(|err| {
+            book.not_opened(opening);
+            fail(err)
+        })?;
+        if !book.begin(opening, db, head == "MULTI", conn) {
+            return Err("标签已关闭或连接已断开，事务没有开始。".to_owned().into());
         }
-        book.begin(connection_id, owner, db, head == "MULTI", conn);
         return Ok(ExecOutcome { command: word, reply, queued: false });
     }
     let isolated = single && ISOLATED_COMMANDS.contains(&head.as_str());
     let outcome = if isolated {
         let mut conn = handle.pinned(db).await.map_err(fail)?;
         exec::run_command(&mut conn, &word, &args).await
+    } else if let Some(key) = waits_on(&head, &expanded).filter(|_| handle.is_cluster()) {
+        // 集群连接由所有标签共用：等待期间，发往同一个节点的命令都会排在后面。
+        handle.wait_on_node(key, &exec::command(&word, &args)).await.map(|value| exec::classify_reply(&value))
     } else if exec::read_only_invocation(&word, &args) {
         let run = |mut conn: RedisConn| {
             let (word, args) = (word.clone(), args.clone());
@@ -754,6 +810,57 @@ pub async fn subscribe(
                 return;
             }
             Err(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::{exec_receipt, waits_on};
+    use std::time::Duration;
+
+    fn on_runtime<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(work)
+    }
+
+    #[test]
+    fn a_receipt_that_never_comes_ends_as_a_dropped_connection() {
+        let gone = tokio::sync::Notify::new();
+        gone.notify_one();
+        let silent = std::future::pending::<redis::RedisResult<()>>();
+        let err = on_runtime(exec_receipt(silent, &gone, Duration::from_millis(1))).unwrap_err();
+        assert!(err.is_io_error(), "按断线处理，才会标成结果未知：{err}");
+    }
+
+    #[test]
+    fn a_receipt_still_counts_after_the_session_is_gone() {
+        let gone = tokio::sync::Notify::new();
+        gone.notify_one();
+        let late = async {
+            tokio::task::yield_now().await;
+            Ok(7)
+        };
+        assert_eq!(on_runtime(exec_receipt(late, &gone, Duration::from_secs(30))).unwrap(), 7);
+    }
+
+    #[test]
+    fn only_commands_that_wait_get_their_own_connection() {
+        for (line, key) in [
+            ("BLPOP a b 0", Some("a")),
+            ("BRPOPLPUSH a b 0", Some("a")),
+            ("BLMPOP 0 2 a b LEFT", Some("a")),
+            ("XREAD COUNT 1 BLOCK 0 STREAMS a 0", Some("a")),
+            ("XREADGROUP GROUP streams me BLOCK 0 streams a >", Some("a")),
+            ("XREAD STREAMS a 0", None),
+            ("XREADGROUP GROUP block streams STREAMS a >", None),
+            ("XREAD BLOCK 0", None),
+            ("BLPOP", None),
+            ("LPOP a", None),
+        ] {
+            let mut words = line.split(' ').map(str::to_owned);
+            let head = words.next().unwrap();
+            let args: Vec<String> = words.collect();
+            assert_eq!(waits_on(&head, &args), key, "{line}");
         }
     }
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,7 +14,7 @@ use gpui_kit::{
     Styled as _, TestSupportExt as _, Window, div, px, relative,
 };
 
-use crate::ui::kit::{self, Palette, Radius, Space, Tip as _, TypeScale};
+use crate::ui::kit::{self, Palette, Radius, Space, TypeScale};
 use crate::ui::read_table::{ReadColumn, ReadRows, ReadTable};
 use crate::ui::kit::ScrollAreaExt as _;
 
@@ -65,19 +66,18 @@ enum TableListState {
     Error(String),
 }
 
-const PAGE_MAX_W: f32 = 1200.;
 const DIFF_TREE_W: f32 = 300.;
 const DIFF_TREE_MAX_H: f32 = 520.;
 const DIFF_DEF_MAX_H: f32 = 380.;
 const SCRIPT_EDITOR_H: f32 = 220.;
 const TABLE_AC_MAX_H: f32 = 240.;
 const FILTER_SEARCH_W: f32 = 200.;
+/// 选项多于这个数时菜单限高滚动。
+const MENU_SCROLL_AT: usize = 8;
 const PROMPT_MIN_W: f32 = 180.;
 const MARK_COL_W: f32 = 14.;
 const ZERO_PX: f32 = 0.;
 const ONE_PX: f32 = 1.;
-const LIST_CHOICE_EXTRA_H: f32 = 2.;
-const SIDE_LIST_VISIBLE_ROWS: f32 = 3.5;
 const _: f32 = TypeScale::XL;
 
 /// 提示的语义：门禁、取消、过期只是告知，读取失败才要给重试。
@@ -1614,6 +1614,11 @@ impl ComparePane {
         None
     }
 
+    /// 对比层按中文生成的说明（对象种类、差异、原因），按界面语言显示。
+    fn native(&self, text: &str) -> String {
+        crate::compare::english::localize(text, self.locale)
+    }
+
     fn text(&self, key: &str) -> String {
         i18n::text(self.locale, key)
     }
@@ -1713,7 +1718,7 @@ impl ComparePane {
         }
         if let Some(report) = &self.structure {
             if let Some(refused) = &report.refused {
-                lines.push(refused.clone());
+                lines.push(self.native(refused));
             } else {
                 if report.incomplete || self.structure_status == Status::Incomplete {
                     lines.push(self.text("compare.dialog.scriptIncomplete"));
@@ -1741,17 +1746,17 @@ impl ComparePane {
                     lines.push(format!("search {}", self.diff_query.trim()));
                 }
                 for item in report.only_baseline.iter().filter(|item| self.shows_diff(DiffFilter::Baseline, &item.name)) {
-                    lines.push(fill(&self.text("compare.dialog.onlyBaseline"), &[("{kind}", &item.kind), ("{name}", &item.name)]));
+                    lines.push(fill(&self.text("compare.dialog.onlyBaseline"), &[("{kind}", &self.native(&item.kind)), ("{name}", &item.name)]));
                 }
                 for item in report.only_target.iter().filter(|item| self.shows_diff(DiffFilter::Target, &item.name)) {
-                    lines.push(fill(&self.text("compare.dialog.onlyTarget"), &[("{kind}", &item.kind), ("{name}", &item.name)]));
+                    lines.push(fill(&self.text("compare.dialog.onlyTarget"), &[("{kind}", &self.native(&item.kind)), ("{name}", &item.name)]));
                 }
                 for item in report.changed.iter().filter(|item| self.shows_diff(DiffFilter::Changed, &item.name)) {
-                    lines.push(format!("{} {} {}", item.kind, item.name, item.detail));
+                    lines.push(format!("{} {} {}", self.native(&item.kind), item.name, self.native(&item.detail)));
                 }
                 self.tree_lines(report, &mut lines);
                 for note in &report.notes {
-                    lines.push(note.clone());
+                    lines.push(self.native(note));
                 }
                 if report.tables.is_empty() {
                     lines.push(self.text("compare.dialog.noTables"));
@@ -1786,18 +1791,18 @@ impl ComparePane {
         if let Some(report) = &self.data {
             lines.push(self.text("compare.dialog.dataTitle"));
             if let Some(refused) = &report.refused {
-                lines.push(refused.clone());
+                lines.push(self.native(refused));
             } else {
                 if report.incomplete || self.data_status == Status::Incomplete {
                     lines.push(self.text("compare.dialog.dataScriptIncomplete"));
                 }
                 for diff in &report.diffs {
                     let key = if diff.key.is_empty() { String::new() } else { format!(" {} {}", self.text("compare.dialog.key"), diff.key) };
-                    lines.push(format!("{} {}{key}", diff.table, diff.detail));
+                    lines.push(format!("{} {}{key}", diff.table, self.native(&diff.detail)));
                 }
                 self.data_lines(report, &mut lines);
                 for note in &report.notes {
-                    lines.push(note.clone());
+                    lines.push(self.native(note));
                 }
                 if self.data_status != Status::Cancelled && !report.script.trim().is_empty() {
                     lines.push(self.text("compare.dialog.dataScript"));
@@ -1945,89 +1950,56 @@ impl Render for ComparePane {
                     }),
                 ),
             ];
-            let structure_btn = if guide_open {
-                kit::secondary_button("compare-structure", Some(IconName::Columns3), t(self, "compare.dialog.compareStructure"), compare_act("compare-structure", &entity))
-            } else {
-                kit::primary_button("compare-structure", Some(IconName::Columns3), t(self, "compare.dialog.compareStructure"), compare_act("compare-structure", &entity))
-            };
-            let mut right = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(Space::SM))
-                .child(structure_btn.disabled(self.running))
-                .child(kit::secondary_button("compare-data", Some(IconName::Rows3), t(self, "compare.dialog.compareData"), compare_act("compare-data", &entity)).disabled(self.running));
+            // 一屏只有一个主操作：对比结构。对比数据、放入新查询都是次要动作。
+            let mut header = kit::PageHeader::new("compare-title", t(self, "compare.page.title"))
+                .leading(kit::icon_button("compare-back", IconName::ArrowLeft, t(self, "compare.back"), compare_act("compare-back", &entity)))
+                .badge(kit::segmented_sized(mode_items, &p, m.control_h));
             if self.running {
-                right = right
-                    .child(kit::tool_button("compare-cancel", Some(IconName::X), t(self, "common.cancel"), compare_act("compare-cancel", &entity)))
-                    .child(kit::inline_loading(SharedString::from(self.progress_text()), &m, &p));
+                header = header
+                    .action(kit::inline_loading(SharedString::from(self.progress_text()), &m, &p))
+                    .action(kit::secondary_button("compare-cancel", None, t(self, "common.cancel"), compare_act("compare-cancel", &entity)));
             }
-
-            div()
-                .id("compare-title")
-                .tooltip_text(t(self, "compare.dialog.subtitle"))
-                .flex_none()
-                .min_h(px(m.header_h()))
-                .px(px(page_pad))
-                .py(px(Space::SM))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(Space::MD))
-                .border_b_1()
-                .border_color(p.line_soft)
-                .bg(p.chrome)
-                .child(
-                    div()
-                        .flex().flex_wrap()
-                        .items_center()
-                        .gap(px(Space::MD))
-                        .child(kit::tool_button("compare-back", Some(IconName::ArrowLeft), t(self, "compare.back"), compare_act("compare-back", &entity)))
-                        .child(kit::vline(&p))
-                        .child(kit::segmented_sized(mode_items, &p, m.control_h)),
-                )
-                .child(right)
+            header
+                .action(kit::secondary_button("compare-data", None, t(self, "compare.dialog.compareData"), compare_act("compare-data", &entity)).disabled(self.running))
+                .action(kit::primary_button("compare-structure", None, t(self, "compare.dialog.compareStructure"), compare_act("compare-structure", &entity)).disabled(self.running))
+                .into_any_element()
         });
 
-        // 统一来源配置卡：有报告时可一键收起成单行摘要胶囊，把 75%+ 视口留给差异审阅。
+        // 来源：基准与对照各一列，每列一行下拉。有报告时可收起成一行摘要。
         let sources_card = if has_report && self.sources_collapsed {
             self.collapsed_sources_bar(&entity, &p)
         } else {
             let baseline_card = self.side_card(true, window, cx);
             let target_card = self.side_card(false, window, cx);
             self.schema_reload = false;
-            let pair_row = table_mode.then(|| self.pair_card(&entity, window, cx));
-            let swap = kit::icon_button("compare-swap", IconName::ArrowRightLeft, t(self, "compare.action.swap"), compare_act("compare-swap", &entity)).outline();
+            self.table_reload = false;
+            let swap = kit::icon_button("compare-swap", IconName::ArrowRightLeft, t(self, "compare.action.swap"), compare_act("compare-swap", &entity));
+            let collapse = has_report
+                .then(|| kit::icon_button("compare-toggle-sources", IconName::ChevronUp, t(self, "compare.action.collapseConfig"), compare_act("compare-toggle-sources", &entity)));
             let sides = stack_frame(|| {
                 if stacked {
                     div()
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap(px(Space::MD))
-                        .child(div().w_full().min_w_0().child(baseline_card))
-                        .child(div().flex().justify_center().child(swap))
-                        .child(div().w_full().min_w_0().child(target_card))
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(Space::LG)).child(baseline_card).child(target_card))
+                        .child(div().flex_none().flex().child(swap).children(collapse))
                 } else {
                     div()
                         .flex()
-                        .gap(px(Space::MD))
+                        .gap(px(Space::LG))
                         .items_start()
                         .child(div().flex_1().flex_basis(px(ZERO_PX)).min_w_0().child(baseline_card))
-                        .child(div().flex_none().pt(px(m.control_h)).child(swap))
+                        // 与下拉同一行：避开上方的标签。
+                        .child(div().flex_none().pt(px(kit::line_height(TypeScale::SM) + Space::SM)).child(swap))
                         .child(div().flex_1().flex_basis(px(ZERO_PX)).min_w_0().child(target_card))
+                        .when_some(collapse, |this, button| this.child(div().flex_none().pt(px(kit::line_height(TypeScale::SM) + Space::SM)).child(button)))
                 }
             });
-            let collapse_label = self.text("compare.action.collapseConfig");
-            let show_top_bar = !self.context_note.is_empty() || table_mode || has_report;
-            let mut card = kit::card(&p)
-                .id("compare-sources")
-                .test_support()
-                .p(px(m.card_pad()))
-                .flex()
-                .flex_col()
-                .gap(px(Space::MD));
-            if show_top_bar {
+            // 没有对象上下文时不必专门说一句；带入了对象或正在对比两张表才写。
+            let note = Some(self.context_note.clone()).filter(|note| !note.is_empty() && (table_mode || self.context.is_some()));
+            let mut card = div().id("compare-sources").test_support().flex().flex_col().gap(px(Space::MD)).child(sides);
+            if note.is_some() || table_mode {
                 card = card.child(
                     div()
                         .flex()
@@ -2041,9 +2013,9 @@ impl Render for ComparePane {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(TypeScale::XS))
+                                .text_size(px(TypeScale::SM))
                                 .text_color(p.text_muted)
-                                .child(SharedString::from(self.context_note.clone())),
+                                .child(SharedString::from(note.unwrap_or_default())),
                         )
                         .child(
                             div()
@@ -2052,21 +2024,11 @@ impl Render for ComparePane {
                                 .items_center()
                                 .gap(px(Space::XS))
                                 .when(table_mode, |this| {
-                                    this.child(
-                                        kit::tool_button("compare-table-exit", Some(IconName::Database), t(self, "compare.table.exit"), compare_act("compare-table-exit", &entity))
-                                            .xsmall(),
-                                    )
-                                })
-                                .when(has_report, |this| {
-                                    this.child(
-                                        kit::tool_button("compare-toggle-sources", Some(IconName::ChevronUp), SharedString::from(collapse_label), compare_act("compare-toggle-sources", &entity))
-                                            .xsmall(),
-                                    )
+                                    this.child(kit::tool_button("compare-table-exit", None, t(self, "compare.table.exit"), compare_act("compare-table-exit", &entity)).small())
                                 }),
                         ),
                 );
             }
-            card = card.when_some(pair_row, |this, row| this.child(row)).child(sides);
             card.into_any_element()
         };
 
@@ -2075,21 +2037,14 @@ impl Render for ComparePane {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(Space::LG))
+            .gap(px(Space::XXL))
             .child(sources_card)
-            .when_some(data_block, |this, reason| this.child(note_banner(IconName::Info, reason, p.warn, p.warn_soft)));
+            .when_some(data_block, |this, reason| this.child(note_banner(kit::BannerTone::Warn, IconName::Info, reason, &p)));
         body = stack_frame(|| {
             let mut body = body;
             // 正在比较且还没有报告：给骨架占位与一条局部加载，不让详情区空着。
             if self.running && self.structure.is_none() && self.data.is_none() {
-                body = body.child(
-                    kit::card(&p)
-                        .p(px(m.card_pad()))
-                        .flex()
-                        .flex_col()
-                        .gap(px(Space::MD))
-                        .child(kit::skeleton_state(5, &m, &p)),
-                );
+                body = body.child(kit::skeleton_state(5, &m, &p));
             }
             match self.error_kind {
                 // 失败：统一错误态 + 重试，重试只重发失败的那一步。
@@ -2107,50 +2062,35 @@ impl Render for ComparePane {
                 }
                 // 提示：门禁、取消、过期。横幅说原因，不提供重试。
                 ErrorKind::Notice => {
-                    body = body.child(note_banner(IconName::CircleAlert, self.error.clone(), p.danger, p.danger_soft));
+                    body = body.child(note_banner(kit::BannerTone::Danger, IconName::CircleAlert, self.error.clone(), &p));
                 }
                 ErrorKind::None => {}
             }
             if self.structure_status == Status::Cancelled || self.data_status == Status::Cancelled {
-                body = body.child(note_banner(IconName::Info, self.text("compare.status.cancelled"), p.warn, p.warn_soft));
+                body = body.child(note_banner(kit::BannerTone::Warn, IconName::Info, self.text("compare.status.cancelled"), &p));
             }
             if self.pending_place.is_some() {
+                let actions = div()
+                    .flex()
+                    .gap(px(Space::MD))
+                    .child(kit::secondary_button("compare-place-cancel", None, t(self, "common.cancel"), compare_act("compare-place-cancel", &entity)))
+                    .child(kit::primary_button("compare-place-confirm", None, t(self, "compare.action.confirmPlace"), compare_act("compare-place-confirm", &entity)));
                 body = body.child(
                     div()
+                        .id("compare-place-prompt")
+                        .test_support()
                         .flex()
                         .flex_wrap()
                         .items_center()
+                        .justify_end()
                         .gap(px(Space::MD))
-                        .px(px(Space::LG))
-                        .py(px(Space::MD))
-                        .rounded(px(Radius::PANEL))
-                        .bg(p.warn_soft)
-                        .text_color(p.warn)
-                        .child(kit::icon(IconName::TriangleAlert, kit::IconSize::CONTROL, p.warn))
-                        .child(div().flex_1().min_w(px(PROMPT_MIN_W)).text_size(px(TypeScale::SM)).child(SharedString::from(self.place_prompt.clone())))
-                        .child(kit::secondary_button("compare-place-cancel", None, t(self, "common.cancel"), compare_act("compare-place-cancel", &entity)))
-                        .child(kit::primary_button(
-                            "compare-place-confirm",
-                            Some(IconName::Check),
-                            t(self, "compare.action.confirmPlace"),
-                            compare_act("compare-place-confirm", &entity),
-                        )),
+                        .child(div().flex_1().min_w(px(PROMPT_MIN_W)).child(note_banner(kit::BannerTone::Warn, IconName::TriangleAlert, self.place_prompt.clone(), &p)))
+                        .child(actions),
                 );
             }
 
             if guide_open {
-                body = body.child(kit::empty_state_with_action(
-                    IconName::GitCompare,
-                    t(self, "compare.empty.guide"),
-                    t(self, "compare.dialog.subtitle"),
-                    kit::primary_button(
-                        "compare-guide-start",
-                        Some(IconName::Columns3),
-                        t(self, "compare.dialog.compareStructure"),
-                        compare_act("compare-structure", &entity),
-                    ),
-                    &p,
-                ));
+                body = body.child(div().ml(px(-Space::LG)).child(kit::empty_state(IconName::GitCompare, t(self, "compare.empty.guide"), t(self, "compare.dialog.subtitle"), &p)));
             }
             body
         });
@@ -2187,13 +2127,9 @@ impl Render for ComparePane {
                         .scroll_area_y()
                         .child(
                             div()
-                                .max_w(px(PAGE_MAX_W))
-                                .mx_auto()
                                 .px(px(page_pad))
-                                .py(px(Space::LG))
-                                .flex()
-                                .flex_col()
-                                .gap(px(Space::LG))
+                                .pt(px(Space::MD))
+                                .pb(px(page_pad))
                                 .child(body),
                         ),
                 )
@@ -2209,35 +2145,73 @@ impl ComparePane {
         let target_path = self.side_summary_label(false);
         let expand_label = self.text("compare.action.expandConfig");
         let swap_label = SharedString::from(self.text("compare.action.swap"));
-        kit::card(p)
+        let side = |label: String, path: String| {
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(Space::SM))
+                .child(div().flex_none().text_color(p.text_muted).child(SharedString::from(label)))
+                .child(div().min_w_0().truncate().child(SharedString::from(path)))
+        };
+        div()
             .id("compare-sources-collapsed")
             .test_support()
-            .px(px(Space::LG))
-            .py(px(Space::MD))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(Space::MD))
+            .text_size(px(TypeScale::SM))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(Space::SM))
-                    .min_w_0()
-                    .child(kit::pill(SharedString::from(format!("{base_label}: {base_path}")), p.ok, p.ok_soft))
-                    .child(kit::icon(IconName::ArrowRightLeft, kit::IconSize::INLINE, p.text_faint))
-                    .child(kit::pill(SharedString::from(format!("{target_label}: {target_path}")), p.info, p.accent_soft)),
+                    .gap(px(Space::MD))
+                    .child(side(base_label, base_path))
+                    .child(kit::icon_button("compare-swap", IconName::ArrowRightLeft, swap_label, compare_act("compare-swap", entity)).small())
+                    .child(side(target_label, target_path)),
             )
+            .child(kit::tool_button("compare-toggle-sources", Some(IconName::ChevronDown), SharedString::from(expand_label), compare_act("compare-toggle-sources", entity)).small())
+            .into_any_element()
+    }
+
+    /// 一侧的取值下拉：连接、库或 schema。当前值写在按钮上，选项在菜单里，方向键、回车与 Esc 都由菜单处理。
+    fn side_menu(&self, id: String, label: String, current: Option<String>, placeholder: String, options: Vec<(String, String, bool)>, entity: &Entity<Self>) -> AnyElement {
+        let shown = current.clone().unwrap_or(placeholder);
+        let owner = entity.clone();
+        div()
+            .id(SharedString::from(format!("{id}-field")))
+            .test_support()
+            .aria_label(SharedString::from(format!("{label} {shown}")))
+            .min_w_0()
+            .max_w_full()
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::XS))
-                    .child(kit::icon_button("compare-swap", IconName::ArrowRightLeft, swap_label, compare_act("compare-swap", entity)).xsmall())
-                    .child(kit::tool_button("compare-toggle-sources", Some(IconName::ChevronDown), SharedString::from(expand_label), compare_act("compare-toggle-sources", entity)).xsmall()),
+                kit::field_menu_button(SharedString::from(id))
+                    .h(px(kit::field_h()))
+                    .max_w_full()
+                    .accessibility_label(SharedString::from(format!("{label} {shown}")))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(Space::MD))
+                            .child(div().min_w_0().truncate().child(SharedString::from(shown)))
+                            .child(gpui_kit::component::Icon::new(IconName::ChevronDown).xsmall()),
+                    )
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.scrollable(options.len() > MENU_SCROLL_AT).max_h(px(TABLE_AC_MAX_H));
+                        for (command, text, checked) in &options {
+                            let (owner, command) = (owner.clone(), command.clone());
+                            menu = menu.item(PopupMenuItem::new(SharedString::from(text.clone())).checked(*checked).on_click(move |_, _, cx| {
+                                owner.update(cx, |pane, cx| pane.command(&command, cx));
+                            }));
+                        }
+                        menu
+                    }),
             )
             .into_any_element()
     }
@@ -2252,208 +2226,103 @@ impl ComparePane {
         let side_connection = side.connection_id.clone();
         let side_database = side.database.clone();
         let side_schema = side.schema.clone();
-        let summary = self.side_summary_label(baseline);
-        let mut card = div()
-            .id(SharedString::from(format!("compare-side:{which}")))
-            .test_support()
-            .rounded(px(Radius::CONTROL))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.line_soft)
-            .p(px(Space::MD))
-            .flex()
-            .flex_col()
-            .gap(px(Space::MD))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(Space::SM))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(Space::SM))
-                            .child(kit::pill(SharedString::from(title.clone()), if baseline { p.ok } else { p.info }, if baseline { p.ok_soft } else { p.accent_soft }))
-                            .child(kit::muted(SharedString::from(self.text("compare.dialog.connection")), &p)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(summary))),
-            );
-        let mut connections = kit::sunken(&p)
-            .id(SharedString::from(format!("compare-connections:{which}")))
-            .p(px(Space::XS))
-            .gap(px(Space::XXS))
-            .flex()
-            .flex_col()
-            .max_h(px(m.control_h * SIDE_LIST_VISIBLE_ROWS))
-            .scroll_area_y();
-        if self.choices.is_empty() {
-            // 清单还在读：骨架占位，不先写一句“选择连接”；读完了还是空才提示选连接。
-            connections = if self.choices_loading {
-                connections.child(kit::skeleton_state(3, &m, &p))
-            } else {
-                connections.child(div().flex_none().px(px(Space::MD)).py(px(Space::SM)).child(kit::muted(SharedString::from(self.text("compare.dialog.chooseConnection")), &p)))
-            };
-        }
-        for choice in self.choices.clone() {
-            let id = format!("compare-{which}:{}", choice.id);
-            let selected = side_connection == choice.id;
-            connections = connections.child(
-                list_choice(SharedString::from(id.clone()), SharedString::from(format!("{title} {}", choice.name)), SharedString::from(choice.name.clone()), selected, IconName::Database, &p, m)
-                    .on_click(compare_act(id, &entity)),
-            );
-            if selected {
-                if let Some(error) = &choice.catalog_error {
-                    card = card.child(note_banner(IconName::CircleAlert, error.clone(), p.danger, p.danger_soft));
-                }
+        let mut row = div().flex().flex_wrap().items_center().gap(px(Space::MD));
+        let mut notes: Vec<AnyElement> = Vec::new();
+        let connection_label = format!("{title} {}", self.text("compare.dialog.connection"));
+        if self.choices.is_empty() && self.choices_loading {
+            row = row.child(kit::inline_loading(i18n::text(self.locale, "compare.dialog.connectionsLoading"), &m, &p));
+        } else {
+            let options = self.choices.iter().map(|choice| (format!("compare-{which}:{}", choice.id), choice.name.clone(), choice.id == side_connection)).collect();
+            let current = self.choices.iter().find(|choice| choice.id == side_connection).map(|choice| choice.name.clone());
+            row = row.child(self.side_menu(format!("compare-connection:{which}"), connection_label, current, self.text("compare.dialog.chooseConnection"), options, &entity));
+            if self.choices.is_empty() {
+                notes.push(kit::muted(SharedString::from(self.text("compare.dialog.noConnections")), &p));
             }
         }
-        card = card.child(connections);
         if let Some(choice) = self.choices.iter().find(|choice| choice.id == side_connection).cloned() {
+            if let Some(error) = &choice.catalog_error {
+                notes.push(note_banner(kit::BannerTone::Danger, IconName::CircleAlert, error.clone(), &p));
+            }
             if !choice.databases.is_empty() {
-                let database_label = self.text("compare.dialog.database");
-                let mut list = kit::sunken(&p)
-                    .id(SharedString::from(format!("compare-databases:{which}")))
-                    .p(px(Space::XS))
-                    .gap(px(Space::XXS))
-                    .flex()
-                    .flex_col()
-                    .max_h(px(m.control_h * SIDE_LIST_VISIBLE_ROWS))
-                    .scroll_area_y();
-                for name in &choice.databases {
-                    let id = format!("compare-database:{which}:{name}");
-                    list = list.child(
-                        list_choice(SharedString::from(id.clone()), SharedString::from(format!("{title} {database_label} {name}")), SharedString::from(name.clone()), side_database == *name, IconName::Database, &p, m)
-                            .on_click(compare_act(id, &entity)),
-                    );
-                }
-                card = card.child(div().flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(SharedString::from(database_label), &p)).child(list));
+                let label = format!("{title} {}", self.text("compare.dialog.database"));
+                let options = choice.databases.iter().map(|name| (format!("compare-database:{which}:{name}"), name.clone(), *name == side_database)).collect();
+                let current = Some(side_database.clone()).filter(|name| !name.is_empty());
+                row = row.child(self.side_menu(format!("compare-database:{which}"), label, current, self.text("compare.dialog.chooseDatabase"), options, &entity));
             }
             if crate::adapters::shows_schemas_named(&choice.engine) {
                 let schema_label = self.text("compare.dialog.chooseSchema");
                 match self.schemas.get(&schema_key(&side_connection, &side_database)).cloned() {
                     Some(SchemaState::Ready(names)) => {
-                        let mut list = kit::sunken(&p)
-                            .id(SharedString::from(format!("compare-schemas:{which}")))
-                            .p(px(Space::XS))
-                            .gap(px(Space::XXS))
-                            .flex()
-                            .flex_col()
-                            .max_h(px(m.control_h * SIDE_LIST_VISIBLE_ROWS))
-                            .scroll_area_y();
-                        for name in names {
-                            let id = format!("compare-schema:{which}:{name}");
-                            list = list.child(
-                                list_choice(SharedString::from(id.clone()), SharedString::from(format!("{title} {schema_label} {name}")), SharedString::from(name.clone()), side_schema == name, IconName::Layers, &p, m)
-                                    .on_click(compare_act(id, &entity)),
-                            );
-                        }
-                        card = card.child(div().flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(SharedString::from(schema_label), &p)).child(list));
+                        let options = names.iter().map(|name| (format!("compare-schema:{which}:{name}"), name.clone(), *name == side_schema)).collect();
+                        let current = Some(side_schema.clone()).filter(|name| !name.is_empty());
+                        row = row.child(self.side_menu(format!("compare-schema:{which}"), format!("{title} schema"), current, schema_label, options, &entity));
                     }
                     Some(SchemaState::Manual(reason)) => {
                         let input = self.schema_input(which, window, cx);
                         let placeholder = self.text("compare.dialog.schemaManualPlaceholder");
                         let value = self.schema_draft.get(which).cloned().unwrap_or_default();
                         let label = if reason.is_empty() { format!("{placeholder} {value}") } else { format!("{reason} {placeholder} {value}") };
-                        card = card.child(
+                        if !reason.is_empty() {
+                            notes.push(note_banner(kit::BannerTone::Warn, IconName::TriangleAlert, reason, &p));
+                        }
+                        row = row.child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(Space::XS))
-                                .child(kit::eyebrow(SharedString::from(schema_label), &p))
-                                .when(!reason.is_empty(), |this| this.child(div().text_size(px(TypeScale::SM)).text_color(p.warn).child(SharedString::from(reason.clone()))))
-                                .child(
-                                    div()
-                                        .capture_key_down({
-                                            let entity = entity.clone();
-                                            let input = input.clone();
-                                            move |event: &gpui_kit::KeyDownEvent, _, cx| {
-                                                if event.keystroke.key != "enter" {
-                                                    return;
-                                                }
-                                                // 回车当场提交：读文本框现值，不等输入事件排队送达。
-                                                let name = input.read(cx).value().to_string();
-                                                entity.update(cx, |pane, cx| {
-                                                    pane.schema_draft.insert(which.to_owned(), name.clone());
-                                                    pane.command(&format!("compare-schema:{which}:{name}"), cx);
-                                                });
-                                            }
-                                        })
-                                        .child(kit::text_input(SharedString::from(format!("compare-schema-input:{which}")), &input, label)),
-                                ),
+                                .w(px(kit::ControlSize::FORM_MIN_W))
+                                .capture_key_down({
+                                    let entity = entity.clone();
+                                    let input = input.clone();
+                                    move |event: &gpui_kit::KeyDownEvent, _, cx| {
+                                        if event.keystroke.key != "enter" {
+                                            return;
+                                        }
+                                        // 回车当场提交：读文本框现值，不等输入事件排队送达。
+                                        let name = input.read(cx).value().to_string();
+                                        entity.update(cx, |pane, cx| {
+                                            pane.schema_draft.insert(which.to_owned(), name.clone());
+                                            pane.command(&format!("compare-schema:{which}:{name}"), cx);
+                                        });
+                                    }
+                                })
+                                .child(kit::text_input(SharedString::from(format!("compare-schema-input:{which}")), &input, label)),
                         );
                     }
                     Some(SchemaState::Loading) | None => {
-                        // 局部加载：一行小号转圈、贴左、单行高，不占整块也不自己拼转圈加文字。
-                        card = card.child(kit::inline_loading(SharedString::from(self.text("compare.dialog.schemaLoading")), &m, &p));
+                        row = row.child(kit::inline_loading(SharedString::from(self.text("compare.dialog.schemaLoading")), &m, &p));
                     }
                 }
             }
         }
-        card.into_any_element()
-    }
-
-    /// 表对表对比的表名行：左右对齐基准表与对照表，附智能表名补全浮层。
-    fn pair_card(&mut self, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let p = Palette::of(cx);
-        let m = kit::Metrics::of(cx);
-        let baseline_input = self.table_input("baseline", window, cx);
-        let target_input = self.table_input("target", window, cx);
-        self.table_reload = false;
-        let baseline_field = self.table_pair_field("baseline", self.text("compare.table.baselineTable"), baseline_input, p.ok, p.ok_soft, entity, &p, &m);
-        let target_field = self.table_pair_field("target", self.text("compare.table.targetTable"), target_input, p.info, p.accent_soft, entity, &p, &m);
+        let table = self.table_pair.is_some().then(|| {
+            let input = self.table_input(which, window, cx);
+            self.table_pair_field(which, input, &entity, &p, &m)
+        });
         div()
-            .id("compare-table-pair")
+            .id(SharedString::from(format!("compare-side:{which}")))
             .test_support()
-            .rounded(px(Radius::CONTROL))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.line_soft)
-            .p(px(Space::MD))
+            .w_full()
+            .min_w_0()
             .flex()
-            .flex_wrap()
-            .gap(px(Space::MD))
-            .child(baseline_field)
-            .child(target_field)
+            .flex_col()
+            .gap(px(Space::SM))
+            .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(title)))
+            .child(row)
+            .children(table)
+            .children(notes)
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn table_pair_field(
-        &self,
-        which: &'static str,
-        label: String,
-        input: Entity<InputState>,
-        tone: gpui_kit::Hsla,
-        soft: gpui_kit::Hsla,
-        entity: &Entity<Self>,
-        p: &Palette,
-        m: &kit::Metrics,
-    ) -> AnyElement {
+    /// 表对表对比的表名：在这一侧的连接与库下面，边输入边列出候选。
+    fn table_pair_field(&self, which: &'static str, input: Entity<InputState>, entity: &Entity<Self>, p: &Palette, m: &kit::Metrics) -> AnyElement {
+        let label = self.text(if which == "baseline" { "compare.table.baselineTable" } else { "compare.table.targetTable" });
         let baseline = which == "baseline";
         let ac_open = self.table_ac_side == Some(which);
         let ac_panel = ac_open.then(|| self.table_ac_panel(which, entity, p, m));
         let keys_entity = entity.clone();
         div()
-            .flex_1()
-            .min_w(px(kit::ControlSize::PICKER_MIN_W))
-            .flex()
-            .flex_col()
-            .gap(px(Space::XS))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::SM))
-                    .child(kit::pill(SharedString::from(label.clone()), tone, soft))
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(p.text_faint)
-                            .child(SharedString::from(self.text("compare.table.typeOrPick"))),
-                    ),
-            )
+            .id(SharedString::from(format!("compare-table-pair:{which}")))
+            .test_support()
+            .w_full()
+            .max_w(px(kit::ControlSize::PICKER_MAX_W))
             .child(
                 div()
                     .relative()
@@ -2781,20 +2650,7 @@ impl ComparePane {
             .gap(px(Space::MD))
             .child(kit::segmented_sized(filters, p, m.control_h))
             .child(
-                kit::interactive_states(div().id("compare-only-diffs"), p, false)
-                    .test_support()
-                    .role(gpui_kit::Role::Switch)
-                    .aria_label(SharedString::from(self.text("compare.filter.onlyDiffs")))
-                    .aria_selected(self.only_diffs)
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::SM))
-                    .px(px(Space::XS))
-                    .rounded(px(Radius::CONTROL))
-                    .text_size(px(TypeScale::SM))
-                    .child(kit::switch_visual(self.only_diffs, p))
-                    .child(SharedString::from(self.text("compare.filter.onlyDiffs")))
-                    .on_click(compare_act("compare-only-diffs", entity)),
+                kit::switch("compare-only-diffs", self.text("compare.filter.onlyDiffs"), self.only_diffs, p, compare_act("compare-only-diffs", entity)),
             )
             .child(div().w(px(FILTER_SEARCH_W)).child(kit::text_input("compare-filter-search", &search, self.text("compare.filter.search")).small()))
             .into_any_element()
@@ -2830,7 +2686,7 @@ impl ComparePane {
             .h(px(SCRIPT_EDITOR_H))
             .overflow_hidden()
             .child(
-                kit::sunken(p).size_full().overflow_hidden().child(
+                div().size_full().overflow_hidden().border_1().border_color(p.line_soft).rounded(px(Radius::CONTROL)).child(
                     Editor::new(&state).h(relative(1.)).bordered(false).readonly(true).aria_label(SharedString::from(id)),
                 ),
             )
@@ -2995,13 +2851,13 @@ impl ComparePane {
         for entry in self.visible_entries(report) {
             if current.as_deref() != Some(entry.item.kind.as_str()) {
                 current = Some(entry.item.kind.clone());
-                lines.push(format!("group {}", entry.item.kind));
+                lines.push(format!("group {}", self.native(&entry.item.kind)));
             }
             let mark = if self.picked.as_deref() == Some(entry.key.as_str()) { "picked" } else { "item" };
-            lines.push(format!("{mark} {} {} {} · {}", entry.class.mark(), entry.item.kind, entry.item.name, entry.item.detail));
+            lines.push(format!("{mark} {} {} {} · {}", entry.class.mark(), self.native(&entry.item.kind), entry.item.name, self.native(&entry.item.detail)));
         }
         if let Some(item) = self.picked_item() {
-            lines.push(format!("detail {} {}", item.kind, item.name));
+            lines.push(format!("detail {} {}", self.native(&item.kind), item.name));
             if !item.baseline_definition.is_empty() {
                 lines.push(format!("baseline-def {}", item.baseline_definition));
             }
@@ -3057,59 +2913,68 @@ impl ComparePane {
         let p = Palette::of(cx);
         let m = kit::Metrics::of(cx);
         let t = |this: &Self, key: &str| SharedString::from(this.text(key));
-        let mut card = kit::card(&p).p(px(m.card_pad())).flex().flex_col().gap(px(Space::MD));
+        let mut card = div().id("compare-structure-result").test_support().flex().flex_col().gap(px(Space::LG));
         let can_place = report.refused.is_none() && self.structure_status != Status::Cancelled && !report.script.trim().is_empty();
         if let Some(refused) = &report.refused {
             return card
-                .child(kit::title(t(self, "compare.dialog.structureScript"), TypeScale::LG, &p))
-                .child(note_banner(IconName::Ban, refused.clone(), p.warn, p.warn_soft))
+                .child(kit::title(t(self, "compare.dialog.structureTitle"), TypeScale::MD, &p))
+                .child(note_banner(kit::BannerTone::Warn, IconName::Ban, self.native(refused), &p))
                 .into_any_element();
         }
-        // 紧凑内联摘要条：色标计数胶囊 + 按种类细分 + 放入新查询主按钮。
+        // 标题一行：总数在标题旁，按种类的明细弱化，放入新查询在右。
+        let count = |mark: &'static str, value: usize, key: &str, tone: gpui_kit::Hsla| {
+            let quiet = value == 0;
+            div()
+                .flex_none()
+                .flex()
+                .gap(px(Space::XS))
+                .text_color(if quiet { p.text_faint } else { p.text_muted })
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .font_features(kit::tabular_figures())
+                        .text_color(if quiet { p.text_faint } else { tone })
+                        .child(SharedString::from(format!("{mark}{value}"))),
+                )
+                .child(SharedString::from(self.text(key)))
+        };
         let summary = kind_summary(report);
-        let mut summary_left = div()
+        let mut facts = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(Space::SM))
-            .child(summary_pill("+", report.only_baseline.len(), self.text("compare.summary.added"), p.ok, p.ok_soft))
-            .child(summary_pill("−", report.only_target.len(), self.text("compare.summary.removed"), p.danger, p.danger_soft))
-            .child(summary_pill("~", report.changed.len(), self.text("compare.summary.changed"), p.warn, p.warn_soft))
-            .child(summary_pill("=", report.same.len(), self.text("compare.summary.same"), p.text_muted, p.badge));
+            .gap_x(px(Space::XL))
+            .gap_y(px(Space::XS))
+            .text_size(px(TypeScale::SM))
+            .child(kit::title(t(self, "compare.dialog.structureTitle"), TypeScale::MD, &p))
+            .child(count("+", report.only_baseline.len(), "compare.summary.added", p.ok))
+            .child(count("−", report.only_target.len(), "compare.summary.removed", p.danger))
+            .child(count("~", report.changed.len(), "compare.summary.changed", p.warn))
+            .child(count("=", report.same.len(), "compare.summary.same", p.text_muted));
         if summary.is_empty() {
-            summary_left = summary_left
-                .child(kit::vline(&p))
-                .child(kit::pill(SharedString::from(self.text("compare.summary.noDiff")), p.ok, p.ok_soft));
+            facts = facts.child(div().text_color(p.ok).child(SharedString::from(self.text("compare.summary.noDiff"))));
         } else {
-            let mut kinds = div().id("compare-kind-summary").flex().flex_wrap().items_center().gap(px(Space::XS));
-            for (kind, plus, minus, changed) in summary {
-                let mut parts = Vec::new();
-                if plus > 0 {
-                    parts.push(format!("+{plus}"));
-                }
-                if minus > 0 {
-                    parts.push(format!("−{minus}"));
-                }
-                if changed > 0 {
-                    parts.push(format!("~{changed}"));
-                }
-                kinds = kinds.child(kit::pill(SharedString::from(format!("{kind} {}", parts.join(" "))), p.text_muted, p.badge));
-            }
-            summary_left = summary_left.child(kit::vline(&p)).child(kinds);
+            let kinds: Vec<String> = summary
+                .into_iter()
+                .map(|(kind, plus, minus, changed)| {
+                    let parts: Vec<String> = [("+", plus), ("−", minus), ("~", changed)].into_iter().filter(|(_, count)| *count > 0).map(|(mark, count)| format!("{mark}{count}")).collect();
+                    format!("{} {}", self.native(&kind), parts.join(" "))
+                })
+                .collect();
+            facts = facts.child(div().id("compare-kind-summary").text_color(p.text_muted).child(SharedString::from(kinds.join(" · "))));
         }
         card = card.child(
             div()
-                .pb(px(Space::MD))
-                .border_b_1()
-                .border_color(p.line_soft)
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(Space::MD))
-                .child(summary_left)
+                .gap(px(Space::LG))
+                .child(facts)
                 .when(can_place, |this| {
-                    this.child(kit::primary_button("compare-place:structure", Some(IconName::SquareTerminal), t(self, "compare.dialog.placeToQuery"), compare_act("compare-place:structure", entity)))
+                    this.child(kit::secondary_button("compare-place:structure", Some(IconName::SquareTerminal), t(self, "compare.dialog.placeToQuery"), compare_act("compare-place:structure", entity)))
                 }),
         );
         card = card.child(self.diff_toolbar(report, entity, &p, &m, window, cx));
@@ -3117,21 +2982,23 @@ impl ComparePane {
         let tree = self.diff_tree(report, entity, &p, &m);
         let detail = self.diff_detail(entity, stacked, &p, &m, window, cx);
         let split = if stacked {
-            div().flex().flex_col().gap(px(Space::MD)).child(tree).child(detail)
+            div().flex().flex_col().gap(px(Space::LG)).child(tree).child(div().pt(px(Space::LG)).border_t_1().border_color(p.line).child(detail))
         } else {
+            // 左边选对象、右边看差异，中间一条线分开。
             div()
                 .flex()
-                .items_start()
-                .gap(px(Space::MD))
-                .child(div().w(px(DIFF_TREE_W)).flex_none().child(tree))
-                .child(div().flex_1().min_w_0().child(detail))
+                .items_stretch()
+                .border_t_1()
+                .border_color(p.line)
+                .child(div().w(px(DIFF_TREE_W)).flex_none().pt(px(Space::MD)).pr(px(Space::MD)).child(tree))
+                .child(div().flex_1().min_w_0().pt(px(Space::LG)).pl(px(Space::XL)).border_l_1().border_color(p.line).child(detail))
         };
         card = card.child(split);
         for note in &report.notes {
-            card = card.child(kit::muted(SharedString::from(note.clone()), &p));
+            card = card.child(kit::muted(SharedString::from(self.native(note)), &p));
         }
         if report.incomplete || self.structure_status == Status::Incomplete {
-            card = card.child(note_banner(IconName::TriangleAlert, self.text("compare.dialog.scriptIncomplete"), p.warn, p.warn_soft));
+            card = card.child(note_banner(kit::BannerTone::Warn, IconName::TriangleAlert, self.text("compare.dialog.scriptIncomplete"), &p));
         }
         if report.tables.is_empty() {
             card = card.child(kit::muted(t(self, "compare.dialog.noTables"), &p));
@@ -3152,13 +3019,13 @@ impl ComparePane {
             }
             card = card.child(
                 div()
-                    .pt(px(Space::SM))
+                    .pt(px(Space::LG))
                     .border_t_1()
-                    .border_color(p.line_soft)
+                    .border_color(p.line)
                     .flex()
                     .flex_col()
-                    .gap(px(Space::SM))
-                    .child(kit::eyebrow(t(self, "compare.dialog.dataTitle"), &p))
+                    .gap(px(Space::MD))
+                    .child(kit::title(t(self, "compare.dialog.pickTables"), TypeScale::MD, &p))
                     .child(tables),
             );
             for table in report.tables.iter().filter(|table| table.needs_key_choice) {
@@ -3178,13 +3045,10 @@ impl ComparePane {
         if self.structure_status != Status::Cancelled && !report.script.trim().is_empty() {
             card = card.child(
                 div()
-                    .pt(px(Space::SM))
-                    .border_t_1()
-                    .border_color(p.line_soft)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(kit::eyebrow(t(self, "compare.script.whole"), &p))
+                    .child(kit::title(t(self, "compare.script.whole"), TypeScale::MD, &p))
                     .child(kit::tool_button("compare-copy:structure", Some(IconName::Copy), t(self, "compare.script.copy"), compare_act("compare-copy:structure", entity))),
             );
             card = card.child(self.script_view("compare-structure-script", &report.script, window, cx, &p));
@@ -3193,9 +3057,8 @@ impl ComparePane {
     }
 
     fn diff_tree(&self, report: &StructureReport, entity: &Entity<Self>, p: &Palette, m: &kit::Metrics) -> AnyElement {
-        let mut tree = kit::sunken(p)
+        let mut tree = div()
             .id("compare-diff-tree")
-            .p(px(Space::XS))
             .pr(px(kit::SCROLLBAR_GUTTER))
             .flex()
             .flex_col()
@@ -3216,7 +3079,7 @@ impl ComparePane {
                         .px(px(Space::MD))
                         .pt(px(Space::SM))
                         .pb(px(Space::XXS))
-                        .child(kit::eyebrow(SharedString::from(entry.item.kind.clone()), p)),
+                        .child(kit::muted(SharedString::from(self.native(&entry.item.kind)), p)),
                 );
             }
             let tone = match entry.class {
@@ -3231,7 +3094,7 @@ impl ComparePane {
                 .test_support()
                 .flex_none()
                 .role(gpui_kit::Role::Button)
-                .aria_label(SharedString::from(format!("{} {} {}", entry.class.mark(), entry.item.kind, entry.item.name)))
+                .aria_label(SharedString::from(format!("{} {} {}", entry.class.mark(), self.native(&entry.item.kind), entry.item.name)))
                 .aria_selected(picked)
                 .min_h(px(m.tree_row_h))
                 .px(px(Space::MD))
@@ -3253,7 +3116,7 @@ impl ComparePane {
                         .gap(px(Space::XXS))
                         .child(div().truncate().child(SharedString::from(entry.item.name.clone())))
                         .when(entry.class != EntryClass::Same, |this| {
-                            this.child(div().truncate().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(entry.item.detail.clone())))
+                            this.child(div().truncate().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(self.native(&entry.item.detail))))
                         }),
                 )
                 .on_click(compare_act(id, entity));
@@ -3264,14 +3127,14 @@ impl ComparePane {
 
     fn diff_detail(&mut self, entity: &Entity<Self>, stacked: bool, p: &Palette, _m: &kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.picked_item().cloned() else {
-            return kit::sunken(p).p(px(Space::LG)).child(kit::muted(SharedString::from(self.text("compare.detail.pick")), p)).into_any_element();
+            return div().child(kit::muted(SharedString::from(self.text("compare.detail.pick")), p)).into_any_element();
         };
         let mono = gpui_kit::component::ActiveTheme::theme(&**cx).mono_font_family.clone();
         let side = |key: &'static str, label: String, tone: gpui_kit::Hsla, soft: gpui_kit::Hsla, mine: &str, other: &str, missing: String| {
-            let mut block = kit::sunken(p)
+            let mut block = kit::code_block(p)
                 .id(SharedString::from(format!("compare-def:{key}")))
                 .test_support()
-                .p(px(Space::SM))
+                .px(px(Space::XS))
                 .pr(px(kit::SCROLLBAR_GUTTER))
                 .flex()
                 .flex_col()
@@ -3286,8 +3149,11 @@ impl ComparePane {
                     block = block.child(
                         div()
                             .flex_none()
+                            .w_full()
+                            .min_w_0()
                             .px(px(Space::XS))
-                            .whitespace_nowrap()
+                            // 长行折行：并排时一侧很窄，截断就看不到约束的后半段。
+                            .whitespace_normal()
                             .when(differs, |this| this.bg(soft).text_color(tone))
                             .when(!differs, |this| this.text_color(p.text))
                             .child(SharedString::from(if line.is_empty() { " ".to_owned() } else { line })),
@@ -3299,12 +3165,13 @@ impl ComparePane {
             } else {
                 div().flex_1().flex_basis(px(ZERO_PX)).min_w_0()
             };
-            column.flex().flex_col().gap(px(Space::XS)).child(kit::eyebrow(SharedString::from(label), p)).child(block)
+            column.flex().flex_col().gap(px(Space::SM)).child(kit::muted(SharedString::from(label), p)).child(block)
         };
         let missing = self.text("compare.detail.missing");
         let baseline = side("baseline", self.text("compare.dialog.baseline"), p.ok, p.ok_soft, &item.baseline_definition, &item.target_definition, missing.clone());
         let target = side("target", self.text("compare.dialog.target"), p.danger, p.danger_soft, &item.target_definition, &item.baseline_definition, missing);
-        let title = if item.owner.is_empty() || item.owner == item.name { format!("{} {}", item.kind, item.name) } else { format!("{} {} · {}", item.kind, item.name, item.owner) };
+        let kind = self.native(&item.kind);
+        let title = if item.owner.is_empty() || item.owner == item.name { format!("{kind} {}", item.name) } else { format!("{kind} {} · {}", item.name, item.owner) };
         let ddl_split = if stacked {
             div().id("compare-ddl-split").test_support().flex().flex_col().gap(px(Space::MD)).child(baseline).child(target)
         } else {
@@ -3321,7 +3188,7 @@ impl ComparePane {
                     .flex_col()
                     .gap(px(Space::XXS))
                     .child(div().text_size(px(TypeScale::MD)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(SharedString::from(title)))
-                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(format!("{} · {}", item.detail, self.text("compare.detail.legend"))))),
+                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(SharedString::from(format!("{} · {}", self.native(&item.detail), self.text("compare.detail.legend"))))),
             )
             .child(ddl_split);
         let can_place = self.structure_status != Status::Cancelled && !item.sql.trim().is_empty();
@@ -3331,7 +3198,7 @@ impl ComparePane {
                 .items_center()
                 .justify_between()
                 .gap(px(Space::MD))
-                .child(kit::eyebrow(SharedString::from(self.text("compare.detail.itemSql")), p))
+                .child(kit::muted(SharedString::from(self.text("compare.detail.itemSql")), p))
                 .when(can_place, |this| {
                     this.child(
                         div()
@@ -3352,32 +3219,31 @@ impl ComparePane {
 
     fn data_card(&mut self, report: &Arc<DataReport>, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
-        let m = kit::Metrics::of(cx);
         let t = |this: &Self, key: &str| SharedString::from(this.text(key));
         let can_place = report.refused.is_none() && self.data_status != Status::Cancelled && !report.script.trim().is_empty();
-        let mut card = kit::card(&p).p(px(m.card_pad())).flex().flex_col().gap(px(Space::MD)).child(
+        let mut card = div().id("compare-data-result").test_support().pt(px(Space::XL)).border_t_1().border_color(p.line).flex().flex_col().gap(px(Space::LG)).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(kit::title(t(self, "compare.dialog.dataTitle"), TypeScale::LG, &p))
+                .child(kit::title(t(self, "compare.dialog.dataTitle"), TypeScale::MD, &p))
                 .when(can_place, |this| {
-                    this.child(kit::primary_button("compare-place:data", Some(IconName::SquareTerminal), t(self, "compare.dialog.dataDisclosure"), compare_act("compare-place:data", entity)))
+                    this.child(kit::secondary_button("compare-place:data", Some(IconName::SquareTerminal), t(self, "compare.dialog.placeToQuery"), compare_act("compare-place:data", entity)))
                 }),
         );
         if let Some(refused) = &report.refused {
-            return card.child(note_banner(IconName::Ban, refused.clone(), p.warn, p.warn_soft)).into_any_element();
+            return card.child(note_banner(kit::BannerTone::Warn, IconName::Ban, self.native(refused), &p)).into_any_element();
         }
         if report.incomplete || self.data_status == Status::Incomplete {
-            card = card.child(note_banner(IconName::TriangleAlert, self.text("compare.dialog.dataScriptIncomplete"), p.warn, p.warn_soft));
+            card = card.child(note_banner(kit::BannerTone::Warn, IconName::TriangleAlert, self.text("compare.dialog.dataScriptIncomplete"), &p));
         }
         let changed_rows: usize = report.tables.iter().map(|table| table.inserts + table.updates + table.deletes).sum();
         if changed_rows == 0 && report.tables.iter().all(|table| table.skipped.is_none() && table.rejected == 0) {
-            card = card.child(note_banner(IconName::Check, self.text("compare.data.noDiff"), p.ok, p.ok_soft));
+            card = card.child(note_banner(kit::BannerTone::Success, IconName::Check, self.text("compare.data.noDiff"), &p));
         } else {
             card = card.child(kit::muted(t(self, "compare.data.drillHint"), &p));
         }
-        let mut list = kit::sunken(&p).id("compare-data-tables").p(px(Space::XS)).flex().flex_col().gap(px(ONE_PX));
+        let mut list = div().id("compare-data-tables").flex().flex_col().border_t_1().border_color(p.line);
         for table in &report.tables {
             let id = format!("compare-data-table:{}", table.table);
             let open = self.data_table.as_deref() == Some(table.table.as_str());
@@ -3387,7 +3253,7 @@ impl ComparePane {
             );
             let mut info = div().flex_1().min_w_0().flex().flex_col().gap(px(ONE_PX)).child(div().truncate().font_weight(gpui_kit::FontWeight::MEDIUM).child(SharedString::from(table.table.clone())));
             let sub = if let Some(reason) = &table.skipped {
-                reason.clone()
+                self.native(reason)
             } else if !table.key.is_empty() {
                 fill(&self.text("compare.data.keyColumns"), &[("{columns}", &table.key.join(", "))])
             } else {
@@ -3418,7 +3284,8 @@ impl ComparePane {
                 .flex()
                 .items_center()
                 .gap(px(Space::MD))
-                .rounded(px(Radius::CONTROL))
+                .border_b_1()
+                .border_color(p.line_soft)
                 .text_size(px(TypeScale::SM))
                 .when(open, |this| this.bg(p.accent_soft))
                 .when(!open, |this| this.hover(|style| style.bg(p.hover)))
@@ -3433,18 +3300,15 @@ impl ComparePane {
         }
         card = card.child(list);
         for note in &report.notes {
-            card = card.child(kit::muted(SharedString::from(note.clone()), &p));
+            card = card.child(kit::muted(SharedString::from(self.native(note)), &p));
         }
         if self.data_status != Status::Cancelled && !report.script.trim().is_empty() {
             card = card.child(
                 div()
-                    .pt(px(Space::SM))
-                    .border_t_1()
-                    .border_color(p.line_soft)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(kit::eyebrow(t(self, "compare.dialog.dataScript"), &p))
+                    .child(kit::title(t(self, "compare.dialog.dataScript"), TypeScale::MD, &p))
                     .child(kit::tool_button("compare-copy:data", Some(IconName::Copy), t(self, "compare.script.copy"), compare_act("compare-copy:data", entity))),
             );
             card = card.child(self.script_view("compare-data-script", &report.script, window, cx, &p));
@@ -3459,7 +3323,7 @@ impl ComparePane {
         let shown = report.diffs.iter().filter(|diff| diff.table == table && diff.action != "skipped").count();
         if shown == 0 {
             self.rows_table = None;
-            let reason = report.tables.iter().find(|item| item.table == table).and_then(|item| item.skipped.clone()).unwrap_or_else(|| self.text("compare.data.same"));
+            let reason = report.tables.iter().find(|item| item.table == table).and_then(|item| item.skipped.as_deref().map(|text| self.native(text))).unwrap_or_else(|| self.text("compare.data.same"));
             return block.child(kit::muted(SharedString::from(reason), p)).into_any_element();
         }
         let stamp = {
@@ -3492,11 +3356,17 @@ impl ComparePane {
         };
         let m = kit::Metrics::of(cx);
         let visible = data_row_count(report, table, DATA_ROWS_SHOWN).clamp(1, 14) as f32;
-        let mut block = block.child(div().id("compare-data-rows-table").test_support().h(px((visible + 1.) * m.row_h + Space::SM)).child(entity));
+        let mut block = block.child(div().id("compare-data-rows-table").test_support().h(px((visible + 1.) * m.grid_row_h() + kit::SCROLLBAR_GUTTER)).child(entity));
         if shown > DATA_ROWS_SHOWN {
             block = block.child(kit::muted(SharedString::from(fill(&self.text("compare.data.truncated"), &[("{count}", &DATA_ROWS_SHOWN.to_string())])), p));
         }
         block.into_any_element()
+    }
+
+    /// 连接清单已经读完，且这些连接都在里面（场景等真实数据用）。
+    #[cfg(test)]
+    pub(crate) fn has_choices(&self, ids: &[&str]) -> bool {
+        !self.choices_loading && ids.iter().all(|id| self.choices.iter().any(|choice| choice.id == *id))
     }
 
     /// 下钻表格（测试取选区与复制文本用）。
@@ -3564,40 +3434,6 @@ fn compare_act(id: impl Into<String>, entity: &Entity<ComparePane>) -> impl Fn(&
     }
 }
 
-/// 凹陷选择列表里的一行：未选中时不画第二圈方框，选中时以柔和强调底 + 右侧勾标清晰表达。
-fn list_choice(
-    id: SharedString,
-    label: SharedString,
-    text: SharedString,
-    selected: bool,
-    icon: IconName,
-    p: &Palette,
-    m: kit::Metrics,
-) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
-    kit::interactive_states(div().id(id), p, false)
-        .test_support()
-        .flex_none()
-        .role(gpui_kit::Role::Button)
-        .aria_label(label)
-        .aria_selected(selected)
-        .h(px(m.tree_row_h + LIST_CHOICE_EXTRA_H))
-        .px(px(Space::MD))
-        .flex()
-        .items_center()
-        .gap(px(Space::SM))
-        .rounded(px(Radius::CONTROL))
-        .text_size(px(TypeScale::SM))
-        .when(selected, |this| {
-            this.bg(p.accent_soft)
-                .text_color(p.accent_text)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-        })
-        .when(!selected, |this| this.text_color(p.text).hover(|style| style.bg(p.hover)))
-        .child(kit::icon(icon, kit::IconSize::INLINE, if selected { p.accent_text } else { p.text_faint }))
-        .child(div().flex_1().min_w_0().truncate().child(text))
-        .when(selected, |this| this.child(kit::icon(IconName::Check, kit::IconSize::INLINE, p.accent_text)))
-}
-
 /// 可选中的小块：显示文字与无障碍名称分开，测试按名称找。
 fn chip(id: SharedString, label: SharedString, text: SharedString, selected: bool, icon: Option<IconName>, p: &Palette, m: kit::Metrics) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
     kit::interactive_states(div().id(id), p, false)
@@ -3619,37 +3455,8 @@ fn chip(id: SharedString, label: SharedString, text: SharedString, selected: boo
         .child(text)
 }
 
-fn summary_pill(mark: &'static str, value: usize, label: String, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> AnyElement {
-    div()
-        .flex_none()
-        .px(px(Space::MD))
-        .py(px(Space::XS))
-        .rounded(px(Radius::TAG))
-        .bg(bg)
-        .text_color(fg)
-        .flex()
-        .items_center()
-        .gap(px(Space::XS))
-        .text_size(px(TypeScale::XS))
-        .child(div().font_weight(gpui_kit::FontWeight::BOLD).font_features(kit::tabular_figures()).child(SharedString::from(format!("{mark}{value}"))))
-        .child(SharedString::from(label))
-        .into_any_element()
-}
-
-fn note_banner(icon: IconName, text: String, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> AnyElement {
-    div()
-        .px(px(Space::LG))
-        .py(px(Space::MD))
-        .flex()
-        .items_center()
-        .gap(px(Space::MD))
-        .rounded(px(Radius::PANEL))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(TypeScale::SM))
-        .child(kit::icon(icon, kit::IconSize::CONTROL, fg))
-        .child(div().flex_1().min_w_0().child(SharedString::from(text)))
-        .into_any_element()
+fn note_banner(tone: kit::BannerTone, icon: IconName, text: String, p: &Palette) -> AnyElement {
+    kit::banner(tone, icon, text, None, p).into_any_element()
 }
 
 #[cfg(test)]
@@ -4291,8 +4098,8 @@ mod workbench {
         );
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("compare-baseline:base").label(), Some("基准 基准"));
-            assert_eq!(window.find("compare-target:other").label(), Some("对照 对照"));
+            assert_eq!(window.find("compare-connection:baseline-field").label(), Some("基准 连接 选择连接"));
+            assert_eq!(window.find("compare-connection:target-field").label(), Some("对照 连接 选择连接"));
             window.click("compare-structure", cx);
             view.update(cx, |view, cx| {
                 let text = view.compare_text(cx);
@@ -4300,15 +4107,22 @@ mod workbench {
                 assert!(!text.contains("CREATE TABLE"), "{text}");
                 assert!(!view.compare_structure_ready(cx), "{text}");
             });
-            window.click("compare-baseline:base", cx);
+            // 只用键盘选连接：回车打开菜单，方向键移动，回车选中，焦点回到按钮。
+            window.click("compare-connection:baseline", cx);
             window.render_frame(cx);
-            assert_eq!(window.find("compare-database:baseline:main").label(), Some("基准 数据库 main"));
-            assert_eq!(window.find("compare-database:baseline:extra").label(), Some("基准 数据库 extra"));
-            window.click("compare-database:baseline:main", cx);
-            window.click("compare-target:other", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
             window.render_frame(cx);
-            assert_eq!(window.find("compare-database:target:main").label(), Some("对照 数据库 main"));
-            window.click("compare-database:target:main", cx);
+            assert_eq!(window.find("compare-connection:baseline-field").label(), Some("基准 连接 基准"));
+            view.update(cx, |view, cx| view.perform("compare-database:baseline:main", cx));
+            window.render_frame(cx);
+            assert_eq!(window.find("compare-database:baseline-field").label(), Some("基准 数据库 main"));
+            view.update(cx, |view, cx| {
+                view.perform("compare-target:other", cx);
+                view.perform("compare-database:target:main", cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("compare-database:target-field").label(), Some("对照 数据库 main"));
             view.update(cx, |view, cx| {
                 let text = view.compare_text(cx);
                 assert!(text.contains("数据库 main"), "{text}");
@@ -4460,11 +4274,10 @@ mod workbench {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("compare-baseline:left").label(), Some("基准 左"));
-            assert_eq!(window.find("compare-target:right").label(), Some("对照 右"));
-            assert_eq!(window.find("compare-database:baseline:warehouse").label(), Some("基准 数据库 warehouse"));
-            assert_eq!(window.find("compare-schema:baseline:public").label(), Some("基准 选择 schema public"));
-            assert_eq!(window.find("compare-schema:baseline:analytics").label(), Some("基准 选择 schema analytics"));
+            assert_eq!(window.find("compare-connection:baseline-field").label(), Some("基准 连接 左"));
+            assert_eq!(window.find("compare-connection:target-field").label(), Some("对照 连接 右"));
+            assert_eq!(window.find("compare-database:baseline-field").label(), Some("基准 数据库 app"));
+            assert_eq!(window.find("compare-schema:baseline-field").label(), Some("基准 schema 选择 schema"));
             let manual = window.find("compare-schema-input:target");
             assert_eq!(manual.role(), Some(gpui_kit::Role::TextInput));
             assert!(manual.label().unwrap_or("").contains("读取 schema 失败：权限不足"), "{:?}", manual.label());
@@ -4478,8 +4291,10 @@ mod workbench {
                 assert!(pane.refuse_local().is_some_and(|message| message.contains("不生成脚本")), "{text}");
                 assert!(!pane.structure_ready());
             });
-            window.click("compare-baseline:left", cx);
-            window.click("compare-target:right", cx);
+            view.update(cx, |pane, cx| {
+                pane.command("compare-baseline:left", cx);
+                pane.command("compare-target:right", cx);
+            });
             window.click("compare-key:orders|uk_email", cx);
             window.click("compare-toggle:orders", cx);
             view.update(cx, |pane, _| {
@@ -4490,7 +4305,7 @@ mod workbench {
                 assert!(pane.structure.as_ref().is_some_and(|report| report.script.is_empty()));
             });
             // 切 schema 后旧结构差异、选中表与待放入脚本都必须失效。
-            window.click("compare-schema:baseline:public", cx);
+            view.update(cx, |pane, cx| pane.command("compare-schema:baseline:public", cx));
             window.click("compare-schema-input:target", cx);
             window.input("dbo", cx);
             window.press("enter", cx);
@@ -4501,7 +4316,7 @@ mod workbench {
                 assert!(!text.contains("chosen orders"), "切 schema 后旧选择必须清掉：{text}");
                 assert!(pane.structure.is_none(), "切 schema 后旧结构差异必须清掉：{text}");
             });
-            window.click("compare-database:baseline:warehouse", cx);
+            view.update(cx, |pane, cx| pane.command("compare-database:baseline:warehouse", cx));
             view.update(cx, |pane, _| {
                 let text = pane.lines().join("\n");
                 assert!(text.contains("数据库 warehouse"), "{text}");
@@ -4554,9 +4369,8 @@ mod workbench {
                     .update_window(window, |_, window, cx| {
                         window.render_frame(cx);
                         (
-                            // 两侧都取同一个候选连接：同一行，竖向/横向位置才有可比性。
-                            window.find("compare-baseline:left").bounds(),
-                            window.find("compare-target:left").bounds(),
+                            window.find("compare-connection:baseline-field").bounds(),
+                            window.find("compare-connection:target-field").bounds(),
                             window.find("compare-side:baseline").bounds(),
                             window.find("compare-side:target").bounds(),
                         )
@@ -4592,11 +4406,11 @@ mod workbench {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("empty-state").is_some(), "初始指导要是统一空态");
-            let guide = window.find("compare-guide-start");
-            assert_eq!(guide.label(), Some("对比结构"), "空态主操作就在块内");
-            assert!(guide.bounds().origin.x + guide.bounds().size.width <= px(640.) + px(1.), "主操作不能被裁出窗口");
+            let start = window.find("compare-structure");
+            assert_eq!(start.label(), Some("对比结构"), "主操作只有页头这一个");
+            assert!(start.bounds().origin.x + start.bounds().size.width <= px(640.) + px(1.), "主操作不能被裁出窗口");
             // 主操作就是比较入口：没有选两侧时给出门禁原因，而不是空白。
-            window.click("compare-guide-start", cx);
+            window.click("compare-structure", cx);
             window.render_frame(cx);
             assert!(window.try_find("empty-state").is_none(), "触发比较后不该还画初始指导");
             view.update(cx, |pane, _| {
@@ -4604,8 +4418,12 @@ mod workbench {
                 assert!(text.contains("请选择已打开的基准和对照"), "{text}");
             });
             // 窄窗口里两侧选择与交换仍可达。
-            window.click("compare-baseline:left", cx);
-            window.click("compare-target:right", cx);
+            assert!(window.find("compare-connection:baseline-field").visible() && window.find("compare-connection:target-field").visible());
+            view.update(cx, |pane, cx| {
+                pane.command("compare-baseline:left", cx);
+                pane.command("compare-target:right", cx);
+            });
+            window.render_frame(cx);
             view.update(cx, |pane, _| assert_eq!(pane.sides(), ("left".to_owned(), "right".to_owned())));
             window.click("compare-swap", cx);
             view.update(cx, |pane, _| assert_eq!(pane.sides(), ("right".to_owned(), "left".to_owned()), "窄窗口交换仍生效"));
@@ -4746,7 +4564,7 @@ mod workbench {
         );
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("compare-table-pair").is_some());
+            assert!(window.try_find("compare-table-pair:baseline").is_some() && window.try_find("compare-table-pair:target").is_some());
             window.click("compare-structure", cx);
         })
         .unwrap();

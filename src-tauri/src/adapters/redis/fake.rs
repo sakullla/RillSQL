@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// 一条落了地的命令。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +29,18 @@ struct State {
     cluster: Option<u16>,
     /// 收到这个命令时不执行，回这句错误，只回一次。
     reject: Option<(String, String)>,
+    /// 这个命令执行之后先扣住回执，等用例放行。
+    hold: Option<String>,
+    /// 正扣着的回执数。
+    holding: usize,
+    /// 还没有断开的连接。
+    open: HashSet<usize>,
 }
 
 #[derive(Clone)]
 pub(crate) struct FakeRedis {
     state: Arc<Mutex<State>>,
+    released: Arc<Condvar>,
     pub port: u16,
 }
 
@@ -51,26 +58,30 @@ impl FakeRedis {
         let state = Arc::new(Mutex::new(state));
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
         let port = listener.local_addr().expect("address").port();
-        let shared = Arc::clone(&state);
+        let released = Arc::new(Condvar::new());
+        let shared = (Arc::clone(&state), Arc::clone(&released));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let state = Arc::clone(&shared);
+                let (state, released) = shared.clone();
                 let id = {
                     let mut state = state.lock().unwrap();
                     if state.refuse {
                         continue;
                     }
                     state.conns += 1;
+                    let id = state.conns;
+                    state.open.insert(id);
                     state.live.push(stream.try_clone().expect("clone"));
                     state.conns
                 };
                 std::thread::spawn(move || {
                     // 客户端断开时读写会报错，这个连接到此结束。
-                    let _ = serve(id, stream, &state);
+                    let _ = serve(id, stream, &state, &released);
+                    state.lock().unwrap().open.remove(&id);
                 });
             }
         });
-        Self { state, port }
+        Self { state, released, port }
     }
 
     pub fn ran(&self) -> Vec<Ran> {
@@ -93,6 +104,26 @@ impl FakeRedis {
     /// 建过多少条网络连接。
     pub fn conns(&self) -> usize {
         self.state.lock().unwrap().conns
+    }
+
+    /// 执行这个命令，但先不给回执，直到 [`Self::release`]。
+    pub fn hold(&self, word: &str) {
+        self.state.lock().unwrap().hold = Some(word.to_owned());
+    }
+
+    /// 已经执行、回执还扣着的命令数。
+    pub fn holding(&self) -> usize {
+        self.state.lock().unwrap().holding
+    }
+
+    pub fn release(&self) {
+        self.state.lock().unwrap().hold = None;
+        self.released.notify_all();
+    }
+
+    /// 还没有断开的连接数。
+    pub fn open_conns(&self) -> usize {
+        self.state.lock().unwrap().open.len()
     }
 
     pub fn deny(&self, db: u8) {
@@ -151,7 +182,7 @@ fn bulk(text: &str) -> String {
 
 const TRANSACTION_WORDS: [&str; 5] = ["MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH"];
 
-fn serve(id: usize, stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
+fn serve(id: usize, stream: TcpStream, state: &Mutex<State>, released: &Condvar) -> std::io::Result<()> {
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut db = 0u8;
@@ -224,6 +255,13 @@ fn serve(id: usize, stream: TcpStream, state: &Mutex<State>) -> std::io::Result<
         if dropped {
             return out.shutdown(std::net::Shutdown::Both);
         }
+        let mut held = state.lock().unwrap();
+        if held.hold.as_deref() == Some(word.as_str()) {
+            held.holding += 1;
+            held = released.wait_while(held, |state| state.hold.as_deref() == Some(word.as_str())).unwrap();
+            held.holding -= 1;
+        }
+        drop(held);
         out.write_all(reply.as_bytes())?;
     }
 }

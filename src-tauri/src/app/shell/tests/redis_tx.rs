@@ -666,6 +666,169 @@ fn a_sent_exec_cannot_be_discarded(cx: &mut gpui_kit::TestAppContext) {
     bench.done(cx);
 }
 
+impl Bench {
+    /// 发出一条命令，停在服务器已经执行、回执还没回来的时候。
+    fn send_held(&self, cx: &mut Cx, line: &str) {
+        let fake = self.fake.as_ref().unwrap();
+        let word = line.split(' ').next().unwrap();
+        fake.hold(word);
+        let line = line.replace('@', &format!("{{{}}}:", self.prefix));
+        cx.update(|cx| self.tabs[0].1.update(cx, |pane, cx| {
+            pane.set_command(&line);
+            pane.command("redis-exec", cx);
+            if pane.confirm_open() {
+                pane.command("redis-confirm", cx);
+            }
+        }));
+        self.two.wait(cx, &format!("{word} 没有发出"), |_, _| fake.holding() == 1);
+    }
+}
+
+/// MULTI、WATCH 的回执回来之前标签已经关掉（或连接已经断开）：不登记，也不在服务器上留下连接。
+#[gpui_kit::test]
+fn a_transaction_opened_too_late_is_dropped(cx: &mut gpui_kit::TestAppContext) {
+    for word in ["MULTI", "WATCH @alpha"] {
+        for closing in [true, false] {
+            let cx = &mut cx.new_app();
+            let bench = bench(cx, false, false, Layout::SameDb);
+            let fake = bench.fake.clone().unwrap();
+            bench.go(cx, 0);
+            let before = fake.open_conns();
+            bench.send_held(cx, word);
+            assert_eq!(fake.open_conns(), before + 1, "{word}: 事务用单独的连接");
+            if closing {
+                bench.two.perform(cx, "close-tab");
+                assert!(!bench.tab_open(cx, 0) && bench.guard(cx).is_none(), "{word}: 还没有东西可丢，直接关掉");
+            } else {
+                bench.services.connections.disconnect("cache");
+            }
+            fake.release();
+            bench.two.wait(cx, &format!("{word} 关标签={closing}: 事务连接没有放掉"), |_, _| fake.open_conns() <= if closing { before } else { 0 });
+            assert_eq!(bench.services.connections.redis_transactions().open(), Vec::new(), "{word} 关标签={closing}");
+            bench.done(cx);
+        }
+    }
+}
+
+/// 命令还在做发送前的检查，标签就关掉了：不发 MULTI、WATCH。
+#[gpui_kit::test]
+fn a_closed_tab_cannot_open_a_transaction(cx: &mut gpui_kit::TestAppContext) {
+    let bench = bench(cx, false, false, Layout::SameDb);
+    let fake = bench.fake.clone().unwrap();
+    bench.go(cx, 0);
+    let owner = cx.update(|cx| bench.tabs[0].1.read(cx).item().to_owned());
+    bench.two.perform(cx, "close-tab");
+    assert!(!bench.tab_open(cx, 0));
+    for (word, args) in [("MULTI", vec![]), ("WATCH", vec![bench.key("alpha")])] {
+        let (services, owner) = (Arc::clone(&bench.services), owner.clone());
+        let sent = block(async move { app_redis::exec(&services.connections, "cache", &owner, 3, word.into(), args, true).await });
+        assert!(sent.unwrap_err().message().contains("标签已关闭"), "{word}");
+        assert!(fake.dbs_of(word).is_empty(), "{word}");
+    }
+    assert_eq!(bench.services.connections.redis_transactions().open(), Vec::new());
+    bench.done(cx);
+}
+
+/// EXEC 已经发出时会话被判断开：结果待定，不能说没有执行，也不能确认作废；以最终回执为准。
+#[gpui_kit::test]
+fn a_sent_exec_stays_pending_when_the_session_drops(cx: &mut gpui_kit::TestAppContext) {
+    for receipt in [true, false] {
+        let cx = &mut cx.new_app();
+        let bench = bench(cx, false, false, Layout::SameDb);
+        let fake = bench.fake.clone().unwrap();
+        bench.begin(cx);
+        bench.send_held(cx, "EXEC");
+        bench.services.connections.disconnect("cache");
+        assert_eq!(bench.tx(cx, 0).map(|tx| (tx.executing, tx.lost)), Some((true, false)));
+        for id in ["redis-tx-ack", "redis-tx-exec", "redis-tx-discard"] {
+            assert!(!bench.shows(cx, id), "{id}: 等结果时没有可以做的");
+        }
+        cx.update(|cx| bench.tabs[0].1.update(cx, |pane, cx| pane.command("redis-tx-ack", cx)));
+        assert!(bench.tx(cx, 0).is_some(), "不能确认作废");
+        let text = cx.update_window(bench.two.window, |_, window, _| window.find("redis-transaction").label().unwrap_or_default().to_string()).unwrap();
+        assert!(text.contains("EXEC 已发出") && !text.contains("没有执行"), "{text}");
+        if !receipt {
+            fake.cut();
+        }
+        fake.release();
+        idle(cx, &bench.two, &bench.tabs[0].1);
+        assert_eq!(bench.tx(cx, 0), None);
+        assert_eq!(bench.unverified(cx, 0), !receipt);
+        assert_eq!(bench.last(cx, 0).contains("OK"), receipt, "{}", bench.last(cx, 0));
+        assert_eq!(fake.value(bench.tabs[0].2, &bench.key("alpha")).as_deref(), Some("mine"));
+        assert_eq!(fake.dbs_of("EXEC").len(), 1, "不重发");
+        bench.done(cx);
+    }
+}
+
+/// 集群里的阻塞命令走键所在节点的单独连接：等待期间别的命令照常返回。
+#[gpui_kit::test]
+fn a_blocking_command_on_a_cluster_waits_alone(cx: &mut gpui_kit::TestAppContext) {
+    for line in ["BLPOP @list 0", "BLMOVE @list @other LEFT RIGHT 0", "BLMPOP 0 1 @list LEFT", "XREAD BLOCK 0 STREAMS @stream 0", "XREADGROUP GROUP streams me BLOCK 0 STREAMS @stream >"] {
+        let cx = &mut cx.new_app();
+        let bench = bench(cx, false, true, Layout::SameDb);
+        let fake = bench.fake.clone().unwrap();
+        let word = line.split(' ').next().unwrap();
+        bench.send_held(cx, line);
+        // 共用连接被占住的话，这里一直等不到。
+        assert_eq!(bench.value(1, "alpha").as_deref(), Some("old"), "{line}");
+        let ran = fake.ran();
+        let conn = |word: &str| ran.iter().rev().find(|ran| ran.args[0] == word).unwrap().conn;
+        assert_ne!(conn(word), conn("GET"), "{line}");
+        fake.release();
+        idle(cx, &bench.two, &bench.tabs[0].1);
+        assert!(bench.last(cx, 0).contains("OK"), "{line}: {}", bench.last(cx, 0));
+        assert_eq!(fake.dbs_of(word).len(), 1, "{line}: 只发一次");
+
+        // 槽搬走时服务器没有执行：按它给的地址再发。
+        fake.forget();
+        fake.reject_once(word, &format!("MOVED 1 127.0.0.1:{}", fake.port));
+        let reply = bench.console(cx, 0, line);
+        assert!(reply.contains("OK"), "{line}: {reply}");
+        assert_eq!(fake.dbs_of(word).len(), 1, "{line}");
+
+        // 断线：可能已经取走，结果未知，不重发。
+        fake.forget();
+        fake.drop_on(word);
+        bench.console(cx, 0, line);
+        assert!(bench.unverified(cx, 0), "{line}");
+        assert_eq!(fake.dbs_of(word).len(), 1, "{line}: 不重发");
+        bench.done(cx);
+    }
+}
+
+/// 真实集群：一个标签阻塞着，另一个标签读写同一个节点上的键照常完成，写入正好把它唤醒。
+#[gpui_kit::test]
+#[ignore = "requires the Redis Cluster development fixture"]
+fn live_a_blocking_command_on_a_cluster_waits_alone(cx: &mut gpui_kit::TestAppContext) {
+    let _one = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bench = bench(cx, true, true, Layout::SameDb);
+    let gamma = bench.key("gamma");
+    let (services, key) = (Arc::clone(&bench.services), gamma.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::app::views::grid::runtime_for_views().spawn(async move {
+        let _ = tx.send(app_redis::exec(&services.connections, "cache", "a#1", 0, "BLPOP".into(), vec![key, "0".into()], true).await);
+    });
+    // 等它真的在服务器上阻塞住。
+    let blocked = || {
+        let services = Arc::clone(&bench.services);
+        let clients = block(async move { app_redis::clients(&services.connections, "cache", String::new()).await }).expect("CLIENT LIST");
+        clients.iter().any(|client| client.cmd == "blpop")
+    };
+    let started = std::time::Instant::now();
+    while !blocked() {
+        assert!(started.elapsed().as_secs() < 20, "BLPOP 没有发出");
+        std::thread::yield_now();
+    }
+    assert_eq!(bench.value(1, "alpha").as_deref(), Some("old"));
+    assert!(rx.try_recv().is_err(), "BLPOP 还在等");
+    bench.server(0, &format!("RPUSH {gamma} job")).unwrap();
+    let reply = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("没有被唤醒").unwrap().reply;
+    assert!(format!("{reply:?}").contains("job"), "{reply:?}");
+    assert_eq!(bench.server(0, &format!("LLEN {gamma}")).unwrap().reply.int, Some(0), "只取一次");
+    bench.done(cx);
+}
+
 /// 从旁边切断一个服务的全部连接。真实服务上只切断它开始之后新出现的客户端，不碰别人的。
 struct Cutter {
     fake: Option<FakeRedis>,

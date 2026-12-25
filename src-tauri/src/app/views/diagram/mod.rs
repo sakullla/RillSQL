@@ -18,6 +18,8 @@ use crate::application::AppServices;
 use crate::diagram::{Diagram, DiagramEdge, DiagramTable};
 use crate::i18n::{self, Locale};
 
+/// 工具与标题同一行所需的最小宽度；窄于它时工具单独一行，标题与统计都读得完整。
+const TOOLS_INLINE_MIN_W: f32 = 880.;
 const ZOOM_MIN: f32 = 0.4;
 const ZOOM_MAX: f32 = 2.0;
 
@@ -96,6 +98,8 @@ pub struct DiagramPane {
     /// 画板在窗口里的位置与大小：滚轮按指针缩放、适应视口都按它算。
     board: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     search_input: Option<EntityInput>,
+    /// 用户关掉了画布上的操作提示：本次运行里不再出现。
+    hint_closed: bool,
 }
 
 struct EntityInput {
@@ -143,6 +147,7 @@ impl DiagramPane {
             content_y0: 0.,
             board: std::rc::Rc::new(std::cell::Cell::new(gpui_kit::Bounds::default())),
             search_input: None,
+            hint_closed: false,
         }
     }
 
@@ -1340,7 +1345,6 @@ mod tests {
         cx.update(gpui_kit::init);
         let (window, pane) = open_diagram_window(cx, width);
         let fill = |cx: &mut TestAppContext, state: &str| cx.update(|cx| fill_state(&pane, state, cx));
-        let narrow = width < kit::NARROW_PAGE_WIDTH;
         for (dark, density) in [(false, "compact"), (false, "standard"), (true, "compact"), (true, "standard")] {
             cx.update(|cx| {
                 kit::apply_theme(dark, cx);
@@ -1356,7 +1360,7 @@ mod tests {
             cx.update_window(window, |_, window, cx| {
                 assert!(window.try_find("diagram-card:orders").is_some(), "{tag}：缺少订单卡片");
                 assert!(window.try_find("diagram-card:customers").is_some(), "{tag}：缺少客户卡片");
-                assert_eq!(window.try_find("diagram-tools").is_some(), narrow, "{tag}：只在窄宽换第二行工具条");
+                assert_eq!(window.try_find("diagram-tools").is_some(), width < TOOLS_INLINE_MIN_W, "{tag}：放不下时换第二行工具条");
                 window.click("diagram-zoom-in", cx);
                 window.render_frame(cx);
             })
@@ -1820,20 +1824,13 @@ impl Render for DiagramPane {
         let highlight = self.highlight.clone();
         let zoom = self.zoom;
         let mono = cx.theme().mono_font_family.clone();
-        // 标题写全范围：连接 / 库（.模式），不只是一个连接名。
+        // 连接在顶部目标行；这里写图的范围：库（.模式）。
         let scope = match (self.database.is_empty(), self.schema.is_empty()) {
             (false, false) => format!("{}.{}", self.database, self.schema),
             (false, true) => self.database.clone(),
             (true, false) => self.schema.clone(),
             (true, true) => String::new(),
         };
-        let title = SharedString::from(if self.label.is_empty() {
-            i18n::text(locale, "catalog.tree.diagram")
-        } else if scope.is_empty() || self.label.ends_with(&scope) {
-            self.label.clone()
-        } else {
-            format!("{} / {scope}", self.label)
-        });
         let viewport_w = window.viewport_size().width.as_f32();
         let pad_metrics = metrics.for_viewport(viewport_w);
         let narrow = viewport_w < kit::NARROW_PAGE_WIDTH;
@@ -1881,17 +1878,16 @@ impl Render for DiagramPane {
             });
             let back = {
                 let entity = entity.clone();
-                kit::tool_button("diagram-back", Some(IconName::ArrowLeft), t("compare.back"), move |_, _, cx| {
+                kit::icon_button("diagram-back", IconName::ArrowLeft, t("compare.back"), move |_, _, cx| {
                     entity.update(cx, |pane, cx| pane.command("diagram-back", cx))
                 })
             };
             // 搜索框后面跟着命中计数与上一处/下一处；Enter / Shift+Enter 等价。
             let mut search_box = div().min_w_0().flex().items_center().gap(px(Space::XS));
-            search_box = if narrow { search_box.flex_1().min_w(px(0.)) } else { search_box.flex_shrink(1.) };
-            let input = kit::text_input("diagram-search", &search, t("diagram.search"))
+                        let input = kit::text_input("diagram-search", &search, t("diagram.search"))
                 .prefix(kit::input_prefix(IconName::Search, 13., p.text_faint))
                 .cleanable(true);
-            search_box = search_box.child(if narrow { div().flex_1().min_w(px(0.)).child(input) } else { div().min_w(px(kit::ControlSize::FORM_MIN_W)).max_w(px(220.)).flex_shrink(1.).child(input) });
+            search_box = search_box.child(div().w(px(kit::ControlSize::FORM_MIN_W)).flex_shrink(1.).child(input));
             if searching && match_count > 0 {
                 let prev = {
                     let entity = entity.clone();
@@ -1924,84 +1920,44 @@ impl Render for DiagramPane {
             }
             (search_box, zoom_out, zoom_reset, zoom_in, zoom_fit, layout_reset, back)
         });
-        let stats = diagram.as_ref().map(|diagram| {
-            SharedString::from(i18n::fill(
+        let mut facts = Vec::new();
+        if !scope.is_empty() {
+            facts.push(scope);
+        }
+        if let Some(diagram) = diagram.as_ref() {
+            facts.push(i18n::fill(
                 &i18n::text(locale, "diagram.stats"),
                 &[("tables", &diagram.tables.len().to_string()), ("keys", &diagram.edges.len().to_string())],
-            ))
+            ));
+        }
+        let header = stack_frame(|| {
+            let (search_box, zoom_out, zoom_reset, zoom_in, zoom_fit, layout_reset, back) = tools;
+            let zoom_group = div().flex_none().flex().items_center().child(zoom_out).child(zoom_reset).child(zoom_in);
+            let facts = div()
+                .id("diagram-title")
+                .min_w_0()
+                .truncate()
+                .text_size(px(TypeScale::SM))
+                .text_color(p.text_muted)
+                .tooltip_text(t("diagram.readonly"))
+                .child(SharedString::from(facts.join(" · ")));
+            let mut header = kit::PageHeader::new("diagram-header", t("catalog.tree.diagram")).leading(back).badge(facts);
+            // 宽窗口里工具与标题同一行；窄窗口单独一行，搜索与缩放都不会被挤掉。
+            let toolbar = if viewport_w < TOOLS_INLINE_MIN_W {
+                let mut toolbar = kit::PageToolbar::new("diagram-tools", t("catalog.tree.diagram")).start(search_box).end(zoom_group).end(zoom_fit);
+                if let Some(button) = layout_reset {
+                    toolbar = toolbar.end(button);
+                }
+                Some(toolbar)
+            } else {
+                header = header.action(search_box).action(zoom_group).action(zoom_fit);
+                if let Some(button) = layout_reset {
+                    header = header.action(button);
+                }
+                None
+            };
+            div().flex_none().flex().flex_col().border_b_1().border_color(p.line).child(header).children(toolbar).into_any_element()
         });
-        let stats_el = stats.clone().map(|text| div().flex_none().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(text));
-        let header = if narrow {
-            stack_frame(|| {
-                let (search_box, zoom_out, zoom_reset, zoom_in, zoom_fit, layout_reset, back) = tools;
-                div()
-                    .id("diagram-header")
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .bg(p.chrome)
-                    .border_b_1()
-                    .border_color(p.line_soft)
-                    .child(
-                        div()
-                            .id("diagram-title")
-                            .tooltip_text(t("diagram.readonly"))
-                            .h(px(pad_metrics.header_h()))
-                            .px(px(layout_pad))
-                            .flex()
-                            .items_center()
-                            .gap(px(Space::MD))
-                            .child(back)
-                            .child(div().flex_1().min_w_0().truncate().child(title))
-                            .children(stats_el),
-                    )
-                    .child(
-                        div()
-                            .id("diagram-tools")
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .gap(px(Space::SM))
-                            .px(px(layout_pad))
-                            .pb(px(Space::MD))
-                            .child(search_box)
-                            .child(kit::segment_track(&p).child(zoom_out).child(zoom_reset).child(zoom_in))
-                            .child(zoom_fit)
-                            .children(layout_reset),
-                    )
-                    .into_any_element()
-            })
-        } else {
-            stack_frame(|| {
-                let (search_box, zoom_out, zoom_reset, zoom_in, zoom_fit, layout_reset, back) = tools;
-                div()
-                    .id("diagram-header")
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div().id("diagram-title").tooltip_text(t("diagram.readonly")).child(
-                            div()
-                                .h(px(pad_metrics.header_h()))
-                                .px(px(layout_pad))
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::MD))
-                                .border_b_1()
-                                .border_color(p.line_soft)
-                                .bg(p.chrome)
-                                .child(back)
-                                .child(div().flex_1().min_w_0().truncate().child(title))
-                                .children(stats_el)
-                                .child(search_box)
-                                .child(kit::segment_track(&p).child(zoom_out).child(zoom_reset).child(zoom_in))
-                                .child(zoom_fit)
-                                .children(layout_reset),
-                        ),
-                    )
-                    .into_any_element()
-            })
-        };
 
         let pane_state = self.state();
         // 没有目标时的下一步：说明 + 打开资源管理器的键位。不是错误，也不用错误色。
@@ -2018,7 +1974,7 @@ impl Render for DiagramPane {
             &p,
         )
         .into_any_element();
-        let mut body = div().id("diagram-scroll").relative().flex_1().min_h(px(0.)).overflow_hidden().bg(p.sunken).flex().flex_col();
+        let mut body = div().id("diagram-scroll").relative().flex_1().min_h(px(0.)).overflow_hidden().bg(if matches!(pane_state, PaneState::Cards) { p.chrome } else { p.surface }).flex().flex_col();
         if matches!(pane_state, PaneState::Loading) {
             body = body.child(
                 div()
@@ -2338,9 +2294,9 @@ impl Render for DiagramPane {
                     let card_bg = if p.dark { p.surface } else { p.raised };
                     let (mut border, head_bg, opacity) = match mark {
                         "hot" => (p.accent, p.accent_soft, 1.),
-                        "linked" => (p.accent, p.chrome, 1.),
-                        "dim" => (p.line_soft, p.surface, 0.45),
-                        _ => (p.line, p.chrome, 1.),
+                        "linked" => (p.accent, card_bg, 1.),
+                        "dim" => (p.line_soft, card_bg, 0.45),
+                        _ => (p.line, card_bg, 1.),
                     };
                     if is_hit || is_selected {
                         border = p.accent;
@@ -2482,7 +2438,7 @@ impl Render for DiagramPane {
                                 .when(has_body, |this| this.border_b_1().border_color(p.line_soft))
                                 .cursor_grab()
                                 .tooltip_text(SharedString::from(table.name.clone()))
-                                .child(kit::icon(IconName::Table, head_icon, p.accent))
+                                .child(kit::icon(IconName::Table, head_icon, p.text_muted))
                                 .child(
                                     div()
                                         .flex_1()
@@ -2577,22 +2533,40 @@ impl Render for DiagramPane {
             }
             body = body.child(canvas_box);
             // 画布左下角的操作提示：第一次用的人知道能拖、能滚、能右键。
-            if !narrow {
+            if !narrow && !self.hint_closed {
+                let close = {
+                    let entity = entity.clone();
+                    kit::icon_button("diagram-hint-close", IconName::X, t("diagram.hintClose"), move |_, _, cx| {
+                        entity.update(cx, |pane, cx| {
+                            pane.hint_closed = true;
+                            cx.notify();
+                        })
+                    })
+                    .xsmall()
+                };
                 body = body.child(
                     div()
                         .id("diagram-hint")
+                        .test_support()
+                        .occlude()
                         .absolute()
-                        .left(px(Space::LG))
-                        .bottom(px(Space::MD))
-                        .px(px(Space::MD))
+                        .left(px(layout_pad))
+                        .bottom(px(Space::LG))
+                        .max_w(gpui_kit::relative(0.9))
+                        .pl(px(Space::LG))
+                        .pr(px(Space::XS))
                         .py(px(Space::XS))
+                        .flex()
+                        .items_center()
+                        .gap(px(Space::SM))
                         .rounded(px(Radius::CONTROL))
-                        .bg(p.surface)
+                        .bg(p.raised)
                         .border_1()
-                        .border_color(p.line_soft)
-                        .text_size(px(TypeScale::XS))
-                        .text_color(p.text_faint)
-                        .child(t("diagram.hint")),
+                        .border_color(p.line)
+                        .text_size(px(TypeScale::SM))
+                        .text_color(p.text_muted)
+                        .child(div().min_w_0().child(t("diagram.hint")))
+                        .child(close),
                 );
             }
         } else {

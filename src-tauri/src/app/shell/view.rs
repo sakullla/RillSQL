@@ -2991,14 +2991,9 @@ impl Workbench {
         for structure in self.structure_panes() {
             let target = structure.read(cx).session.target.clone();
             let prod = (!target.connection_id.is_empty()).then(|| self.prod_for(&target));
-            let env_tags = self.model.env_tags.clone();
             structure.update(cx, |pane, cx| {
-                let mut changed = pane.remember_env_tags(env_tags);
                 if let Some(prod) = prod {
                     pane.set_prod_target(prod);
-                    changed = true;
-                }
-                if changed {
                     cx.notify();
                 }
             });

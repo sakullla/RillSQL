@@ -489,6 +489,8 @@ pub struct RedisPane {
     last_scrolled_page: Page,
     /// 新建键模态框的焦点陷阱句柄。
     new_dialog_focus: Option<gpui_kit::FocusHandle>,
+    /// 新建键、确认框关掉后把焦点还给打开前的位置。
+    dialog_return: kit::ReturnFocus,
     /// 写删确认模态框的焦点陷阱句柄。
     confirm_dialog_focus: Option<gpui_kit::FocusHandle>,
     /// 键列表的焦点（回车在新标签中打开选中的键）。
@@ -658,6 +660,7 @@ impl RedisPane {
             tab_scroll: gpui_kit::ScrollHandle::new(),
             last_scrolled_page: Page::Keys,
             new_dialog_focus: None,
+            dialog_return: kit::ReturnFocus::default(),
             confirm_dialog_focus: None,
             key_focus: None,
             reading: false,
@@ -826,6 +829,17 @@ impl RedisPane {
 
     pub fn reply(&self) -> &str {
         &self.reply
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sub_channels(&self) -> &str {
+        &self.diag.sub_input
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sub_channels(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.diag.sub_input = value.to_owned();
+        cx.notify();
     }
 
     pub fn scan_done(&self) -> bool {

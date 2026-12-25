@@ -31,6 +31,17 @@ pub fn title_key(kind: ObjectKind) -> &'static str {
     }
 }
 
+/// 删除按钮的文案：写明删的是哪类对象。
+pub fn drop_key(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Event => "objectEditor.dropEvent",
+        ObjectKind::Function => "objectEditor.dropFunction",
+        ObjectKind::Procedure => "objectEditor.dropProcedure",
+        ObjectKind::Trigger => "objectEditor.dropTrigger",
+        _ => "structure.section.danger",
+    }
+}
+
 /// 编辑器打开的目标：哪个库、哪类对象、叫什么。新建时 name 为空。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectEditorTarget {
@@ -212,6 +223,8 @@ pub struct ObjectEditorSession {
     /// 已读到的对象状态。None 表示还没打开或读失败。
     pub detail: Option<crate::catalog::objects::ObjectDetail>,
     pub detail_error: String,
+    /// 打开的是已有对象，但定义还没读到（读取中或失败）：表单不显示，也不生成任何语句。
+    pub unread: bool,
     pub plan: Option<crate::ddl::Plan>,
     pub receipt: Option<crate::ddl::Receipt>,
     pub note: String,
@@ -245,6 +258,7 @@ impl Default for ObjectEditorSession {
             verb: EditorVerb::Save,
             detail: None,
             detail_error: String::new(),
+            unread: false,
             plan: None,
             receipt: None,
             note: String::new(),
@@ -383,6 +397,19 @@ impl ObjectEditorSession {
     pub fn apply_detail(&mut self, detail: crate::catalog::objects::ObjectDetail) {
         self.detail = Some(detail);
         self.detail_error.clear();
+        self.unread = false;
+    }
+
+    /// 读回的定义主体是空的：多半是没有查看权限，不能当成真的空定义来改。
+    pub fn hollow(&self) -> bool {
+        use crate::catalog::objects::ObjectDetail;
+        let body = match &self.detail {
+            Some(ObjectDetail::Event(state)) => &state.body,
+            Some(ObjectDetail::Routine(state)) => &state.body,
+            Some(ObjectDetail::Trigger(state)) => &state.body,
+            None => return false,
+        };
+        body.trim().is_empty()
     }
 
     /// 把表单变成动作。动作名与目标名都来自这份草稿，SQL 由 ddl 计划层生成。
@@ -390,6 +417,9 @@ impl ObjectEditorSession {
         use crate::ddl::model::{Action, EventCompletion, EventDraft, EventSchedule, RoutineDraft, RoutineKind, TriggerDraft, TriggerTiming};
         if self.name.trim().is_empty() {
             return Err(crate::ddl::english::localize("缺少对象名", self.locale));
+        }
+        if self.unread || (self.verb == EditorVerb::Save && self.hollow()) {
+            return Err(i18n::text(self.locale, if self.unread { "objectEditor.unread" } else { "objectEditor.emptyHint" }));
         }
         let original = self.detail.as_ref().map(|detail| detail.name().to_owned());
         match self.kind {
@@ -889,6 +919,105 @@ mod receipt_tests {
         })
         .unwrap();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn routine(body: &str) -> crate::catalog::objects::ObjectDetail {
+        use crate::ddl::model::{ParamMode, RoutineKind, RoutineParamState, RoutineState};
+        let param = |position, name: &str| RoutineParamState { position, mode: ParamMode::In, name: name.into(), type_name: "INT".into() };
+        crate::catalog::objects::ObjectDetail::Routine(RoutineState {
+            kind: RoutineKind::Procedure,
+            name: "close_order".into(),
+            params: vec![param(1, "p_order"), param(2, "p_total")],
+            body: body.into(),
+            ..RoutineState::default()
+        })
+    }
+
+    /// 已有对象没读到定义：不显示表单，也生成不了任何语句；重新读取能再试；读到后才能编辑。
+    /// 读到空定义（多半没有权限）时同样不能保存。
+    #[gpui_kit::test]
+    fn an_unread_definition_never_becomes_an_empty_form(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt;
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(format!("rillsql-object-editor-unread-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
+        let bounds = gpui_kit::Bounds { origin: gpui_kit::Point::default(), size: gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(700.)) };
+        let options = gpui_kit::WindowOptions { window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)), ..Default::default() };
+        let (window, pane) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |_, cx| {
+                    cx.new(|cx| {
+                        let mut pane = ObjectEditorPane::new(services);
+                        pane.open_request(EditorRequest { name: "close_order".into(), ..EditorRequest::blank("conn-1", "app", "", "mysql", ObjectKind::Procedure) }, cx);
+                        pane
+                    })
+                })
+            })
+            .unwrap();
+        let shown = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(id).is_some_and(|found| found.visible())
+            })
+            .unwrap()
+        };
+        let form = ["object-editor-field-name", "object-editor-body", "object-editor-preview", "object-editor-drop"];
+        assert!(shown(cx, "object-editor-loading"));
+        assert!(form.iter().all(|id| !shown(cx, id)), "读取中不显示表单");
+        let failed = |cx: &mut gpui_kit::TestAppContext| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while cx.update(|cx| pane.read(cx).session.detail_error.is_empty()) {
+                assert!(std::time::Instant::now() < deadline, "读取没有结束");
+                cx.run_until_parked();
+            }
+        };
+        failed(cx);
+        assert!(shown(cx, "object-editor-detail-error") && shown(cx, "object-editor-retry"));
+        assert!(form.iter().all(|id| !shown(cx, id)), "读取失败不显示表单");
+        for verb in [EditorVerb::Save, EditorVerb::Drop] {
+            let refused = cx.update(|cx| pane.update(cx, |pane, _| {
+                pane.session.verb = verb;
+                pane.session.action()
+            }));
+            assert_eq!(refused.unwrap_err(), i18n::text(Locale::ZhCn, "objectEditor.unread"), "{verb:?}");
+        }
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, _| pane.session.detail_error.clear());
+            window.click("object-editor-retry", cx);
+        })
+        .unwrap();
+        failed(cx);
+
+        // 没有权限：定义是空的。能删，不能存。
+        cx.update(|cx| pane.update(cx, |pane, cx| {
+            pane.session.seed(&routine(""));
+            cx.notify();
+        }));
+        assert!(shown(cx, "object-editor-empty") && shown(cx, "object-editor-retry") && shown(cx, "object-editor-drop"));
+        assert!(!shown(cx, "object-editor-body") && !shown(cx, "object-editor-preview"));
+        cx.update(|cx| pane.update(cx, |pane, cx| {
+            pane.session.verb = EditorVerb::Save;
+            assert!(pane.session.action().is_err());
+            pane.session.seed(&routine("BEGIN END"));
+            cx.notify();
+        }));
+        assert!(form.iter().all(|id| shown(cx, id)), "读到定义后可以编辑");
+        // 删除按钮写明删的是什么；两个参数各占一行，编辑后仍是两个。
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(window.find("object-editor-drop").label(), Some("删除存储过程"));
+            window.click("object-editor-params", cx);
+            window.press("ctrl-end", cx);
+            window.input("UNSIGNED", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let params = cx.update(|cx| pane.read(cx).session.params.clone());
+        assert!(params.contains("UNSIGNED"), "{params:?}");
+        assert_eq!(params.lines().count(), 2, "{params:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

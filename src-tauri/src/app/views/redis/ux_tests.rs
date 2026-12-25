@@ -1264,3 +1264,75 @@ fn narrow_top_tabs_scroll_and_new_key_dialog_uses_modal_surface(cx: &mut gpui_ki
     assert!(cx.update(|cx| view.read(cx).new_dialog_focus.is_some()), "新建键弹窗绑定了 focus_trap 句柄");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 诊断页读取失败：没有读到过内容时整页说明原因并可重试，不画成“没有数据”；
+/// 已有内容时保留内容、上面加提示；读完确实为空才是空状态；换页不带走错误。
+#[gpui_kit::test]
+fn a_failed_diagnostic_read_is_not_drawn_as_empty(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = open(cx, 1280., |pane| {
+        pane.page = Page::Slowlog;
+        pane.diag.error = "NOPERM 没有权限".into();
+    });
+    let seen = |cx: &mut gpui_kit::TestAppContext, ids: [&'static str; 4]| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ids.map(|id| window.try_find(id).is_some())
+        })
+        .unwrap()
+    };
+    let ids = ["error-state", "redis-diag-retry", "empty-state", "redis-slowlog-rows"];
+    assert_eq!(seen(cx, ids), [true, true, false, false], "失败：说明 + 重试，没有空表");
+    cx.update(|cx| {
+        view.update(cx, |pane, cx| {
+            pane.diag.slow_loaded = true;
+            pane.diag.slowlog = vec![SlowEntry { id: 1, at: 0, micros: 1200, command: "GET a".into(), client: String::new(), client_name: String::new(), node: String::new() }];
+            cx.notify();
+        })
+    });
+    assert_eq!(seen(cx, ids), [false, true, false, true], "已有内容：保留表格，提示里可重试");
+    cx.update(|cx| {
+        view.update(cx, |pane, cx| {
+            pane.diag.error.clear();
+            pane.diag.slowlog.clear();
+            cx.notify();
+        })
+    });
+    assert_eq!(seen(cx, ids), [false, false, true, true], "读完为空才是空状态");
+    cx.update(|cx| {
+        view.update(cx, |pane, cx| {
+            pane.diag.error = "超时".into();
+            // 没有连接时换页不发读取，只看错误有没有跟过去。
+            pane.connection_id.clear();
+            pane.command("redis-page:clients", cx);
+            assert!(pane.diag.error.is_empty(), "上一页的错误不带到这一页");
+        })
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 新建键与确认框关掉后，焦点回到打开前的位置。
+#[gpui_kit::test]
+fn closing_a_dialog_returns_focus_to_where_it_was_opened(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = open(cx, 1280., |pane| {
+        pane.set_keys(vec![key("a", "string")]);
+        pane.done = true;
+        pane.selected = "a".into();
+    });
+    let frame = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    frame(cx);
+    let list = cx.update(|cx| view.read(cx).key_focus.clone()).expect("键列表焦点");
+    for (open, dialog) in [("redis-new-key", "redis-new-dialog"), ("redis-delete", "redis-confirm-target")] {
+        cx.update_window(window, |_, window, cx| window.focus(&list, cx)).unwrap();
+        cx.update(|cx| view.update(cx, |pane, cx| pane.command(open, cx)));
+        frame(cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.try_find(dialog).is_some(), "{dialog}");
+            window.press("escape", cx);
+        })
+        .unwrap();
+        frame(cx);
+        assert!(cx.update_window(window, |_, window, _| window.try_find(dialog).is_none()).unwrap(), "Esc 收起 {dialog}");
+        assert!(cx.update_window(window, |_, window, _| list.is_focused(window)).unwrap(), "{dialog} 收起后焦点回到键列表");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

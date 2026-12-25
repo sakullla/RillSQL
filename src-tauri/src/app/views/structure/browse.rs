@@ -11,7 +11,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, ScrollStrategy,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
@@ -383,48 +383,30 @@ impl StructurePane {
         (before.is_some_and(|c| c.primary), before.is_some_and(|c| c.generated))
     }
 
-    /// 已有表的字段列表：表头 + 虚拟列表 + 末尾“添加字段”。只有可见行进入元素树。
+    /// 已有表的字段列表：表头 + 虚拟列表，铺满页面，与表数据同一套行。只有可见行进入元素树。
     pub(super) fn column_browser(
         &mut self,
         visible: Vec<usize>,
         cols: BrowseColumns,
-        show_presets_in_footer: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = window;
         let p = Palette::of(cx);
-        let metrics = kit::Metrics::of(cx);
+        let metrics = self.page_metrics(cx);
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let entity = cx.entity();
         if let Some(target) = self.scroll_to_column.take() {
             if let Some(position) = visible.iter().position(|index| *index == target) {
                 self.columns_scroll.scroll_to_item(position, ScrollStrategy::Nearest);
             }
         }
-        let mut head = div()
-            .id("structure-table-head")
-            .test_support()
-            .flex()
-            .flex_none()
-            .h(px(metrics.row_h))
-            .items_center()
-            .gap(px(FieldWidths::GAP))
-            .pl(px(FieldWidths::PAD_LEFT))
-            .pr(px(FieldWidths::PAD_RIGHT))
-            .bg(p.chrome)
-            .border_b_1()
-            .border_color(p.line_soft)
-            .text_size(px(TypeScale::XS))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text_faint);
+        let (pad_left, pad_right) = FieldWidths::row_pads(metrics.page_pad);
+        let mut head = kit::table_head("structure-table-head", &metrics, &p).gap(px(FieldWidths::GAP)).pl(px(pad_left)).pr(px(pad_right));
         for (cell, width) in cols.cells() {
             let frame = cell_frame(width);
             head = head.child(match cell {
                 FieldCell::Name => frame.pl(px(NAME_INSET)).truncate().child(t("structure.field.column")),
                 FieldCell::Type => frame.truncate().child(t("structure.field.type")),
-                FieldCell::Nullable => frame.flex().justify_center().child(t("ui.structure.nullable")),
+                FieldCell::Nullable => frame.flex().justify_center().child(t("ui.structure.nullableHead")),
                 FieldCell::Default => frame.truncate().child(t("ui.structure.default")),
                 FieldCell::Comment => frame.child(div().id("structure-head-comment").test_support().truncate().child(t("structure.field.comment"))),
                 FieldCell::Actions => frame,
@@ -452,7 +434,7 @@ impl StructurePane {
             .test_support()
             .relative()
             .flex_1()
-            .min_h(px(metrics.row_h))
+            .min_h(px(metrics.grid_row_h()))
             .child(list)
             .child(kit::scrollbar_overlay("structure-columns-bar", &self.columns_scroll, kit::ScrollbarAxis::Vertical));
         let table_area: AnyElement = if self.show_all_columns {
@@ -476,53 +458,22 @@ impl StructurePane {
         } else {
             div().flex_1().min_h_0().flex().flex_col().child(head).child(body).into_any_element()
         };
-        let add_entity = entity.clone();
-        let footer_presets = show_presets_in_footer.then(|| self.templates_button(&entity));
-        let add = div()
-            .id("structure-add-column-row")
-            .test_support()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(Space::XS))
-            .h(px(metrics.row_h + Space::XS))
-            .px(px(Space::SM))
-            .border_t_1()
-            .border_color(p.line_soft)
-            .bg(p.chrome)
-            .child(kit::tool_button("structure-add-column", Some(IconName::Plus), t("structure.field.addColumn"), move |_, _, cx| {
-                add_entity.update(cx, |pane, cx| {
-                    pane.add_column();
-                    cx.notify();
-                });
-            }))
-            .children(footer_presets);
-        // 卡片高度按实际列数收口上限：字段少时紧贴末行不留大块空洞，字段多时由 flex_1 截顶并虚拟滚动。
-        let card_max_h = metrics.row_h
-            + (count.max(1) as f32) * metrics.row_h
-            + (metrics.row_h + Space::XS)
-            + if editing_issue.is_some() { metrics.row_h + Space::SM } else { 0. }
-            + if self.show_all_columns { Space::LG } else { 0. }
-            + Space::XS;
-        kit::card(&p)
-            .overflow_hidden()
+        div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .max_h(px(card_max_h))
             .child(table_area)
             .when_some(editing_issue, |this, text| {
                 this.child(
                     div()
                         .flex_none()
+                        .px(px(metrics.page_pad - Space::LG))
                         .border_t_1()
                         .border_color(p.line_soft)
-                        .bg(p.danger_soft.opacity(0.35))
                         .child(create::issue_line("structure-editing-row-issue", &text, &p)),
                 )
             })
-            .child(add)
             .into_any_element()
     }
 
@@ -534,7 +485,7 @@ impl StructurePane {
         let p = Palette::of(cx);
         let entity = cx.entity();
         if self.editing_row == Some(index) {
-            let row_h = kit::Metrics::of(cx).row_h;
+            let row_h = kit::Metrics::of(cx).grid_row_h();
             let engine = self.session.target.engine.clone();
             let mut widths = cols.widths;
             if !cols.comment {
@@ -560,7 +511,8 @@ impl StructurePane {
     ) -> AnyElement {
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let metrics = kit::Metrics::of(cx);
+        let metrics = self.page_metrics(cx);
+        let (pad_left, pad_right) = FieldWidths::row_pads(metrics.page_pad);
         let mono = cx.theme().mono_font_family.clone();
         let snapshot = self.snapshot.as_ref();
         let before = column.original.as_deref().and_then(|orig| snapshot.and_then(|snap| snap.columns.iter().find(|c| c.name == orig)));
@@ -708,7 +660,6 @@ impl StructurePane {
                             // 不撑满：主键序号、自增、索引标记紧跟在名字后面，而不是被推到列的最右边。
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
                             .tooltip_text(SharedString::from(name_tip.clone()))
                             .when(dropped, |this| this.opacity(0.5).line_through())
                             .child(SharedString::from(column.name.clone())),
@@ -802,14 +753,13 @@ impl StructurePane {
             .items_center()
             .gap(px(FieldWidths::GAP))
             .relative()
-            .h(px(metrics.row_h))
-            .pl(px(FieldWidths::PAD_LEFT))
-            .pr(px(FieldWidths::PAD_RIGHT))
+            .h(px(metrics.grid_row_h()))
+            .pl(px(pad_left))
+            .pr(px(pad_right))
             .border_b_1()
             .border_color(p.line_soft)
             .cursor_pointer()
             .text_size(px(TypeScale::SM))
-            .when(index % 2 == 1 && tint.is_none() && !is_focused, |this| this.bg(p.zebra))
             .when_some(tint, |this, tint| this.bg(tint))
             .when(is_focused, |this| this.bg(p.selection))
             .hover(|style| style.bg(p.hover))
@@ -820,7 +770,7 @@ impl StructurePane {
                 });
             })
             .context_menu(move |menu, _, _| row_menu(&menu_owner, &menu_entries, menu))
-            .when_some(bar.or_else(|| is_focused.then_some(p.accent)), |this, color| {
+            .when_some(bar, |this, color| {
                 this.child(div().absolute().left_0().top_0().bottom_0().w(px(Space::XXS + 1.)).bg(color))
             })
             .children(cells)

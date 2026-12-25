@@ -271,8 +271,6 @@ fn connection_form_metadata_keeps_the_previous_rules() {
     assert!(adapter(Engine::Mongodb).meta().password_optional("  "));
     assert!(!adapter(Engine::Mongodb).meta().password_optional("root"));
     assert!(!adapter(Engine::Mysql).meta().password_optional(""));
-    assert_eq!(super::workbench_badge_id(Workbench::Redis), "redis");
-    assert_eq!(super::workbench_badge_id(Workbench::Mongo), "mongodb");
 }
 
 #[tokio::test]

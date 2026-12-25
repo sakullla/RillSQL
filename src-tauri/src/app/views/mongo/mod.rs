@@ -7,13 +7,13 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div, px,
 };
 
 use crate::application::write_error::WriteError;
-use crate::ui::kit::{self, ControlSize, FieldSpec, Fields, Palette, Radius, Space, TypeScale};
+use crate::ui::kit::{self, FieldSpec, Fields, Palette, Radius, Space, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
 use crate::ui::read_table::cell_focus_ring;
 use crate::ui::{EditMode, FormatViewer, FormatViewerEvent, TruncationState, ViewerSpec};
@@ -31,6 +31,10 @@ const PAGE_LIMIT: u64 = 20;
 const DOC_COL_MIN: f32 = 120.;
 /// 行尾查看/复制/编辑/删除四个图标列的宽度。
 const DOC_ACTIONS_W: f32 = 124.;
+/// 左栏以外至少这么宽才放得下「文档表 + 右侧面板」；窄于它时面板盖住文档区。
+const PANEL_SPLIT_MIN_W: f32 = 760.;
+/// 右侧面板与留给文档表的最小宽度。
+const PANEL_MIN_W: f32 = 340.;
 /// 表格视图最多显示的列数；其余字段仍能在整篇文档与 JSON 树里看到。
 const DOC_COL_MAX: usize = 7;
 
@@ -70,6 +74,16 @@ enum PendingWrite {
     Replace { id_json: String, json: String },
 }
 
+/// 左栏里一份清单（库或集合）读到哪一步：空、读取中与失败各有各的说明，不混成一片空白。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ListRead {
+    #[default]
+    Pending,
+    Loading,
+    Failed(String),
+    Ready,
+}
+
 pub struct MongoPane {
     services: Arc<AppServices>,
     /// 绑着的工作项（`标签#代次`）与它打开的目标：切走再回来还是同一个就不重开。
@@ -86,7 +100,9 @@ pub struct MongoPane {
     connection_name: String,
     databases: Vec<DatabaseSummary>,
     database: String,
+    databases_read: ListRead,
     collections: Vec<CollectionSummary>,
+    collections_read: ListRead,
     collection: String,
     filter_input: String,
     applied_filter: String,
@@ -121,8 +137,6 @@ pub struct MongoPane {
     /// None 跟随窗口宽度；Some 是用户手动折叠或展开。
     nav_choice: Option<bool>,
     doc_tree: bool,
-    crumb_db: bool,
-    crumb_coll: bool,
     viewer: Option<Entity<FormatViewer>>,
     viewer_sub: Option<Subscription>,
     viewer_editable: bool,
@@ -136,7 +150,14 @@ pub struct MongoPane {
     /// 文档表的复制选区（与 `ui::read_table` 同一模型）；换页、换目标时清掉。
     doc_selection: Option<crate::ui::read_table::ReadSelection>,
     copy_menu: Option<select::CopyMenu>,
-    drawer_tall: bool,
+    /// 详情 / 编辑面板放宽。
+    panel_wide: bool,
+    /// 文档表的滚动位置：表头、行尾操作与滚动条都跟着它。
+    docs_scroll: ScrollHandle,
+    /// 关闭面板或结束确认后把焦点还给文档表。
+    refocus_docs: bool,
+    /// 刚打开编辑面板：下一帧把焦点放进编辑器。
+    focus_editor: bool,
 }
 
 impl MongoPane {
@@ -157,8 +178,10 @@ impl MongoPane {
             connection_id: String::new(),
             connection_name: String::new(),
             databases: Vec::new(),
+            databases_read: ListRead::Pending,
             database: String::new(),
             collections: Vec::new(),
+            collections_read: ListRead::Pending,
             collection: String::new(),
             filter_input: String::new(),
             applied_filter: String::new(),
@@ -189,8 +212,6 @@ impl MongoPane {
             fields: Fields::default(),
             nav_choice: None,
             doc_tree: false,
-            crumb_db: false,
-            crumb_coll: false,
             viewer: None,
             viewer_sub: None,
             viewer_editable: false,
@@ -200,7 +221,10 @@ impl MongoPane {
             focused_cell: None,
             doc_selection: None,
             copy_menu: None,
-            drawer_tall: false,
+            panel_wide: false,
+            docs_scroll: ScrollHandle::new(),
+            refocus_docs: false,
+            focus_editor: false,
         }
     }
 
@@ -381,6 +405,8 @@ impl MongoPane {
         self.connection_id.clear();
         self.connection_name.clear();
         self.databases.clear();
+        self.databases_read = ListRead::Pending;
+        self.collections_read = ListRead::Pending;
         self.database.clear();
         self.collections.clear();
         self.collection.clear();
@@ -410,8 +436,6 @@ impl MongoPane {
         self.fields = Fields::default();
         self.nav_choice = None;
         self.doc_tree = false;
-        self.crumb_db = false;
-        self.crumb_coll = false;
         self.viewer = None;
         self.viewer_sub = None;
         self.viewer_editable = false;
@@ -481,6 +505,7 @@ impl MongoPane {
                     self.focused_cell = None;
                 } else if self.view_open && !self.editor_open {
                     self.view_open = false;
+                    self.refocus_docs = true;
                 } else {
                     return false;
                 }
@@ -488,6 +513,45 @@ impl MongoPane {
             _ => return false,
         }
         true
+    }
+
+    /// 键盘移到的格子滚进可视范围：只挪看不见的那一段，鼠标点格子不走这里。
+    fn reveal_cell(&self, m: &kit::Metrics) {
+        let Some((row, column)) = self.focused_cell else { return };
+        let view = self.docs_scroll.bounds().size;
+        let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
+        if view_w <= 0. || view_h <= 0. {
+            return;
+        }
+        let columns = self.shown_columns().len().max(1) as f32;
+        let row_w = self.docs_row_min_w(m).max(view_w);
+        let pad = self.docs_pad(m);
+        let cell_w = (row_w - DOC_ACTIONS_W - pad * 2.) / columns;
+        let shift = |offset: f32, start: f32, end: f32, room: f32| {
+            if start < -offset {
+                -start
+            } else if end > room - offset {
+                room - end
+            } else {
+                offset
+            }
+        };
+        let offset = self.docs_scroll.offset();
+        let left = if column == 0 { 0. } else { pad + column as f32 * cell_w };
+        let x = shift(f32::from(offset.x), left, pad + (column + 1) as f32 * cell_w, view_w);
+        let row_h = m.grid_row_h();
+        let y = shift(f32::from(offset.y), row as f32 * row_h, (row + 1) as f32 * row_h, view_h);
+        self.docs_scroll.set_offset(gpui_kit::point(px(x.min(0.)), px(y.min(0.))));
+    }
+
+    /// 文档表的左右内边距：与上面的标题、筛选框左缘对齐。
+    fn docs_pad(&self, m: &kit::Metrics) -> f32 {
+        m.for_viewport(self.viewport_w).page_pad
+    }
+
+    /// 一行至少多宽：每列不窄于 [`DOC_COL_MIN`]，行尾给操作图标留位。
+    fn docs_row_min_w(&self, m: &kit::Metrics) -> f32 {
+        self.shown_columns().len() as f32 * DOC_COL_MIN + DOC_ACTIONS_W + self.docs_pad(m) * 2.
     }
 
     /// 标签显示到这个页面上。同一个标签、同一个目标原样留着：待确认的写入、编辑内容与执行状态都在。
@@ -559,7 +623,7 @@ impl MongoPane {
     }
 
     pub fn command(&mut self, id: &str, cx: &mut Context<Self>) {
-        let local = matches!(id, "mongo-cancel" | "mongo-nav-toggle" | "mongo-view-table" | "mongo-view-tree" | "mongo-crumb-db" | "mongo-crumb-coll");
+        let local = matches!(id, "mongo-cancel" | "mongo-nav-toggle" | "mongo-view-table" | "mongo-view-tree" | "mongo-view-close" | "mongo-editor-close" | "mongo-panel-size");
         if self.busy && !local {
             self.show_error(self.text("mongo.tab.loading"));
             cx.notify();
@@ -596,6 +660,10 @@ impl MongoPane {
             self.open_view(index);
         } else if id == "mongo-view-close" {
             self.view_open = false;
+            self.refocus_docs = true;
+        } else if id == "mongo-editor-close" {
+            self.editor_open = false;
+            self.refocus_docs = true;
         } else if let Some(index) = id.strip_prefix("mongo-copy:") {
             self.copy_doc(index, cx);
         } else if let Some(index) = id.strip_prefix("mongo-edit:") {
@@ -606,6 +674,7 @@ impl MongoPane {
             self.editor_text = "{\n  \"status\": \"active\"\n}".to_owned();
             self.editor_error.clear();
             self.editor_open = true;
+            self.focus_editor = true;
             self.note.clear();
             self.error.clear();
         } else if id == "mongo-save" {
@@ -627,24 +696,16 @@ impl MongoPane {
             self.confirm_id = None;
             self.confirm_write = None;
             self.confirm_prompt.clear();
+            self.refocus_docs = !self.editor_open;
+            self.focus_editor = self.editor_open && self.editor_mode == EditorMode::Insert;
         } else if id == "mongo-nav-toggle" {
             self.nav_choice = Some(!self.nav_collapsed(self.viewport_w));
         } else if id == "mongo-view-table" {
             self.doc_tree = false;
         } else if id == "mongo-view-tree" {
             self.doc_tree = true;
-        } else if id == "mongo-crumb-db" {
-            self.crumb_db = !self.crumb_db;
-            self.crumb_coll = false;
-        } else if id == "mongo-crumb-coll" {
-            self.crumb_coll = !self.crumb_coll;
-            self.crumb_db = false;
-        } else if let Some(index) = id.strip_prefix("mongo-crumb-db:") {
-            self.crumb_db = false;
-            self.pick_database(index, cx);
-        } else if let Some(index) = id.strip_prefix("mongo-crumb-coll:") {
-            self.crumb_coll = false;
-            self.pick_collection(index, cx);
+        } else if id == "mongo-panel-size" {
+            self.panel_wide = !self.panel_wide;
         } else if let Some(rest) = id.strip_prefix("mongo-cell:") {
             let mut parts = rest.splitn(2, ':');
             let row = parts.next().unwrap_or("");
@@ -659,6 +720,8 @@ impl MongoPane {
         let Some(database) = self.databases.get(index) else { return };
         self.database = database.name.clone();
         self.collection.clear();
+        // 旧库的集合不留在新库名下面。
+        self.collections.clear();
         self.clear_confirm();
         self.documents.clear();
         self.columns.clear();
@@ -670,6 +733,11 @@ impl MongoPane {
         let Ok(index) = index.parse::<usize>() else { return };
         let Some(collection) = self.collections.get(index) else { return };
         self.collection = collection.name.clone();
+        // 窄窗口的左栏是盖在内容上的抽屉：选好就收起，直接看到文档。
+        if self.viewport_w < kit::NARROW_PAGE_WIDTH {
+            self.nav_choice = None;
+        }
+        self.docs_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
         self.clear_confirm();
         self.skip = 0;
         self.applied_filter.clear();
@@ -682,6 +750,7 @@ impl MongoPane {
             self.show_error(self.text("mongo.tab.needConnection"));
             return;
         }
+        self.databases_read = ListRead::Loading;
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         self.spawn(cx, true, async move { crate::application::mongo::list_databases(connections.as_ref(), &connection_id).await }, Self::finish_databases);
@@ -691,12 +760,16 @@ impl MongoPane {
         match result {
             Ok(rows) => {
                 self.databases = rows;
+                self.databases_read = ListRead::Ready;
                 self.error.clear();
                 if !self.database.is_empty() {
                     self.load_collections(cx);
                 }
             }
-            Err(message) => self.show_error_as("mongo.tab.listDatabasesFailed", message),
+            Err(message) => {
+                self.databases_read = ListRead::Failed(message.clone());
+                self.show_error_as("mongo.tab.listDatabasesFailed", message);
+            }
         }
     }
 
@@ -708,6 +781,7 @@ impl MongoPane {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         let database = self.database.clone();
+        self.collections_read = ListRead::Loading;
         self.spawn(
             cx,
             false,
@@ -720,6 +794,7 @@ impl MongoPane {
         match result {
             Ok(rows) => {
                 self.collections = rows;
+                self.collections_read = ListRead::Ready;
                 self.error.clear();
                 if !self.collection.is_empty() {
                     self.load_page(AfterFind::Stay, cx);
@@ -727,6 +802,7 @@ impl MongoPane {
             }
             Err(message) => {
                 self.verifying = false;
+                self.collections_read = ListRead::Failed(message.clone());
                 self.show_error_as("mongo.tab.listCollectionsFailed", message);
             }
         }
@@ -820,6 +896,7 @@ impl MongoPane {
         self.editor_text = pretty_json(&doc.json);
         self.editor_error.clear();
         self.editor_open = true;
+        self.focus_editor = true;
         self.view_json = self.editor_text.clone();
         self.view_open = true;
         self.error.clear();
@@ -861,6 +938,8 @@ impl MongoPane {
     }
 
     fn run_confirm(&mut self, cx: &mut Context<Self>) {
+        // 确认条随后收起：焦点还给文档表，不留在已经不在的按钮上。
+        self.refocus_docs = !self.editor_open;
         // 上一次写入还没有回执，或者结果未知：待确认的内容留着，不发送。
         if self.confirm_open() {
             if let Some(key) = self.runs.block() {
@@ -1241,37 +1320,57 @@ impl Render for MongoPane {
         let panel_w = if overlay_nav { nav_w.min((self.viewport_w - 32.).max(160.)) } else { nav_w };
         // ---- 左栏：库与集合
         let nav_column = stack_frame(|| {
-        let mut nav = div().id("mongo-nav-list").flex().flex_col().gap(px(1.)).flex_1().min_h_0().scroll_area_y().p(px(6.));
-        nav = nav.child(div().px(px(8.)).pt(px(6.)).pb(px(4.)).child(kit::eyebrow(SharedString::from(self.text("mongo.tab.databases")), &p)));
-        for (index, database) in self.databases.iter().take(60).enumerate() {
-            let selected = database.name == self.database;
-            nav = nav.child(
-                nav_row(
-                    format!("mongo-database:{index}"),
-                    format!("{} {}", self.text("mongo.tab.databases"), database.name),
-                    IconName::Database,
-                    database.name.clone(),
-                    database.collections.to_string(),
-                    selected,
-                    &p,
-                    m,
-                    &entity,
+        let muted = |text: String| kit::muted(SharedString::from(text), &p);
+        // 清单的读取中、失败与空：各说各的，失败给原因和重试。
+        let list_state = |read: &ListRead, empty_rows: bool, loading_id: &'static str, failed: &str, empty: &str| -> Option<AnyElement> {
+            let row = || div().px(px(Space::MD)).py(px(Space::XS));
+            match read {
+                ListRead::Loading if empty_rows => Some(row().id(loading_id).test_support().child(kit::inline_loading(self.text("mongo.tab.loading"), &m, &p)).into_any_element()),
+                ListRead::Failed(reason) => Some(
+                    row()
+                        .id("mongo-nav-failed")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(Space::XS))
+                        .child(div().text_size(px(TypeScale::SM)).text_color(p.danger).child(SharedString::from(self.text(failed))))
+                        .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(reason.clone())))
+                        .child(mongo_button_for("mongo-nav-retry", "mongo-refresh-db", Some(IconName::RefreshCw), &self.text("common.retry"), Kind::Secondary, &entity).small())
+                        .into_any_element(),
                 ),
-            );
+                ListRead::Ready if empty_rows => Some(row().id("mongo-nav-empty").test_support().child(muted(self.text(empty))).into_any_element()),
+                _ => None,
+            }
+        };
+        let mut nav = div().id("mongo-nav-list").flex().flex_col().gap(px(1.)).flex_1().min_h_0().scroll_area_y().px(px(Space::SM)).pb(px(Space::MD));
+        nav = nav.children(list_state(&self.databases_read, self.databases.is_empty(), "mongo-databases-loading", "mongo.tab.listDatabasesFailed", "mongo.nav.noDatabases"));
+        for (index, database) in self.databases.iter().take(60).enumerate() {
+            nav = nav.child(nav_row(
+                format!("mongo-database:{index}"),
+                format!("{} {}", self.text("mongo.tab.databases"), database.name),
+                IconName::Database,
+                database.name.clone(),
+                database.collections.to_string(),
+                database.name == self.database,
+                &p,
+                m,
+                &entity,
+            ));
         }
-        if !self.collections.is_empty() {
-            nav = nav.child(div().px(px(8.)).pt(px(12.)).pb(px(4.)).child(kit::eyebrow(SharedString::from(self.text("mongo.tab.collections")), &p)));
+        if !self.database.is_empty() && self.collections_read != ListRead::Pending || !self.collections.is_empty() {
+            nav = nav.child(div().px(px(Space::MD)).pt(px(Space::LG)).pb(px(Space::XS)).child(muted(self.text("mongo.tab.collections"))));
+            nav = nav.children(list_state(&self.collections_read, self.collections.is_empty(), "mongo-collections-loading", "mongo.tab.listCollectionsFailed", "mongo.nav.noCollections"));
         }
         for (index, collection) in self.collections.iter().take(120).enumerate() {
             let count = collection.estimated_documents.map(|count| count.to_string()).unwrap_or_else(|| "—".into());
-            let selected = collection.name == self.collection;
             nav = nav.child(nav_row(
                 format!("mongo-collection:{index}"),
                 format!("{} {} {count}", self.text("mongo.tab.collections"), collection.name),
                 IconName::FolderOpen,
                 collection.name.clone(),
                 count,
-                selected,
+                collection.name == self.collection,
                 &p,
                 m,
                 &entity,
@@ -1286,146 +1385,84 @@ impl Render for MongoPane {
             .h_full()
             .flex()
             .flex_col()
-            .bg(p.chrome)
-            .border_r_1()
-            .border_color(p.line)
+            .bg(p.surface)
+            .when(!collapsed, |this| this.border_r_1().border_color(p.line_soft))
             .when(overlay_nav, |this| this.absolute().top_0().left_0().bottom_0().shadow_lg())
             .child(
+                // 连接名在上方的上下文栏；这里只写这一栏是什么。
                 div()
-                    .h(px(m.toolbar_h() + 2.))
-                    .px(px(10.))
+                    .flex_none()
+                    .h(px(m.header_h()))
+                    .pl(px(Space::MD + Space::SM))
+                    .pr(px(Space::SM))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(p.line)
-                    .child(kit::engine_badge(crate::adapters::workbench_badge_id(crate::adapters::Workbench::Mongo), 20.))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(self.connection_name.clone())))
-                    .child(mongo_icon("mongo-refresh-db", IconName::RefreshCw, &self.text("mongo.tab.databases"), &entity)),
+                    .gap(px(Space::SM))
+                    .child(div().flex_1().min_w_0().truncate().child(muted(self.text("mongo.tab.databases"))))
+                    .child(mongo_icon("mongo-refresh-db", IconName::RefreshCw, &self.text("mongo.tab.refreshDatabases"), &entity).small()),
             )
             .child(nav)
         });
 
         // ---- 工具条：主操作行（导航 / 视图切换 / 面包屑 / 分页 / 新增）+ 独立筛选行
         let page_text = page_range(self.skip, self.documents.len(), self.total);
+        let nav_shown = if collapsed || overlay_nav { 0. } else { nav_w };
         let primary_toolbar = stack_frame(|| {
-            div()
-                .id("mongo-toolbar-primary")
-                .test_support()
-                .flex_none()
-                .px(px(Space::MD))
-                .py(px(Space::SM))
+            let (table, tree) = (entity.clone(), entity.clone());
+            let views = kit::segmented_sized(
+                vec![
+                    (
+                        SharedString::from("mongo-view-table"),
+                        SharedString::from(self.text("mongo.view.table")),
+                        !self.doc_tree,
+                        kit::click(move |_, _, cx| table.update(cx, |pane, cx| pane.command("mongo-view-table", cx))),
+                    ),
+                    (
+                        SharedString::from("mongo-view-tree"),
+                        SharedString::from(self.text("mongo.view.tree")),
+                        self.doc_tree,
+                        kit::click(move |_, _, cx| tree.update(cx, |pane, cx| pane.command("mongo-view-tree", cx))),
+                    ),
+                ],
+                &p,
+                m.control_h,
+            );
+            let pager = div()
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap(px(Space::SM))
-                .bg(p.chrome)
-                .border_b_1()
-                .border_color(p.line_soft)
+                .gap(px(Space::XS))
+                .child(mongo_icon("mongo-refresh", IconName::RefreshCw, &self.text("mongo.tab.refresh"), &entity))
+                .child(mongo_icon("mongo-prev", IconName::ChevronLeft, &self.text("mongo.tab.prevPage"), &entity).disabled(self.busy || self.skip == 0))
                 .child(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(Space::SM))
-                        .min_w_0()
-                        .child(
-                            mongo_icon(
-                                "mongo-nav-toggle",
-                                IconName::PanelLeft,
-                                &self.text(if collapsed { "mongo.nav.expand" } else { "mongo.nav.collapse" }),
-                                &entity,
-                            )
-                            .selected(!collapsed),
-                        )
-                        .child({
-                            let e1 = entity.clone();
-                            let e2 = entity.clone();
-                            kit::segmented_sized(
-                                vec![
-                                    (
-                                        SharedString::from("mongo-view-table"),
-                                        SharedString::from(self.text("mongo.view.table")),
-                                        !self.doc_tree,
-                                        kit::click(move |_, _, cx| e1.update(cx, |pane, cx| pane.command("mongo-view-table", cx))),
-                                    ),
-                                    (
-                                        SharedString::from("mongo-view-tree"),
-                                        SharedString::from(self.text("mongo.view.tree")),
-                                        self.doc_tree,
-                                        kit::click(move |_, _, cx| e2.update(cx, |pane, cx| pane.command("mongo-view-tree", cx))),
-                                    ),
-                                ],
-                                &p,
-                                m.control_h,
-                            )
-                        })
-                        .child(
-                            // 面包屑自身允许换行与截断：长库名在 640 宽度下也不会把工具条撑出页面。
-                            div()
-                                .id("mongo-crumb")
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(Space::XS))
-                                .min_w_0()
-                                .max_w_full()
-                                .text_size(px(TypeScale::SM))
-                                .child(mongo_button("mongo-crumb-db", None, &self.text("mongo.nav.breadcrumb"), Kind::Tool, &entity))
-                                .child(
-                                    div().max_w(px(ControlSize::FORM_MIN_W)).truncate().text_color(p.text_muted).child(SharedString::from(if self.database.is_empty() {
-                                        self.text("mongo.tab.databases")
-                                    } else {
-                                        self.database.clone()
-                                    })),
-                                )
-                                .child(kit::icon(IconName::ChevronRight, kit::IconSize::INLINE, p.text_faint))
-                                .child(mongo_button("mongo-crumb-coll", None, &self.text("mongo.tab.collections"), Kind::Tool, &entity))
-                                .child(
-                                    div()
-                                        .max_w(px(ControlSize::FORM_MIN_W))
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(SharedString::from(self.collection.clone())),
-                                ),
-                        ),
+                        .id("mongo-page-range")
+                        .test_support()
+                        .text_size(px(TypeScale::SM))
+                        .font_features(kit::tabular_figures())
+                        .text_color(p.text_muted)
+                        .child(SharedString::from(page_text)),
                 )
-                .child(
-                    div()
-                        .min_w_0().flex_wrap()
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::XS))
-                        .child(mongo_icon("mongo-refresh", IconName::RefreshCw, &self.text("mongo.tab.refresh"), &entity))
-                        .child(mongo_icon("mongo-prev", IconName::ChevronLeft, &self.text("mongo.tab.prevPage"), &entity).disabled(self.busy || self.skip == 0))
-                        .child(
-                            div()
-                                .id("mongo-page-range").test_support().px(px(Space::XS))
-                                .text_size(px(TypeScale::SM))
-                                .font_features(kit::tabular_figures())
-                                .text_color(p.text_muted)
-                                .child(SharedString::from(page_text)),
-                        )
-                        .child(mongo_icon("mongo-next", IconName::ChevronRight, &self.text("mongo.tab.nextPage"), &entity).disabled(self.busy || !self.can_next()))
-                        .child(kit::vline(&p))
-                        .child(mongo_button("mongo-insert", Some(IconName::Plus), &self.text("mongo.tab.insert"), Kind::Primary, &entity)),
-                )
+                .child(mongo_icon("mongo-next", IconName::ChevronRight, &self.text("mongo.tab.nextPage"), &entity).disabled(self.busy || !self.can_next()));
+            // 库与集合只在左栏里选；标题写当前集合，库名在上方的上下文栏。
+            let title = if self.collection.is_empty() { self.text("mongo.nav.breadcrumb") } else { self.collection.clone() };
+            let nav_label = self.text(if collapsed { "mongo.nav.expand" } else { "mongo.nav.collapse" });
+            kit::PageHeader::new("mongo-toolbar-primary", title)
+                .width(self.viewport_w)
+                .leading(mongo_icon("mongo-nav-toggle", IconName::PanelLeft, &nav_label, &entity).selected(!collapsed))
+                .action(views)
+                .action(pager)
+                .action(mongo_button("mongo-insert", Some(IconName::Plus), &self.text("mongo.tab.insert"), if self.editor_open { Kind::Secondary } else { Kind::Primary }, &entity))
         });
         let filter_toolbar = stack_frame(|| {
             div()
                 .id("mongo-toolbar-filter")
                 .test_support()
                 .flex_none()
-                .px(px(Space::MD))
+                .px(px(self.docs_pad(&m)))
                 .py(px(Space::SM))
                 .flex()
                 .items_center()
                 .gap(px(Space::SM))
-                .bg(p.surface)
-                .border_b_1()
-                .border_color(p.line_soft)
                 .child(
                     div().flex_1().min_w_0().child(
                         kit::text_input("mongo-filter-field", &filter, self.text("mongo.tab.filterLabel"))
@@ -1433,162 +1470,24 @@ impl Render for MongoPane {
                             .prefix(kit::input_prefix(IconName::Funnel, kit::IconSize::INLINE, if self.filter_input.trim().is_empty() { p.text_faint } else { p.accent_text })),
                     ),
                 )
-                .child(mongo_button("mongo-filter", None, &self.text("mongo.tab.apply"), if self.filter_input.trim() == self.applied_filter { Kind::Secondary } else { Kind::Primary }, &entity).disabled(self.busy))
+                .child(mongo_button("mongo-filter", None, &self.text("mongo.tab.apply"), Kind::Secondary, &entity).disabled(self.busy))
                 .child(mongo_button("mongo-clear-filter", None, &self.text("mongo.tab.clearFilter"), Kind::Tool, &entity).disabled(self.busy || (self.filter_input.is_empty() && self.applied_filter.is_empty())))
         });
 
         // ---- 文档数据区：状态分派在这里，页面本身不参与横向滚动。
         let state = self.docs_state();
         let cell_focus = self.cell_focus.get_or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        if std::mem::take(&mut self.refocus_docs) {
+            window.focus(&cell_focus, cx);
+        }
         let docs_focused = cell_focus.is_focused(window);
         let documents = self.docs_body(state, docs_focused, &mono, &p, &m, &entity, cx);
 
-        let crumb_popover = (self.crumb_db || self.crumb_coll).then(|| {
-            stack_frame(|| {
-                let mut menu = div()
-                    .id("mongo-crumb-menu")
-                    .test_support()
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .w(px(ControlSize::PICKER_MIN_W + Space::XXL + Space::XL))
-                    .max_w(gpui_kit::relative(0.92))
-                    .max_h(px(m.header_h() * 6.))
-                    .scroll_area_y()
-                    .p(px(m.pad))
-                    .rounded(px(Radius::PANEL))
-                    .border_1()
-                    .border_color(p.line)
-                    .bg(p.raised)
-                    .shadow_lg()
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                if self.crumb_db {
-                    for (index, database) in self.databases.iter().take(60).enumerate() {
-                        menu = menu.child(nav_row(
-                            format!("mongo-crumb-db:{index}"),
-                            format!("{} {}", self.text("mongo.tab.databases"), database.name),
-                            IconName::Database,
-                            database.name.clone(),
-                            database.collections.to_string(),
-                            database.name == self.database,
-                            &p,
-                            m,
-                            &entity,
-                        ));
-                    }
-                } else {
-                    for (index, collection) in self.collections.iter().take(120).enumerate() {
-                        let count = collection.estimated_documents.map(|count| count.to_string()).unwrap_or_else(|| "—".into());
-                        menu = menu.child(nav_row(
-                            format!("mongo-crumb-coll:{index}"),
-                            format!("{} {}", self.text("mongo.tab.collections"), collection.name),
-                            IconName::FolderOpen,
-                            collection.name.clone(),
-                            count,
-                            collection.name == self.collection,
-                            &p,
-                            m,
-                            &entity,
-                        ));
-                    }
-                }
-                let close_crumb = entity.clone();
-                // 浮动面包屑弹层：不挤动筛选条与文档表格，点空白处即关闭且不穿透到底层单元格/按钮。
-                div()
-                    .id("mongo-crumb-layer")
-                    .test_support()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        close_crumb.update(cx, |pane, cx| {
-                            pane.crumb_db = false;
-                            pane.crumb_coll = false;
-                            cx.notify();
-                        });
-                    })
-                    .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(div().absolute().top(px(Space::XS)).left(px(Space::MD)).child(menu))
-                    .into_any_element()
-            })
-        });
-
-        let mut content = div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(filter_toolbar).child(documents);
-
-        // ---- 抽屉：查看 / 编辑
-        if self.view_open || self.editor_open {
-            let drawer = stack_frame(|| {
-            let editable = self.editor_open;
-            let source = if editable { self.editor_text.clone() } else { self.view_json.clone() };
-            let viewer = self.ensure_document_viewer(&source, editable, window, cx);
-            let caption = if self.editor_mode == EditorMode::Insert { self.text("mongo.tab.saveInsert") } else { self.text("mongo.tab.saveReplace") };
-            let close_entity = entity.clone();
-            let tall_entity = entity.clone();
-            let tall = self.drawer_tall;
-            let drawer_h = if tall { m.header_h() * 9. } else { m.header_h() * 6. };
-            let close_btn: AnyElement = if editable {
-                kit::icon_button("mongo-editor-close", IconName::X, SharedString::from(self.text("mongo.tab.close")), move |_, _, cx| {
-                    close_entity.update(cx, |pane, cx| {
-                        pane.editor_open = false;
-                        cx.notify();
-                    })
-                })
-                .into_any_element()
-            } else {
-                kit::icon_button("mongo-view-close", IconName::X, SharedString::from(self.text("mongo.tab.close")), move |_, _, cx| {
-                    close_entity.update(cx, |pane, cx| pane.command("mongo-view-close", cx))
-                })
-                .into_any_element()
-            };
-            let mut drawer = div()
-                .flex_none()
-                .h(px(drawer_h))
-                .flex()
-                .flex_col()
-                .gap(px(m.pad))
-                .p(px(m.card_pad()))
-                .border_t_1()
-                .border_color(p.line)
-                .bg(p.chrome)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(kit::eyebrow(SharedString::from(self.text(if editable { "mongo.tab.editorLabel" } else { "mongo.tab.viewLabel" })), &p))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    kit::icon_button(
-                                        "mongo-drawer-size",
-                                        if tall { IconName::Minimize2 } else { IconName::Maximize2 },
-                                        SharedString::from(self.text(if editable { "mongo.tab.editorLabel" } else { "mongo.tab.viewLabel" })),
-                                        move |_, _, cx| {
-                                            tall_entity.update(cx, |pane, cx| {
-                                                pane.drawer_tall = !pane.drawer_tall;
-                                                cx.notify();
-                                            });
-                                        },
-                                    )
-                                    .selected(tall),
-                                )
-                                .child(close_btn),
-                        ),
-                )
-                .child(div().id("mongo-view-json").flex_1().min_h_0().overflow_hidden().child(viewer));
-            if editable {
-                drawer = drawer
-                    .when(!self.editor_error.is_empty(), |this| this.child(div().text_size(px(TypeScale::SM)).text_color(p.danger).child(SharedString::from(self.editor_error.clone()))))
-                    .child(div().flex().justify_end().child(mongo_button("mongo-save", Some(IconName::Check), &caption, Kind::Primary, &entity)));
-            }
-            drawer
-            });
-            content = content.child(drawer);
-        }
+        // ---- 详情 / 编辑：宽窗口是文档表右侧的一栏，放不下时盖住文档区，不把表格挤到只剩几行。
+        let room = self.viewport_w - nav_shown;
+        let panel = (self.view_open || self.editor_open).then(|| stack_frame(|| self.document_panel(room, &p, &m, &entity, window, cx)));
+        let main = div().relative().flex_1().min_h_0().min_w_0().flex().child(documents).children(panel);
+        let mut content = div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(filter_toolbar).child(main);
         if let Some(run) = self.runs.unverified() {
             let (reload, checked) = (entity.clone(), entity.clone());
             content = content.child(div().flex_none().mx(px(Space::MD)).mb(px(Space::MD)).child(writes::unverified_banner(
@@ -1650,19 +1549,19 @@ impl Render for MongoPane {
                 .role(gpui_kit::Role::Status)
                 .aria_label(SharedString::from(self.status_line()))
                 .flex_none()
-                .h(px(m.tree_row_h))
-                .px(px(Space::LG))
+                // 没有要说的就不占高度，表格一直铺到底。
+                .h(px(if status.is_empty() { 0. } else { m.tree_row_h }))
+                .overflow_hidden()
+                .px(px(self.docs_pad(&m)))
                 .flex()
                 .items_center()
                 .gap(px(Space::MD))
-                .border_t_1()
-                .border_color(p.line_soft)
                 .text_size(px(TypeScale::SM))
                 .text_color(if self.error.is_empty() { p.text_muted } else { p.danger })
                 .when(self.busy, |this| this.child(Spinner::new().xsmall().color(p.accent)))
                 .child(SharedString::from(status)),
         );
-        content.children(crumb_popover)
+        content
         });
         let right = div().flex_1().min_w_0().h_full().flex().flex_col().relative().bg(p.surface).child(primary_toolbar).child(content);
 
@@ -1736,6 +1635,7 @@ impl MongoPane {
                 if this.cell_key(key, cx) {
                     // 光标移动同步选区：Shift 扩展，否则只选当前格。
                     if matches!(key, "up" | "down" | "left" | "right" | "home" | "end") {
+                        this.reveal_cell(&kit::Metrics::of(cx));
                         if let Some((row, column)) = this.focused_cell {
                             this.select_doc_cell(row, column, mods.shift);
                         }
@@ -1747,11 +1647,8 @@ impl MongoPane {
         if let Some(handle) = cell_focus {
             area = area.track_focus(&handle);
         }
-        // 有行时两个方向都滚，带可见滚动条（在下面收尾时包装）；其余三态不滚。
-        let scrolls = matches!(state, DocsState::Rows);
-        if !scrolls {
-            area = area.overflow_hidden();
-        }
+        // 滚动只在文档表自己里面：滚动条单独占一列（一行），不盖住最右一列和最后一行。
+        area = area.overflow_hidden();
         // 读失败只由下面的错误态呈现：这里不再另画一条同样的红条和第二个重试按钮。
         // 已有内容时的局部刷新：一行局部加载，不把整块换成首屏骨架。
         if self.busy && matches!(state, DocsState::Rows) {
@@ -1768,7 +1665,7 @@ impl MongoPane {
             );
         }
         if matches!(state, DocsState::Rows) {
-            area = area.child(if self.doc_tree { self.document_tree(p, m, entity) } else { self.docs_table(docs_focused, mono, p, m, entity) });
+            area = area.child(if self.doc_tree { self.document_tree(p, m, entity) } else { self.docs_table(docs_focused, mono, p, m, entity, cx) });
         } else {
             area = area.child(
                 div()
@@ -1787,7 +1684,7 @@ impl MongoPane {
             );
         }
         let menu = self.copy_menu_element();
-        let area = if scrolls { area.scroll_area_xy().into_any_element() } else { area.into_any_element() };
+        let area = area.into_any_element();
         match menu {
             Some(menu) => div().flex().flex_col().flex_1().min_h_0().min_w_0().child(area).child(menu).into_any_element(),
             None => area,
@@ -1849,40 +1746,59 @@ impl MongoPane {
         }
     }
 
-    /// 表格视图：表头与行共用同一组列宽，行尾四个图标仍是查看/复制/编辑/删除。
-    fn docs_table(&self, docs_focused: bool, mono: &SharedString, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>) -> AnyElement {
+    /// 表格视图：与表数据同一套表头、行高和分隔线。表头固定在上面，横向跟着正文走；
+    /// 行尾四个图标贴着可视范围的右缘，当前行一直显示，其余行悬停时出现。
+    fn docs_table(&self, docs_focused: bool, mono: &SharedString, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::scroll::Scrollbar;
         let shown = self.shown_columns();
         // 窄窗口下每列至少 120：不够宽就在数据区内部横向滚动，不把列压成全是省略号。
-        let row_min_w = shown.len() as f32 * DOC_COL_MIN + DOC_ACTIONS_W + m.pane_pad();
+        let row_min_w = self.docs_row_min_w(m);
+        let row_h = m.grid_row_h();
+        let pad = self.docs_pad(m);
         let focus_handle = self.cell_focus.clone();
-        let mut table = div().id("mongo-doc-table").test_support().flex().flex_col().flex_none().min_w(px(row_min_w));
-        let mut head = div()
-            .flex()
-            .flex_none()
-            .min_w(px(row_min_w))
-            .h(px(m.bar_h() - 2.))
-            .px(px(10.))
-            .items_center()
-            .bg(p.chrome)
-            .border_b_1()
-            .border_color(p.line)
-            .text_size(px(TypeScale::XS))
-            .text_color(p.text_faint);
+        let handle = self.docs_scroll.clone();
+        // 上一帧量到的可视宽度与溢出情况；画完发现变了就再画一帧。
+        let measure = |handle: &ScrollHandle| (f32::from(handle.bounds().size.width).round(), f32::from(handle.max_offset().x) > 1., f32::from(handle.max_offset().y) > 1.);
+        let seen = measure(&handle);
+        let (view_w, over_x, over_y) = seen;
+        let offset_x = f32::from(handle.offset().x);
+        let probe = {
+            let handle = handle.clone();
+            let owner = cx.entity().downgrade();
+            gpui_kit::canvas(
+                move |_, _, cx| {
+                    if measure(&handle) != seen {
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            owner.update(cx, |_, cx| cx.notify()).ok();
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .size_0()
+        };
+        let mut head = kit::table_head("mongo-doc-head", m, p).relative().left(px(offset_x)).w_full().min_w(px(row_min_w)).px(px(pad));
         for name in &shown {
-            head = head.child(div().flex_1().flex_basis(px(0.)).min_w_0().truncate().pr(px(8.)).child(SharedString::from(name.clone())));
+            head = head.child(div().flex_1().flex_basis(px(0.)).min_w_0().truncate().pr(px(Space::MD)).child(SharedString::from(name.clone())));
         }
         head = head.child(div().flex_none().w(px(DOC_ACTIONS_W)));
-        table = table.child(head);
+        let mut rows = div().id("mongo-doc-table").test_support().flex().flex_col().flex_none().w_full().min_w(px(row_min_w));
+        // 还没有选过行时第一行也显示操作，说明行尾有东西可点。
+        let current = self.focused_cell.map_or(0, |(row, _)| row);
         for (index, doc) in self.documents.iter().take(PAGE_LIMIT as usize).enumerate() {
+            let group = SharedString::from(format!("mongo-row-{index}"));
             let mut row = div()
-                .id(SharedString::from(format!("mongo-row-{index}")))
+                .id(group.clone())
                 .test_support()
-                .group("mongo-row")
+                .group(group.clone())
+                .relative()
                 .flex()
                 .flex_none()
+                .w_full()
                 .min_w(px(row_min_w))
-                .min_h(px(m.row_h + 2.))
-                .px(px(10.))
+                .h(px(row_h))
+                .px(px(pad))
                 .items_center()
                 .border_b_1()
                 .border_color(p.line_soft)
@@ -1904,21 +1820,134 @@ impl MongoPane {
                     entity,
                 ));
             }
-            row = row.child(
+            row = row.child(div().flex_none().w(px(DOC_ACTIONS_W)));
+            let actions = kit::row_actions(group, index == current)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(DOC_ACTIONS_W))
+                .justify_center()
+                // 图标盖在单元格上：按下不再传给下面的格子，否则点一次图标会连格子一起打开。
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // 横向滚动时图标会盖在单元格上：垫一层页面底色，文字不透出来。
+                .bg(p.surface)
+                .map(|this| if view_w > 0. { this.left(px(view_w - DOC_ACTIONS_W - offset_x)) } else { this.right_0() })
+                .child(doc_icon(format!("mongo-view:{index}"), IconName::Eye, format!("{} {index}", self.text("mongo.tab.view")), entity))
+                .child(doc_icon(format!("mongo-copy:{index}"), IconName::Copy, format!("{} {index}", self.text("mongo.tab.copy")), entity))
+                .child(doc_icon(format!("mongo-edit:{index}"), IconName::Pencil, format!("{} {index}", self.text("mongo.tab.edit")), entity))
+                .child(doc_icon(format!("mongo-delete:{index}"), IconName::Trash, format!("{} {index}", self.text("mongo.tab.remove")), entity));
+            rows = rows.child(row.child(actions));
+        }
+        let gutter = Scrollbar::width();
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .child(
+                div()
+                    .id("mongo-docs-scroll")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    // 滚动条例外：两条滚动条单独占位，画在表格右边与下边（mongo-docs-vbar / mongo-docs-hbar）。
+                    .overflow_scroll()
+                    .track_scroll(&handle)
+                    .child(rows),
+            )
+            .when(over_y, |this| {
+                this.child(
+                    div().id("mongo-docs-vbar").test_support().relative().flex_none().w(gutter).h_full().child(Scrollbar::vertical(&handle).id("mongo-docs-vscroll").viewport_from_layout()),
+                )
+            });
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(div().flex_none().w_full().overflow_hidden().child(head))
+            .child(body)
+            .when(over_x, |this| {
+                this.child(
+                    div().id("mongo-docs-hbar").test_support().relative().flex_none().h(gutter).w_full().child(Scrollbar::horizontal(&handle).id("mongo-docs-hscroll").viewport_from_layout()),
+                )
+            })
+            .child(probe)
+            .into_any_element()
+    }
+
+    /// 查看 / 编辑面板：与表数据的记录详情一样贴在右侧，标题一行、内容、底部一个主操作。
+    /// `room` 是左栏以外的宽度；放不下两栏时盖住文档区。
+    fn document_panel(&mut self, room: f32, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let editable = self.editor_open;
+        let source = if editable { self.editor_text.clone() } else { self.view_json.clone() };
+        let viewer = self.ensure_document_viewer(&source, editable, window, cx);
+        // 新增时直接写 JSON，不先看树；改已有文档仍可在树与代码之间切换。
+        let inserting = editable && self.editor_mode == EditorMode::Insert;
+        if std::mem::take(&mut self.focus_editor) {
+            viewer.update(cx, |viewer, cx| viewer.set_code_view(inserting, cx));
+            if inserting {
+                let editor = viewer.read(cx).editor().clone();
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+        }
+        let (title, caption) = match (editable, self.editor_mode) {
+            (true, EditorMode::Insert) => ("mongo.tab.insert", "mongo.tab.saveInsert"),
+            (true, EditorMode::Replace) => ("mongo.panel.edit", "mongo.tab.saveReplace"),
+            (false, _) => ("mongo.tab.viewLabel", "mongo.tab.saveReplace"),
+        };
+        let overlay = room < PANEL_SPLIT_MIN_W;
+        let width = (room * if self.panel_wide { 0.65 } else { 0.42 }).clamp(PANEL_MIN_W, (room - PANEL_MIN_W).max(PANEL_MIN_W));
+        let size_label = self.text(if self.panel_wide { "mongo.panel.narrower" } else { "mongo.panel.wider" });
+        let escape = entity.clone();
+        let mut panel = div()
+            .id("mongo-document-panel")
+            .test_support()
+            .role(gpui_kit::Role::Group)
+            .aria_label(SharedString::from(self.text(title)))
+            .flex()
+            .flex_col()
+            .bg(p.surface)
+            .map(|this| {
+                if overlay {
+                    this.absolute().inset_0().occlude()
+                } else {
+                    this.flex_none().h_full().w(px(width)).border_l_1().border_color(p.line_soft)
+                }
+            })
+            .on_key_down(move |event: &gpui_kit::KeyDownEvent, _, cx| {
+                // Esc 只收起只读查看；编辑中的草稿不因为一次按键丢掉。
+                if event.keystroke.key == "escape" && !editable {
+                    cx.stop_propagation();
+                    escape.update(cx, |pane, cx| pane.command("mongo-view-close", cx));
+                }
+            })
+            .child(
                 div()
                     .flex_none()
-                    .w(px(DOC_ACTIONS_W))
+                    .h(px(m.header_h()))
+                    .pl(px(Space::LG))
+                    .pr(px(Space::MD))
                     .flex()
-                    .justify_end()
-                    .gap(px(1.))
-                    .child(doc_icon(format!("mongo-view:{index}"), IconName::Eye, format!("{} {index}", self.text("mongo.tab.view")), entity))
-                    .child(doc_icon(format!("mongo-copy:{index}"), IconName::Copy, format!("{} {index}", self.text("mongo.tab.copy")), entity))
-                    .child(doc_icon(format!("mongo-edit:{index}"), IconName::Pencil, format!("{} {index}", self.text("mongo.tab.edit")), entity))
-                    .child(doc_icon(format!("mongo-delete:{index}"), IconName::Trash, format!("{} {index}", self.text("mongo.tab.remove")), entity)),
-            );
-            table = table.child(row);
+                    .items_center()
+                    .gap(px(Space::XS))
+                    .child(div().flex_1().min_w_0().truncate().child(kit::title(SharedString::from(self.text(title)), TypeScale::MD, p)))
+                    .when(!overlay, |this| {
+                        this.child(mongo_icon("mongo-panel-size", if self.panel_wide { IconName::Minimize2 } else { IconName::Maximize2 }, &size_label, entity).selected(self.panel_wide))
+                    })
+                    .child(mongo_icon(if editable { "mongo-editor-close" } else { "mongo-view-close" }, IconName::X, &self.text("mongo.tab.close"), entity)),
+            )
+            .child(div().id("mongo-view-json").flex_1().min_h_0().overflow_hidden().child(viewer));
+        if editable {
+            panel = panel
+                .when(!self.editor_error.is_empty(), |this| {
+                    this.child(div().px(px(Space::LG)).py(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.danger).child(SharedString::from(self.editor_error.clone())))
+                })
+                .child(kit::change_bar("mongo-editor-bar", Space::LG, m, p).child(mongo_button("mongo-save", Some(IconName::Check), &self.text(caption), Kind::Primary, entity)));
         }
-        table.into_any_element()
+        panel.into_any_element()
     }
 }
 
@@ -1947,18 +1976,17 @@ fn doc_cell(
         .flex_1()
         .flex_basis(px(0.))
         .min_w_0()
-        .pr(px(8.))
+        .pr(px(Space::MD))
         .h_full()
         .flex()
         .items_center()
-        .gap(px(4.))
-        .rounded(px(Radius::CONTROL))
+        .gap(px(Space::XS))
         .text_size(px(TypeScale::SM))
         .when(column == "_id", |this| this.font_family(mono.clone()).text_color(p.text_muted))
         .when(faint && badge.is_none(), |this| this.text_color(p.text_faint))
         .when(selected, |this| this.bg(p.selection));
     if let Some(badge) = badge {
-        cell = cell.child(kit::pill(SharedString::from(badge), p.accent_text, p.accent_soft));
+        cell = cell.child(kit::pill(SharedString::from(badge), p.text_muted, p.badge));
     }
     cell = cell.child(div().flex_1().min_w_0().truncate().child(SharedString::from(text)));
     let mut cell = kit::interactive(cell, p, false).tab_stop(false);
@@ -2016,7 +2044,12 @@ impl MongoPane {
                 mode,
                 locale: self.locale,
             };
-            let viewer = cx.new(|cx| FormatViewer::new(spec, window, cx));
+            let viewer = cx.new(|cx| {
+                let mut viewer = FormatViewer::new(spec, window, cx);
+                // 保存按钮在面板底部，查看器里不再放一个“应用”。
+                viewer.set_apply_hidden(true, cx);
+                viewer
+            });
             let sub = cx.subscribe(&viewer, |this, _, event, cx| {
                 if let FormatViewerEvent::Commit(body) = event {
                     if !this.viewer_editable {
@@ -2107,7 +2140,7 @@ fn nav_row(id: String, label: String, icon: IconName, text: String, count: Strin
         .rounded(px(Radius::CONTROL))
         .when(selected, |this| this.bg(p.selection))
         .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
-        .child(kit::icon(icon, 13., if selected { p.accent } else { p.text_faint }))
+        .child(kit::icon(icon, 13., if selected { p.accent_text } else { p.text_muted }))
         .child(div().flex_1().min_w_0().truncate().text_size(px(TypeScale::SM)).child(SharedString::from(text)))
         .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(count)))
         .on_click(move |_, _, cx| {
@@ -2330,12 +2363,21 @@ mod tests {
         services: std::sync::Arc<crate::application::AppServices>,
         width: f32,
     ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<MongoPane>) {
+        open_pane_sized(cx, services, width, 900.)
+    }
+
+    fn open_pane_sized(
+        cx: &mut gpui_kit::TestAppContext,
+        services: std::sync::Arc<crate::application::AppServices>,
+        width: f32,
+        height: f32,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<MongoPane>) {
         use gpui_kit::AppContext as _;
         cx.update(gpui_kit::init);
         cx.update(|cx| {
             let bounds = gpui_kit::Bounds {
                 origin: gpui_kit::Point::default(),
-                size: gpui_kit::size(gpui_kit::px(width), gpui_kit::px(900.)),
+                size: gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)),
             };
             gpui_kit::open_window(
                 gpui_kit::WindowOptions { window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)), ..Default::default() },
@@ -2806,6 +2848,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 滚动条单独占位，不盖住最右一列和最后一行；行尾操作始终在可视范围内；键盘移到的格子会滚出来。
+    #[gpui_kit::test]
+    fn scrollbars_never_cover_the_last_column_or_row(cx: &mut gpui_kit::TestAppContext) {
+        let (dir, services) = pane_services("gutter");
+        let (window, pane) = open_pane_sized(cx, services, 1100., 420.);
+        cx.update(|cx| {
+            fill_docs(&pane, "rows", cx);
+            pane.update(cx, |pane, cx| {
+                pane.documents = (0..20).map(|index| doc(&index.to_string(), "c", "active")).collect();
+                pane.total = 20;
+                // 展开面板后表格两个方向都放不下。
+                pane.command("mongo-view:0", cx);
+            });
+        });
+        for _ in 0..3 {
+            render(window, cx);
+        }
+        let right = |rect: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(rect.right());
+        cx.update_window(window, |_, window, _| {
+            let view = window.find("mongo-docs-scroll").bounds();
+            let (vbar, hbar) = (window.find("mongo-docs-vbar").bounds(), window.find("mongo-docs-hbar").bounds());
+            assert!(f32::from(vbar.left()) >= right(view) - 0.5, "纵向条在表格右边：{view:?} {vbar:?}");
+            assert!(f32::from(hbar.top()) >= f32::from(view.bottom()) - 0.5, "横向条在表格下边：{view:?} {hbar:?}");
+            let action = window.find("mongo-delete:0").bounds();
+            assert!(right(action) <= right(view) + 0.5, "行尾操作在可视范围内：{action:?} {view:?}");
+            let panel = window.find("mongo-document-panel").bounds();
+            assert!(f32::from(panel.left()) >= right(vbar) - 0.5, "详情在表格右侧，不压在下面：{panel:?}");
+        })
+        .unwrap();
+        let handle = cx.update(|cx| pane.read(cx).cell_focus.clone()).expect("文档区焦点句柄");
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&handle, cx);
+            window.press("end", cx);
+            for _ in 0..19 {
+                window.press("down", cx);
+            }
+        })
+        .unwrap();
+        render(window, cx);
+        cx.update_window(window, |_, window, _| {
+            let view = window.find("mongo-docs-scroll").bounds();
+            let cell = window.find("mongo-cell:19:note").bounds();
+            assert!(right(cell) <= right(view) + 1. && f32::from(cell.bottom()) <= f32::from(view.bottom()) + 1., "光标格滚进视野：{cell:?} {view:?}");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 左栏的库与集合清单：读取中、失败（原因 + 重试）、空各有说明。
+    #[gpui_kit::test]
+    fn target_lists_explain_loading_failure_and_empty(cx: &mut gpui_kit::TestAppContext) {
+        let (dir, services) = pane_services("nav-states");
+        let (window, pane) = open_pane_at(cx, services, 1360.);
+        let seen = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+            render(window, cx);
+            cx.update_window(window, |_, window, _| window.try_find(id).is_some_and(|found| found.visible())).unwrap()
+        };
+        cx.update(|cx| {
+            pane.update(cx, |pane, _| {
+                pane.connection_id = "docs".into();
+                pane.databases_read = ListRead::Loading;
+            })
+        });
+        assert!(seen(cx, "mongo-databases-loading"));
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.finish_databases(Err("连接已断开".into()), cx)));
+        assert!(seen(cx, "mongo-nav-failed") && seen(cx, "mongo-nav-retry"));
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.finish_databases(Ok(Vec::new()), cx)));
+        assert!(seen(cx, "mongo-nav-empty") && !seen(cx, "mongo-nav-failed"));
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.databases = vec![DatabaseSummary { name: "app".into(), collections: 0 }];
+                pane.database = "app".into();
+                pane.finish_collections(Err("没有权限".into()), cx);
+            })
+        });
+        assert!(seen(cx, "mongo-nav-failed"));
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.finish_collections(Ok(Vec::new()), cx)));
+        assert!(seen(cx, "mongo-nav-empty"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 新增与查看都在右侧面板；关掉后焦点回到文档表。
+    #[gpui_kit::test]
+    fn closing_the_document_panel_returns_focus_to_the_table(cx: &mut gpui_kit::TestAppContext) {
+        let (dir, services) = pane_services("panel-focus");
+        let (window, pane) = open_pane_at(cx, services, 1360.);
+        cx.update(|cx| fill_docs(&pane, "rows", cx));
+        render(window, cx);
+        for (open, close) in [("mongo-insert", "mongo-editor-close"), ("mongo-view:0", "mongo-view-close")] {
+            cx.update_window(window, |_, window, cx| window.click(open, cx)).unwrap();
+            render(window, cx);
+            cx.update_window(window, |_, window, cx| {
+                assert!(window.try_find("format-apply").is_none(), "{open}：面板里只有底部一个提交入口");
+                if open == "mongo-view:0" {
+                    assert!(pane.read(cx).view_json().contains("_id"), "点行尾“查看”打开整篇文档，不会连下面的格子一起点到");
+                }
+                window.click(close, cx);
+            })
+            .unwrap();
+            render(window, cx);
+            let handle = cx.update(|cx| pane.read(cx).cell_focus.clone()).expect("文档区焦点句柄");
+            assert!(cx.update_window(window, |_, window, _| handle.is_focused(window)).unwrap(), "{close} 后焦点回到文档表");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[gpui_kit::test]
     fn docs_states_and_cells_hold_at_1360(cx: &mut gpui_kit::TestAppContext) {
         docs_hold_at(cx, 1360.);
@@ -2821,9 +2969,9 @@ mod tests {
         docs_hold_at(cx, 640.);
     }
 
-    /// 工具栏拆为清爽主操作行 + 筛选行；面包屑下拉浮动在内容之上不挤动文档表格；写入确认双语文案走 i18n。
+    /// 工具栏拆为主操作行 + 筛选行；库与集合只在左栏选；写入确认双语文案走 i18n。
     #[gpui_kit::test]
-    fn toolbar_splits_into_two_rows_and_crumb_popover_floats_without_pushing_docs(cx: &mut gpui_kit::TestAppContext) {
+    fn toolbar_splits_into_two_rows_and_targets_are_picked_in_one_place(cx: &mut gpui_kit::TestAppContext) {
         let (dir, services) = pane_services("crumb-float");
         let (window, pane) = open_pane_at(cx, services, 960.);
         cx.update(|cx| {
@@ -2836,35 +2984,23 @@ mod tests {
             });
         });
         render(window, cx);
-        let (primary_b, filter_b, docs_y_before) = cx
+        let (primary_b, filter_b) = cx
             .update_window(window, |_, window, _| {
                 (
                     window.find("mongo-toolbar-primary").bounds(),
                     window.find("mongo-toolbar-filter").bounds(),
-                    f32::from(window.find("mongo-docs").bounds().origin.y),
                 )
             })
             .unwrap();
         assert!(f32::from(filter_b.origin.y) >= f32::from(primary_b.bottom()) - 0.5, "主工具行在筛选行上方：{primary_b:?} vs {filter_b:?}");
 
-        // 打开面包屑下拉：弹层出现，但文档表格纵向位置一像素不移动。
-        cx.update_window(window, |_, window, cx| window.click("mongo-crumb-db", cx)).unwrap();
-        render(window, cx);
-        let (menu_open, docs_y_after) = cx
-            .update_window(window, |_, window, _| {
-                (
-                    window.try_find("mongo-crumb-menu").is_some(),
-                    f32::from(window.find("mongo-docs").bounds().origin.y),
-                )
-            })
-            .unwrap();
-        assert!(menu_open, "面包屑下拉弹层应可见");
-        assert!((docs_y_after - docs_y_before).abs() < 0.5, "浮动面包屑弹层不能挤动文档表：{docs_y_before} -> {docs_y_after}");
-
-        // 点外部遮罩层关闭弹层。
-        cx.update_window(window, |_, window, cx| window.click("mongo-crumb-layer", cx)).unwrap();
-        render(window, cx);
-        cx.update_window(window, |_, window, _| assert!(window.try_find("mongo-crumb-menu").is_none(), "点外部空白关闭弹层")).unwrap();
+        // 库与集合只有左栏一处可选；工具行只写当前集合名。
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("mongo-database:1").is_some_and(|row| row.visible()), "库在左栏里选");
+            assert!(window.try_find("mongo-crumb-db").is_none() && window.try_find("mongo-crumb-coll").is_none(), "工具行不再重复一套库与集合选择");
+            assert_eq!(window.find("mongo-toolbar-primary-title").label(), Some("orders"));
+        })
+        .unwrap();
 
         // 双语写入确认文案全部来自 i18n，不硬编码语言分支。
         cx.update(|cx| {

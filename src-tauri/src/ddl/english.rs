@@ -434,6 +434,7 @@ fn translate(text: &str) -> Option<String> {
     crate::adapters::engine_messages_en()
         .find_map(|table| translate_with(table, text))
         .or_else(|| translate_with(PATTERNS, text))
+        .or_else(|| translate_with(crate::compare::english::MESSAGES_EN, text))
 }
 
 /// 重建定义“未包含”项：共用清单加各引擎适配器自己的项。
