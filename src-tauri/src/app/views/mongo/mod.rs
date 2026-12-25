@@ -12,6 +12,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div, px,
 };
 
+use crate::application::write_error::WriteError;
 use crate::ui::kit::{self, ControlSize, FieldSpec, Fields, Palette, Radius, Space, TypeScale};
 use crate::ui::kit::ScrollAreaExt as _;
 use crate::ui::read_table::cell_focus_ring;
@@ -19,6 +20,7 @@ use crate::ui::{EditMode, FormatViewer, FormatViewerEvent, TruncationState, View
 
 use crate::application::mongo::{DeleteOutcome, InsertOutcome, ReplaceOutcome};
 use crate::application::AppServices;
+use crate::app::views::writes::{self, End, Runs};
 use crate::i18n::{self, Locale};
 use crate::adapters::mongodb::docs::{CollectionSummary, DatabaseSummary, DocumentsPage, MongoDoc};
 
@@ -70,6 +72,13 @@ enum PendingWrite {
 
 pub struct MongoPane {
     services: Arc<AppServices>,
+    /// 绑着的工作项（`标签#代次`）与它打开的目标：切走再回来还是同一个就不重开。
+    item: String,
+    opened: String,
+    /// 已经确认的写入：进行中的那一次，以及结果未知、还没核对的那一次。
+    runs: Runs,
+    /// 用户为核对未知结果发起的重新读取。
+    verify_reload: bool,
     locale: Locale,
     connection_id: String,
     connection_name: String,
@@ -137,6 +146,10 @@ impl MongoPane {
     pub fn new(services: Arc<AppServices>) -> Self {
         Self {
             services,
+            item: String::new(),
+            opened: String::new(),
+            runs: Runs::default(),
+            verify_reload: false,
             locale: Locale::ZhCn,
             connection_id: String::new(),
             connection_name: String::new(),
@@ -474,6 +487,35 @@ impl MongoPane {
         true
     }
 
+    /// 标签显示到这个页面上。同一个标签、同一个目标原样留着：待确认的写入、编辑内容与执行状态都在。
+    pub fn open_item(&mut self, spec: &str, item: &str, identity: &str, cx: &mut Context<Self>) {
+        if self.item == item && self.opened == identity {
+            return;
+        }
+        self.item = item.to_owned();
+        self.opened = identity.to_owned();
+        self.open_spec(spec, cx);
+    }
+
+    pub fn writing(&self) -> bool {
+        self.runs.running()
+    }
+
+    pub fn runs(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+
+    pub fn outcome_unverified(&self) -> bool {
+        self.runs.unverified().is_some()
+    }
+
+    fn verified(&mut self) {
+        if self.runs.verify() {
+            self.note = self.text("writes.checked");
+            self.error.clear();
+        }
+    }
+
     pub fn open_spec(&mut self, spec: &str, cx: &mut Context<Self>) {
         self.reset_target_state();
         let Some((id, name, database, collection)) = parse_spec(spec) else {
@@ -547,6 +589,11 @@ impl MongoPane {
             self.ask_save();
         } else if let Some(index) = id.strip_prefix("mongo-delete:") {
             self.ask_delete(index);
+        } else if id == "mongo-outcome-refresh" {
+            self.load_page(AfterFind::Stay, cx);
+            self.verify_reload = self.busy;
+        } else if id == "mongo-outcome-verified" {
+            self.verified();
         } else if id == "mongo-confirm" {
             self.run_confirm(cx);
         } else if id == "mongo-cancel" {
@@ -687,8 +734,12 @@ impl MongoPane {
     }
 
     fn finish_find(&mut self, result: Result<DocumentsPage, String>, _: &mut Context<Self>) {
+        let verifying = std::mem::take(&mut self.verify_reload);
         match result {
             Ok(page) => {
+                if verifying {
+                    self.verified();
+                }
                 if self.after_find == AfterFind::ApplyFilter {
                     self.applied_filter = self.pending_filter.clone();
                 }
@@ -778,6 +829,13 @@ impl MongoPane {
     }
 
     fn run_confirm(&mut self, cx: &mut Context<Self>) {
+        // 上一次写入还没有回执，或者结果未知：待确认的内容留着，不发送。
+        if self.confirm_open() {
+            if let Some(key) = self.runs.block() {
+                self.show_error_as("mongo.docs.saveFailed", self.text(key));
+                return;
+            }
+        }
         if self.confirm_id.is_some() {
             self.run_delete(cx);
         } else if let Some(write) = self.confirm_write.take() {
@@ -792,15 +850,15 @@ impl MongoPane {
         let database = self.database.clone();
         let collection = self.collection.clone();
         match write {
-            PendingWrite::Insert { json } => self.spawn(
+            PendingWrite::Insert { json } => self.spawn_write(
+                format!("insertOne {json}"),
                 cx,
-                false,
                 async move { crate::application::mongo::insert_document(connections.as_ref(), &connection_id, &database, &collection, &json).await },
                 Self::finish_insert,
             ),
-            PendingWrite::Replace { id_json, json } => self.spawn(
+            PendingWrite::Replace { id_json, json } => self.spawn_write(
+                format!("replaceOne {{_id: {id_json}}} {json}"),
                 cx,
-                false,
                 async move { crate::application::mongo::replace_document(connections.as_ref(), &connection_id, &database, &collection, &id_json, &json).await },
                 Self::finish_replace,
             ),
@@ -864,9 +922,9 @@ impl MongoPane {
         let connection_id = self.connection_id.clone();
         let database = self.database.clone();
         let collection = self.collection.clone();
-        self.spawn(
+        self.spawn_write(
+            format!("deleteOne {{_id: {id_json}}}"),
             cx,
-            false,
             async move { crate::application::mongo::delete_document(connections.as_ref(), &connection_id, &database, &collection, &id_json, true).await },
             Self::finish_delete,
         );
@@ -923,24 +981,74 @@ impl MongoPane {
         let generation = self.begin(clear_note);
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let _ = tx.send(work.await);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |pane, cx| {
-                            if pane.generation != generation {
-                                return;
-                            }
-                            pane.busy = false;
-                            finish(pane, result, cx);
-                            cx.notify();
-                        });
+            let result = writes::deliver(None, work).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    if pane.generation != generation {
+                        return;
                     }
+                    pane.busy = false;
+                    let result = result.unwrap_or_else(|| Err(pane.text("writes.readInterrupted")));
+                    finish(pane, result, cx);
+                    cx.notify();
                 });
-            }
+            });
+        })
+        .detach();
+    }
+
+    /// 已经确认的写入。回执按编号落到发起它的那一次；没有回执时结果未知，核对之前不能再确认。
+    fn spawn_write<T: Send + 'static>(
+        &mut self,
+        statement: String,
+        cx: &mut Context<Self>,
+        work: impl std::future::Future<Output = Result<T, WriteError>> + Send + 'static,
+        finish: fn(&mut Self, Result<T, String>, &mut Context<Self>),
+    ) {
+        let generation = self.begin(false);
+        let name = if self.connection_name.trim().is_empty() { &self.connection_id } else { &self.connection_name };
+        let target = format!("{name} / {}.{}", self.database, self.collection);
+        let (id, gate) = self.runs.begin(&self.item, target, vec![statement]);
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = writes::deliver(gate, work).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    let here = pane.generation == generation;
+                    if here {
+                        pane.busy = false;
+                    }
+                    let result = match result {
+                        None | Some(Err(WriteError::Unknown(_))) => {
+                            pane.runs.interrupt(id);
+                            cx.notify();
+                            return;
+                        }
+                        Some(result) => result.map_err(String::from),
+                    };
+                    let Some(run) = pane.runs.settle(id) else { return };
+                    if here {
+                        finish(pane, result, cx);
+                        // `matched == 0` 之类由各自的收尾判定：没写成时错误留在页面上。
+                        let end = if pane.error.is_empty() { End::Done } else { End::Failed(pane.error.clone()) };
+                        pane.runs.conclude(run, end);
+                    } else {
+                        let end = match &result {
+                            Ok(_) => End::Done,
+                            Err(message) => End::Failed(message.clone()),
+                        };
+                        let outcome = match &end {
+                            End::Failed(reason) => reason.clone(),
+                            _ => pane.text("writes.result.done"),
+                        };
+                        pane.note = i18n::fill(&pane.text("writes.moved"), &[("target", &run.target), ("result", &outcome)]);
+                        pane.runs.conclude(run, end);
+                    }
+                    cx.notify();
+                });
+            });
         })
         .detach();
     }
@@ -1446,6 +1554,17 @@ impl Render for MongoPane {
             drawer
             });
             content = content.child(drawer);
+        }
+        if let Some(run) = self.runs.unverified() {
+            let (reload, checked) = (entity.clone(), entity.clone());
+            content = content.child(div().flex_none().mx(px(Space::MD)).mb(px(Space::MD)).child(writes::unverified_banner(
+                "mongo-write",
+                run,
+                Box::new(move |_, _, cx| reload.update(cx, |pane, cx| pane.command("mongo-outcome-refresh", cx))),
+                Box::new(move |_, _, cx| checked.update(cx, |pane, cx| pane.command("mongo-outcome-verified", cx))),
+                self.locale,
+                &p,
+            )));
         }
         if self.confirm_open() {
             let delete = self.confirm_is_delete();

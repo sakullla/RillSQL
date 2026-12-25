@@ -43,7 +43,7 @@ pub enum JobDone {
     Saved(TaskToken, String, Result<connections::ConnectionSnapshot, String>),
     /// 测试结果带着发起时的代号与草稿指纹：界面据此丢弃对不上当前编辑的迟到结果。
     Test(TaskToken, u64, u64, Result<crate::connections::stages::TestReport, String>),
-    Open(TaskToken, Result<crate::connections::OpenOutcome, String>),
+    Open(TaskToken, String, Result<crate::connections::OpenOutcome, String>),
     Disconnect(TaskToken, String),
     Notice(TaskToken, Result<String, String>),
     ProfilesPreview(TaskToken, Result<ImportPreview, String>),
@@ -78,10 +78,10 @@ pub fn job_request(model: &WorkbenchModel, job: PendingJob, token: TaskToken) ->
     };
     // 打开连接用的是“这次输入/刚存下的机密”，不是被清空后的表单机密。
     let secrets = match &job {
-        PendingJob::OpenConnection => model
+        PendingJob::OpenConnection(target) => model
             .pending_open_secrets
             .as_ref()
-            .filter(|(id, _)| model.connections.selected.as_deref() == Some(id.as_str()))
+            .filter(|(id, _)| id == target)
             .map(|(_, secrets)| secrets.clone())
             .unwrap_or_else(|| model.connections.secrets.clone()),
         _ => model.connections.secrets.clone(),
@@ -184,11 +184,9 @@ pub async fn execute_job(services: &AppServices, request: JobRequest) -> JobDone
                 connections::test_row(services, draft, &request.secrets).await,
             )
         }
-        PendingJob::OpenConnection => {
-            let Some(id) = request.selected else {
-                return JobDone::Notice(token, Err("connections.page.connect".into()));
-            };
-            JobDone::Open(token, connections::open_row(services, &id, &request.secrets).await)
+        PendingJob::OpenConnection(id) => {
+            let outcome = connections::open_row(services, &id, &request.secrets).await;
+            JobDone::Open(token, id, outcome)
         }
         PendingJob::Disconnect => {
             let Some(id) = request.selected else {
@@ -546,8 +544,10 @@ pub fn apply_done(model: &mut WorkbenchModel, services: &AppServices, owner: &st
                 }
             }
         }
-        JobDone::Open(token, outcome) => {
-            let _ = model.connections.note_open(&services.tasks, token, outcome);
+        JobDone::Open(token, id, outcome) => {
+            if !model.connections.note_open(&services.tasks, &id, token, outcome) {
+                return;
+            }
             model.notice_key = model.connections.message_key;
             model.notice_detail = model.connections.message_detail.clone();
             // 连上之后那份输入机密就用完了；失败时留着，重试还要用同一份去认证。

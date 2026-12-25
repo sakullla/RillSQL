@@ -1,5 +1,5 @@
 //! 连接页：左边是可搜索、可按标签/引擎筛选、按分组排列的连接列表，右边是所选连接的详情与操作。
-//! 窄窗口只留列表，操作跟在选中行上。标签由用户自己维护（新建、改名、换色、删除）。
+//! 内容区窄时详情展开在列表下方，内容与右侧栏相同。标签由用户自己维护（新建、改名、换色、删除）。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -20,9 +20,16 @@ use super::chrome::{act, connection_detail, short_path, status_parts};
 use super::model::DraftField;
 use super::view::Workbench;
 
-/// 内容区够宽才在右侧放详情栏；更窄时操作跟着选中行走。
-const DETAIL_MIN_WIDTH: f32 = 720.;
+/// 内容区够宽才在右侧放详情栏；更窄时展开在列表下方。900 宽的窗口停靠侧栏后还剩约 644，仍放得下。
+const DETAIL_MIN_WIDTH: f32 = 620.;
 const DETAIL_W: f32 = 320.;
+/// 内容区不到它时详情栏收窄，把宽度让给列表。
+const DETAIL_FULL_FROM: f32 = 720.;
+const DETAIL_NARROW_W: f32 = 280.;
+/// 展开在下方时占内容区高度的比例。
+const DETAIL_BELOW_RATIO: f32 = 0.6;
+/// 列表窄于它时行尾不放操作：详情栏就在旁边，名称与地址更要紧。
+const ROW_ACTIONS_MIN_W: f32 = 380.;
 /// 列表宽于它时一行放下名称、地址与状态；更窄时地址换到第二行。
 const ROW_SINGLE_MIN_W: f32 = 520.;
 const TAG_MODAL_W: f32 = 440.;
@@ -55,6 +62,21 @@ fn launcher_status(status: LinkStatus, dot: gpui_kit::Hsla, label: SharedString,
         .into_any_element()
 }
 
+fn detail_width(content: f32) -> f32 {
+    if content >= DETAIL_FULL_FROM { DETAIL_W } else { DETAIL_NARROW_W }
+}
+
+impl super::model::WorkbenchModel {
+    fn conn_detail_beside(&self) -> bool {
+        self.layout().content_width as f32 >= DETAIL_MIN_WIDTH
+    }
+
+    /// 详情正展开在列表下方。
+    pub(super) fn conn_detail_below(&self) -> bool {
+        self.shell.page == crate::app::AppPage::Connections && self.conn_detail_open && !self.conn_detail_beside() && !self.connections.rows.is_empty()
+    }
+}
+
 impl Workbench {
     pub(super) fn connections_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(message) = self.model.bundle_unlock {
@@ -64,12 +86,13 @@ impl Workbench {
             return self.import_profiles_page(window, cx);
         }
         let p = Palette::of(cx);
-        let wide = self.model.layout().content_width as f32 >= DETAIL_MIN_WIDTH;
+        let wide = self.model.conn_detail_beside();
         // 列表非空却没有选中：默认选第一条，详情栏不空着。
         if self.model.connections.selected.as_ref().is_none_or(|id| !self.model.connections.rows.iter().any(|row| &row.saved.id == id)) {
             self.model.connections.selected = self.model.connections.launcher_all().first().map(|row| row.saved.id.clone());
         }
-        let detail = if wide && !self.model.connections.rows.is_empty() { Some(self.connection_detail_panel(&p, window, cx)) } else { None };
+        let below = self.model.conn_detail_below();
+        let detail = if (wide || below) && !self.model.connections.rows.is_empty() { Some(self.connection_detail_panel(below, &p, window, cx)) } else { None };
         div()
             .id("connections-page")
             .role(gpui_kit::Role::Group)
@@ -80,7 +103,7 @@ impl Workbench {
             .flex_col()
             .overflow_hidden()
             .child(self.launcher_header(window, cx))
-            .child(div().flex_1().min_h_0().flex().child(self.launcher_body(wide, window, cx)).children(detail))
+            .child(div().flex_1().min_h_0().flex().when(below, |this| this.flex_col()).child(self.launcher_body(wide, window, cx)).children(detail))
             .into_any_element()
     }
 
@@ -152,6 +175,12 @@ impl Workbench {
             .start(self.tag_chips(&p, cx));
         if filtering {
             toolbar = toolbar.start(kit::tool_button("conn-filter-clear", Some(IconName::X), self.t("connections.filter.clear"), act("conn-filter-clear", cx)));
+        }
+        if !self.model.conn_detail_beside() {
+            let open = self.model.conn_detail_open;
+            toolbar = toolbar.end(
+                kit::tool_button("launcher-show-detail", Some(IconName::Info), self.t(if open { "conn.page.hideDetail" } else { "conn.page.showDetail" }), act("conn-detail-toggle", cx)).focus_handle(&self.conn_detail_focus),
+            );
         }
         let toolbar = toolbar.end(kit::segmented_sized(
             vec![
@@ -267,7 +296,7 @@ impl Workbench {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .scroll_area_y()
             .scroll_handle(&self.launcher_scroll)
             .px(px(if cards { m.page_pad_for(self.model.layout().content_width as f32) } else { m.page_pad_for(self.model.layout().content_width as f32) - Space::MD }))
@@ -340,7 +369,7 @@ impl Workbench {
                         let reason = self.model.connections.failures.get(&retry.connection_id).cloned().unwrap_or_default();
                         let head = reason.lines().next().unwrap_or_default().to_owned();
                         // 右侧详情已经完整写着原因时，这里只报是哪条连接失败。
-                        let explained = wide && self.model.connections.selected.as_deref() == Some(retry.connection_id.as_str());
+                        let explained = (wide || self.model.conn_detail_below()) && self.model.connections.selected.as_deref() == Some(retry.connection_id.as_str());
                         let label = if head.is_empty() || explained {
                             format!("{} · {name}", self.model.text("connections.status.error"))
                         } else {
@@ -357,6 +386,9 @@ impl Workbench {
                             .text_size(px(TypeScale::SM))
                             .text_color(p.danger)
                             .child(SharedString::from(label))
+                    })
+                    .when(exists && !wide && !self.model.conn_detail_below(), |this| {
+                        this.child(kit::tool_button("launcher-connect-retry-detail", None, self.t("conn.page.showReason"), act(format!("conn-detail-show:{}", retry.connection_id), cx)))
                     })
                     .when(exists, |this| this.child(kit::tool_button("launcher-connect-retry-action", Some(IconName::RefreshCw), self.t("common.retry"), act("conn-retry", cx))))
                     .child(kit::icon_button("launcher-connect-retry-dismiss", IconName::X, self.t("common.close"), act("conn-retry-dismiss", cx)).xsmall()),
@@ -776,7 +808,7 @@ impl Workbench {
         let connected = status == LinkStatus::Connected;
         let open_label = if connected { "conn.page.open" } else { "connections.page.connect" };
         // 一行放得下就不换行：同样的高度能多看一倍连接。
-        let list_w = self.model.layout().content_width as f32 - if wide { DETAIL_W } else { Space::ZERO };
+        let list_w = self.model.layout().content_width as f32 - if wide { detail_width(self.model.layout().content_width as f32) } else { Space::ZERO };
         let single = list_w >= ROW_SINGLE_MIN_W;
         let actions = kit::row_actions(group.clone(), selected)
             .child(
@@ -840,7 +872,7 @@ impl Workbench {
             )
             // 状态占固定宽度：各行的地址与状态上下对齐，不随文字长短左右挪。
             .child(div().flex_none().w(px(STATUS_W)).child(launcher_status(status, dot, self.t(state_key), p)))
-            .child(div().flex_none().w(px(ROW_ACTIONS_W)).flex().justify_end().child(actions))
+            .when(list_w >= ROW_ACTIONS_MIN_W || !wide, |this| this.child(div().flex_none().w(px(ROW_ACTIONS_W)).flex().justify_end().child(actions)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 this.menu_at = event.position;
                 this.model.connections.selected = Some(menu_id.clone());
@@ -862,8 +894,15 @@ impl Workbench {
     }
 
     /// 详情栏：所选连接的身份、状态（含失败原因与一键重试）、常用操作、分组切换与配置摘要。
-    fn connection_detail_panel(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut panel = div().id("conn-detail").test_support().flex_none().w(px(DETAIL_W)).h_full().border_l_1().border_color(p.line_soft).bg(p.surface).scroll_area_y();
+    /// `below` 时展开在列表下方，内容相同，多一个收起按钮。
+    fn connection_detail_panel(&mut self, below: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let panel = div().id("conn-detail").test_support().flex_none().border_color(p.line_soft).bg(p.surface);
+        let panel = if below {
+            panel.w_full().h(gpui_kit::relative(DETAIL_BELOW_RATIO)).border_t_1()
+        } else {
+            panel.w(px(detail_width(self.model.layout().content_width as f32))).h_full().border_l_1()
+        };
+        let mut panel = panel.scroll_area_y();
         let Some(row) = self.model.connections.selected.as_ref().and_then(|id| self.model.connections.rows.iter().find(|row| &row.saved.id == id)).cloned() else {
             return panel.child(div().p(px(Space::XL)).text_size(px(TypeScale::SM)).text_color(p.text_faint).child(self.t("conn.page.pickHint"))).into_any_element();
         };
@@ -907,6 +946,7 @@ impl Workbench {
 
         let failure_callout = failure_text.map(|reason| {
             let retry_id = id.clone();
+            let copied = reason.clone();
             div()
                 .id("conn-detail-failure")
                 .test_support()
@@ -931,7 +971,19 @@ impl Workbench {
                                 .scroll_area_y()
                                 .text_size(px(TypeScale::SM))
                                 .text_color(p.danger)
-                                .child(SharedString::from(reason)),
+                                .child(
+                                    div()
+                                        .id("conn-detail-failure-text")
+                                        .test_support()
+                                        .aria_label(SharedString::from(reason.clone()))
+                                        .child(SharedString::from(reason)),
+                                ),
+                        )
+                        .child(
+                            kit::icon_button("conn-detail-failure-copy", IconName::Copy, self.t("query.error.copy"), move |_, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied.clone()));
+                            })
+                            .xsmall(),
                         ),
                 )
                 .child(
@@ -1171,7 +1223,11 @@ impl Workbench {
                                         .child(kit::status_dot(dot))
                                         .child(self.model.text(state_key)),
                                 ),
-                        ),
+                        )
+                        .when(below, |this| this.child(kit::icon_button("conn-detail-close", IconName::X, self.t("common.close"), cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.perform("conn-detail-toggle", cx);
+                            window.focus(&this.conn_detail_focus, cx);
+                        })).small())),
                 )
                 .children(failure_callout)
                 .child(div().flex().flex_col().gap(px(Space::MD)).child(actions).child(tools))

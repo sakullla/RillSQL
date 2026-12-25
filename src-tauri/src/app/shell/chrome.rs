@@ -961,6 +961,13 @@ impl Workbench {
             self.restore_focus(window, cx);
             return;
         }
+        // 窄内容区里展开的连接详情：Esc 收起，列表与选中不变。
+        if key == "escape" && self.model.conn_detail_below() && self.model.menu.is_none() && self.model.close_prompt.is_none() {
+            self.perform("conn-detail-toggle", cx);
+            window.focus(&self.conn_detail_focus, cx);
+            cx.notify();
+            return;
+        }
         // 片段删除确认层：Esc 就是取消，片段与文件都不变。
         if key == "escape" && self.model.snippets.pending_delete.is_some() && self.model.menu.is_none() && self.model.close_prompt.is_none() {
             self.perform("snippet-cancel-delete", cx);
@@ -9359,7 +9366,10 @@ impl Workbench {
                 .child(div().id("danger-body").max_h(px(420.)).scroll_area_y().child(content))
                 .child(
                     kit::modal_actions()
-                        .child(kit::secondary_button("cmd-danger-cancel", None, self.t("common.cancel"), act("danger-cancel", cx)))
+                        .child(kit::secondary_button("cmd-danger-cancel", None, self.t(if prompt.in_flight() { "common.close" } else { "common.cancel" }), act("danger-cancel", cx)))
+                        .when(prompt.unknown, |this| {
+                            this.child(kit::secondary_button("cmd-danger-reload", Some(IconName::RefreshCw), self.t("writes.reload"), act("danger-preview", cx)))
+                        })
                         .child(kit::danger_button("cmd-danger-execute", Some(IconName::TriangleAlert), label, act("danger-execute", cx)).disabled(!ready)),
                 );
             let dialog = kit::modal_focus_trap(dialog, "danger-confirm", &self.dialog_focus);

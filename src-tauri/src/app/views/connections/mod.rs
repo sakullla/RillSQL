@@ -600,12 +600,13 @@ impl ConnectionPage {
         true
     }
 
-    pub fn note_open(&mut self, tasks: &TaskBoard, token: TaskToken, outcome: Result<OpenOutcome, String>) -> bool {
-        let outcome = match tasks.accept(OWNER, token, outcome) {
+    /// 打开连接的回执，落到发起的那条连接上：等待期间选了别的连接、又连了别的连接都不影响。
+    pub fn note_open(&mut self, tasks: &TaskBoard, id: &str, token: TaskToken, outcome: Result<OpenOutcome, String>) -> bool {
+        let outcome = match tasks.accept(&open_owner(id), token, outcome) {
             TaskOutcome::Current { value, .. } => value,
             TaskOutcome::Stale { .. } | TaskOutcome::Cancelled { .. } => return false,
         };
-        let Some(id) = self.selected.clone() else { return true };
+        let id = id.to_owned();
         match outcome {
             Ok(outcome) if outcome.connected => {
                 // 成功提示说连上了哪条连接；最后一个检查阶段的内部说明（如 foreign_keys ON）不放进状态栏。
@@ -629,6 +630,7 @@ impl ConnectionPage {
                 self.message_detail = outcome.report.summary.or(outcome.report.hint).unwrap_or_default();
             }
             Err(detail) => {
+                let detail = without_url_password(&detail);
                 self.failure_kinds.insert(id.clone(), ConnectionFailureKind::Other);
                 self.failures.insert(id.clone(), detail.clone());
                 self.status.insert(id, LinkStatus::Failed);
@@ -644,11 +646,40 @@ impl ConnectionPage {
 /// 资源管理器里留给一条连接的失败原因：首行是失败阶段的原文，有处理建议时另起一行附上。
 fn failure_reason(report: &TestReport) -> String {
     let message = crate::connections::report_failure_text(report);
-    match report.hint.as_deref().map(str::trim).filter(|hint| !hint.is_empty() && *hint != message.trim()) {
+    let reason = match report.hint.as_deref().map(str::trim).filter(|hint| !hint.is_empty() && *hint != message.trim()) {
         Some(hint) => format!("{message}
 {hint}"),
         None => message,
+    };
+    without_url_password(&reason)
+}
+
+/// 打开连接按连接各记一份任务：同一条连接后一次顶掉前一次，不同连接互不影响。
+pub fn open_owner(id: &str) -> String {
+    format!("connection-open:{id}")
+}
+
+/// 驱动的错误里可能带着整条连接串：密码部分换成星号，原因可以放心显示和复制。
+fn without_url_password(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'')).unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@').and_then(|host| authority[..host].find(':').map(|colon| (colon, host))) {
+            Some((colon, host)) => {
+                out.push_str(&authority[..colon]);
+                out.push_str(":***");
+                out.push_str(&authority[host..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
     }
+    out.push_str(rest);
+    out
 }
 
 /// 新建草稿。默认端口、默认库、是否按本地开发处理都来自引擎适配器的 EngineMeta。
@@ -1145,13 +1176,33 @@ mod tests {
         let tasks = TaskBoard::new();
         let mut page = ConnectionPage { rows: vec![record("pg", "Atlas", Engine::Postgres)], selected: Some("pg".into()), ..Default::default() };
         assert!(!page.loaded, "清单还没被接受过");
-        let token = page.begin(&tasks);
-        assert!(page.note_open(&tasks, token, Err("connection refused".into())));
+        let token = tasks.begin(&open_owner("pg"));
+        assert!(page.note_open(&tasks, "pg", token, Err("connection refused".into())));
         assert_eq!(page.status.get("pg"), Some(&LinkStatus::Failed));
         assert_eq!(page.failures.get("pg").map(String::as_str), Some("connection refused"));
         // 状态栏消息被别的提示覆盖了也没关系：原因按连接留着。
         page.message_detail.clear();
         assert_eq!(page.failures.get("pg").map(String::as_str), Some("connection refused"));
+    }
+
+    /// 几条连接同时在连：回执各归各的，不看当前选中哪条，也不互相顶掉。
+    #[test]
+    fn open_receipts_belong_to_the_connection_that_asked() {
+        let tasks = TaskBoard::new();
+        let mut page = ConnectionPage {
+            rows: vec![record("pg", "Atlas", Engine::Postgres), record("my", "Shop", Engine::Mysql)],
+            selected: Some("pg".into()),
+            ..Default::default()
+        };
+        let first = tasks.begin(&open_owner("pg"));
+        page.selected = Some("my".into());
+        let second = tasks.begin(&open_owner("my"));
+        page.begin(&tasks);
+        assert!(page.note_open(&tasks, "pg", first, Err("refused\npostgres://demo:s3cret@db.local:5432/app".into())));
+        assert!(page.note_open(&tasks, "my", second, Err("access denied".into())));
+        assert_eq!(page.failures["pg"], "refused\npostgres://demo:***@db.local:5432/app", "多行保留，密码不外露");
+        assert_eq!(page.failures["my"], "access denied");
+        assert_eq!((page.row_status("pg"), page.row_status("my")), (LinkStatus::Failed, LinkStatus::Failed));
     }
 
     fn record(id: &str, name: &str, engine: Engine) -> ConnectionRecord {

@@ -2,12 +2,19 @@
 //! 拓扑（节点表）、按节点建连（逐主节点 SCAN / 诊断）与 Pub/Sub 专用连接。
 //!
 //! 多路复用连接可以克隆后并发使用：键扫描、值读取、控制台各拿一份克隆，不再串行共用一把锁。
+//!
+//! 当前库是整条网络连接的状态：单机下每个逻辑库各用一条连接，建好时就切到那个库，之后不再换。
+//! 主连接只做与库无关的事（探活、INFO、慢日志、客户端列表）。`MultiplexedConnection` 自己不会重连，
+//! 断开后只会一直报错；这里把它丢掉，下一条命令再建新连接并重新切库，出错的那条命令不重发。
+//! 集群客户端会自己重连，但它的重试已经关掉：只有服务器明确没执行的命令才转发（见 [`send_to_cluster`]）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster_async::ClusterConnection;
+use redis::cluster_routing::SingleNodeRoutingInfo;
 use redis::{Cmd, ConnectionAddr, Pipeline, RedisFuture, Value};
 use serde::Serialize;
 
@@ -31,14 +38,14 @@ impl ConnectionLike for RedisConn {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         match self {
             Self::Single(conn) => conn.req_packed_command(cmd),
-            Self::Cluster(conn) => conn.req_packed_command(cmd),
+            Self::Cluster(conn) => Box::pin(send_to_cluster(conn, cmd)),
         }
     }
 
     fn req_packed_commands<'a>(&'a mut self, cmd: &'a Pipeline, offset: usize, count: usize) -> RedisFuture<'a, Vec<Value>> {
         match self {
             Self::Single(conn) => conn.req_packed_commands(cmd, offset, count),
-            Self::Cluster(conn) => conn.req_packed_commands(cmd, offset, count),
+            Self::Cluster(conn) => Box::pin(send_pipeline_to_cluster(conn, cmd, offset, count)),
         }
     }
 
@@ -46,6 +53,96 @@ impl ConnectionLike for RedisConn {
         match self {
             Self::Single(conn) => conn.get_db(),
             Self::Cluster(conn) => conn.get_db(),
+        }
+    }
+}
+
+/// 集群里一条命令最多转发几次。
+const CLUSTER_ATTEMPTS: u32 = 8;
+
+/// 服务器明确没有执行，或者根本没有发出去：再发一次不会执行两遍。断线不在其中，那时不知道执行了没有。
+fn refused(err: &redis::RedisError) -> bool {
+    use redis::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::Moved | ErrorKind::Ask | ErrorKind::TryAgain | ErrorKind::ClusterDown | ErrorKind::MasterDown | ErrorKind::BusyLoadingError | ErrorKind::ClusterConnectionNotFound
+    )
+}
+
+/// 等槽位表刷新或节点恢复，间隔逐次加倍。
+async fn before_resend(attempt: u32) {
+    tokio::time::sleep(Duration::from_millis((20u64 << attempt).min(1000))).await;
+}
+
+/// 驱动会把这条命令拆到几个节点上：键分在不同槽的多键命令，以及发给每个节点的管理命令。
+fn splits(cmd: &Cmd) -> bool {
+    let words: Vec<String> = cmd
+        .args_iter()
+        .map(|arg| match arg {
+            redis::Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            redis::Arg::Cursor => String::new(),
+        })
+        .collect();
+    let Some((word, args)) = words.split_first() else { return false };
+    // 一条命令带多个词时（如 "CONFIG SET"）只看第一个。
+    let step = match word.split(' ').next().unwrap_or_default().to_ascii_uppercase().as_str() {
+        "DEL" | "UNLINK" | "TOUCH" | "EXISTS" | "MGET" | "WATCH" | "JSON.MGET" => 1,
+        "MSET" => 2,
+        "JSON.MSET" => 3,
+        "FLUSHALL" | "FLUSHDB" | "FUNCTION" | "SCRIPT" | "MEMORY" | "CONFIG" | "SLOWLOG" | "LATENCY" | "ACL" | "CLIENT" => return true,
+        _ => return false,
+    };
+    let mut slots = args.iter().step_by(step).map(|key| cluster::key_slot(key));
+    let first = slots.next();
+    slots.any(|slot| Some(slot) != first)
+}
+
+/// 集群里发一条命令。只有落在单个节点上的命令才转发：拆到几个节点的，可能有一部分已经执行。
+async fn send_to_cluster(conn: &mut ClusterConnection, cmd: &Cmd) -> redis::RedisResult<Value> {
+    let single = !splits(cmd);
+    let mut attempt = 0;
+    loop {
+        let err = match conn.req_packed_command(cmd).await.and_then(Value::extract_error) {
+            Err(err) if single && refused(&err) => err,
+            settled => return settled,
+        };
+        let asked = match err.redirect_node() {
+            Some((addr, _)) if err.kind() == redis::ErrorKind::Ask => addr.rsplit_once(':').and_then(|(host, port)| Some((host.to_owned(), port.parse::<u16>().ok()?))),
+            _ => None,
+        };
+        if let Some((host, port)) = asked {
+            // ASKING 只对同一条连接上的下一条命令有效，两条一起发，中间不会插进别的命令。
+            let mut pipe = redis::pipe();
+            pipe.cmd("ASKING").add_command(cmd.clone());
+            match conn.route_pipeline(&pipe, 1, 1, SingleNodeRoutingInfo::ByAddress { host, port }).await.and_then(|mut values| values.pop().unwrap_or(Value::Nil).extract_error()) {
+                Err(err) if refused(&err) => {}
+                // 驱动还没有连上目标节点：没有发出，按原来的错误等一等再来。
+                Err(err) if err.kind() == redis::ErrorKind::ClientError => {}
+                settled => return settled,
+            }
+        }
+        attempt += 1;
+        if attempt >= CLUSTER_ATTEMPTS {
+            return Err(err);
+        }
+        before_resend(attempt).await;
+    }
+}
+
+/// 集群里发一组命令。只转发全是读取的：一组写入被拒时，前面几条可能已经执行。
+async fn send_pipeline_to_cluster(conn: &mut ClusterConnection, pipe: &Pipeline, offset: usize, count: usize) -> redis::RedisResult<Vec<Value>> {
+    let reads = pipe.cmd_iter().all(|cmd| match cmd.args_iter().next() {
+        Some(redis::Arg::Simple(word)) => super::exec::command_risk(&String::from_utf8_lossy(word)) == super::exec::CommandRisk::Readonly,
+        _ => false,
+    });
+    let mut attempt = 0;
+    loop {
+        match conn.req_packed_commands(pipe, offset, count).await {
+            Err(err) if reads && refused(&err) && attempt + 1 < CLUSTER_ATTEMPTS => {
+                attempt += 1;
+                before_resend(attempt).await;
+            }
+            settled => return settled,
         }
     }
 }
@@ -123,20 +220,173 @@ pub struct NodeTarget {
     pub conn: RedisConn,
 }
 
+/// 最多同时留着几个库的连接；再要新的就放掉最久没用的。
+pub(crate) const MAX_DB_CONNS: usize = 8;
+
+type DbCell = Arc<tokio::sync::OnceCell<MultiplexedConnection>>;
+
+/// 单机会话里按逻辑库分开的连接。
+#[derive(Default)]
+pub(crate) struct DbConns {
+    closed: bool,
+    clock: u64,
+    shared: HashMap<u8, (u64, DbCell)>,
+    /// 控制台里 MULTI / WATCH 之后的连接：事务状态不能混进同一个库的浏览与写入。
+    transactions: HashMap<u8, MultiplexedConnection>,
+}
+
 /// 会话句柄：克隆即得，供应用层在后台任务里并发使用。
 #[derive(Clone)]
 pub struct RedisHandle {
     pub(crate) conn: RedisConn,
     pub(crate) topology: Arc<std::sync::RwLock<Topology>>,
     pub(crate) factory: Arc<NodeFactory>,
-    /// 单机：建会话用的客户端（Pub/Sub 专用连接从它另开）。
+    /// 单机：建会话用的客户端（各库的连接与 Pub/Sub 专用连接从它另开，地址、TLS、隧道与认证都沿用）。
     pub(crate) client: Option<redis::Client>,
+    pub(crate) dbs: Arc<Mutex<DbConns>>,
+}
+
+fn client_error(text: &'static str) -> redis::RedisError {
+    redis::RedisError::from((redis::ErrorKind::ClientError, text))
 }
 
 impl RedisHandle {
-    /// 主连接的一份克隆（单机多路复用 / 集群自动路由）。
-    pub fn conn(&self) -> RedisConn {
+    /// 与库无关的命令用的主连接（单机多路复用 / 集群自动路由）。读写键一律用 [`Self::db`]。
+    pub fn server(&self) -> RedisConn {
         self.conn.clone()
+    }
+
+    fn pool(&self) -> std::sync::MutexGuard<'_, DbConns> {
+        self.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check_cluster_db(db: u8) -> redis::RedisResult<()> {
+        if db == 0 { Ok(()) } else { Err(client_error("集群只有 0 号库")) }
+    }
+
+    /// 某个逻辑库的共用连接：第一次用时建立并切库，同一个库复用。建不起来就报错，不退回别的库。
+    pub async fn db(&self, db: u8) -> redis::RedisResult<RedisConn> {
+        if self.is_cluster() {
+            Self::check_cluster_db(db)?;
+            return Ok(self.conn.clone());
+        }
+        let cell = {
+            let mut pool = self.pool();
+            if pool.closed {
+                return Err(client_error("连接已断开"));
+            }
+            pool.clock += 1;
+            let now = pool.clock;
+            if !pool.shared.contains_key(&db) && pool.shared.len() >= MAX_DB_CONNS {
+                // 正在用它的命令手里有自己的克隆，不受影响。
+                if let Some(oldest) = pool.shared.iter().min_by_key(|(_, (used, _))| *used).map(|(db, _)| *db) {
+                    pool.shared.remove(&oldest);
+                }
+            }
+            let slot = pool.shared.entry(db).or_default();
+            slot.0 = now;
+            Arc::clone(&slot.1)
+        };
+        let conn = cell.get_or_try_init(|| self.open_db(db.to_string())).await?.clone();
+        // 建立期间会话可能已经断开：不能让迟到的连接继续发命令。
+        if self.pool().closed {
+            return Err(client_error("连接已断开"));
+        }
+        Ok(RedisConn::Single(conn))
+    }
+
+    /// 写入用：先确认连接还活着。空闲时被服务器断开的连接在这里换掉，写入本身只发一次。
+    pub async fn db_for_write(&self, db: u8) -> redis::RedisResult<RedisConn> {
+        let mut conn = self.db(db).await?;
+        if redis::cmd("PING").query_async::<redis::Value>(&mut conn).await.is_ok() {
+            return Ok(conn);
+        }
+        if self.is_cluster() {
+            // 驱动发现断线后会重连那个节点；再确认一次就用上新连接。个别节点仍不通时不拦别的节点上的写入。
+            let _ = redis::cmd("PING").query_async::<redis::Value>(&mut conn).await;
+            return Ok(conn);
+        }
+        self.discard(db);
+        self.db(db).await
+    }
+
+    /// 另开一条连接并切到指定库。认证、TLS 与隧道沿用建会话时的设置；切库失败时原样给出服务器的错误。
+    async fn open_db(&self, db: String) -> redis::RedisResult<MultiplexedConnection> {
+        let base = self.client.as_ref().ok_or_else(|| client_error("单机会话缺少建连客户端"))?;
+        let mut info = base.get_connection_info().clone();
+        // 建连时带库号，驱动只回一句“拒绝切库”，丢掉服务器给的原因；这里自己切。
+        info.redis.db = 0;
+        let client = super::connect::build_redis_client(info, &self.factory.config)?;
+        let config = redis::AsyncConnectionConfig::new().set_connection_timeout(Duration::from_secs(15));
+        let mut conn = client.get_multiplexed_async_connection_with_config(&config).await?;
+        let _: () = redis::cmd("SELECT").arg(db).query_async(&mut conn).await?;
+        Ok(conn)
+    }
+
+    /// 确认能不能切到这个库；成功时连接留给之后的命令用。参数原样交给服务器，错误也与服务器一致。
+    pub async fn select(&self, db: &str) -> redis::RedisResult<()> {
+        let conn = self.open_db(db.to_owned()).await?;
+        if let Ok(db) = db.trim().parse::<u8>() {
+            self.discard(db);
+            let mut pool = self.pool();
+            if !pool.closed && pool.shared.len() < MAX_DB_CONNS {
+                pool.clock += 1;
+                let now = pool.clock;
+                pool.shared.insert(db, (now, Arc::new(tokio::sync::OnceCell::new_with(Some(conn)))));
+            }
+        }
+        Ok(())
+    }
+
+    /// 丢掉一个库的共用连接：断开了，或状态可能被改过。下一条命令重新建立并切库。
+    pub fn discard(&self, db: u8) {
+        self.pool().shared.remove(&db);
+    }
+
+    /// 控制台在这个库上打开的事务连接。
+    pub fn transaction(&self, db: u8) -> Option<RedisConn> {
+        self.pool().transactions.get(&db).cloned().map(RedisConn::Single)
+    }
+
+    /// MULTI / WATCH：给这个库单独开一条连接，直到 EXEC 或 DISCARD。
+    pub async fn begin_transaction(&self, db: u8) -> redis::RedisResult<RedisConn> {
+        if let Some(conn) = self.transaction(db) {
+            return Ok(conn);
+        }
+        if self.pool().transactions.len() >= MAX_DB_CONNS {
+            return Err(client_error("打开的事务太多，先提交或放弃其中一个"));
+        }
+        let conn = self.open_db(db.to_string()).await?;
+        let mut pool = self.pool();
+        if pool.closed {
+            return Err(client_error("连接已断开"));
+        }
+        pool.transactions.insert(db, conn.clone());
+        Ok(RedisConn::Single(conn))
+    }
+
+    pub fn end_transaction(&self, db: u8) {
+        self.pool().transactions.remove(&db);
+    }
+
+    /// 连接配置或只读设置改了：已有的各库连接全部作废，之后按需重建。
+    pub fn retire(&self) {
+        let mut pool = self.pool();
+        pool.shared.clear();
+        pool.transactions.clear();
+    }
+
+    /// 会话结束：各库连接作废，还拿着句柄的后台任务也不能再开新连接。
+    pub fn close(&self) {
+        self.pool().closed = true;
+        self.retire();
+    }
+
+    #[cfg(test)]
+    pub fn open_dbs(&self) -> Vec<u8> {
+        let mut dbs: Vec<u8> = self.pool().shared.keys().copied().collect();
+        dbs.sort_unstable();
+        dbs
     }
 
     pub fn topology(&self) -> Topology {
@@ -152,7 +402,7 @@ impl RedisHandle {
         if !self.is_cluster() {
             return Ok(self.topology());
         }
-        let mut conn = self.conn();
+        let mut conn = self.server();
         let text: String = redis::cmd("CLUSTER").arg("NODES").query_async(&mut conn).await?;
         let nodes = cluster::parse_cluster_nodes(&text);
         if let Ok(mut topology) = self.topology.write() {
@@ -161,10 +411,19 @@ impl RedisHandle {
         Ok(self.topology())
     }
 
-    /// 逐节点操作的目标：单机为主连接本身；集群为每个主节点各开一条直连（SCAN / DBSIZE / 诊断都按节点发）。
+    /// 按库扫描的目标（SCAN / DBSIZE）：单机为那个库的连接，集群为每个主节点。
+    pub async fn scan_targets(&self, db: u8) -> redis::RedisResult<Vec<NodeTarget>> {
+        if self.is_cluster() {
+            Self::check_cluster_db(db)?;
+            return self.node_targets().await;
+        }
+        Ok(vec![NodeTarget { addr: self.topology().addr, conn: self.db(db).await? }])
+    }
+
+    /// 与库无关的逐节点诊断目标：单机为主连接本身；集群为每个主节点各开一条直连。
     pub async fn node_targets(&self) -> redis::RedisResult<Vec<NodeTarget>> {
         if !self.is_cluster() {
-            return Ok(vec![NodeTarget { addr: self.topology().addr, conn: self.conn() }]);
+            return Ok(vec![NodeTarget { addr: self.topology().addr, conn: self.server() }]);
         }
         let topology = self.refresh_topology().await?;
         let mut targets = Vec::new();
@@ -181,7 +440,7 @@ impl RedisHandle {
     /// 只连某一个节点（诊断页按节点查看）。空地址或单机时用主连接。
     pub async fn node_target(&self, addr: &str) -> redis::RedisResult<NodeTarget> {
         if !self.is_cluster() || addr.trim().is_empty() {
-            return Ok(NodeTarget { addr: self.topology().addr, conn: self.conn() });
+            return Ok(NodeTarget { addr: self.topology().addr, conn: self.server() });
         }
         let (host, port) = addr
             .rsplit_once(':')
@@ -191,26 +450,17 @@ impl RedisHandle {
         Ok(NodeTarget { addr: addr.to_owned(), conn: RedisConn::Single(conn) })
     }
 
-    /// 固定在指定逻辑库上的独占连接（批量操作用）。
-    ///
-    /// 单机下主连接是多路复用的同一条 socket，SELECT 作用于整条 socket；批量操作若共用它，
-    /// 中途切库（界面切库或控制台 SELECT）会让剩余批次落到别的库。所以另开一条连接并显式 SELECT 目标库。
-    /// 集群只有 0 号库且按键路由，直接用集群连接（db 只能是 0）。
-    pub async fn pinned(&self, db: i64) -> redis::RedisResult<RedisConn> {
+    /// 指定逻辑库上的独占连接，不与别的命令共用：批量操作，以及会改变连接状态的控制台命令。
+    /// 集群只有 0 号库且按键路由，直接用集群连接。
+    pub async fn pinned(&self, db: u8) -> redis::RedisResult<RedisConn> {
         if self.is_cluster() {
-            if db != 0 {
-                return Err(redis::RedisError::from((redis::ErrorKind::ClientError, "集群只有 0 号库")));
-            }
-            return Ok(self.conn());
+            Self::check_cluster_db(db)?;
+            return Ok(self.server());
         }
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| redis::RedisError::from((redis::ErrorKind::ClientError, "单机会话缺少建连客户端")))?;
-        let config = redis::AsyncConnectionConfig::new().set_connection_timeout(Duration::from_secs(15));
-        let mut conn = client.get_multiplexed_async_connection_with_config(&config).await?;
-        let _: () = redis::cmd("SELECT").arg(db).query_async(&mut conn).await?;
-        Ok(RedisConn::Single(conn))
+        if self.pool().closed {
+            return Err(client_error("连接已断开"));
+        }
+        self.open_db(db.to_string()).await.map(RedisConn::Single)
     }
 
     /// Pub/Sub 专用连接：订阅态的连接不能再发普通命令，所以每次另开。

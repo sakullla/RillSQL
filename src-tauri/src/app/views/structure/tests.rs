@@ -2520,14 +2520,14 @@ fn only_all_ok_receipt_closes_the_preview_and_other_outcomes_keep_it() {
     assert!(!label.is_empty(), "预览有目标");
 
     // 被拦下：不收起预览，提示就是原始原因，没有逐步行。
-    let outcome = session.apply_receipt(blocked_receipt(&label, &["没有可执行的改动。"])).expect("同一目标");
+    let outcome = session.apply_receipt(blocked_receipt(&label, &["没有可执行的改动。"]));
     assert_eq!(outcome, receipt::ReceiptOutcome::Blocked);
     assert!(session.preview_open(), "被拦下不收起预览");
     assert_eq!(session.note(), "没有可执行的改动。");
     assert!(receipt::rows(session.receipt().expect("回执留着")).is_empty());
 
     // 没有被拦下也没有语句：同样不算完成。
-    let outcome = session.apply_receipt(partial_receipt(&label, Vec::new())).expect("同一目标");
+    let outcome = session.apply_receipt(partial_receipt(&label, Vec::new()));
     assert_eq!(outcome, receipt::ReceiptOutcome::NothingRun);
     assert!(session.preview_open());
     assert_eq!(session.note(), "没有执行任何语句");
@@ -2537,8 +2537,7 @@ fn only_all_ok_receipt_closes_the_preview_and_other_outcomes_keep_it() {
         .apply_receipt(partial_receipt(
             &label,
             vec![("改名", crate::ddl::StepStatus::Ok, ""), ("加列", crate::ddl::StepStatus::Failed, "syntax error near ADD")],
-        ))
-        .expect("同一目标");
+        ));
     assert_eq!(outcome, receipt::ReceiptOutcome::Partial);
     assert!(session.preview_open(), "部分成功不收起预览");
     assert!(session.note().contains("部分完成"), "{}", session.note());
@@ -2551,26 +2550,10 @@ fn only_all_ok_receipt_closes_the_preview_and_other_outcomes_keep_it() {
 
     // 全部成功：收起预览并显示统一的完成。
     let outcome = session
-        .apply_receipt(partial_receipt(&label, vec![("改名", crate::ddl::StepStatus::Ok, "")]))
-        .expect("同一目标");
+        .apply_receipt(partial_receipt(&label, vec![("改名", crate::ddl::StepStatus::Ok, "")]));
     assert!(outcome.is_success());
     assert!(!session.preview_open(), "全部成功才收起预览");
     assert_eq!(session.note(), "已按预览执行。");
-}
-
-/// 目标换了以后的旧回执只提示过期：不覆盖当前目标上的回执，也不关掉当前预览。
-#[test]
-fn a_receipt_for_another_target_only_reports_stale() {
-    let mut session = StructureSession::new(target("postgres", "orders"));
-    let mut snapshot = Snapshot::bare(DdlEngine::Postgres, "app", "public", "orders");
-    snapshot.columns = vec![column("id", "bigint", true)];
-    session.kept_columns = column_drafts(&snapshot);
-    session.arm_fixture(&snapshot);
-    let stale = partial_receipt("postgres / app.public.customers", vec![("加列", crate::ddl::StepStatus::Ok, "")]);
-    assert!(session.apply_receipt(stale).is_none(), "目标不同的回执不落地");
-    assert_eq!(session.note(), "目标已切换，本次执行结果已丢弃。");
-    assert!(session.receipt().is_none(), "过期回执不覆盖当前目标");
-    assert!(session.preview_open(), "过期回执不动当前预览");
 }
 
 /// 结局参数：只有全部成功不收草稿，其余都要重新读回、留着用户填的草稿。

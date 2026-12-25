@@ -203,6 +203,8 @@ pub struct ExchangePane {
     mapping: BTreeMap<String, String>,
     mapping_edited: bool,
     mapping_attempted: bool,
+    /// 上一次导入没有返回结果，可能写入了一部分：重新选文件之前不能再确认。
+    import_unverified: bool,
     confirmed: bool,
     source: ExchangeSource,
     /// 来源版本；迟到映射结果只在版本一致时写回。
@@ -271,6 +273,7 @@ impl ExchangePane {
             mapping_edited: false,
             mapping_attempted: false,
             confirmed: false,
+            import_unverified: false,
             source: ExchangeSource::default(),
             source_generation: 0,
             format_name: "csv".to_owned(),
@@ -480,6 +483,8 @@ impl ExchangePane {
                                     this.mapping_edited = false;
                                     this.mapping_attempted = false;
                                     this.confirmed = false;
+                                    // 重新选了文件：用户已经看过说明，从头确认。
+                                    this.import_unverified = false;
                                     let default_table = this.source.table.as_ref().map(|table| table.table.clone());
                                     this.reset_import_target(default_table.as_deref());
                                     this.preview = Some(preview);
@@ -717,6 +722,10 @@ impl ExchangePane {
             self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
             return;
         }
+        if self.import_unverified {
+            self.notice = i18n::text(self.locale, "ui.exchange.importUnknown");
+            return;
+        }
         let Some(table) = self.import_target() else {
             self.notice = i18n::text(self.locale, "export.import.unconfirmed");
             return;
@@ -760,6 +769,10 @@ impl ExchangePane {
     fn begin_create(&mut self, prod: bool, connection_id: &str, cx: &mut Context<Self>) {
         if self.log.tasks.iter().any(|task| task.kind == "import" && task.running_now()) {
             self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
+            return;
+        }
+        if self.import_unverified {
+            self.notice = i18n::text(self.locale, "ui.exchange.importUnknown");
             return;
         }
         let (Some(preview), Some(table)) = (self.preview.clone(), self.import_target()) else {
@@ -818,7 +831,11 @@ impl ExchangePane {
             Ok(Ok(report)) if report.applied == 0 && !report.wrote => TaskView::finish("import", "import", Phase::Blocked, 0, report.message, None),
             Ok(Ok(report)) => TaskView::finish("import", "import", Phase::Partial, report.applied as u64, report.message, None),
             Ok(Err(message)) => TaskView::finish("import", "import", Phase::Failed, 0, message, None),
-            Err(_) => TaskView::finish("import", "import", Phase::Failed, 0, i18n::text(self.locale, "ui.exchange.noTaskResult"), None),
+            Err(_) => {
+                self.import_unverified = true;
+                self.confirmed = false;
+                TaskView::finish("import", "import", Phase::Failed, 0, i18n::text(self.locale, "ui.exchange.importUnknown"), None)
+            }
         };
         let cancelled = self.log.tasks.iter().any(|item| item.id == "import" && item.phase == Phase::Cancelled);
         let task = prefer_cancel(task, cancelled);
@@ -895,6 +912,10 @@ impl ExchangePane {
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if self.log.tasks.iter().any(|task| task.kind == "import" && task.running_now()) {
             self.notice = i18n::text(self.locale, "ui.exchange.importBusy");
+            return;
+        }
+        if self.import_unverified {
+            self.notice = i18n::text(self.locale, "ui.exchange.importUnknown");
             return;
         }
         let (Some(preview), Some(table)) = (self.preview.clone(), self.import_target()) else {
@@ -1392,7 +1413,7 @@ impl ExchangePane {
                     view.update(cx, |this, cx| {
                         match settled {
                             Ok(result) => this.store_task(&fail_id, "migrate", result, cx),
-                            Err(_) => this.fail_open(&fail_id, "migrate", i18n::text(this.locale, "ui.exchange.noTaskResult")),
+                            Err(_) => this.fail_open(&fail_id, "migrate", i18n::text(this.locale, "ui.exchange.migrateUnknown")),
                         }
                         cx.notify();
                     });
@@ -1446,7 +1467,7 @@ impl ExchangePane {
                     view.update(cx, |this, cx| {
                         match settled {
                             Ok(result) => this.store_task(&id, "migrate", result, cx),
-                            Err(_) => this.fail_open(&id, "migrate", i18n::text(this.locale, "ui.exchange.noTaskResult")),
+                            Err(_) => this.fail_open(&id, "migrate", i18n::text(this.locale, "ui.exchange.migrateUnknown")),
                         }
                         cx.notify();
                     });
@@ -2888,6 +2909,28 @@ mod tests {
         pane.cancel_create();
         assert!(pane.create.is_none());
         assert_ne!(pane.notice, i18n::text(Locale::ZhCn, "export.create.cancelled"), "跑过之后再取消也不能声称没有建表也没有写入：{}", pane.notice);
+    }
+
+    /// 导入没有返回结果：说明可能写入了一部分，重新选文件之前不能再确认。
+    #[gpui_kit::test]
+    fn an_import_without_a_result_is_not_called_a_plain_failure(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let pane = cx.update(|cx| cx.new(|_| exchange_pane()));
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<crate::export::ImportReport, String>>();
+        drop(tx);
+        let lost = futures::executor::block_on(rx);
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.confirmed = true;
+                pane.finish_import(lost, cx);
+                assert!(pane.notice.contains("可能已经写入一部分"), "{}", pane.notice);
+                assert!(!pane.confirmed);
+                pane.notice.clear();
+                pane.confirm(cx);
+                assert!(pane.notice.contains("先核对目标表"), "{}", pane.notice);
+                assert!(!pane.log.tasks.iter().any(|task| task.running_now()));
+            })
+        });
     }
 
     /// 全表导出必须带界面已应用的那份条件：否则导出的是整张表，而不是用户看到的那组行。

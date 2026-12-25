@@ -17,6 +17,8 @@ use gpui_kit::{
     Window, div, px, relative,
 };
 
+use crate::app::views::structure;
+use crate::app::views::writes::{self, End, Report, Runs};
 use crate::app::model::ObjectTarget;
 use crate::application::AppServices;
 use crate::catalog::model::ObjectKind;
@@ -96,6 +98,11 @@ pub struct ObjectEditorPane {
     epoch: u64,
     /// 执行成功后要让外壳刷新的对象：连接、库、种类、名字。
     changed: Option<(String, String, ObjectKind, String)>,
+    runs: Runs,
+    /// 用户为核对未知结果发起的重新读取。
+    verify_reload: bool,
+    /// 执行期间编辑器被关掉或换了对象：结局交给外壳用通知说明。
+    closed_report: Option<Report>,
 }
 
 impl ObjectEditorPane {
@@ -117,6 +124,24 @@ impl ObjectEditorPane {
             executing: false,
             epoch: 0,
             changed: None,
+            runs: Runs::default(),
+            verify_reload: false,
+            closed_report: None,
+        }
+    }
+
+    pub fn take_closed_report(&mut self) -> Option<Report> {
+        self.closed_report.take()
+    }
+
+    #[cfg(test)]
+    pub fn runs(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+
+    fn verified(&mut self) {
+        if self.runs.verify() {
+            self.session.note = i18n::text(self.session.locale, "writes.checked");
         }
     }
 
@@ -242,6 +267,9 @@ impl ObjectEditorPane {
                         return;
                     }
                     this.loading = false;
+                    if std::mem::take(&mut this.verify_reload) && result.is_ok() {
+                        this.verified();
+                    }
                     match result {
                         Ok(detail) if seed_form => {
                             // 首次打开：读回的结构化状态填进表单；主体由编辑器在下一帧按模型同步。
@@ -377,6 +405,12 @@ impl ObjectEditorPane {
         if self.executing || self.previewing {
             return;
         }
+        // 上一次写入（可能是关掉之前的那个对象）还没有结果，或者结果未知。
+        if let Some(key) = self.runs.block() {
+            self.session.note = i18n::text(self.session.locale, key);
+            cx.notify();
+            return;
+        }
         let Some(sql) = self.session.confirmed_sql() else {
             self.session.note = i18n::text(self.session.locale, "structure.preview.need");
             cx.notify();
@@ -411,18 +445,37 @@ impl ObjectEditorPane {
         let name = self.session.name.trim().to_owned();
         let database = self.session.database.clone();
         self.executing = true;
+        let (id, gate) = self.runs.begin("", format!("{connection} / {database}.{name}"), sql.clone());
         cx.notify();
         cx.spawn_in(window, async move |pane, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let result = crate::application::ddl::execute_request(&services.connections, &connection, &request, &sql, true).await;
-                let _ = tx.send(result);
-            });
-            let Ok(result) = rx.await else { return };
+            let result =
+                writes::deliver(gate, async move { crate::application::ddl::execute_request(&services.connections, &connection, &request, &sql, true).await }).await;
             let _ = pane.update_in(cx, |this, window, cx| {
+                let end = match &result {
+                    None => End::Unknown,
+                    Some(Ok(receipt)) if structure::receipt::outcome_unknown(receipt) => End::Unknown,
+                    Some(Ok(receipt)) if super::receipt_all_ok(receipt) => End::Done,
+                    Some(Ok(receipt)) => End::Failed(structure::receipt::problems(receipt).join(" ")),
+                    Some(Err(message)) => End::Failed(message.clone()),
+                };
+                if let Some(run) = this.runs.settle(id) {
+                    this.runs.conclude(run, end.clone());
+                }
                 if this.epoch != epoch {
+                    // 编辑器已经关掉或换了对象：不动现在的表单，结果用通知说明，对象树照样刷新。
+                    this.closed_report = this.runs.take_report();
+                    if end == End::Done {
+                        this.changed = Some((changed_connection, database, kind, name));
+                    }
+                    cx.notify();
                     return;
                 }
+                let Some(result) = result else {
+                    this.executing = false;
+                    this.session.plan = None;
+                    cx.notify();
+                    return;
+                };
                 this.executing = false;
                 let verb = this.session.verb;
                 this.session.plan = None;
@@ -1014,6 +1067,28 @@ impl ObjectEditorPane {
         }
         if self.previewing {
             body = body.child(kit::inline_loading(i18n::text(locale, "structure.action.preview"), &metrics, &p));
+        }
+        if let Some(run) = self.runs.unverified() {
+            let (reload, checked) = (entity.clone(), entity.clone());
+            body = body.child(writes::unverified_banner(
+                "object-editor",
+                run,
+                Box::new(move |_, _, cx| {
+                    reload.update(cx, |pane, cx| {
+                        pane.verify_reload = true;
+                        pane.refresh_detail(cx);
+                        cx.notify();
+                    })
+                }),
+                Box::new(move |_, _, cx| {
+                    checked.update(cx, |pane, cx| {
+                        pane.verified();
+                        cx.notify();
+                    })
+                }),
+                locale,
+                &p,
+            ));
         }
         if !self.session.note.is_empty() {
             body = body.child(

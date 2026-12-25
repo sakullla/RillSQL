@@ -13,3 +13,4 @@ pub mod redis;
 pub mod settings;
 pub mod structure;
 pub mod welcome;
+pub mod writes;

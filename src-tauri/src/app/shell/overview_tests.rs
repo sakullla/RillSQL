@@ -164,7 +164,7 @@ fn a_disconnected_connection_connects_on_demand_before_reading() {
     assert!(model.overview_read_request().is_none(), "没连上不读");
     assert_eq!(model.active_overview().map(|state| state.load.clone()), Some(OverviewLoad::Connecting));
     assert_eq!(model.connections.status.get("my"), Some(&LinkStatus::Connecting));
-    assert!(model.pending.iter().any(|job| matches!(job, PendingJob::OpenConnection)), "排队按需连接");
+    assert!(model.pending.iter().any(|job| matches!(job, PendingJob::OpenConnection(id) if id == "my")), "排队按需连接");
     assert!(model.connect_intents.iter().any(|intent| intent.connection_id == "my"));
     assert!(model.overview_read_request().is_none(), "连接中不重复排队");
     assert_eq!(model.connect_intents.iter().filter(|intent| intent.connection_id == "my").count(), 1);

@@ -42,7 +42,7 @@ pub async fn mongo_replace_document(
     id_json: String,
     json: String,
 ) -> Result<ReplaceOutcome, String> {
-    mongo::replace_document(&state.service, &connection_id, &database, &collection, &id_json, &json).await
+    mongo::replace_document(&state.service, &connection_id, &database, &collection, &id_json, &json).await.map_err(String::from)
 }
 
 pub async fn mongo_insert_document(
@@ -52,7 +52,7 @@ pub async fn mongo_insert_document(
     collection: String,
     json: String,
 ) -> Result<InsertOutcome, String> {
-    mongo::insert_document(&state.service, &connection_id, &database, &collection, &json).await
+    mongo::insert_document(&state.service, &connection_id, &database, &collection, &json).await.map_err(String::from)
 }
 
 pub async fn mongo_delete_document(
@@ -63,5 +63,5 @@ pub async fn mongo_delete_document(
     id_json: String,
     confirmed: Option<bool>,
 ) -> Result<DeleteOutcome, String> {
-    mongo::delete_document(&state.service, &connection_id, &database, &collection, &id_json, confirmed.unwrap_or(false)).await
+    mongo::delete_document(&state.service, &connection_id, &database, &collection, &id_json, confirmed.unwrap_or(false)).await.map_err(String::from)
 }

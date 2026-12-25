@@ -5,6 +5,7 @@ use std::sync::Arc;
 use mongodb::bson::{Bson, Document};
 use serde::Serialize;
 
+use super::write_error::WriteError;
 use crate::connections::{Service, SessionHealth};
 use crate::adapters::mongodb::docs::{self, CollectionSummary, DatabaseSummary, DocumentsPage};
 
@@ -31,6 +32,26 @@ pub struct InsertOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct DeleteOutcome {
     pub deleted: i64,
+}
+
+/// 写入用：发出之后连接断开、或者写关注没有得到确认时，不能说成没写进去。
+async fn write_mongo<T, F, Fut>(service: &Service, connection_id: &str, run: F) -> Result<T, WriteError>
+where
+    F: FnOnce(mongodb::Client) -> Fut,
+    Fut: std::future::Future<Output = Result<T, mongodb::error::Error>>,
+{
+    use mongodb::error::{ErrorKind, WriteFailure};
+    with_mongo(service, connection_id, move |client, _| async move {
+        match run(client).await {
+            Err(err) if matches!(&*err.kind, ErrorKind::Write(WriteFailure::WriteConcernError(_))) => Ok(Err(WriteError::Unknown(err.to_string()))),
+            Err(err) if matches!(&*err.kind, ErrorKind::Io(_) | ErrorKind::ConnectionPoolCleared { .. }) => {
+                service.mongo_session(connection_id).inspect(|(_, health)| health.note_disconnect());
+                Ok(Err(WriteError::Unknown(err.to_string())))
+            }
+            other => other.map(Ok),
+        }
+    })
+    .await?
 }
 
 async fn with_mongo<T, F, Fut>(service: &Service, connection_id: &str, run: F) -> Result<T, String>
@@ -123,12 +144,12 @@ pub async fn read_document(service: &Service, connection_id: &str, database: &st
     Ok(ReadOutcome { json })
 }
 
-pub async fn replace_document(service: &Service, connection_id: &str, database: &str, collection: &str, id_json: &str, json: &str) -> Result<ReplaceOutcome, String> {
+pub async fn replace_document(service: &Service, connection_id: &str, database: &str, collection: &str, id_json: &str, json: &str) -> Result<ReplaceOutcome, WriteError> {
     let (database, collection) = require_target(database, collection)?;
     let id = docs::parse_id(id_json)?;
     let replacement = docs::parse_document("文档", json)?;
     ensure_writable(service, connection_id).await?;
-    let outcome = with_mongo(service, connection_id, move |client, _| async move {
+    let outcome = write_mongo(service, connection_id, move |client| async move {
         client.database(&database).collection::<Document>(&collection).replace_one(docs::id_filter(id), replacement).await
     })
     .await?;
@@ -138,23 +159,23 @@ pub async fn replace_document(service: &Service, connection_id: &str, database: 
     })
 }
 
-pub async fn insert_document(service: &Service, connection_id: &str, database: &str, collection: &str, json: &str) -> Result<InsertOutcome, String> {
+pub async fn insert_document(service: &Service, connection_id: &str, database: &str, collection: &str, json: &str) -> Result<InsertOutcome, WriteError> {
     let (database, collection) = require_target(database, collection)?;
     let document = docs::parse_document("文档", json)?;
     ensure_writable(service, connection_id).await?;
-    let inserted = with_mongo(service, connection_id, move |client, _| async move {
+    let inserted = write_mongo(service, connection_id, move |client| async move {
         client.database(&database).collection::<Document>(&collection).insert_one(document).await
     })
     .await?;
     Ok(InsertOutcome { inserted_id_json: docs::value_to_json(&inserted.inserted_id) })
 }
 
-pub async fn delete_document(service: &Service, connection_id: &str, database: &str, collection: &str, id_json: &str, confirmed: bool) -> Result<DeleteOutcome, String> {
+pub async fn delete_document(service: &Service, connection_id: &str, database: &str, collection: &str, id_json: &str, confirmed: bool) -> Result<DeleteOutcome, WriteError> {
     let (database, collection) = require_target(database, collection)?;
     let id: Bson = docs::parse_id(id_json)?;
     docs::require_delete(confirmed)?;
     ensure_writable(service, connection_id).await?;
-    let outcome = with_mongo(service, connection_id, move |client, _| async move {
+    let outcome = write_mongo(service, connection_id, move |client| async move {
         client.database(&database).collection::<Document>(&collection).delete_one(docs::id_filter(id)).await
     })
     .await?;

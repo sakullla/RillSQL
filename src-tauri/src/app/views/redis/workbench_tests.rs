@@ -476,7 +476,7 @@ fn paged_values_show_total_and_json_writes_use_json_set() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 批量操作绑定发起时的逻辑库：进行中不能切库、控制台 SELECT 被拒；确认框开着时库变了，确认后不在新库上执行。
+/// 批量操作绑定发起时的逻辑库：进行中不能切库、控制台 SELECT 被拒；确认框开着时页面换了库，确认后仍在发起时的库执行。
 #[gpui_kit::test]
 fn running_batch_pins_its_db_and_blocks_db_switches(cx: &mut gpui_kit::TestAppContext) {
     let (pane, dir) = pane("batch-db");
@@ -501,15 +501,15 @@ fn running_batch_pins_its_db_and_blocks_db_switches(cx: &mut gpui_kit::TestAppCo
             assert_eq!(pane.database, "3", "控制台 SELECT 被拒");
             assert!(pane.error().contains("批量操作进行中"), "{}", pane.error());
 
-            // 批量操作结束后，确认框记下的是发起时的库；库变了就不执行。
+            // 批量操作结束后，确认框记下的是发起时的库；页面换了库也照它执行，不看页面停在哪。
             pane.batch.as_mut().unwrap().progress.finished = true;
             pane.command("redis-tpl-delete:order:*", cx);
             assert!(matches!(pane.confirm, Some(Confirm::Batch { db: 3, .. })), "确认框记下发起时的库");
             pane.database = "6".into();
             pane.error.clear();
             pane.command("redis-confirm", cx);
-            assert!(pane.batch.as_ref().is_some_and(|batch| batch.progress.finished), "没有开始新的批量操作");
-            assert!(pane.error().contains("逻辑库已切换"), "{}", pane.error());
+            assert_eq!(pane.batch_db, 3, "在发起时的库执行");
+            assert!(pane.error().is_empty(), "{}", pane.error());
         });
     });
     let _ = std::fs::remove_dir_all(dir);

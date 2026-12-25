@@ -463,7 +463,8 @@ pub enum PendingJob {
     SaveConnection,
     DeleteConnection,
     TestConnection,
-    OpenConnection,
+    /// 打开这条连接。
+    OpenConnection(String),
     Disconnect,
     ExportConnections,
     ImportConnections,
@@ -866,11 +867,15 @@ pub struct WorkbenchModel {
     pub redis_running: bool,
     /// MongoDB 文档读取或写入还在跑。关闭守卫把它和网格暂存、查询草稿分开。
     pub mongo_running: bool,
+    /// 任何工具标签里已经发出、还没有结果的写入（含标签已关掉的）。
+    pub tools_writing: bool,
     /// 已经发起的更新检查次数；关闭自动检查时不增加，也不启动任何网络任务。
     pub update_checks: u32,
     /// 对象定义查看器（或一次“复制 DDL”的读取）。
     pub ddl_view: Option<DdlView>,
     /// 对象级危险操作的确认层。
+    /// 收起了确认层、语句还在执行的危险操作：结果回来照样落地并通知。
+    pub danger_background: Vec<DangerPrompt>,
     pub danger: Option<DangerPrompt>,
     /// 等列读完再插入的 SQL 模板：(对象节点, 种类)。
     pub pending_template: Option<(String, TemplateKind)>,
@@ -942,6 +947,8 @@ pub struct WorkbenchModel {
     pub launcher_reveal: bool,
     /// 连接页布局：true 为卡片看板，false 为紧凑列表。
     pub conn_board_cards: bool,
+    /// 窄内容区里，所选连接的详情是否展开在列表下方。
+    pub conn_detail_open: bool,
     /// 共享事务控件的一次性界面状态（菜单、回执）；事务状态本身只读连接服务里的共享快照。
     pub transactions: TransactionBarState,
     /// 取走执行的一条事务命令。
@@ -1052,9 +1059,11 @@ impl WorkbenchModel {
             overviews: std::collections::BTreeMap::new(),
             redis_running: false,
             mongo_running: false,
+            tools_writing: false,
             update_checks: 0,
             ddl_view: None,
             danger: None,
+            danger_background: Vec::new(),
             pending_template: None,
             clipboard_out: None,
             sidebar_width: SIDEBAR_DEFAULT,
@@ -1092,6 +1101,7 @@ impl WorkbenchModel {
             history_reveal: false,
             launcher_reveal: false,
             conn_board_cards: false,
+            conn_detail_open: false,
             transactions: TransactionBarState::default(),
             transaction_request: None,
             transaction_guard: None,
@@ -1578,6 +1588,11 @@ impl WorkbenchModel {
             self.conn_filter_menu = None;
             return true;
         }
+        if let Some(connection) = id.strip_prefix("conn-detail-show:") {
+            self.connections.selected = Some(connection.to_owned());
+            self.conn_detail_open = true;
+            return true;
+        }
         if id == "exchange-object" {
             // 对象菜单里的导入导出以被选中的对象为准：先把这个对象打开成表数据，
             // 抽屉只在实际来源与所选对象一致时打开，避免导出别一张表。
@@ -1741,8 +1756,8 @@ impl WorkbenchModel {
                 }
             }
             "conn-connect" | "conn-open" => {
-                if self.connections.selected.is_some() {
-                    self.enqueue(PendingJob::OpenConnection);
+                if let Some(id) = self.connections.selected.clone() {
+                    self.enqueue(PendingJob::OpenConnection(id));
                 }
             }
             "conn-disconnect" => {
@@ -1885,6 +1900,9 @@ impl WorkbenchModel {
             "conn-layout-board" => {
                 self.conn_board_cards = true;
             }
+            "conn-detail-toggle" => {
+                self.conn_detail_open = !self.conn_detail_open;
+            }
             "conn-layout-list" => {
                 self.conn_board_cards = false;
             }
@@ -2001,8 +2019,12 @@ impl WorkbenchModel {
                 }
             }
             "danger-cancel" => {
-                // 取消或关闭只收起确认层，不发送任何语句。
-                self.danger = None;
+                // 取消或关闭只收起确认层，不发送任何语句。已经发出的收不回来：转到后台等结果。
+                if let Some(prompt) = self.danger.take().filter(DangerPrompt::in_flight) {
+                    self.notice_key = Some("catalog.danger.inBackground");
+                    self.notice_detail = prompt.object.name.clone();
+                    self.danger_background.push(prompt);
+                }
                 if matches!(self.focused_field, Some(DraftField::DangerConfirm | DraftField::DangerNewName)) {
                     self.focused_field = None;
                 }
@@ -2738,8 +2760,9 @@ impl WorkbenchModel {
             LinkStatus::Connecting => {}
             _ => {
                 self.connections.status.insert(id.clone(), LinkStatus::Connecting);
-                if !self.pending.iter().any(|job| matches!(job, PendingJob::OpenConnection)) {
-                    self.enqueue(PendingJob::OpenConnection);
+                let open = PendingJob::OpenConnection(id);
+                if !self.pending.contains(&open) {
+                    self.enqueue(open);
                 }
             }
         }
@@ -6084,6 +6107,11 @@ impl WorkbenchModel {
             self.notice_detail = object.name.clone();
             return;
         };
+        if self.danger.as_ref().is_some_and(DangerPrompt::in_flight) || self.danger_background.iter().any(|prompt| prompt.object == object) {
+            self.notice_key = Some("writes.running");
+            self.notice_detail = object.name.clone();
+            return;
+        }
         let env = self.nav_environment(&object.connection_id);
         let prompt = DangerPrompt::new(kind, node_id, object, &env);
         self.focused_field = if kind == DangerKind::Rename {
@@ -6110,14 +6138,44 @@ impl WorkbenchModel {
         prompt.apply_plan(result);
     }
 
+    /// 按编号取出发起的那一次；第二项说明确认层是不是还开着。
+    fn claim_danger(&mut self, epoch: u64) -> Option<(DangerPrompt, bool)> {
+        if let Some(prompt) = self.danger.take_if(|prompt| prompt.epoch == epoch) {
+            return Some((prompt, true));
+        }
+        let index = self.danger_background.iter().position(|prompt| prompt.epoch == epoch)?;
+        Some((self.danger_background.remove(index), false))
+    }
+
+    /// 没有全部成功：确认层开着就留在里面说明，收起了就用通知。
+    fn danger_unfinished(&mut self, prompt: DangerPrompt, open: bool) {
+        if prompt.unknown {
+            self.request_nav_refresh(Some(prompt.object.connection_id.clone()));
+        }
+        if open {
+            self.danger = Some(prompt);
+            return;
+        }
+        self.notice_key = Some(if prompt.unknown { "catalog.danger.unknownLater" } else { "catalog.danger.failedLater" });
+        self.notice_detail = format!("{} · {}", prompt.object.name, prompt.error_text(self.locale()).unwrap_or_default());
+    }
+
+    /// 执行没有收到结果：可能已经生效，不说成失败。
+    pub fn danger_interrupted(&mut self, epoch: u64) {
+        let Some((mut prompt, open)) = self.claim_danger(epoch) else { return };
+        let message = crate::i18n::fill(&self.text("writes.interrupted"), &[("target", &prompt.object.name)]);
+        prompt.interrupt(message);
+        self.danger_unfinished(prompt, open);
+    }
+
     /// 执行结束。成功：收起确认层，把这个对象从树上拿掉并重读所属连接；
     /// 失败：数据库原因留在确认层里，树保持执行前的样子。
     pub fn danger_finished(&mut self, epoch: u64, result: Result<crate::ddl::Receipt, String>) -> bool {
-        let Some(prompt) = self.danger.as_mut().filter(|prompt| prompt.epoch == epoch) else { return false };
+        let Some((mut prompt, open)) = self.claim_danger(epoch) else { return false };
         if !prompt.apply_receipt(result) {
+            self.danger_unfinished(prompt, open);
             return false;
         }
-        let prompt = self.danger.take().expect("prompt");
         match prompt.kind {
             DangerKind::DropTable | DangerKind::DropView => {
                 self.forget_cached_object(&prompt.object.connection_id, &prompt.object.database, &prompt.object.schema, &prompt.object.name, prompt.object.kind);
@@ -6140,16 +6198,17 @@ impl WorkbenchModel {
         true
     }
 
-    pub fn adopt_created_table(&mut self, spec: String) {
+    /// 新建的表落到发起它的标签上；标签已经关掉时只刷新对象树。
+    pub fn adopt_created_table(&mut self, tab: Option<&str>, spec: String) {
         let connection = spec.split('|').next().unwrap_or("").to_owned();
-        if let Some(tab) = self.active_mut() {
-            if tab.kind == WorkItemKind::Structure {
-                tab.title = spec.split('|').nth(4).unwrap_or("").to_owned();
-                tab.spec = Some(spec.clone());
-            }
+        if let Some(tab) = tab.and_then(|id| self.tabs.iter_mut().find(|tab| tab.id == id)).filter(|tab| tab.kind == WorkItemKind::Structure) {
+            let shown = tab.spec.take();
+            tab.title = spec.split('|').nth(4).unwrap_or("").to_owned();
+            tab.spec = Some(spec.clone());
+            // 两侧里哪一侧正显示它，哪一侧跟着换目标。
+            self.rewrite_shown_specs(|current| (Some(current) == shown.as_deref()).then(|| spec.clone()));
         }
         self.note_recent(WorkItemKind::Structure, &spec);
-        self.table_spec = Some(spec);
         if !connection.is_empty() {
             self.request_nav_refresh(Some(connection));
         }
@@ -6203,9 +6262,7 @@ impl WorkbenchModel {
                 }
             }
         }
-        if let Some(updated) = self.table_spec.as_deref().and_then(rewrite) {
-            self.table_spec = Some(updated);
-        }
+        self.rewrite_shown_specs(rewrite);
         if let Some(updated) = self.object_spec.as_deref().and_then(rewrite) {
             self.object_spec = Some(updated);
         }
@@ -6783,6 +6840,9 @@ impl WorkbenchModel {
             || self.compare_running
             || self.redis_running
             || self.mongo_running
+            || self.tools_writing
+            || self.danger.as_ref().is_some_and(DangerPrompt::in_flight)
+            || !self.danger_background.is_empty()
             || self.tabs.iter().any(|tab| tab.running || tab.submitting_cells);
         let uncommitted = self.grid_dirty || self.tabs.iter().any(|tab| tab.uncommitted_cells);
         let draft = self.tabs.iter().any(WorkItem::is_draft_dirty);

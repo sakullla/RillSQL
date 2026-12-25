@@ -19,6 +19,11 @@ use crate::ddl::{Receipt, StepStatus};
 use crate::i18n::Locale;
 use crate::ui::kit::{self, Palette, Radius, ScrollAreaExt as _, Space, TypeScale};
 
+/// 回执里有一步不知道结果（执行到一半断线）：可能已经生效。
+pub(crate) fn outcome_unknown(receipt: &Receipt) -> bool {
+    receipt.steps.iter().any(|step| step.status == StepStatus::Unknown)
+}
+
 /// 一次执行的结局。判定只在这里做，四个调用方都按它决定关不关预览、读不读回、留不留草稿。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptOutcome {

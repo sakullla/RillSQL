@@ -75,6 +75,8 @@ pub fn plan_chunks(keys: &[String], cluster_mode: bool, chunk: usize) -> Vec<Vec
 pub struct BatchProgress {
     pub done: usize,
     pub failed: usize,
+    /// 已经发出、连接却断了的那一批：可能执行了，也可能没有。之后的批次不再发。
+    pub unknown: usize,
     pub total: usize,
     pub cancelled: bool,
     pub finished: bool,
@@ -92,7 +94,7 @@ pub async fn run_batch(
     require_batch(&keys, op, confirmed)?;
     let cluster_mode = conn.is_cluster();
     let mut progress = BatchProgress { total: keys.len(), ..BatchProgress::default() };
-    for chunk in plan_chunks(&keys, cluster_mode, BATCH_CHUNK) {
+    'chunks: for chunk in plan_chunks(&keys, cluster_mode, BATCH_CHUNK) {
         if cancel.load(Ordering::SeqCst) {
             progress.cancelled = true;
             break;
@@ -109,9 +111,17 @@ pub async fn run_batch(
             BatchOp::Ttl(seconds) => {
                 if cluster_mode {
                     let mut ok = 0;
-                    for key in &chunk {
-                        if ttl_cmd(key, seconds).query_async::<i64>(&mut conn).await.is_ok() {
-                            ok += 1;
+                    for (index, key) in chunk.iter().enumerate() {
+                        match ttl_cmd(key, seconds).query_async::<i64>(&mut conn).await {
+                            Ok(_) => ok += 1,
+                            Err(err) if err.is_io_error() => {
+                                // 断在这个键上：只有它结果未知，前面的已有回执，后面的不再发。
+                                progress.done += ok;
+                                progress.failed += index - ok;
+                                progress.unknown = 1;
+                                break 'chunks;
+                            }
+                            Err(_) => {}
                         }
                     }
                     Ok(ok)
@@ -130,6 +140,10 @@ pub async fn run_batch(
             Ok(applied) => {
                 progress.done += applied;
                 progress.failed += size - applied.min(size);
+            }
+            Err(err) if err.is_io_error() => {
+                progress.unknown = size;
+                break;
             }
             Err(_) => progress.failed += size,
         }

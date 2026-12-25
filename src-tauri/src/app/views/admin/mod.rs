@@ -16,6 +16,7 @@ use crate::ui::kit::ScrollAreaExt as _;
 use crate::application::AppServices;
 use crate::app::views::grid::{operation_banner, GridTarget};
 use crate::app::views::structure::receipt;
+use crate::app::views::writes::{self, End, Runs};
 use crate::ddl::english::localize;
 use crate::ddl::{preview_plan, Action, Plan, Request, Snapshot};
 use crate::i18n::{self, Locale};
@@ -70,6 +71,8 @@ pub enum Note {
     Empty,
     Key(&'static str),
     Raw(Vec<String>),
+    /// i18n 句型与填入的参数，显示时按当前语言填写。
+    Filled(&'static str, Vec<(&'static str, String)>),
 }
 
 impl Note {
@@ -82,13 +85,17 @@ impl Note {
             Note::Empty => String::new(),
             Note::Key(key) => i18n::text(locale, key),
             Note::Raw(parts) => parts.iter().map(|part| localize(part, locale)).collect::<Vec<_>>().join(" "),
+            Note::Filled(key, params) => {
+                let pairs: Vec<(&str, &str)> = params.iter().map(|(name, value)| (*name, value.as_str())).collect();
+                i18n::fill(&i18n::text(locale, key), &pairs)
+            }
         }
     }
 
     pub fn is_empty(&self) -> bool {
         match self {
             Note::Empty => true,
-            Note::Key(_) => false,
+            Note::Key(_) | Note::Filled(..) => false,
             Note::Raw(parts) => parts.iter().all(|part| part.is_empty()),
         }
     }
@@ -349,12 +356,8 @@ impl AdminSession {
     }
 
     /// 落一次执行回执：算结局、留着回执、写提示；只有全部成功才收起预览。
-    /// 回执的目标不是这份预览的目标时只提示过期，不覆盖当前目标。
-    pub(crate) fn apply_receipt(&mut self, receipt: crate::ddl::Receipt) -> Option<receipt::ReceiptOutcome> {
-        if self.preview_target() != receipt.target {
-            self.note = Note::Key("admin.note.executeDropped");
-            return None;
-        }
+    /// 回执属于哪一次执行由调用方按编号认，执行期间预览不会换成别的。
+    pub(crate) fn apply_receipt(&mut self, receipt: crate::ddl::Receipt) -> receipt::ReceiptOutcome {
         let outcome = receipt::ReceiptOutcome::of(&receipt);
         let problems = receipt::problems(&receipt);
         self.receipt = Some(receipt);
@@ -365,7 +368,7 @@ impl AdminSession {
             Some(key) => Note::Key(key),
             None => Note::Raw(problems),
         };
-        Some(outcome)
+        outcome
     }
 
     pub fn confirm_sql(&self) -> Result<Vec<String>, String> {
@@ -401,8 +404,12 @@ pub struct AdminPane {
     /// 当前绑定到的工作项 id；关闭后重开会拿到新 id，必须重置草稿。
     item_id: String,
     probing: bool,
-    /// 已经确认、回执还没回来。
-    executing: bool,
+    /// 已经确认的执行：进行中的那一次，以及结果未知、还没核对的那一次。
+    runs: Runs,
+    /// 只认最后一次要的预览；确认之后回来的预览也作废。
+    preview_gen: u64,
+    /// 用户为核对未知结果发起的重新读取。
+    verify_reload: bool,
     probe_gen: u64,
     link_open: Option<bool>,
     /// 离线时“立即连接”交给外壳。
@@ -425,7 +432,9 @@ impl AdminPane {
             fields: Fields::default(),
             item_id: String::new(),
             probing: false,
-            executing: false,
+            runs: Runs::default(),
+            preview_gen: 0,
+            verify_reload: false,
             probe_gen: 0,
             link_open: None,
             connect_request: None,
@@ -470,6 +479,8 @@ impl AdminPane {
         let locale = self.session.locale;
         self.session = AdminSession::new(target);
         self.session.locale = locale;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.verify_reload = false;
         self.fields = Fields::default();
         self.probing = false;
         self.probe_gen = self.probe_gen.wrapping_add(1);
@@ -507,7 +518,19 @@ impl AdminPane {
         self.refresh_inventory(generation, cx);
     }
 
+    /// 执行还没有结果时不能换操作或另起预览：说明原因，什么都不动。
+    fn held(&mut self) -> bool {
+        if !self.runs.running() {
+            return false;
+        }
+        self.session.note = Note::Key("writes.running");
+        true
+    }
+
     fn pick_sequence(&mut self, index: usize) {
+        if self.held() {
+            return;
+        }
         let Some(choice) = self.session.inventory.sequence_choices.get(index).cloned() else {
             return;
         };
@@ -522,6 +545,10 @@ impl AdminPane {
     }
 
     fn toggle_event(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.held() {
+            cx.notify();
+            return;
+        }
         let Some(choice) = self.session.inventory.event_choices.get(index).cloned() else {
             return;
         };
@@ -532,6 +559,9 @@ impl AdminPane {
     }
 
     pub fn type_into(&mut self, field: &str, text: &str) {
+        if self.held() {
+            return;
+        }
         let slot = match field {
             "reindex" => &mut self.session.reindex_target,
             "attach_path" => &mut self.session.attach_path,
@@ -558,6 +588,9 @@ impl AdminPane {
     }
 
     pub fn choose(&mut self, kind: &str) {
+        if self.held() {
+            return;
+        }
         if kind == "foreign" {
             self.session.foreign_keys = !self.session.foreign_keys;
         }
@@ -584,6 +617,10 @@ impl AdminPane {
                             }
                             this.probing = false;
                             this.link_open = Some(inventory.connected);
+                            // 用户为核对而重新读取，而且真的读到了现状。
+                            if std::mem::take(&mut this.verify_reload) && inventory.connected {
+                                this.verified();
+                            }
                             this.session.inventory = inventory;
                             if !this.session.inventory.connected {
                                 this.session.note = match this.session.inventory.note_key {
@@ -605,6 +642,10 @@ impl AdminPane {
     }
 
     pub fn preview(&mut self, cx: &mut Context<Self>) {
+        if self.held() {
+            cx.notify();
+            return;
+        }
         let Ok(request) = self.session.request() else {
             return;
         };
@@ -613,50 +654,82 @@ impl AdminPane {
             cx.notify();
             return;
         }
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let generation = self.preview_gen;
         let services = Arc::clone(&self.services);
-        let target = self.session.target.clone();
         let connection = self.session.target.connection_id.clone();
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let result = crate::application::ddl::preview_request(&services.connections, &connection, &request).await;
-                let _ = tx.send(result);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                            if this.session.target != target {
-                                this.session.note = Note::Key("admin.note.previewDropped");
-                                cx.notify();
-                                return;
-                            }
-                            match result {
-                                Ok(plan) => this.session.arm_live(plan),
-                                Err(message) => this.session.note = Note::raw(message),
-                            }
-                            cx.notify();
-                        });
+            let result = writes::deliver(None, async move { crate::application::ddl::preview_request(&services.connections, &connection, &request).await }).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |this, cx| {
+                    // 换了目标、又要了一份，或者已经确认执行：这份预览不再有用。
+                    if this.preview_gen != generation {
+                        return;
                     }
+                    match result {
+                        Some(Ok(plan)) => this.session.arm_live(plan),
+                        Some(Err(message)) => this.session.note = Note::raw(message),
+                        None => this.session.note = Note::Key("writes.previewInterrupted"),
+                    }
+                    cx.notify();
                 });
-            }
+            });
         })
         .detach();
     }
 
     /// 预览开着、用户还没确认。确认之后正在执行的不算。
     pub fn awaiting_confirmation(&self) -> bool {
-        self.session.preview_open() && !self.executing
+        self.session.preview_open() && !self.runs.running()
     }
 
     pub fn executing(&self) -> bool {
-        self.executing
+        self.runs.running()
+    }
+
+    pub fn runs(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+
+    /// 结果未知、还没核对。
+    pub fn outcome_unverified(&self) -> bool {
+        self.runs.unverified().is_some()
+    }
+
+    fn verified(&mut self) {
+        if self.runs.verify() {
+            // 旧预览对应的状态可能已经变了：要再执行就重新预览。
+            self.session.cancel();
+            self.session.note = Note::Key("writes.checked");
+        }
+    }
+
+    fn mark_verified(&mut self, cx: &mut Context<Self>) {
+        self.verified();
+        cx.notify();
+    }
+
+    fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+        self.verify_reload = true;
+        cx.notify();
+    }
+
+    /// 取消预览；已经确认的那一次取消不了，说明原因。
+    pub fn cancel_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.held() {
+            self.session.cancel();
+        }
+        cx.notify();
     }
 
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        // 上一次确认还没有回执：再点一次不能把同一批语句再发一遍。
-        if self.executing {
+        // 上一次确认还没有回执，或者结果未知：不能把同一批语句再发一遍。
+        if let Some(key) = self.runs.block() {
+            self.session.note = Note::Key(key);
+            cx.notify();
             return;
         }
         let sql = match self.session.confirm_steps() {
@@ -670,65 +743,75 @@ impl AdminPane {
         let Ok(request) = self.session.request() else {
             return;
         };
+        self.preview_gen = self.preview_gen.wrapping_add(1);
         let services = Arc::clone(&self.services);
         let target = self.session.target.clone();
-        let connection = self.session.target.connection_id.clone();
+        let connection = target.connection_id.clone();
+        let (id, gate) = self.runs.begin(&self.item_id, target.path(), sql.clone());
         let view = cx.entity().downgrade();
         let locale = self.session.locale;
-        self.executing = true;
         cx.notify();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
+            let result = writes::deliver(gate, async move {
                 let refused = crate::application::ddl::execute_request(&services.connections, &connection, &request, &sql, false).await;
-                let done = if refused.is_err() {
+                if refused.is_err() {
                     crate::application::ddl::execute_request(&services.connections, &connection, &request, &sql, true).await
                 } else {
                     Err(i18n::text(locale, "admin.note.unconfirmed"))
-                };
-                let _ = tx.send(done);
-            });
-            let result = rx.await;
-            cx.update(|cx| {
-                if let Some(view) = view.upgrade() {
-                    view.update(cx, |this, cx| {
-                        this.executing = false;
-                        cx.notify();
-                    });
                 }
-            });
-            if let Ok(result) = result {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                            if this.session.target != target {
-                                this.session.note = Note::Key("admin.note.executeDropped");
-                                cx.notify();
-                                return;
-                            }
-                            match result {
-                                Ok(receipt) => match this.session.apply_receipt(receipt) {
-                                    // 部分成功：按服务器实际结果重新读清单，表单里填的输入不动。
-                                    Some(outcome) if outcome.rereads_target() && !outcome.is_success() => this.refresh(cx),
-                                    _ => {}
-                                },
-                                Err(message) => {
-                                    let zh = i18n::text(Locale::ZhCn, "admin.note.unconfirmed");
-                                    let en = i18n::text(Locale::En, "admin.note.unconfirmed");
-                                    this.session.note = if message == zh || message == en {
-                                        Note::Key("admin.note.unconfirmed")
-                                    } else {
-                                        Note::raw(message)
-                                    };
-                                }
-                            }
-                            cx.notify();
-                        });
-                    }
+            })
+            .await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |this, cx| {
+                    this.settle_run(id, &target, result, cx);
+                    cx.notify();
                 });
-            }
+            });
         })
         .detach();
+    }
+
+    /// 一次执行有了结果：按编号认领，只落到发起它的那一次。
+    fn settle_run(&mut self, id: u64, target: &GridTarget, result: Option<Result<crate::ddl::Receipt, String>>, cx: &mut Context<Self>) {
+        let Some(result) = result else {
+            self.runs.interrupt(id);
+            return;
+        };
+        let Some(run) = self.runs.settle(id) else { return };
+        let end = match &result {
+            Ok(receipt) if receipt::outcome_unknown(receipt) => End::Unknown,
+            Ok(receipt) if receipt::ReceiptOutcome::of(receipt).is_success() => End::Done,
+            Ok(receipt) => End::Failed(receipt::problems(receipt).join(" ")),
+            Err(message) => End::Failed(message.clone()),
+        };
+        let here = run.item == self.item_id && self.session.target.same_object(target);
+        if !here {
+            // 标签在执行期间换了目标：结果照样说明，但不套到新目标的预览上。
+            let result = match &end {
+                End::Failed(reason) => reason.clone(),
+                End::Unknown => i18n::text(self.session.locale, "writes.unverified"),
+                End::Done => i18n::text(self.session.locale, "writes.result.done"),
+            };
+            self.session.note = Note::Filled("writes.moved", vec![("target", run.target.clone()), ("result", result)]);
+            self.runs.conclude(run, end);
+            return;
+        }
+        self.runs.conclude(run, end);
+        match result {
+            Ok(receipt) => {
+                let outcome = self.session.apply_receipt(receipt);
+                // 部分成功：按服务器实际结果重新读清单，表单里填的输入不动。
+                if outcome.rereads_target() && !outcome.is_success() {
+                    self.refresh(cx);
+                }
+            }
+            Err(message) => {
+                let zh = i18n::text(Locale::ZhCn, "admin.note.unconfirmed");
+                let en = i18n::text(Locale::En, "admin.note.unconfirmed");
+                self.session.note = if message == zh || message == en { Note::Key("admin.note.unconfirmed") } else { Note::raw(message) };
+            }
+        }
     }
 }
 
@@ -1142,6 +1225,21 @@ impl Render for AdminPane {
         let note = self.session.note.text(locale);
         // 逐步回执：成功、部分成功、被拦下都逐条列出 label、SQL、状态与原始 message。
         let receipt = self.session.receipt.clone();
+        let executing = self.runs.running();
+        let unverified = self.outcome_unverified();
+        // 结果未知：说明发了什么、怎么核对。预览开着时放在预览里，否则放在页面上。
+        let unknown = self.runs.unverified().map(|run| {
+            let (reload, checked) = (entity.clone(), entity.clone());
+            writes::unverified_banner(
+                "admin",
+                run,
+                Box::new(move |_, _, cx| reload.update(cx, |pane, cx| pane.reload_to_verify(cx))),
+                Box::new(move |_, _, cx| checked.update(cx, |pane, cx| pane.mark_verified(cx))),
+                locale,
+                &p,
+            )
+        });
+        let (page_unknown, dialog_unknown) = if self.session.open { (None, unknown) } else { (unknown, None) };
         // 首屏读取给骨架、刷新已读内容只给一行增量指示、读完而未连接给带"立即连接"的空态；
         // 三者都排在卡片之前，卡片本身（表单与预览入口）在任何状态下都保留，管理能力不因状态而消失。
         let mut states = div().flex().flex_col().gap(px(metrics.section_gap()));
@@ -1185,6 +1283,7 @@ impl Render for AdminPane {
                             .flex_col()
                             .gap(px(metrics.section_gap()))
                             .child(states)
+                            .children(page_unknown)
                             .when(!note.is_empty(), |this| {
                                 this.child(kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(note), None, &p))
                             })
@@ -1199,7 +1298,7 @@ impl Render for AdminPane {
             // 危险操作醒目化：计划里有 danger 级风险时，提示条与确认按钮都换成危险色；
             // 没有 danger 级风险的管理操作也给一句"确认后立即执行、数据库不提供撤销"。
             let dangerous = self.session.preview_dangerous();
-            div().absolute().inset_0().bg(p.scrim).flex().items_center().justify_center().child(
+            div().occlude().absolute().inset_0().bg(p.scrim).flex().items_center().justify_center().child(
                     div()
                         .id("admin-preview-dialog")
                         .role(gpui_kit::Role::Dialog)
@@ -1240,6 +1339,10 @@ impl Render for AdminPane {
                                         })
                                         .when(!self.session.preview_rule().is_empty(), |this| this.child(kit::muted(SharedString::from(self.session.preview_rule()), &p)))
                                         .when(!blocked.is_empty(), |this| this.child(div().px(px(12.)).py(px(8.)).rounded(px(Radius::PANEL)).bg(p.danger_soft).text_color(p.danger).text_size(px(TypeScale::SM)).child(SharedString::from(blocked.join(" ")))))
+                                        .children(dialog_unknown)
+                                        .when(executing, |this| {
+                                            this.child(div().id("admin-preview-running").test_support().child(kit::inline_loading(t("writes.executing"), &metrics, &p)))
+                                        })
                                         // 部分成功时预览不收起：逐步回执就显示在这张卡片里，一眼看清哪一步没过。
                                         .when_some(self.session.receipt(), |this, receipt| this.child(receipt::panel("admin-dialog", receipt, &p, locale)))
                                         // 危险操作说明固定占一行：有 danger 级风险用危险色，其余用提醒色，措辞不同。
@@ -1274,16 +1377,16 @@ impl Render for AdminPane {
                                 .flex_none().flex().flex_wrap()
                                 .justify_end()
                                 .gap(px(8.))
-                                .child(admin_button("admin-cancel", "structure.action.cancel", false, entity.clone(), locale))
+                                .child(admin_button("admin-cancel", "structure.action.cancel", false, entity.clone(), locale).disabled(executing))
                                 .child(if dangerous {
                                     let owner = entity.clone();
                                     kit::danger_button("admin-confirm", Some(IconName::Check), t("structure.action.confirm"), move |_, _, cx| {
                                         owner.update(cx, |pane, cx| pane.confirm(cx));
                                     })
-                                    .loading(self.executing)
+                                    .loading(executing).disabled(unverified)
                                     .into_any_element()
                                 } else {
-                                    admin_button("admin-confirm", "structure.action.confirm", true, entity, locale).loading(self.executing).into_any_element()
+                                    admin_button("admin-confirm", "structure.action.confirm", true, entity, locale).loading(executing).disabled(unverified).into_any_element()
                                 }),
                         ),
                 )
@@ -1300,10 +1403,7 @@ fn admin_button(id: &'static str, key: &'static str, primary: bool, entity: Enti
         entity.update(cx, |pane, cx| match id {
             "admin-preview" => pane.preview(cx),
             "admin-confirm" => pane.confirm(cx),
-            _ => {
-                pane.session.cancel();
-                cx.notify();
-            }
+            _ => pane.cancel_preview(cx),
         });
     };
     let label = SharedString::from(i18n::text(locale, key));
@@ -2078,8 +2178,7 @@ mod tests {
         assert!(!label.is_empty(), "预览有目标");
 
         let outcome = session
-            .apply_receipt(receipt_with(&label, vec![("启用", crate::ddl::StepStatus::Ok, ""), ("调度器", crate::ddl::StepStatus::Failed, "permission denied")]))
-            .expect("同一目标");
+            .apply_receipt(receipt_with(&label, vec![("启用", crate::ddl::StepStatus::Ok, ""), ("调度器", crate::ddl::StepStatus::Failed, "permission denied")]));
         assert_eq!(outcome, crate::app::views::structure::receipt::ReceiptOutcome::Partial);
         assert!(session.preview_open(), "部分成功不收起预览");
         assert!(session.note_text().contains("部分完成"), "{}", session.note_text());
@@ -2087,14 +2186,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].message, "permission denied");
 
-        let outcome = session.apply_receipt(receipt_with(&label, vec![("启用", crate::ddl::StepStatus::Ok, "")])).expect("同一目标");
+        let outcome = session.apply_receipt(receipt_with(&label, vec![("启用", crate::ddl::StepStatus::Ok, "")]));
         assert!(outcome.is_success());
         assert!(!session.preview_open(), "全部成功才收起预览");
         assert_eq!(session.note_text(), "已按预览执行。");
-
-        let stale = receipt_with("postgres / app.public.other", vec![("启用", crate::ddl::StepStatus::Ok, "")]);
-        assert!(session.apply_receipt(stale).is_none(), "目标不同的回执不落地");
-        assert_eq!(session.note_text(), "目标已切换，本次执行结果已丢弃。");
     }
 
     /// 某一节对象读取失败只影响该节：其它节的清单与普通表操作照旧可用。

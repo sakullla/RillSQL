@@ -236,7 +236,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let missed = block({
         let services = Arc::clone(&services);
         let key = key.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "GET".into(), vec![key], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![key], false).await }
     });
     let missed = missed.expect("GET");
     assert_eq!(missed.reply.kind, "nil", "未确认的 SET 写进了 Redis");
@@ -251,7 +251,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let written = block({
         let services = Arc::clone(&services);
         let key = key.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "GET".into(), vec![key], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![key], false).await }
     })
     .expect("GET after SET");
     assert_eq!(written.reply.text.as_deref(), Some("hello-t8"));
@@ -303,7 +303,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let old = block({
         let services = Arc::clone(&services);
         let key = key.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "GET".into(), vec![key], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![key], false).await }
     })
     .expect("GET old");
     assert_eq!(old.reply.kind, "nil");
@@ -318,7 +318,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let gone = block({
         let services = Arc::clone(&services);
         let renamed = renamed.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "GET".into(), vec![renamed], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![renamed], false).await }
     })
     .expect("GET renamed");
     assert_eq!(gone.reply.kind, "nil");
@@ -369,7 +369,7 @@ fn confirm_keeps_the_target_opened_with(cx: &mut TestAppContext) {
         let pairs = vec![(key_a.clone(), "va".into()), (key_b.clone(), "vb".into()), (key_c.clone(), "vc".into()), (key_e.clone(), "ve".into())];
         async move {
             for (key, value) in pairs {
-                crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", "SET".into(), vec![key, value], true).await?;
+                crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", 0, "SET".into(), vec![key, value], true).await?;
             }
             Ok::<(), String>(())
         }
@@ -500,7 +500,7 @@ fn click_listed(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, view
 fn redis_get(services: &Arc<AppServices>, key: &str) -> (String, Option<String>) {
     let services = Arc::clone(services);
     let key = key.to_owned();
-    let outcome = block(async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", "GET".into(), vec![key], false).await }).expect("GET");
+    let outcome = block(async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", 0, "GET".into(), vec![key], false).await }).expect("GET");
     (outcome.reply.kind.to_owned(), outcome.reply.text)
 }
 
@@ -648,18 +648,19 @@ fn open_workbench(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_
 }
 
 async fn restore_token(services: Arc<AppServices>) -> Result<(), String> {
-    let current = crate::application::redis::exec(services.connections.as_ref(), "live-redis", "GET".into(), vec!["rillsql:string:temp-token".into()], false).await?;
+    let current = crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec!["rillsql:string:temp-token".into()], false).await?;
     if current.reply.kind == "nil" {
         crate::application::redis::exec(
             services.connections.as_ref(),
             "live-redis",
+            0,
             "SET".into(),
             vec!["rillsql:string:temp-token".into(), "短时令牌".into()],
             true,
         )
         .await?;
     }
-    crate::application::redis::exec(services.connections.as_ref(), "live-redis", "EXPIRE".into(), vec!["rillsql:string:temp-token".into(), "3600".into()], true).await?;
+    crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "EXPIRE".into(), vec!["rillsql:string:temp-token".into(), "3600".into()], true).await?;
     Ok(())
 }
 
@@ -711,7 +712,7 @@ impl Drop for RedisCleanup {
         let keys = self.keys.clone();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             block(async move {
-                let _ = crate::application::redis::delete_keys(services.connections.as_ref(), &id, keys, true).await;
+                let _ = crate::application::redis::delete_keys(services.connections.as_ref(), &id, 0, keys, true).await;
             });
         }));
     }
@@ -741,6 +742,7 @@ fn scan_once(
     services: &Arc<AppServices>,
     id: &str,
     resume: crate::adapters::redis::scan::ScanResume,
+    db: u8,
     pattern: &str,
     budget: usize,
     stop_after: Option<usize>,
@@ -755,7 +757,7 @@ fn scan_once(
         let batches = std::sync::atomic::AtomicUsize::new(0);
         let options = ScanOptions { pattern: Some(pattern), count: 200, budget };
         let flag = Arc::clone(&cancel);
-        crate::application::redis::scan_keyspace(services.connections.as_ref(), &id, resume, options, cancel, |event| {
+        crate::application::redis::scan_keyspace(services.connections.as_ref(), &id, db, resume, options, cancel, |event| {
             if matches!(event, ScanEvent::Batch(_)) && stop_after.is_some_and(|n| batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= n) {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -801,7 +803,7 @@ fn live_scan_reads_2500_keys_cancels_resumes_caps_and_batch_deletes() {
         let names = names.clone();
         block(async move {
             let (handle, _) = services.connections.redis_handle("live-scan").expect("handle");
-            let mut conn = handle.conn();
+            let mut conn = handle.server();
             for chunk in names.chunks(500) {
                 let mut cmd = redis::cmd("MSET");
                 for name in chunk {
@@ -813,21 +815,21 @@ fn live_scan_reads_2500_keys_cancels_resumes_caps_and_batch_deletes() {
     }
     let pattern = format!("{prefix}:*");
     let fresh = crate::adapters::redis::scan::ScanResume::default();
-    let (all, total, resume, cancelled, capped) = scan_once(&services, "live-scan", fresh.clone(), &pattern, 200_000, None);
+    let (all, total, resume, cancelled, capped) = scan_once(&services, "live-scan", fresh.clone(), 9, &pattern, 200_000, None);
     let unique: std::collections::BTreeSet<_> = all.iter().cloned().collect();
     assert_eq!(unique.len(), 2500, "全部读到，没有 500 上限");
     assert!(total.is_some_and(|total| total >= 2500), "进度总数来自 DBSIZE：{total:?}");
     assert!(resume.finished() && !cancelled && !capped);
 
-    let (part, _, resume, cancelled, _) = scan_once(&services, "live-scan", fresh.clone(), &pattern, 200_000, Some(1));
+    let (part, _, resume, cancelled, _) = scan_once(&services, "live-scan", fresh.clone(), 9, &pattern, 200_000, Some(1));
     assert!(cancelled, "取消生效");
     assert!(!part.is_empty() && part.len() < 2500, "取消后保留已读的部分：{}", part.len());
-    let (rest, _, end, _, _) = scan_once(&services, "live-scan", resume, &pattern, 200_000, None);
+    let (rest, _, end, _, _) = scan_once(&services, "live-scan", resume, 9, &pattern, 200_000, None);
     let resumed: std::collections::BTreeSet<_> = part.into_iter().chain(rest).collect();
     assert_eq!(resumed.len(), 2500, "从续扫位置继续能读全");
     assert!(end.finished());
 
-    let (capped_keys, _, _, _, capped) = scan_once(&services, "live-scan", fresh, &pattern, 1000, None);
+    let (capped_keys, _, _, _, capped) = scan_once(&services, "live-scan", fresh, 9, &pattern, 1000, None);
     assert!(capped, "超过上限停止");
     assert!(capped_keys.len() >= 1000 && capped_keys.len() < 2500, "{}", capped_keys.len());
 
@@ -852,7 +854,7 @@ fn live_scan_reads_2500_keys_cancels_resumes_caps_and_batch_deletes() {
     assert_eq!(progress.0.done, 2500);
     assert_eq!(progress.0.failed, 0);
     assert!(progress.1 >= 5, "分批执行并报告进度：{}", progress.1);
-    let (left, _, _, _, _) = scan_once(&services, "live-scan", Default::default(), &pattern, 200_000, None);
+    let (left, _, _, _, _) = scan_once(&services, "live-scan", Default::default(), 9, &pattern, 200_000, None);
     assert!(left.is_empty(), "批量删除后没有剩余");
     services.connections.disconnect("live-scan");
     let _ = std::fs::remove_dir_all(&dir);
@@ -883,14 +885,14 @@ fn live_cluster_scans_every_primary_explains_crossslot_and_batches_by_slot() {
         let names = names.clone();
         let handle = handle.clone();
         block(async move {
-            let mut conn = handle.conn();
+            let mut conn = handle.server();
             for name in &names {
                 let _: () = redis::cmd("SET").arg(name).arg("v").query_async(&mut conn).await.expect("SET 自动路由");
             }
         });
     }
     let pattern = format!("rillsql:t9c:{suffix}:*");
-    let (all, total, resume, _, _) = scan_once(&services, "live-cluster", Default::default(), &pattern, 200_000, None);
+    let (all, total, resume, _, _) = scan_once(&services, "live-cluster", Default::default(), 0, &pattern, 200_000, None);
     let unique: std::collections::BTreeSet<_> = all.into_iter().collect();
     assert_eq!(unique.len(), 300, "键列表合并所有主节点");
     assert_eq!(resume.cursors.len(), 3, "逐主节点扫描");
@@ -900,15 +902,15 @@ fn live_cluster_scans_every_primary_explains_crossslot_and_batches_by_slot() {
 
     let services_read = Arc::clone(&services);
     let first = names[0].clone();
-    let detail = block(async move { crate::application::redis::read_key(services_read.connections.as_ref(), "live-cluster", first).await }).expect("read");
+    let detail = block(async move { crate::application::redis::read_key(services_read.connections.as_ref(), "live-cluster", 0, first).await }).expect("read");
     assert_eq!(detail.key_type, "string");
     let place = crate::adapters::redis::cluster::placement(&handle.topology().nodes, &names[0]);
     assert!(place.node.is_some(), "槽能对应到主节点");
 
     let services_exec = Arc::clone(&services);
     let (a, b) = (names[0].clone(), names.iter().find(|name| crate::adapters::redis::cluster::key_slot(name) != crate::adapters::redis::cluster::key_slot(&names[0])).cloned().unwrap());
-    let refused = block(async move { crate::application::redis::exec(services_exec.connections.as_ref(), "live-cluster", "MGET".into(), vec![a, b], false).await });
-    assert!(refused.as_ref().err().is_some_and(|message| message.contains("CROSSSLOT")), "{:?}", refused.map(|outcome| outcome.command));
+    let refused = block(async move { crate::application::redis::exec(services_exec.connections.as_ref(), "live-cluster", 0, "MGET".into(), vec![a, b], false).await });
+    assert!(refused.as_ref().err().is_some_and(|message| message.message().contains("CROSSSLOT")), "{:?}", refused.map(|outcome| outcome.command));
 
     let services_diag = Arc::clone(&services);
     let (info, clients) = block(async move {
@@ -949,7 +951,7 @@ fn live_batch_stays_on_its_db_after_the_shared_connection_selects_another() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let names: Vec<String> = (0..1200).map(|index| format!("rillsql:t9db:{suffix}:{index}")).collect();
     let (handle, _) = services.connections.redis_handle("live-batch-db").expect("handle");
-    let count_in = |db: i64, names: Vec<String>| {
+    let count_in = |db: u8, names: Vec<String>| {
         let handle = handle.clone();
         block(async move {
             let mut conn = handle.pinned(db).await.expect("pinned");
@@ -975,7 +977,7 @@ fn live_batch_stays_on_its_db_after_the_shared_connection_selects_another() {
                 }
             }
             // 共用的主连接切到 11 号库（相当于界面切库或控制台 SELECT）。
-            let mut shared = handle.conn();
+            let mut shared = handle.server();
             let _: () = redis::cmd("SELECT").arg(11).query_async(&mut shared).await.expect("SELECT");
         });
     }
@@ -1046,7 +1048,7 @@ fn live_cluster_with_unreachable_announced_nodes_falls_back_to_the_seed() {
     let services_read = Arc::clone(&services);
     let id_read = id.clone();
     let pong = block(async move {
-        crate::application::redis::exec(services_read.connections.as_ref(), &id_read, "PING".into(), Vec::new(), false).await
+        crate::application::redis::exec(services_read.connections.as_ref(), &id_read, 0, "PING".into(), Vec::new(), false).await
     })
     .expect("单节点会话可用");
     assert_eq!(pong.command, "PING");

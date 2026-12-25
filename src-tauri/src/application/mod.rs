@@ -9,6 +9,7 @@ pub(crate) mod mongo;
 pub(crate) mod redis;
 pub(crate) mod tasks;
 pub(crate) mod work;
+pub(crate) mod write_error;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -20,7 +20,8 @@ use gpui_kit::{
     Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 
-use crate::application::redis::{DeleteOutcome, ExecOutcome, KeyspaceDb, TtlOutcome};
+use crate::app::views::writes::{self, End, Runs};
+use crate::application::redis::{WriteError, DeleteOutcome, ExecOutcome, KeyspaceDb, TtlOutcome};
 use crate::application::AppServices;
 use crate::i18n::{self, Locale};
 use crate::adapters::redis::complete::{self, RedisCompletion};
@@ -351,6 +352,15 @@ pub type PrefsSink = Arc<dyn Fn(&str, KeyspacePrefs, &mut gpui_kit::App)>;
 
 pub struct RedisPane {
     services: Arc<AppServices>,
+    /// 绑着的工作项（`标签#代次`）与它打开的目标：切走再回来还是同一个就不重开。
+    item: String,
+    opened: String,
+    /// 已经确认的写入：进行中的那一次，以及结果未知、还没核对的那一次。
+    runs: Runs,
+    /// 用户为核对未知结果发起的重新读取。
+    verify_reload: bool,
+    /// 待确认的写入属于哪个库：发起时记下，确认时照用，不看页面这时停在哪个库。
+    confirm_db: u8,
     locale: Locale,
     connection_id: String,
     connection_name: String,
@@ -383,6 +393,7 @@ pub struct RedisPane {
     template_memory: HashMap<String, Option<u64>>,
     batch: Option<BatchRun>,
     batch_keys: Vec<String>,
+    batch_db: u8,
     batch_ttl_for: Option<String>,
     batch_ttl_input: String,
     placement: Option<KeyPlacement>,
@@ -521,6 +532,11 @@ impl RedisPane {
     pub fn new(services: Arc<AppServices>) -> Self {
         Self {
             services,
+            item: String::new(),
+            opened: String::new(),
+            runs: Runs::default(),
+            verify_reload: false,
+            confirm_db: 0,
             locale: Locale::ZhCn,
             connection_id: String::new(),
             connection_name: String::new(),
@@ -552,6 +568,7 @@ impl RedisPane {
             template_memory: HashMap::new(),
             batch: None,
             batch_keys: Vec::new(),
+            batch_db: 0,
             batch_ttl_for: None,
             batch_ttl_input: String::new(),
             placement: None,
@@ -856,6 +873,7 @@ impl RedisPane {
         self.view_mode = ViewMode::Flat;
         self.open_templates.clear();
         self.template_memory.clear();
+        self.verify_reload = false;
         self.batch = None;
         self.batch_keys.clear();
         self.batch_ttl_for = None;
@@ -957,6 +975,85 @@ impl RedisPane {
         self.stream_value.clear();
     }
 
+    /// 标签显示到这个页面上。同一个标签、同一个目标原样留着：待确认的写入、草稿、所在的库都在。
+    pub fn open_item(&mut self, spec: &str, item: &str, identity: &str, cx: &mut Context<Self>) {
+        if self.item == item && self.opened == identity {
+            return;
+        }
+        self.item = item.to_owned();
+        self.opened = identity.to_owned();
+        self.open_spec(spec, cx);
+    }
+
+    /// 已经发出、还没有结果的写入。
+    pub fn writing(&self) -> bool {
+        self.runs.running()
+    }
+
+    pub fn runs(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+
+    /// 结果未知、还没核对。
+    pub fn outcome_unverified(&self) -> bool {
+        self.runs.unverified().is_some()
+    }
+
+    fn verified(&mut self) {
+        if self.runs.verify() {
+            self.note = self.text("writes.checked");
+            self.error.clear();
+        }
+    }
+
+    /// 有一次写入还没结果，或者结果未知：说明原因，不再发新的。
+    fn write_blocked(&mut self) -> bool {
+        match self.runs.block() {
+            Some(key) => {
+                self.show_error(self.text(key));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 等用户确认的写入。属于发起它的库。
+    fn ask(&mut self, confirm: Confirm) {
+        self.confirm_db = self.current_db();
+        self.confirm = Some(confirm);
+    }
+
+    fn target_text(&self, db: u8) -> String {
+        let name = if self.connection_name.trim().is_empty() { &self.connection_id } else { &self.connection_name };
+        format!("{name} / db{db}")
+    }
+
+    /// 标签换到另一个库：旧库的键、内容与还没回来的读取都不再算数。
+    fn enter_db(&mut self, db: u8) {
+        self.scan.cancel.store(true, Ordering::SeqCst);
+        self.scan.running = false;
+        if let Some(cancel) = self.diag.big_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.diag.big_running = false;
+        self.diag.big_done = false;
+        self.diag.big.clear();
+        self.database = db.to_string();
+        self.set_keys(Vec::new());
+        self.done = false;
+        self.selected.clear();
+        self.detail = None;
+        self.detail_key.clear();
+        self.reading = false;
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.guard_generation = self.guard_generation.wrapping_add(1);
+        self.value_loading = false;
+        self.template_memory.clear();
+        self.placement = None;
+        self.entry_focus = None;
+        self.entry_viewer_tag.clear();
+    }
+
     pub fn open_spec(&mut self, spec: &str, cx: &mut Context<Self>) {
         self.reset_target_state();
         let Some((id, name, database)) = parse_spec(spec) else {
@@ -1034,24 +1131,83 @@ impl RedisPane {
         let epoch = self.epoch;
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let _ = tx.send(work.await);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |pane, cx| {
-                            if pane.epoch == epoch {
-                                finish(pane, result, cx);
-                                cx.notify();
-                            }
-                        });
+            let result = writes::deliver(None, work).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    if pane.epoch != epoch {
+                        return;
                     }
+                    match result {
+                        Some(result) => finish(pane, result, cx),
+                        None => {
+                            // 读取没有结果就结束了：不能一直停在读取中。
+                            pane.scan.running = false;
+                            pane.diag.busy = false;
+                            pane.value_loading = false;
+                            pane.show_error(pane.text("writes.readInterrupted"));
+                        }
+                    }
+                    cx.notify();
                 });
-            }
+            });
         })
         .detach();
+    }
+
+    /// 诊断页上已经确认的写入（清慢日志、断开客户端、发布）：结果按编号落地，没有回执时按结果未知处理。
+    fn run_bg_write<T: Send + 'static>(
+        &mut self,
+        statement: String,
+        cx: &mut Context<Self>,
+        work: impl std::future::Future<Output = Result<T, WriteError>> + Send + 'static,
+        finish: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+    ) {
+        if self.write_blocked() {
+            return;
+        }
+        let epoch = self.epoch;
+        let (id, gate) = self.runs.begin(&self.item, self.target_text(self.current_db()), vec![statement]);
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = writes::deliver(gate, work).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    let here = pane.epoch == epoch;
+                    let result = match result {
+                        None | Some(Err(WriteError::Unknown(_))) => {
+                            pane.runs.interrupt(id);
+                            if here {
+                                pane.diag.busy = false;
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        Some(result) => result.map_err(String::from),
+                    };
+                    let Some(run) = pane.runs.settle(id) else { return };
+                    let end = result.as_ref().err().map_or(End::Done, |message| End::Failed(message.clone()));
+                    if here {
+                        finish(pane, result, cx);
+                    } else {
+                        pane.note_moved(&run, &end);
+                    }
+                    pane.runs.conclude(run, end);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 写入期间页面换了目标或库：结果照样说明，但不改现在这个库的键列表。
+    fn note_moved(&mut self, run: &writes::Run, end: &End) {
+        let result = match end {
+            End::Failed(reason) => reason.clone(),
+            _ => self.text("writes.result.done"),
+        };
+        self.note = i18n::fill(&self.text("writes.moved"), &[("target", &run.target), ("result", &result)]);
     }
 
     /// 后台流：工作端经 `send` 推事件，界面端把已到达的事件合并处理。目标换了或接收方不在时工作端停下。
@@ -1060,6 +1216,8 @@ impl RedisPane {
         cx: &mut Context<Self>,
         work: impl FnOnce(Box<dyn Fn(E) -> bool + Send + Sync>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + 'static,
         apply: fn(&mut Self, Vec<E>, &mut Context<Self>),
+        // 工作端不再发事件（正常收尾或中途结束）：由调用方核对有没有说过结果。
+        ended: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         let epoch = self.epoch;
         let view = cx.entity().downgrade();
@@ -1086,15 +1244,24 @@ impl RedisPane {
                     })
                 });
                 if !alive {
-                    break;
+                    return;
                 }
             }
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    if pane.epoch == epoch {
+                        ended(pane, cx);
+                        cx.notify();
+                    }
+                });
+            });
         })
         .detach();
     }
 
     /// 停下后台扫描、大键扫描与订阅（换目标或关闭时）。
-    fn stop_background(&mut self) {
+    pub fn stop_background(&mut self) {
         self.scan.cancel.store(true, Ordering::SeqCst);
         if let Some(cancel) = &self.diag.big_cancel {
             cancel.store(true, Ordering::SeqCst);
@@ -1154,32 +1321,21 @@ impl RedisPane {
             self.show_error_from(ErrorSource::Scan, self.text("redis.batch.switchBlocked"));
             return;
         }
-        self.scan.cancel.store(true, Ordering::SeqCst);
-        self.scan.running = false;
-        self.database = target_db;
-        self.set_keys(Vec::new());
-        self.done = false;
-        self.selected.clear();
-        self.detail = None;
-        self.detail_key.clear();
-        self.reading = false;
-        self.read_generation = self.read_generation.wrapping_add(1);
-        self.placement = None;
-        self.entry_focus = None;
-        self.entry_viewer_tag.clear();
+        // 服务器确认能用这个库之后才换：失败时留在原来的库，列表与内容都不动。
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         self.spawn(
             cx,
             true,
-            async move { crate::application::redis::select_db(connections.as_ref(), &connection_id, db).await },
+            async move { crate::application::redis::select_db(connections.as_ref(), &connection_id, db).await.map(|counts| (db, counts)) },
             Self::finish_switch_db,
         );
     }
 
-    fn finish_switch_db(&mut self, result: Result<Vec<KeyspaceDb>, String>, cx: &mut Context<Self>) {
+    fn finish_switch_db(&mut self, result: Result<(u8, Vec<KeyspaceDb>), String>, cx: &mut Context<Self>) {
         match result {
-            Ok(counts) => {
+            Ok((db, counts)) => {
+                self.enter_db(db);
                 self.db_counts = counts;
                 self.scan_from_start(cx);
             }
@@ -1403,7 +1559,7 @@ impl RedisPane {
                     let name = key.name.clone();
                     self.selected = name.clone();
                     self.confirm_prompt = i18n::fill(&self.text("redis.tab.deletePrompt"), &[("key", &name)]);
-                    self.confirm = Some(Confirm::Delete { key: name });
+                    self.ask(Confirm::Delete { key: name });
                     self.note.clear();
                     self.error.clear();
                 }
@@ -1450,6 +1606,15 @@ impl RedisPane {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 let _ = self.accept_completion(idx);
             }
+        } else if id == "redis-outcome-refresh" {
+            self.scan_from_start(cx);
+            self.verify_reload = self.scan.running;
+            if !self.selected.is_empty() {
+                let name = self.selected.clone();
+                self.select_key(name, cx);
+            }
+        } else if id == "redis-outcome-verified" {
+            self.verified();
         } else if id == "redis-confirm" {
             self.run_confirm(cx);
         } else if id == "redis-cancel" {
@@ -1731,17 +1896,24 @@ impl RedisPane {
             if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
         };
         let options = ScanOptions { pattern, count: self.prefs.scan_count, budget };
+        let db = self.current_db();
         self.run_stream(
             cx,
             move |send| {
                 Box::pin(async move {
-                    crate::application::redis::scan_keyspace(connections.as_ref(), &connection_id, resume, options, cancel, move |event| {
+                    crate::application::redis::scan_keyspace(connections.as_ref(), &connection_id, db, resume, options, cancel, move |event| {
                         send((scan_epoch, event))
                     })
                     .await;
                 })
             },
             Self::apply_scan_events,
+            move |pane, _| {
+                if pane.scan.epoch == scan_epoch && pane.scan.running {
+                    pane.scan.running = false;
+                    pane.show_error_from(ErrorSource::Scan, pane.text("writes.readInterrupted"));
+                }
+            },
         );
     }
 
@@ -1763,13 +1935,19 @@ impl RedisPane {
                     self.scan.resume = resume;
                     self.scan.cancelled = cancelled;
                     self.scan.capped = capped;
+                    if !cancelled && std::mem::take(&mut self.verify_reload) {
+                        self.verified();
+                    }
                     if self.follow == Follow::Read && !self.selected.is_empty() {
                         self.follow = Follow::None;
                         let name = self.selected.clone();
                         self.select_key(name, cx);
                     }
                 }
-                ScanEvent::Failed(message) => self.show_error_from(ErrorSource::Scan, message),
+                ScanEvent::Failed(message) => {
+                    self.verify_reload = false;
+                    self.show_error_from(ErrorSource::Scan, message);
+                }
             }
         }
         if added && self.view_mode == ViewMode::Tree && self.expanded.is_empty() {
@@ -1874,22 +2052,18 @@ impl RedisPane {
         let connection_id = self.connection_id.clone();
         let view = cx.entity().downgrade();
         let key = name.clone();
+        let db = self.current_db();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let _ = tx.send(crate::application::redis::read_key(connections.as_ref(), &connection_id, key).await);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |pane, cx| {
-                            if pane.epoch == epoch && pane.deliver_read(generation, name, result, cx) {
-                                cx.notify();
-                            }
-                        });
+            let result = writes::deliver(None, async move { crate::application::redis::read_key(connections.as_ref(), &connection_id, db, key).await }).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    let result = result.unwrap_or_else(|| Err(pane.text("writes.readInterrupted")));
+                    if pane.epoch == epoch && pane.deliver_read(generation, name, result, cx) {
+                        cx.notify();
                     }
                 });
-            }
+            });
         })
         .detach();
     }
@@ -1976,7 +2150,7 @@ impl RedisPane {
             None => format!("PERSIST {key}"),
         };
         self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", &preview)]);
-        self.confirm = Some(Confirm::Ttl { key, seconds });
+        self.ask(Confirm::Ttl { key, seconds });
         self.note.clear();
         self.error.clear();
         let _ = cx;
@@ -2006,7 +2180,7 @@ impl RedisPane {
         }
         let key = self.selected.clone();
         self.confirm_prompt = i18n::fill(&self.text("redis.tab.deletePrompt"), &[("key", &key)]);
-        self.confirm = Some(Confirm::Delete { key });
+        self.ask(Confirm::Delete { key });
         self.note.clear();
         self.error.clear();
     }
@@ -2023,7 +2197,7 @@ impl RedisPane {
             return;
         }
         self.confirm_prompt = i18n::fill(&self.text("redis.tab.renamePrompt"), &[("key", &from), ("target", &to)]);
-        self.confirm = Some(Confirm::Rename { from, to });
+        self.ask(Confirm::Rename { from, to });
         self.note.clear();
         self.error.clear();
     }
@@ -2046,7 +2220,7 @@ impl RedisPane {
             CommandRisk::Dangerous => {
                 let line = self.command_input.clone();
                 self.confirm_prompt = danger_prompt(self.locale, &command);
-                self.confirm = Some(Confirm::Exec { command, args, line });
+                self.ask(Confirm::Exec { command, args, line });
                 self.note.clear();
                 self.error.clear();
             }
@@ -2063,6 +2237,11 @@ impl RedisPane {
             self.confirm_typed_error = true;
             return;
         }
+        // 上一次写入还没有结果，或者结果未知：确认框留着，不发送。
+        if self.write_blocked() {
+            return;
+        }
+        let db = self.confirm_db;
         let action = self.confirm.take();
         self.confirm_prompt.clear();
         self.confirm_typed.clear();
@@ -2072,37 +2251,44 @@ impl RedisPane {
             Some(Confirm::SlowlogReset { node }) => self.run_slowlog_reset(node, cx),
             Some(Confirm::ClientKill { node, id, .. }) => self.run_client_kill(node, id, cx),
             Some(Confirm::Publish { channel, message }) => self.run_publish(channel, message, cx),
-            Some(Confirm::Delete { key }) => self.run_delete(key, cx),
-            Some(Confirm::Rename { from, to }) => self.run_rename(from, to, cx),
-            Some(Confirm::Exec { command, args, line }) => self.exec_command(command, args, true, line, cx),
-            Some(Confirm::Ttl { key, seconds }) => self.run_ttl(key, seconds, cx),
-            Some(Confirm::Mutation { mutation, key, guard }) => self.run_mutation(mutation, key, guard, cx),
+            Some(Confirm::Delete { key }) => self.run_delete(key, db, cx),
+            Some(Confirm::Rename { from, to }) => self.run_rename(from, to, db, cx),
+            Some(Confirm::Exec { command, args, line }) => self.exec_in(command, args, true, line, db, cx),
+            Some(Confirm::Ttl { key, seconds }) => self.run_ttl(key, seconds, db, cx),
+            Some(Confirm::Mutation { mutation, key, guard }) => self.run_mutation(mutation, key, guard, db, cx),
             None => {}
         }
     }
 
-    fn run_ttl(&mut self, key: String, seconds: Option<i64>, cx: &mut Context<Self>) {
+    fn run_ttl(&mut self, key: String, seconds: Option<i64>, db: u8, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        self.spawn(
+        self.spawn_write(
+            match seconds {
+                Some(seconds) => format!("EXPIRE {key} {seconds}"),
+                None => format!("PERSIST {key}"),
+            },
+            db,
             cx,
-            false,
-            async move { crate::application::redis::set_ttl(connections.as_ref(), &connection_id, key, seconds, true).await },
+            async move { crate::application::redis::set_ttl(connections.as_ref(), &connection_id, db, key, seconds, true).await },
             Self::finish_ttl,
         );
     }
 
-    fn run_mutation(&mut self, mutation: RedisMutation, key: String, guard: Option<(keys::ValueProbe, u64)>, cx: &mut Context<Self>) {
-        self.selected = key;
+    fn run_mutation(&mut self, mutation: RedisMutation, key: String, guard: Option<(keys::ValueProbe, u64)>, db: u8, cx: &mut Context<Self>) {
+        if db == self.current_db() {
+            self.selected = key;
+        }
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        self.spawn(
+        self.spawn_write(
+            keys::mutation_preview(&mutation),
+            db,
             cx,
-            false,
             async move {
                 match guard {
-                    Some((probe, expected)) => crate::application::redis::mutate_unchanged(connections.as_ref(), &connection_id, mutation, probe, expected, true).await,
-                    None => crate::application::redis::mutate(connections.as_ref(), &connection_id, mutation, true).await.map(Some),
+                    Some((probe, expected)) => crate::application::redis::mutate_unchanged(connections.as_ref(), &connection_id, db, mutation, probe, expected, true).await,
+                    None => crate::application::redis::mutate(connections.as_ref(), &connection_id, db, mutation, true).await.map(Some),
                 }
             },
             Self::finish_mutate,
@@ -2138,23 +2324,24 @@ impl RedisPane {
         let preview = keys::mutation_preview(&mutation);
         let key = mutation_key(&mutation);
         self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", &preview)]);
-        self.confirm = Some(Confirm::Mutation { mutation, key, guard });
+        self.ask(Confirm::Mutation { mutation, key, guard });
         self.note.clear();
         self.error.clear();
     }
 
-    fn run_delete(&mut self, key: String, cx: &mut Context<Self>) {
+    fn run_delete(&mut self, key: String, db: u8, cx: &mut Context<Self>) {
         if key.is_empty() {
             self.show_error(self.text("redis.tab.needKey"));
             return;
         }
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        self.spawn(
+        self.spawn_write(
+            format!("DEL {key}"),
+            db,
             cx,
-            false,
             // 删除的目标随结果一起回来：等待期间可以选别的键，完成时不能拿当时的选中去猜。
-            async move { crate::application::redis::delete_keys(connections.as_ref(), &connection_id, vec![key.clone()], true).await.map(|outcome| (key, outcome)) },
+            async move { crate::application::redis::delete_keys(connections.as_ref(), &connection_id, db, vec![key.clone()], true).await.map(|outcome| (key, outcome)) },
             Self::finish_delete,
         );
     }
@@ -2180,19 +2367,20 @@ impl RedisPane {
         }
     }
 
-    fn run_rename(&mut self, from: String, to: String, cx: &mut Context<Self>) {
+    fn run_rename(&mut self, from: String, to: String, db: u8, cx: &mut Context<Self>) {
         if from.is_empty() || to.is_empty() {
             self.show_error(self.text("redis.tab.renameNeedName"));
             return;
         }
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        self.spawn(
+        self.spawn_write(
+            format!("RENAME {from} {to}"),
+            db,
             cx,
-            false,
             // 源键和目标键随结果一起回来：等待期间可以选别的键，完成时只动这一对键。
             async move {
-                crate::application::redis::rename_key(connections.as_ref(), &connection_id, from.clone(), to.clone(), true).await.map(|_| (from, to))
+                crate::application::redis::rename_key(connections.as_ref(), &connection_id, db, from.clone(), to.clone(), true).await.map(|_| (from, to))
             },
             Self::finish_rename,
         );
@@ -2229,6 +2417,11 @@ impl RedisPane {
     }
 
     fn exec_command(&mut self, command: String, args: Vec<String>, confirmed: bool, line: String, cx: &mut Context<Self>) {
+        let db = self.current_db();
+        self.exec_in(command, args, confirmed, line, db, cx);
+    }
+
+    fn exec_in(&mut self, command: String, args: Vec<String>, confirmed: bool, line: String, db: u8, cx: &mut Context<Self>) {
         if command.is_empty() {
             self.show_error(self.text("redis.tab.emptyCommand"));
             return;
@@ -2251,22 +2444,42 @@ impl RedisPane {
                 self.show_error(self.text("redis.batch.switchBlocked"));
                 return;
             }
-            if let Some(arg) = args.first() {
-                if let Ok(db) = arg.parse::<u8>() {
-                    self.database = db.to_string();
-                }
-            }
+        }
+        let read_only = exec::read_only_invocation(&command, &args);
+        let select = command.eq_ignore_ascii_case("SELECT").then(|| args.first().cloned()).flatten().filter(|_| args.len() == 1);
+        // 认不出只读的命令都按写入对待。
+        if !read_only && select.is_none() && self.write_blocked() {
+            return;
         }
         self.remember_command(line.clone());
-        self.console_pending = Some((line, self.database.clone(), std::time::Instant::now()));
+        self.console_pending = Some((line.clone(), db.to_string(), std::time::Instant::now()));
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        self.spawn(
-            cx,
-            false,
-            async move { crate::application::redis::exec(connections.as_ref(), &connection_id, command, args, confirmed).await },
-            Self::finish_exec,
-        );
+        let work = async move { crate::application::redis::exec(connections.as_ref(), &connection_id, db, command, args, confirmed).await };
+        if let Some(select) = select {
+            // 服务器确认之后标签才换库；失败时和真实的 redis-cli 一样，留在原来的库。
+            self.spawn(cx, false, async move { work.await.map(|outcome| (select, outcome)).map_err(String::from) }, Self::finish_select);
+        } else if read_only {
+            self.spawn(cx, false, async move { work.await.map_err(String::from) }, Self::finish_exec);
+        } else {
+            self.spawn_write(line, db, cx, work, Self::finish_exec);
+        }
+    }
+
+    fn finish_select(&mut self, result: Result<(String, ExecOutcome), String>, cx: &mut Context<Self>) {
+        match result {
+            Ok((arg, outcome)) => match arg.trim().parse::<u8>() {
+                Ok(db) => {
+                    // 回显记在原来的库下面，之后的命令才属于新的库。
+                    self.finish_exec(Ok(ExecOutcome { command: "SELECT".into(), reply: outcome.reply }), cx);
+                    self.enter_db(db);
+                    self.follow = Follow::None;
+                    self.rescan(cx);
+                }
+                Err(_) => self.finish_exec(Err(self.text("redis.tab.dbUnsupported")), cx),
+            },
+            Err(message) => self.finish_exec(Err(message), cx),
+        }
     }
 
     fn finish_exec(&mut self, result: Result<ExecOutcome, String>, cx: &mut Context<Self>) {
@@ -2813,24 +3026,70 @@ impl RedisPane {
         let generation = self.begin(clear_note);
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let _ = tx.send(work.await);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |pane, cx| {
-                            if pane.generation != generation {
-                                return;
-                            }
-                            pane.busy = false;
-                            finish(pane, result, cx);
-                            cx.notify();
-                        });
+            let result = writes::deliver(None, work).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    if pane.generation != generation {
+                        return;
                     }
+                    pane.busy = false;
+                    let result = result.unwrap_or_else(|| Err(pane.text("writes.readInterrupted")));
+                    finish(pane, result, cx);
+                    cx.notify();
                 });
-            }
+            });
+        })
+        .detach();
+    }
+
+    /// 已经确认的写入，在发起时的库上执行。回执按编号落到发起它的那一次；没有回执或连接中途断开时
+    /// 结果未知，不重发，核对之前不能再确认。
+    fn spawn_write<T: Send + 'static>(
+        &mut self,
+        statement: String,
+        db: u8,
+        cx: &mut Context<Self>,
+        work: impl std::future::Future<Output = Result<T, WriteError>> + Send + 'static,
+        finish: fn(&mut Self, Result<T, String>, &mut Context<Self>),
+    ) {
+        let generation = self.begin(false);
+        let (id, gate) = self.runs.begin(&self.item, self.target_text(db), vec![statement]);
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = writes::deliver(gate, work).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |pane, cx| {
+                    let current = pane.generation == generation;
+                    if current {
+                        pane.busy = false;
+                    }
+                    let result = match result {
+                        None | Some(Err(WriteError::Unknown(_))) => {
+                            pane.runs.interrupt(id);
+                            if let Some((line, db, at)) = pane.console_pending.take_if(|_| current) {
+                                let text = pane.text("redis.console.unknown");
+                                pane.push_console_in(db, line, text, false, Some(at.elapsed()));
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        Some(result) => result.map_err(String::from),
+                    };
+                    let Some(run) = pane.runs.settle(id) else { return };
+                    let end = result.as_ref().err().map_or(End::Done, |message| End::Failed(message.clone()));
+                    // 控制台的记录自带库号，任何时候都照实写进去。
+                    if current && (db == pane.current_db() || pane.console_pending.is_some()) {
+                        finish(pane, result, cx);
+                    } else {
+                        pane.note_moved(&run, &end);
+                        pane.refresh_keyspace_counts(cx);
+                    }
+                    pane.runs.conclude(run, end);
+                    cx.notify();
+                });
+            });
         })
         .detach();
     }

@@ -471,7 +471,7 @@ fn both_sides_keep_their_own_result_layout(cx: &mut gpui_kit::TestAppContext) {
     two.done(cx);
 }
 
-/// 正在读取的 Redis、MongoDB 页面与正在写入的表不能搬，并说明原因；结束后可以搬。
+/// 正在读取的 Redis、MongoDB 页面整个搬过去，读到的内容落在它自己的页面；正在写入的表不能搬，并说明原因。
 #[gpui_kit::test]
 fn busy_pages_stay_on_their_side(cx: &mut gpui_kit::TestAppContext) {
     for redis in [true, false] {
@@ -509,11 +509,13 @@ fn busy_pages_stay_on_their_side(cx: &mut gpui_kit::TestAppContext) {
                 view.perform(&format!("{kind}-refresh"), cx);
                 assert!(!idle(view, cx), "{what}: 前提：正在读取");
                 view.perform("split-move-tab", cx);
-                assert_eq!(view.model.side_of(&tab), Some(side), "{what}: 没有搬走");
-                assert_eq!(view.model.notice_key, Some("shell.split.running"), "{what}: 说明原因");
+                assert_eq!(view.model.active_tab.as_deref(), Some(tab.as_str()), "{what}: 搬过去后还是当前标签");
             });
             two.wait(cx, &what, idle);
-            two.perform(cx, "split-move-tab");
+            two.act(cx, |view, cx| {
+                let read = if redis { view.redis().read(cx).keys().len() } else { view.mongo().read(cx).documents().len() };
+                assert!(read > 0, "{what}: 读到的内容在它自己的页面里");
+            });
             assert!(!two.act(cx, |view, _| view.model.split_on()), "{what}: 读完以后搬得动，一侧空了回到单栏");
             two.done(cx);
         }

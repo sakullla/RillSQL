@@ -141,7 +141,9 @@ async fn open_cluster(seed: &mut redis::aio::MultiplexedConnection, factory: &No
     if initial.is_empty() {
         initial.push(factory.info(&route.transport_host, route.transport_port, 0));
     }
+    // 驱动的重试不分原因：发出后断线也会把写入再发一次。关掉它，转发由 `conn` 按服务器的回答来做。
     let mut builder = redis::cluster::ClusterClientBuilder::new(initial)
+        .retries(0)
         .connection_timeout(CLUSTER_CONNECT_TIMEOUT)
         .response_timeout(Duration::from_secs(60));
     if let Some(certs) = tls_certificates(&factory.config).map_err(|err| redis_stage(route.tls_mode, &err))? {
@@ -288,6 +290,7 @@ impl Connector for RedisConnector {
             topology: Arc::new(std::sync::RwLock::new(topology)),
             factory: Arc::new(factory),
             client: if cluster_client.is_some() { None } else { Some(opened.client.clone()) },
+            dbs: Arc::default(),
         };
         Ok(Opened {
             version,
@@ -305,6 +308,13 @@ struct RedisSession {
     client: redis::Client,
     cluster: Option<redis::cluster::ClusterClient>,
     handle: RedisHandle,
+}
+
+impl Drop for RedisSession {
+    /// 断开、删除或重连换掉会话时，按库开的连接一起作废。
+    fn drop(&mut self) {
+        self.handle.close();
+    }
 }
 
 #[async_trait::async_trait]

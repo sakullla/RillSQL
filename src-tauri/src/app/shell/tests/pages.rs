@@ -302,3 +302,131 @@ fn the_failure_reason_is_written_out_once(cx: &mut gpui_kit::TestAppContext) {
     .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 多条连接同时失败、原因有好几行：每条都读得到自己的完整原因，只用键盘也一样。
+#[gpui_kit::test]
+fn every_failed_connection_can_be_read_in_full_at_every_width(cx: &mut gpui_kit::TestAppContext) {
+    const REASONS: [(&str, &str); 2] = [("pg", "connection refused\n第二行：检查服务是否已启动"), ("my", "access denied\n第二行：核对用户名")];
+    for width in [640., 760., 900., 1360.] {
+        for board in [false, true] {
+            for sidebar in [false, true] {
+                let cx = &mut cx.new_app();
+                let (window, view, dir) = page(cx, width);
+                let what = format!("{width} 看板={board} 侧栏={sidebar}");
+                cx.update_window(window, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.perform("connections", cx);
+                        view.model.connections.loaded = true;
+                        view.model.connections.rows = vec![record_for("pg", "pg-demo", Engine::Postgres), record_for("my", "mysql-demo", Engine::Mysql)];
+                        for (id, reason) in REASONS {
+                            view.model.connections.status.insert(id.into(), LinkStatus::Failed);
+                            view.model.connections.failures.insert(id.into(), reason.into());
+                        }
+                        view.model.conn_board_cards = board;
+                        view.model.shell.sidebar_open = sidebar && width > 720.;
+                        cx.notify();
+                    });
+                    for (id, reason) in REASONS {
+                        view.update(cx, |view, cx| {
+                            view.model.connections.selected = Some(id.into());
+                            cx.notify();
+                        });
+                        window.render_frame(cx);
+                        if window.try_find("conn-detail-failure").is_none() {
+                            window.click("launcher-show-detail", cx);
+                            window.render_frame(cx);
+                        }
+                        let shown = window.find("conn-detail-failure-text").label().unwrap_or_default().to_owned();
+                        assert_eq!(shown, reason, "{what} {id}");
+                        for control in ["conn-detail-retry", "conn-detail-failure-edit", "conn-detail-copy-addr"] {
+                            assert!(window.try_find(control).is_some(), "{what} {id}: 缺少 {control}");
+                        }
+                    }
+                })
+                .unwrap();
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+/// 详情展开在下方时：键盘能走到开关并按下，Esc 收起；失败提示条直接带到那条连接的原因。
+#[gpui_kit::test]
+fn the_detail_below_opens_and_closes_from_the_keyboard(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view, dir) = page(cx, 760.);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.perform("connections", cx);
+            view.model.connections.loaded = true;
+            view.model.shell.sidebar_open = true;
+            view.model.connections.rows = vec![record_for("pg", "pg-demo", Engine::Postgres), record_for("my", "mysql-demo", Engine::Mysql)];
+            view.model.connections.selected = Some("my".into());
+            for id in ["pg", "my"] {
+                view.model.connections.status.insert(id.into(), LinkStatus::Failed);
+                view.model.connections.failures.insert(id.into(), format!("{id} refused\n第二行"));
+            }
+            view.model.connect_retry = Some(crate::app::shell::conn_modal::ConnectIntent::new("pg", crate::app::shell::conn_modal::ConnectAction::ConnectOnly, None));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("conn-detail").is_none(), "默认只有列表");
+        let mut reached = false;
+        for _ in 0..80 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            if view.read(cx).conn_detail_focus.is_focused(window) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "键盘走得到开关");
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("conn-detail-failure-text").label().unwrap_or_default(), "my refused\n第二行");
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("conn-detail").is_none(), "Esc 收起");
+        assert!(view.read(cx).conn_detail_focus.is_focused(window), "键盘回到开关上");
+
+        window.click("launcher-connect-retry-detail", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("conn-detail-failure-text").label().unwrap_or_default(), "pg refused\n第二行", "带到失败的那条");
+        window.click("conn-detail-failure-copy", cx);
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("pg refused\n第二行"));
+        window.click("conn-detail-close", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("conn-detail").is_none());
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 分屏开着时，连接页与两侧的查询目标都读得到失败原因。
+#[gpui_kit::test]
+fn failure_reasons_stay_readable_with_a_split_workspace(cx: &mut gpui_kit::TestAppContext) {
+    use super::split::{workbench, Page};
+    use crate::app::shell::split::PaneSide;
+    for side in PaneSide::BOTH {
+        let cx = &mut cx.new_app();
+        let two = workbench(cx, 1360.);
+        two.split(cx, Page::Query, Page::Query, false, side);
+        two.act(cx, |view, cx| {
+            view.model.connections.loaded = true;
+            view.model.connections.rows = vec![record_for("west", "west", Engine::Sqlite), record_for("pg", "pg-demo", Engine::Postgres)];
+            view.model.connections.status.insert("pg".into(), LinkStatus::Failed);
+            view.model.connections.failures.insert("pg".into(), "connection refused\n第二行".into());
+            view.model.connections.selected = Some("pg".into());
+            view.perform("connections", cx);
+        });
+        two.frames(cx);
+        cx.update_window(two.window, |_, window, cx| {
+            if window.try_find("conn-detail-failure").is_none() {
+                window.click("launcher-show-detail", cx);
+                window.render_frame(cx);
+            }
+            assert_eq!(window.find("conn-detail-failure-text").label().unwrap_or_default(), "connection refused\n第二行", "{side:?}");
+        })
+        .unwrap();
+        two.done(cx);
+    }
+}

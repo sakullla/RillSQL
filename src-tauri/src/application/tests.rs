@@ -82,20 +82,20 @@ async fn blocking_work_leaves_the_caller_thread() {
 async fn redis_mongo_and_grid_confirmation_rejects_before_a_session() {
     let dir = temp_dir("guards");
     let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
-    let redis_deleted = redis::delete_keys(&service, "missing", vec!["user:1".to_owned()], false).await.unwrap_err();
-    assert!(redis_deleted.contains("确认"), "{redis_deleted}");
-    let redis_keys = redis::exec(&service, "missing", "KEYS".to_owned(), vec!["*".to_owned()], true).await.unwrap_err();
-    assert!(redis_keys.contains("已禁用"), "{redis_keys}");
-    let redis_set = redis::exec(&service, "missing", "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], false).await.unwrap_err();
-    assert!(redis_set.contains("确认"), "{redis_set}");
-    let redis_ok_guard = redis::exec(&service, "missing", "GET".to_owned(), vec!["a".to_owned()], false).await.unwrap_err();
-    assert!(redis_ok_guard.contains("还没有打开"), "{redis_ok_guard}");
+    let redis_deleted = redis::delete_keys(&service, "missing", 0, vec!["user:1".to_owned()], false).await.unwrap_err();
+    assert!(redis_deleted.message().contains("确认"), "{redis_deleted}");
+    let redis_keys = redis::exec(&service, "missing", 0, "KEYS".to_owned(), vec!["*".to_owned()], true).await.unwrap_err();
+    assert!(redis_keys.message().contains("已禁用"), "{redis_keys}");
+    let redis_set = redis::exec(&service, "missing", 0, "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], false).await.unwrap_err();
+    assert!(redis_set.message().contains("确认"), "{redis_set}");
+    let redis_ok_guard = redis::exec(&service, "missing", 0, "GET".to_owned(), vec!["a".to_owned()], false).await.unwrap_err();
+    assert!(redis_ok_guard.message().contains("还没有打开"), "{redis_ok_guard}");
 
     let mongo_bad = crate::application::mongo::replace_document(&service, "missing", "订单", "customers", "1", "{\"status\": paid}").await.unwrap_err();
-    assert!(mongo_bad.contains("语法错误"), "{mongo_bad}");
+    assert!(mongo_bad.message().contains("语法错误"), "{mongo_bad}");
     assert!(docs::parse_id("{bad").is_err());
     let mongo_unconfirmed = crate::application::mongo::delete_document(&service, "missing", "订单", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", false).await.unwrap_err();
-    assert!(mongo_unconfirmed.contains("确认"), "{mongo_unconfirmed}");
+    assert!(mongo_unconfirmed.message().contains("确认"), "{mongo_unconfirmed}");
 
     let app = AppServices::new(Arc::clone(&service));
     let rejected = match app.commit_grid(&commit_request("missing", "customers"), false).await {
@@ -1246,28 +1246,28 @@ async fn read_only_redis_and_mongo_writes_are_blocked_before_the_session() {
     // Redis 的类型化写入口：连接没打开时照旧给「还没有打开」，不再往后发命令；
     // 连接打开后由守卫拦下（白名单之外的命令含认不出的命令一律拦截，见下一条纯判定测试）。
     for refused in [
-        redis::exec(&service, "cache", "SET".to_owned(), vec!["user:1".to_owned(), "x".to_owned()], true).await.unwrap_err(),
-        redis::mutate(&service, "cache", RedisMutation::SetString { key: "user:1".to_owned(), value: "x".to_owned() }, true).await.unwrap_err(),
-        redis::set_ttl(&service, "cache", "user:1".to_owned(), Some(60), true).await.unwrap_err(),
-        redis::delete_keys(&service, "cache", vec!["user:1".to_owned()], true).await.unwrap_err(),
-        redis::rename_key(&service, "cache", "user:1".to_owned(), "user:2".to_owned(), true).await.unwrap_err(),
+        redis::exec(&service, "cache", 0, "SET".to_owned(), vec!["user:1".to_owned(), "x".to_owned()], true).await.unwrap_err(),
+        redis::mutate(&service, "cache", 0, RedisMutation::SetString { key: "user:1".to_owned(), value: "x".to_owned() }, true).await.unwrap_err(),
+        redis::set_ttl(&service, "cache", 0, "user:1".to_owned(), Some(60), true).await.unwrap_err(),
+        redis::delete_keys(&service, "cache", 0, vec!["user:1".to_owned()], true).await.unwrap_err(),
+        redis::rename_key(&service, "cache", 0, "user:1".to_owned(), "user:2".to_owned(), true).await.unwrap_err(),
         redis::slowlog_reset(&service, "cache", String::new(), true).await.unwrap_err(),
         redis::client_kill(&service, "cache", String::new(), "1".to_owned(), true).await.unwrap_err(),
         redis::publish(&service, "cache", "channel".to_owned(), "payload".to_owned()).await.unwrap_err(),
     ] {
-        assert!(refused.contains("还没有打开"), "{refused}");
+        assert!(refused.message().contains("还没有打开"), "{refused}");
     }
-    let get = redis::exec(&service, "cache", "GET".to_owned(), vec!["user:1".to_owned()], false).await.unwrap_err();
-    assert!(get.contains("还没有打开"), "只读命令不在拦截范围：{get}");
+    let get = redis::exec(&service, "cache", 0, "GET".to_owned(), vec!["user:1".to_owned()], false).await.unwrap_err();
+    assert!(get.message().contains("还没有打开"), "只读命令不在拦截范围：{get}");
 
     // MongoDB：连接没打开之前就由守卫拦下，原因写明连接为只读。
-    read_only(crate::application::mongo::insert_document(&service, "docs", "shop", "customers", "{\"name\": \"甲\"}").await.unwrap_err());
-    read_only(crate::application::mongo::replace_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", "{\"name\": \"乙\"}").await.unwrap_err());
-    read_only(crate::application::mongo::delete_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", true).await.unwrap_err());
+    read_only(crate::application::mongo::insert_document(&service, "docs", "shop", "customers", "{\"name\": \"甲\"}").await.unwrap_err().to_string());
+    read_only(crate::application::mongo::replace_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", "{\"name\": \"乙\"}").await.unwrap_err().to_string());
+    read_only(crate::application::mongo::delete_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", true).await.unwrap_err().to_string());
 
     // 没开只读的连接行为不变。
-    let writable = redis::exec(&service, "open-cache", "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], true).await.unwrap_err();
-    assert!(writable.contains("还没有打开"), "{writable}");
+    let writable = redis::exec(&service, "open-cache", 0, "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], true).await.unwrap_err();
+    assert!(writable.message().contains("还没有打开"), "{writable}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

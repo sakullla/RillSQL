@@ -27,7 +27,7 @@ use crate::application::AppServices;
 use super::jobs::{self, apply_done, job_request};
 use super::conn_modal::{ConnectIntent, PendingQuery};
 use super::menus::NavKey;
-use super::side_host::{SideHost, StripState, TabStripHost};
+use super::side_host::{SideHost, StripState, TabStripHost, ToolPane, ToolTab};
 use super::split::PaneSide;
 use super::model::{item_display, DraftField, PendingJob, WorkItemKind, WorkTool, WorkbenchModel};
 use super::transaction::{GuardCause, GuardFact, GuardFollowup, GuardOutcome, TransactionRequest};
@@ -58,6 +58,11 @@ pub struct Workbench {
     /// 每个表数据工作项各自持有独立网格：切换页签不再共享/重置同一份选择、筛选、滚动与暂存；
     /// 关闭表页签时从表里移除并释放实体。
     pub(super) table_panes: std::collections::HashMap<String, Entity<GridPane>>,
+    /// 结构、管理、Redis 与 MongoDB 标签各自的页面，按标签 id。
+    pub(super) tool_tabs: std::collections::HashMap<String, ToolTab>,
+    /// 标签已经关掉、写入还没有结果的页面。
+    pub(super) departed: Vec<ToolPane>,
+    pub(super) closed_reports: String,
     /// 外键跳转新开的表标签：网格实体创建后要直接读的引用键与来处。
     pending_reference: Option<PendingReference>,
     /// 网格右键请求交回外壳的统一出口，所有表网格与查询页结果共用。
@@ -93,6 +98,8 @@ pub struct Workbench {
     pub(super) tab_rename_blur: Option<gpui_kit::Subscription>,
     /// 启动台"新建连接"按钮：模态关闭后焦点回到触发它的这个控件。
     pub(super) conn_launcher_focus: FocusHandle,
+    /// 连接页「查看详情」：收起详情后键盘回到这里。
+    pub(super) conn_detail_focus: FocusHandle,
     /// 对象树空态"新建连接"按钮：同上。
     pub(super) conn_sidebar_focus: FocusHandle,
     /// 连接模态面板自己的焦点：GPUI focus trap 的容器句柄。
@@ -371,17 +378,7 @@ impl Workbench {
             }),
         ];
         for host in &hosts {
-            child_subscriptions.extend([
-                cx.observe(&host.query, |_, _, cx| cx.notify()),
-                cx.observe(&host.admin, |_, _, cx| cx.notify()),
-                cx.observe(&host.structure, |_, _, cx| cx.notify()),
-                // 键浏览器里双击、回车或菜单「在新标签中固定打开」留下的请求：在这里取走并新建固定的 Redis 标签。
-                cx.observe(&host.redis, |this, redis, cx| {
-                    this.drain_redis_open_requests(&redis, cx);
-                    cx.notify();
-                }),
-                cx.observe(&host.mongo, |_, _, cx| cx.notify()),
-            ]);
+            child_subscriptions.push(cx.observe(&host.query, |_, _, cx| cx.notify()));
         }
         let mut model = WorkbenchModel::new(Shell::default());
         let _ = model.shell.set_prefers_dark(matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
@@ -395,6 +392,9 @@ impl Workbench {
             side_keyboard: 0,
             side_seen: PaneSide::Left,
             table_panes: std::collections::HashMap::new(),
+            tool_tabs: std::collections::HashMap::new(),
+            departed: Vec::new(),
+            closed_reports: String::new(),
             pending_reference: None,
             grid_menu_sink,
             object_editor,
@@ -421,6 +421,7 @@ impl Workbench {
             focus_tree_filter: false,
             tab_rename_blur: None,
             conn_launcher_focus: cx.focus_handle().tab_stop(true),
+            conn_detail_focus: cx.focus_handle().tab_stop(true),
             conn_sidebar_focus: cx.focus_handle().tab_stop(true),
             modal_focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
@@ -550,15 +551,25 @@ impl Workbench {
     /// 编辑器里改成功（或删掉）一个对象后刷新对象树：树里的条目要跟服务器一致。
     fn consume_object_editor(&mut self, cx: &mut Context<Self>) {
         // 管理页的事件行要改整份定义：先取走它的请求，再由同一个编辑器打开。
-        for host in &self.hosts {
-            if let Some(request) = host.admin.update(cx, |pane, _| pane.take_object_editor_request()) {
+        for admin in self.admin_panes() {
+            if let Some(request) = admin.update(cx, |pane, _| pane.take_object_editor_request()) {
                 self.object_editor.update(cx, |pane, cx| pane.open_request(request, cx));
             }
         }
+        if let Some(report) = self.object_editor.update(cx, |pane, _| pane.take_closed_report()) {
+            if report.end != crate::app::views::writes::End::Done {
+                self.model.request_nav_refresh(None);
+            }
+            let (key, detail) = report.notice();
+            self.model.notice_key = Some(key);
+            self.model.notice_detail = detail;
+        }
         let Some((connection, database, _kind, name)) = self.object_editor.update(cx, |pane, _| pane.take_changed()) else { return };
         self.model.request_nav_refresh(Some(connection));
-        self.model.notice_key = None;
-        self.model.notice_detail = String::new();
+        if !self.model.notice_key.is_some_and(|key| key.starts_with("writes.closed.")) {
+            self.model.notice_key = None;
+            self.model.notice_detail = String::new();
+        }
         let _ = (database, name);
     }
 
@@ -983,19 +994,18 @@ impl Workbench {
         // Redis 工作台可以在同一标签中切库，新查询沿用面板里实际显示的库。
         let redis_database = (id == "new-query"
             && self.model.tool == WorkTool::Redis
-            && self.host().applied_redis.is_some()
-            && self.host().applied_redis == self.model.redis_spec)
+            && self.host().applied_redis.is_some())
             .then(|| self.redis().read(cx).database().to_owned());
         let Some(effect) = self.model.dispatch(id) else {
             if id.starts_with("redis-") {
                 self.redis().update(cx, |pane, cx| pane.command(id, cx));
-                self.model.redis_running = self.hosts.iter().any(|host| host.redis.read(cx).running());
+                self.note_tools_running(cx);
                 cx.notify();
                 return;
             }
             if id.starts_with("mongo-") {
                 self.mongo().update(cx, |pane, cx| pane.command(id, cx));
-                self.model.mongo_running = self.hosts.iter().any(|host| host.mongo.read(cx).running());
+                self.note_tools_running(cx);
                 cx.notify();
                 return;
             }
@@ -1257,11 +1267,11 @@ impl Workbench {
     fn notify_all_panes(&mut self, cx: &mut Context<Self>) {
         for host in &self.hosts {
             host.query.update(cx, |_, cx| cx.notify());
-            host.structure.update(cx, |_, cx| cx.notify());
-            host.admin.update(cx, |_, cx| cx.notify());
-            host.redis.update(cx, |_, cx| cx.notify());
-            host.mongo.update(cx, |_, cx| cx.notify());
         }
+        self.structure_panes().iter().for_each(|pane| pane.update(cx, |_, cx| cx.notify()));
+        self.admin_panes().iter().for_each(|pane| pane.update(cx, |_, cx| cx.notify()));
+        self.redis_panes().iter().for_each(|pane| pane.update(cx, |_, cx| cx.notify()));
+        self.mongo_panes().iter().for_each(|pane| pane.update(cx, |_, cx| cx.notify()));
         for pane in self.table_panes.values() {
             pane.update(cx, |_, cx| cx.notify());
         }
@@ -1291,9 +1301,11 @@ impl Workbench {
         crate::ui::SqlEditor::publish_object_hints(crate::app::views::settings::ObjectHints::parse(&settings.object_hints), cx);
         for host in &self.hosts {
             host.query.update(cx, |pane, cx| pane.apply_public_settings(&settings, cx));
-            if host.structure.read(cx).index_naming() != &settings.index_naming {
+        }
+        for structure in self.structure_panes() {
+            if structure.read(cx).index_naming() != &settings.index_naming {
                 let naming = settings.index_naming.clone();
-                host.structure.update(cx, |pane, cx| {
+                structure.update(cx, |pane, cx| {
                     pane.set_index_naming(naming);
                     cx.notify();
                 });
@@ -1435,24 +1447,8 @@ impl Workbench {
     }
 
     fn sync_grid_flags(&mut self, cx: &mut Context<Self>) {
-        // 工作项关闭后，专用页面缓存的目标也不能继续复用；下次打开同一目标时
-        // 必须重新 bind/open_spec，清掉上一个已关闭工作项的草稿和结果。
-        for side in PaneSide::BOTH {
-            let has = |kinds: &[WorkItemKind]| self.model.tabs.iter().any(|tab| tab.side == side && kinds.contains(&tab.kind));
-            let structure = has(&[WorkItemKind::Structure, WorkItemKind::Admin]);
-            let redis = has(&[WorkItemKind::Redis]);
-            let mongo = has(&[WorkItemKind::Mongo]);
-            let host = &mut self.hosts[self.model.host_of(side)];
-            if !structure && host.applied_tool.as_deref().is_some_and(|key| key.starts_with("Structure:") || key.starts_with("Admin:")) {
-                host.applied_tool = None;
-            }
-            if !redis {
-                host.applied_redis = None;
-            }
-            if !mongo {
-                host.applied_mongo = None;
-            }
-        }
+        // 工作项关闭后放掉它自己的页面；下次打开同一目标从头开始，不带上一个工作项的草稿和结果。
+        self.settle_tool_tabs(cx);
         // 表页签关闭后释放它自己的网格实体与暂存；最后一个表页签关闭后不残留任何网格。
         let table_ids: std::collections::HashSet<String> = self
             .model
@@ -1477,12 +1473,13 @@ impl Workbench {
             query_dirty_tabs.extend(host.query.update(cx, |pane, cx| pane.grid_uncommitted_tabs(cx)));
             query_submitting.extend(host.query.read(cx).committing_tab(cx));
         }
-        // 每侧的结构页各自记着绑定的目标与待应用的改动。
-        let structures = PaneSide::BOTH.map(|side| {
-            let pane = self.host_at(side).structure.read(cx);
-            let active = self.model.active_on(side).filter(|tab| tab.kind == WorkItemKind::Structure).map(|tab| tab.id.clone());
-            (pane.pending_changes() > 0, pane.session.target.clone(), active)
-        });
+        // 每个结构标签有自己的页面：没打开过的没有改动。
+        let structure_dirty: std::collections::HashSet<String> = self
+            .tool_tabs
+            .iter()
+            .filter(|(_, tab)| matches!(&tab.pane, ToolPane::Structure(pane) if pane.read(cx).pending_changes() > 0))
+            .map(|(id, _)| id.clone())
+            .collect();
         let active_table_writable = self.active_table_pane(cx).is_some_and(|pane| pane.read(cx).writable());
         self.model.grid_dirty = table_dirty || !query_dirty_tabs.is_empty();
         self.model.grid_writable = active_table_writable || self.query().read(cx).grid_writable(cx);
@@ -1503,20 +1500,7 @@ impl Workbench {
                     // 按查询页签汇总结果上下文未提交：非活动页签的暂存也会触发关闭确认。
                     tab.uncommitted_cells = query_dirty_tabs.contains(&tab.id);
                 }
-                WorkItemKind::Structure => {
-                    let (structure_dirty, structure_target, active) = &structures[tab.side.index()];
-                    let matches_active = active.as_deref() == Some(tab.id.as_str());
-                    let matches_spec = !structure_target.connection_id.is_empty()
-                        && tab.spec.as_deref().and_then(parse_target).is_some_and(|t| {
-                            t.connection_id == structure_target.connection_id
-                                && t.database == structure_target.database
-                                && t.schema == structure_target.schema
-                                && t.table == structure_target.table
-                        });
-                    if matches_active || matches_spec {
-                        tab.structure_dirty = *structure_dirty;
-                    }
-                }
+                WorkItemKind::Structure => tab.structure_dirty = structure_dirty.contains(&tab.id),
                 _ => {}
             }
         }
@@ -1645,34 +1629,51 @@ impl Workbench {
             self.host_mut().applied_tool = Some(format!("Table:{tab_id}"));
             return;
         }
-        // 身份而不是完整规格：连接改名/环境变化只改展示字段，同一对象不重绑、不重读、不丢暂存。
-        let key = tool_identity(self.model.tool, &spec);
+        let kind = match self.model.tool {
+            WorkTool::Structure => WorkItemKind::Structure,
+            WorkTool::Admin => WorkItemKind::Admin,
+            _ => {
+                self.host_mut().applied_tool = Some(tool_identity(self.model.tool, &spec));
+                return;
+            }
+        };
+        // 身份而不是完整规格：连接改名/环境变化只改展示字段，同一对象不重绑、不重读，不丢改动。
+        let key = format!("{}|{item}", tool_identity(self.model.tool, &spec));
         if self.host().applied_tool.as_deref() == Some(key.as_str()) {
             return;
         }
+        self.show_active_tool(kind, cx);
         self.host_mut().applied_tool = Some(key);
         let Some(target) = parse_target(&spec) else {
             return;
         };
         let locale = self.model.locale();
-        match self.model.tool {
-            WorkTool::Structure => {
-                let prod = self.prod_for(&target);
-                self.structure().update(cx, |pane, _| {
-                    pane.set_locale(locale);
+        if kind == WorkItemKind::Structure {
+            let prod = self.prod_for(&target);
+            self.structure().update(cx, |pane, _| {
+                pane.set_locale(locale);
+                // 标签切走再回来还是同一个对象：改动、预览与执行状态原样留着。
+                if pane.bound_item() != item || !pane.session.target.same_object(&target) {
                     pane.bind_item(target, &item);
-                    pane.set_prod_target(prod);
-                });
-            }
-            WorkTool::Admin => {
-                // 重新绑定会清掉探测闩；允许本帧按当前连接状态再探一次。
-                self.host_mut().admin_link = None;
-                self.admin().update(cx, |pane, _| {
-                    pane.set_locale(locale);
+                }
+                pane.set_prod_target(prod);
+            });
+        } else {
+            // 允许本帧按当前连接状态再探一次。
+            self.host_mut().admin_link = None;
+            self.admin().update(cx, |pane, _| {
+                pane.set_locale(locale);
+                if pane.bound_item() != item || !pane.session.target.same_object(&target) {
                     pane.bind_item(target, &item);
-                });
-            }
-            WorkTool::Table | WorkTool::Query | WorkTool::Redis | WorkTool::Mongo | WorkTool::Overview => {}
+                }
+            });
+        }
+    }
+
+    /// 活动标签是这一类时，当前侧换成它自己的页面。
+    fn show_active_tool(&mut self, kind: WorkItemKind, cx: &mut Context<Self>) {
+        if let Some((id, epoch)) = self.model.active_tab().filter(|tab| tab.kind == kind).map(|tab| (tab.id.clone(), tab.epoch)) {
+            self.show_tool_tab(&id, epoch, kind, cx);
         }
     }
 
@@ -1695,25 +1696,28 @@ impl Workbench {
                 }
             });
         }
-        for host in &self.hosts {
-            host.structure.update(cx, |pane, cx| {
+        for structure in self.structure_panes() {
+            structure.update(cx, |pane, cx| {
                 if refresh_grid_target_display(&mut pane.session.target, &rows) { cx.notify(); }
             });
-            host.admin.update(cx, |pane, cx| {
+        }
+        for admin in self.admin_panes() {
+            admin.update(cx, |pane, cx| {
                 if refresh_grid_target_display(&mut pane.session.target, &rows) { cx.notify(); }
             });
-            // Redis / Mongo：页内缓存的连接名（生产确认期望名、页头与状态行）。
-            let redis_id = host.redis.read(cx).connection_id().to_owned();
-            if let Some((_, name, _)) = rows.iter().find(|(id, _, _)| id == &redis_id) {
-                let name = name.clone();
-                host.redis.update(cx, |pane, cx| {
+        }
+        // Redis / Mongo：页内缓存的连接名（生产确认期望名、页头与状态行）。
+        let name_of = |id: &str| rows.iter().find(|(row, _, _)| row == id).map(|(_, name, _)| name.clone());
+        for redis in self.redis_panes() {
+            if let Some(name) = name_of(redis.read(cx).connection_id()) {
+                redis.update(cx, |pane, cx| {
                     if pane.set_connection_name(&name) { cx.notify(); }
                 });
             }
-            let mongo_id = host.mongo.read(cx).connection_id().to_owned();
-            if let Some((_, name, _)) = rows.iter().find(|(id, _, _)| id == &mongo_id) {
-                let name = name.clone();
-                host.mongo.update(cx, |pane, cx| {
+        }
+        for mongo in self.mongo_panes() {
+            if let Some(name) = name_of(mongo.read(cx).connection_id()) {
+                mongo.update(cx, |pane, cx| {
                     if pane.set_connection_display(&name) { cx.notify(); }
                 });
             }
@@ -1724,6 +1728,7 @@ impl Workbench {
         if self.model.tool != WorkTool::Redis {
             return;
         }
+        self.show_active_tool(WorkItemKind::Redis, cx);
         let locale = self.model.locale();
         let spec = self.model.redis_spec.clone().unwrap_or_default();
         // 生产标签按连接当前的标签现算：写入确认要输入连接名。
@@ -1739,11 +1744,14 @@ impl Workbench {
         });
         // 连接改名/环境变化只换规格的展示段：同一连接/库/键不重新打开面板，不丢已读键与选择。
         let key = super::model::item_identity(WorkItemKind::Redis, &spec).unwrap_or_else(|| spec.clone());
-        if self.host().applied_redis.as_deref() == Some(key.as_str()) {
+        // 这一侧换成别的标签时重新核对；页面已经打开过同一个目标就不再重开，待确认的写入与编辑内容都在。
+        let item = self.model.active_tab().map(|tab| format!("{}#{}", tab.id, tab.epoch)).unwrap_or_default();
+        let applied = format!("{item}|{key}");
+        if self.host().applied_redis.as_deref() == Some(applied.as_str()) {
             return;
         }
-        self.host_mut().applied_redis = Some(key);
-        self.redis().update(cx, |pane, cx| pane.open_spec(&spec, cx));
+        self.host_mut().applied_redis = Some(applied);
+        self.redis().update(cx, |pane, cx| pane.open_item(&spec, &item, &key, cx));
     }
 
     /// 取走 Redis 面板的「在新标签中固定打开」请求（`连接|名称|库|键`），逐个新建固定标签。
@@ -1820,6 +1828,7 @@ impl Workbench {
         if self.model.tool != WorkTool::Mongo {
             return;
         }
+        self.show_active_tool(WorkItemKind::Mongo, cx);
         let locale = self.model.locale();
         self.mongo().update(cx, |pane, _| pane.set_locale(locale));
         let spec = self.model.mongo_spec.clone().unwrap_or_default();
@@ -1832,11 +1841,14 @@ impl Workbench {
         });
         // 连接改名/环境变化只换规格的展示段：同一连接/库/集合不重新打开面板，不丢未保存的文档编辑。
         let key = super::model::item_identity(WorkItemKind::Mongo, &spec).unwrap_or_else(|| spec.clone());
-        if self.host().applied_mongo.as_deref() == Some(key.as_str()) {
+        // 这一侧换成别的标签时重新核对；页面已经打开过同一个目标就不再重开，待确认的写入与编辑内容都在。
+        let item = self.model.active_tab().map(|tab| format!("{}#{}", tab.id, tab.epoch)).unwrap_or_default();
+        let applied = format!("{item}|{key}");
+        if self.host().applied_mongo.as_deref() == Some(applied.as_str()) {
             return;
         }
-        self.host_mut().applied_mongo = Some(key);
-        self.mongo().update(cx, |pane, cx| pane.open_spec(&spec, cx));
+        self.host_mut().applied_mongo = Some(applied);
+        self.mongo().update(cx, |pane, cx| pane.open_item(&spec, &item, &key, cx));
     }
 
     #[cfg(test)]
@@ -2235,8 +2247,12 @@ impl Workbench {
                         cx.update(|cx| {
                             let Some(view) = view.upgrade() else { return };
                             view.update(cx, |this, cx| {
-                                let receipt = result.unwrap_or_else(|_| Err("执行失败".to_owned()));
-                                this.model.danger_finished(epoch, receipt);
+                                match result {
+                                    Ok(receipt) => {
+                                        this.model.danger_finished(epoch, receipt);
+                                    }
+                                    Err(_) => this.model.danger_interrupted(epoch),
+                                }
                                 cx.notify();
                             });
                         });
@@ -2950,32 +2966,28 @@ impl Workbench {
                 cx.notify();
             });
         }
-        for side in PaneSide::BOTH {
-            self.at_side(side, |this| this.sync_side_prod(cx));
-        }
-    }
-
-    fn sync_side_prod(&mut self, cx: &mut Context<Self>) {
-        if let Some(spec) = self.model.redis_spec.clone() {
-            let prod = self.redis_prod(&spec);
-            self.redis().update(cx, |pane, cx| {
+        for redis in self.redis_panes() {
+            let prod = self.redis_prod(redis.read(cx).connection_id());
+            redis.update(cx, |pane, cx| {
                 pane.set_prod_target(prod);
                 cx.notify();
             });
         }
-        let structure = self.structure().read(cx).session.target.clone();
-        let prod = (!structure.connection_id.is_empty()).then(|| self.prod_for(&structure));
-        let env_tags = self.model.env_tags.clone();
-        self.structure().update(cx, |pane, cx| {
-            let mut changed = pane.remember_env_tags(env_tags);
-            if let Some(prod) = prod {
-                pane.set_prod_target(prod);
-                changed = true;
-            }
-            if changed {
-                cx.notify();
-            }
-        });
+        for structure in self.structure_panes() {
+            let target = structure.read(cx).session.target.clone();
+            let prod = (!target.connection_id.is_empty()).then(|| self.prod_for(&target));
+            let env_tags = self.model.env_tags.clone();
+            structure.update(cx, |pane, cx| {
+                let mut changed = pane.remember_env_tags(env_tags);
+                if let Some(prod) = prod {
+                    pane.set_prod_target(prod);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        }
     }
 
     /// 标签管理的读写：保存或删除后重读标签列表，结果交回模型。
@@ -3350,7 +3362,9 @@ impl Workbench {
         let connection = request.target.connection_id.clone();
         for host in &self.hosts {
             host.query.update(cx, |pane, cx| pane.transaction_settled(&connection, cx));
-            host.structure.update(cx, |pane, cx| {
+        }
+        for structure in self.structure_panes() {
+            structure.update(cx, |pane, cx| {
                 pane.transaction_settled(&connection);
                 cx.notify();
             });
@@ -3381,7 +3395,9 @@ impl Workbench {
         if changed {
             for host in &self.hosts {
                 host.query.update(cx, |_, cx| cx.notify());
-                host.structure.update(cx, |_, cx| cx.notify());
+            }
+            for structure in self.structure_panes() {
+                structure.update(cx, |_, cx| cx.notify());
             }
             for pane in self.table_panes.values() {
                 pane.update(cx, |_, cx| cx.notify());
@@ -3409,8 +3425,8 @@ impl Workbench {
                         pane.retry_after_connect(&id, cx);
                     });
                 }
-                for host in &self.hosts {
-                    host.structure.update(cx, |pane, cx| pane.retry_after_connect(&id, cx));
+                for structure in self.structure_panes() {
+                    structure.update(cx, |pane, cx| pane.retry_after_connect(&id, cx));
                 }
             }
             let browse = self.pending_browser.take_if(|id| connected.contains(id));
@@ -3603,7 +3619,13 @@ impl Workbench {
         if owner == "history" {
             self.model.bump_history_epoch();
         }
-        let token = if owner == "connections" {
+        if let (PendingJob::Disconnect | PendingJob::DeleteConnection, Some(id)) = (&job, self.model.connections.selected.as_deref()) {
+            // 断开或删除之后，还没回来的那次打开不能再把状态写回去。
+            self.services.tasks.supersede(&crate::app::views::connections::open_owner(id));
+        }
+        let token = if let PendingJob::OpenConnection(id) = &job {
+            self.model.begin_owner(&self.services.tasks, &crate::app::views::connections::open_owner(id))
+        } else if owner == "connections" {
             self.model.prepare_list_token(&self.services.tasks)
         } else {
             self.model.begin_owner(&self.services.tasks, owner)
@@ -4498,10 +4520,16 @@ impl Workbench {
         self.held.hold(task);
     }
 
-    /// 当前侧结构页的执行回执。
-    pub(super) fn consume_structure(&mut self, cx: &mut Context<Self>) {
+    /// 所有结构页的执行回执：发起执行的标签可能已经切走、移到另一侧或关掉。
+    fn consume_structures(&mut self, cx: &mut Context<Self>) {
+        for structure in self.structure_panes() {
+            self.consume_structure(&structure, cx);
+        }
+    }
+
+    fn consume_structure(&mut self, structure: &Entity<crate::app::views::structure::StructurePane>, cx: &mut Context<Self>) {
         // 结构页删除、改名或修改结构成功后，对象树、工作项与网格列结构缓存同步更新。
-        if let Some((target, is_view)) = self.structure().update(cx, |pane, _| pane.take_dropped_object()) {
+        if let Some((target, is_view)) = structure.update(cx, |pane, _| pane.take_dropped_object()) {
             let kind = if is_view { crate::catalog::model::ObjectKind::View } else { crate::catalog::model::ObjectKind::Table };
             self.model.object_dropped(&target.connection_id, &target.database, &target.schema, &target.table, kind);
             for pane in self.table_panes.values() {
@@ -4510,7 +4538,7 @@ impl Workbench {
             self.forget_applied_tools();
             self.pump_nav(cx);
         }
-        if let Some((old_target, new_name)) = self.structure().update(cx, |pane, _| pane.take_renamed()) {
+        if let Some((old_target, new_name)) = structure.update(cx, |pane, _| pane.take_renamed()) {
             self.model.table_renamed(&old_target.connection_id, &old_target.database, &old_target.schema, &old_target.table, &new_name);
             for pane in self.table_panes.values() {
                 pane.update(cx, |pane, _| pane.invalidate_schema_cache(&old_target));
@@ -4518,11 +4546,11 @@ impl Workbench {
             self.forget_applied_tools();
             self.pump_nav(cx);
         }
-        if let Some(target) = self.structure().update(cx, |pane, _| pane.take_created()) {
-            self.adopt_created_table(target);
+        if let Some(target) = structure.update(cx, |pane, _| pane.take_created()) {
+            self.adopt_created_table(self.tab_of_pane(structure.entity_id()), target);
             self.pump_nav(cx);
         }
-        if let Some((target, is_view)) = self.structure().update(cx, |pane, _| pane.take_modified()) {
+        if let Some((target, is_view)) = structure.update(cx, |pane, _| pane.take_modified()) {
             self.model.table_structure_changed(&target.connection_id, &target.database, &target.schema, &target.table, is_view);
             for pane in self.table_panes.values() {
                 pane.update(cx, |pane, _| pane.invalidate_schema_cache(&target));
@@ -4544,7 +4572,7 @@ impl Workbench {
         }
     }
 
-    fn adopt_created_table(&mut self, target: GridTarget) {
+    fn adopt_created_table(&mut self, tab: Option<String>, target: GridTarget) {
         let spec = ObjectTarget::new(
             target.connection_id.clone(),
             target.connection_name.clone(),
@@ -4555,8 +4583,8 @@ impl Workbench {
             target.environment.clone(),
         )
         .spec();
-        self.model.adopt_created_table(spec);
-        self.host_mut().applied_tool = None;
+        self.model.adopt_created_table(tab.as_deref(), spec);
+        self.forget_applied_tools();
     }
 
     /// 关系图页头的“返回”：与对比页走同一条路径——回到原工作项，
@@ -4769,7 +4797,7 @@ impl Workbench {
         self.sync_prod_targets(cx);
         self.sync_pane_display(cx);
         self.flush_clipboard(cx);
-        self.consume_structure(cx);
+        self.consume_structures(cx);
         self.consume_object_editor(cx);
         self.sync_object_editor_target(cx);
         self.sync_view_settings(cx);
@@ -4786,12 +4814,14 @@ impl Workbench {
         let locale = self.model.locale();
         if self.applied_locale != Some(locale) {
             self.applied_locale = Some(locale);
-            for host in &self.hosts {
-                host.structure.update(cx, |pane, cx| {
+            for structure in self.structure_panes() {
+                structure.update(cx, |pane, cx| {
                     pane.set_locale(locale);
                     cx.notify();
                 });
-                host.admin.update(cx, |pane, cx| {
+            }
+            for admin in self.admin_panes() {
+                admin.update(cx, |pane, cx| {
                     pane.set_locale(locale);
                     cx.notify();
                 });
@@ -4824,8 +4854,7 @@ impl Workbench {
         self.ensure_mongo(cx);
         self.ensure_overview(cx);
         self.settle_background(cx);
-        self.model.redis_running = self.hosts.iter().any(|host| host.redis.read(cx).running());
-        self.model.mongo_running = self.hosts.iter().any(|host| host.mongo.read(cx).running());
+        self.note_tools_running(cx);
         self.ensure_diagram(cx);
         self.consume_pending_create(cx);
         self.consume_diagram_open(cx);

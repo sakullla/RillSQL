@@ -2280,7 +2280,7 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("connections-list", &["connections-page", "conn-layout-board"]),
     ("connections-board", &["connections-page", "conn-layout-board"]),
     ("connections-list-failed", &["connections-page", "launcher-list-retry"]),
-    ("connections-detail", &["connections-page", "wide:conn-detail"]),
+    ("connections-detail", &["connections-page", "conn-detail", "conn-detail-failure", "conn-detail-copy-addr"]),
     ("connections-form", &["conn-modal"]),
     ("overview-objects", &["overview-page", "overview-header"]),
     ("structure-columns", &["structure-pane", "structure-table-head"]),
@@ -2302,6 +2302,8 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("admin-postgres", &["admin-refresh", "admin-sequence"]),
     ("redis-keys", &["redis-pane", "wide:redis-keys", "redis-value"]),
     ("redis-console", &["redis-pane", "redis-console"]),
+    ("redis-confirm", &["redis-pane", "redis-confirm-target"]),
+    ("redis-outcome-unknown", &["redis-pane", "redis-write-outcome-unknown"]),
     ("redis-slowlog", &["redis-pane", "redis-diag-slowlog"]),
     ("redis-info", &["redis-pane", "redis-diag-info"]),
     ("redis-bigkeys", &["redis-pane", "redis-diag-bigkeys"]),
@@ -3155,7 +3157,13 @@ async fn scene(
             stage.edit(cx, |view, _| {
                 view.model.connections.selected = Some("pg-demo".into());
                 view.model.connections.status.insert("pg-demo".into(), LinkStatus::Failed);
-                view.model.connections.failures.insert("pg-demo".into(), "connection refused: pg-demo.example.test:5432".into());
+                view.model.connections.failures.insert(
+                    "pg-demo".into(),
+                    "connection refused: pg-demo.example.test:5432\nIs the server running on that host and accepting TCP/IP connections?".into(),
+                );
+                // 760 宽停靠侧栏后放不下右侧栏：详情展开在列表下方，内容相同。
+                view.model.conn_detail_open = true;
+                view.model.shell.sidebar_open = view.model.viewport_width > 720;
             });
         }
         "connections-form" => {
@@ -3281,6 +3289,22 @@ async fn scene(
                 let before = cx.update(|cx| view.read(cx).redis().read(cx).console_log().len());
                 stage.act(cx, &["redis-exec"]);
                 stage.until(cx, "控制台回复", |view, cx| view.redis().read(cx).console_log().len() > before && !view.redis().read(cx).running()).await?;
+            }
+        }
+        "redis-confirm" | "redis-outcome-unknown" => {
+            stage.open_redis(cx, "keys").await?;
+            stage.act(cx, &["redis-select:0"]);
+            stage.until(cx, "键值", |view, cx| !view.redis().read(cx).running() && !view.redis().read(cx).detail_text().is_empty()).await?;
+            stage.act(cx, &["redis-delete"]);
+            if name == "redis-outcome-unknown" {
+                // 发出之后没有回执：丢掉放行信号，命令不会真的执行。
+                stage.edit(cx, |view, cx| {
+                    view.redis().update(cx, |pane, cx| {
+                        drop(pane.runs().hold());
+                        pane.command("redis-confirm", cx);
+                    })
+                });
+                stage.until(cx, "结果未知", |view, cx| view.redis().read(cx).outcome_unverified()).await?;
             }
         }
         "redis-slowlog" | "redis-info" | "redis-clients" => {

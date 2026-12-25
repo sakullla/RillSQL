@@ -819,7 +819,7 @@ fn redis_and_mongo_sides_keep_their_own_page(cx: &mut gpui_kit::TestAppContext) 
     }
 }
 
-/// 结构页还没应用的改动随标签换侧；对面有未应用的改动时不能把它顶掉。
+/// 结构页还没应用的改动随标签换侧；对面有未应用的改动时两份都在，各归各的标签。
 #[gpui_kit::test]
 fn unapplied_structure_changes_survive_moving(cx: &mut gpui_kit::TestAppContext) {
     let two = workbench(cx, 1360.);
@@ -831,6 +831,7 @@ fn unapplied_structure_changes_survive_moving(cx: &mut gpui_kit::TestAppContext)
         cx.notify();
     }));
     let structure = two.act(cx, |view, _| view.structure().entity_id());
+    let kept = two.active(cx).unwrap();
     two.perform(cx, "split-move-tab");
     two.act(cx, |view, cx| {
         assert_eq!(view.model.side(), PaneSide::Right);
@@ -842,21 +843,29 @@ fn unapplied_structure_changes_survive_moving(cx: &mut gpui_kit::TestAppContext)
     two.focus(cx, PaneSide::Right);
     assert_eq!(two.act(cx, |view, cx| view.structure().read(cx).session.column_name.clone()), "extra", "来回切侧不重置");
 
-    // 左侧再开一张结构页，搬过去会顶掉右侧还没应用的改动：不搬，并说明原因。
+    // 左侧再开一张结构页也搬过去：右侧那张没应用的改动留在它自己的标签里。
     two.act(cx, |view, cx| view.structure().update(cx, |pane, cx| {
         pane.session.kept_columns[1].name = "改到一半".to_owned();
         cx.notify();
     }));
     two.focus(cx, PaneSide::Left);
     two.perform(cx, "open-structure-for:west|west|main||note|sqlite|dev");
-    let blocked = two.active(cx).unwrap();
+    let moved = two.active(cx).unwrap();
     two.wait(cx, "结构没有读完", |view, cx| !view.structure().read(cx).session.kept_columns.is_empty());
     assert!(two.act(cx, |view, cx| view.host_at(PaneSide::Right).structure.read(cx).pending_changes()) > 0, "前提：右侧有未应用的改动");
     two.perform(cx, "split-move-tab");
     two.act(cx, |view, cx| {
-        assert_eq!(view.model.side_of(&blocked), Some(PaneSide::Left), "留在原处");
-        assert_eq!(view.model.notice_key, Some("shell.split.structureDirty"));
-        assert_eq!(view.host_at(PaneSide::Right).structure.read(cx).session.column_name, "extra");
+        assert_eq!(view.model.side_of(&moved), Some(PaneSide::Right), "搬过去了");
+        assert_eq!(view.structure().read(cx).session.target.table, "note");
+        assert_eq!(view.structure().read(cx).pending_changes(), 0, "改动不跟到别的表");
+        view.pick_tab(&kept, cx);
+    });
+    two.frames(cx);
+    two.act(cx, |view, cx| {
+        let pane = view.structure();
+        let pane = pane.read(cx);
+        assert_eq!((pane.session.target.table.as_str(), pane.session.column_name.as_str()), ("item", "extra"));
+        assert!(pane.pending_changes() > 0, "回来还在");
     });
     two.done(cx);
 }

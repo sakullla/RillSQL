@@ -307,6 +307,19 @@ pub struct GridTarget {
     pub environment: String,
 }
 
+impl GridTarget {
+    /// 同一个对象：连接名与环境只是展示，改名不算换目标。
+    pub fn same_object(&self, other: &Self) -> bool {
+        (&self.connection_id, &self.database, &self.schema, &self.table, &self.engine) == (&other.connection_id, &other.database, &other.schema, &other.table, &other.engine)
+    }
+
+    /// 给人看的完整目标：连接 / 库 / 模式 / 对象，空段省略。
+    pub fn path(&self) -> String {
+        let connection = if self.connection_name.trim().is_empty() { &self.connection_id } else { &self.connection_name };
+        [connection, &self.database, &self.schema, &self.table].into_iter().map(|part| part.trim()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" / ")
+    }
+}
+
 impl Default for GridTarget {
     fn default() -> Self {
         Self {

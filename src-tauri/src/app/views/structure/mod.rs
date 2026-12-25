@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 
 use crate::app::views::grid::{GridTarget, group_digits, operation_banner};
+use crate::app::views::writes::{self, End, Runs};
 use crate::application::AppServices;
 use crate::ddl::english::{localize, localize_missing_item};
 use crate::ddl::naming::{IndexNaming, index_name_limit};
@@ -810,14 +811,9 @@ impl StructureSession {
 
     /// 落一次执行回执：算结局、留着回执、写提示；只有全部成功才收起预览。
     ///
-    /// 回执的目标必须还是这份预览的目标：目标换了（用户切了表或重新预览）就只提示过期，
-    /// 不覆盖当前目标上的回执与提示。返回 None 表示已按过期处理。
-    pub(crate) fn apply_receipt(&mut self, receipt: crate::ddl::Receipt) -> Option<receipt::ReceiptOutcome> {
+    /// 回执属于哪一次执行由调用方按编号认，执行期间预览不会换成别的。
+    pub(crate) fn apply_receipt(&mut self, receipt: crate::ddl::Receipt) -> receipt::ReceiptOutcome {
         self.armed = false;
-        if self.preview_target() != receipt.target {
-            self.note = Note::Key("structure.execute.stale");
-            return None;
-        }
         let outcome = receipt::ReceiptOutcome::of(&receipt);
         let problems = receipt::problems(&receipt);
         self.receipt = Some(receipt);
@@ -829,7 +825,7 @@ impl StructureSession {
             Some(key) => Note::Key(key),
             None => Note::Raw(problems),
         };
-        Some(outcome)
+        outcome
     }
 
     pub fn confirm_sql(&self) -> Result<Vec<String>, String> {
@@ -871,7 +867,12 @@ pub struct StructurePane {
     loading: bool,
     refreshing: bool,
     previewing: bool,
-    executing: bool,
+    /// 已经确认的执行：进行中的那一次，以及结果未知、还没核对的那一次。
+    runs: Runs,
+    /// 只认最后一次要的预览；换了目标或改了内容再要一份时，前一份作废。
+    preview_gen: u64,
+    /// 用户为核对未知结果发起的重新读取。
+    verify_reload: bool,
     load_error: String,
     item_id: String,
     /// 刚删除成功的表或视图 `(target, is_view)`。
@@ -957,7 +958,9 @@ impl StructurePane {
             loading: false,
             refreshing: false,
             previewing: false,
-            executing: false,
+            runs: Runs::default(),
+            preview_gen: 0,
+            verify_reload: false,
             load_error: String::new(),
             item_id: String::new(),
             dropped: None,
@@ -1152,7 +1155,11 @@ impl StructurePane {
 
     pub fn begin_create(&mut self, mut target: GridTarget) {
         target.table.clear();
-        let item = format!("create:{}", target.connection_id);
+        // 标签已经绑好这个库、草稿正写着：接着写，不清空。
+        let item = if self.item_id.is_empty() { format!("create:{}", target.connection_id) } else { self.item_id.clone() };
+        if self.session.target.same_object(&target) && self.session.mode == StructureMode::Create {
+            return;
+        }
         self.bind_item(target, &item);
         self.enter_create();
     }
@@ -1184,17 +1191,75 @@ impl StructurePane {
 
     /// 正在向数据库执行结构修改。
     pub fn executing(&self) -> bool {
-        self.executing
+        self.runs.running()
+    }
+
+    pub fn runs(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+
+    /// 结果未知、还没核对。
+    pub fn outcome_unverified(&self) -> bool {
+        self.runs.unverified().is_some()
+    }
+
+    fn verified(&mut self) {
+        if self.runs.verify() {
+            // 旧预览对应的结构可能已经变了：要再执行就重新预览。
+            self.session.cancel();
+            self.session.note = Note::Key("writes.checked");
+        }
+    }
+
+    /// 重新读取现在的结构来核对；填的内容不动。
+    fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+        self.verify_reload = true;
+        if self.session.mode == StructureMode::Create {
+            // 新表还没有可读的结构：按服务器现状重新生成预览，表已经建好时计划会拦下来。
+            self.previewing = false;
+            self.preview(cx);
+        } else {
+            self.retry_load(cx);
+        }
+    }
+
+    /// 结果未知的说明与两个核对办法；没有时为空。
+    fn unverified_notice(&self, prefix: &str, entity: &Entity<Self>, p: &Palette) -> Option<AnyElement> {
+        let (reload, checked) = (entity.clone(), entity.clone());
+        self.runs.unverified().map(|run| {
+            writes::unverified_banner(
+                prefix,
+                run,
+                Box::new(move |_, _, cx| reload.update(cx, |pane, cx| pane.reload_to_verify(cx))),
+                Box::new(move |_, _, cx| {
+                    checked.update(cx, |pane, cx| {
+                        pane.verified();
+                        cx.notify();
+                    })
+                }),
+                self.session.locale,
+                p,
+            )
+        })
     }
 
     pub fn bind_item(&mut self, target: GridTarget, item: &str) {
         if self.session.target == target && self.item_id == item {
             return;
         }
+        // 同一个标签换了对象（对象被改名）：没应用的内容属于原来的对象，不套到新的上，并说明原因。
+        let lost = !item.is_empty()
+            && self.item_id == item
+            && (self.session.preview_open() || self.pending_changes() > 0 || self.composer_open)
+            && !self.session.target.same_object(&target);
+        let old = self.session.target.path();
         self.item_id = item.to_owned();
         let locale = self.session.locale;
         self.session = StructureSession::new(target.clone());
         self.session.locale = locale;
+        if lost {
+            self.session.note = Note::Filled("writes.retargeted", vec![("target", target.path()), ("old", old)]);
+        }
         self.fields = Fields::default();
         self.draft_fields = Fields::default();
         self.snapshot = None;
@@ -1204,7 +1269,8 @@ impl StructurePane {
         self.loading = false;
         self.refreshing = false;
         self.previewing = false;
-        self.executing = false;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.verify_reload = false;
         self.fk_tables.clear();
         self.fk_schemas.clear();
         self.fk_columns.clear();
@@ -1311,6 +1377,11 @@ impl StructurePane {
         if self.previewing {
             return;
         }
+        if self.runs.running() {
+            self.session.note = Note::Key("writes.running");
+            cx.notify();
+            return;
+        }
         let Ok(request) = self.session.request() else {
             self.session.note = Note::Key("structure.preview.need");
             cx.notify();
@@ -1318,42 +1389,44 @@ impl StructurePane {
         };
         self.previewing = true;
         self.preview_copied = false;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let generation = self.preview_gen;
         cx.notify();
         let services = Arc::clone(&self.services);
-        let target = self.session.target.clone();
         let connection = self.session.target.connection_id.clone();
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let result = crate::application::ddl::preview_request(&services.connections, &connection, &request).await;
-                let _ = tx.send(result);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                            this.previewing = false;
-                            if this.session.target != target {
-                                this.session.note = Note::Key("structure.preview.stale");
-                                cx.notify();
-                                return;
-                            }
-                            match result {
-                                Ok(plan) => this.session.arm_live(plan),
-                                Err(message) => this.session.note = Note::raw(message),
-                            }
-                            cx.notify();
-                        });
+            let result = writes::deliver(None, async move { crate::application::ddl::preview_request(&services.connections, &connection, &request).await }).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |this, cx| {
+                    // 目标换过了：这份预览属于原来的对象。
+                    if this.preview_gen != generation {
+                        return;
                     }
+                    this.previewing = false;
+                    match result {
+                        Some(Ok(plan)) => {
+                            if std::mem::take(&mut this.verify_reload) {
+                                this.verified();
+                            }
+                            this.session.arm_live(plan);
+                        }
+                        Some(Err(message)) => this.session.note = Note::raw(message),
+                        None => this.session.note = Note::Key("writes.previewInterrupted"),
+                    }
+                    cx.notify();
                 });
-            }
+            });
         })
         .detach();
     }
 
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.executing {
+        // 上一次确认还没有回执，或者结果未知：不能把同一批语句再发一遍。
+        if let Some(key) = self.runs.block() {
+            self.session.note = Note::Key(key);
+            cx.notify();
             return;
         }
         if self.session.section == Section::Danger && !self.session.danger_name_ok() {
@@ -1383,94 +1456,125 @@ impl StructurePane {
             _ => None,
         };
         let created_name = match &request.action {
-            Action::CreateTable { name, .. } => Some(name.trim().to_owned()),
+            Action::CreateTable { name, .. } => Some(name.trim().to_owned()).filter(|name| !name.is_empty()),
             _ => None,
         };
         let renamed_to = match &request.action {
-            Action::RenameTable { new_name, .. } => Some(new_name.trim().to_owned()),
+            Action::RenameTable { new_name, .. } => Some(new_name.trim().to_owned()).filter(|name| !name.is_empty()),
             _ => None,
         };
         let is_view = self.session.object_kind == "view";
-        self.executing = true;
-        cx.notify();
+        let done = Applied { dropped: drop_kind, created: created_name, renamed: renamed_to, is_view };
         let services = Arc::clone(&self.services);
         let target = self.session.target.clone();
-        let connection = self.session.target.connection_id.clone();
+        let connection = target.connection_id.clone();
+        let (id, gate) = self.runs.begin(&self.item_id, target.path(), sql.clone());
+        cx.notify();
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            crate::app::views::grid::runtime_for_views().spawn(async move {
-                let result = crate::application::ddl::execute_request_tracked(&services.connections, &connection, &request, &sql, true).await;
-                let _ = tx.send(result);
-            });
-            if let Ok(result) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                            this.executing = false;
-                            if this.session.target != target {
-                                this.session.note = Note::Key("structure.execute.stale");
-                                cx.notify();
-                                return;
-                            }
-                            match result {
-                                Ok(executed) => {
-                                    let note = execution_note(&executed);
-                                    let transaction_note = executed.applied_not_committed
-                                        || executed.committed
-                                        || executed.implicit_commit
-                                        || executed.transaction_note.as_ref().is_some_and(|note| !note.trim().is_empty());
-                                    match this.session.apply_receipt(executed.receipt) {
-                                        Some(outcome) if outcome.is_success() => {
-                                            // 只有每一条都 Ok 才收起预览：部分成功留着看逐步状态。
-                                            if let Some(dropped_view) = drop_kind {
-                                                this.dropped = Some((this.session.target.clone(), dropped_view));
-                                            } else if let Some(new_name) = renamed_to.filter(|name| !name.is_empty()) {
-                                                let old = this.session.target.clone();
-                                                this.session.target.table = new_name.clone();
-                                                this.session.rename_to.clear();
-                                                this.session.danger_name.clear();
-                                                this.session.section = Section::Columns;
-                                                this.renamed = Some((old, new_name));
-                                                this.reload_after_execute();
-                                            } else if let Some(name) = created_name.filter(|name| !name.is_empty()) {
-                                                let mut created = this.session.target.clone();
-                                                created.table = name;
-                                                this.created = Some(created.clone());
-                                                this.session.mode = StructureMode::Existing;
-                                                this.session.target = created;
-                                                this.session.object_kind = "table".into();
-                                                this.session.table_name.clear();
-                                                this.reload_after_execute();
-                                            } else {
-                                                this.modified = Some((this.session.target.clone(), is_view));
-                                                this.composer_open = false;
-                                                this.reset_composer_drafts();
-                                                this.reload_after_execute();
-                                            }
-                                        }
-                                        // 部分成功：服务器上可能只改了一半，读回真实结构；草稿和已填输入不动。
-                                        Some(outcome) if outcome.rereads_target() => this.reread_after_partial(),
-                                        _ => {}
-                                    }
-                                    if transaction_note {
-                                        this.session.note = note;
-                                    }
-                                }
-                                Err(message) => {
-                                    // 执行链直接报错：逐步回执没有，草稿和已填输入一份都不丢。
-                                    this.session.armed = false;
-                                    this.session.note = Note::raw(message);
-                                }
-                            }
-                            cx.notify();
-                        });
-                    }
+            let result =
+                writes::deliver(gate, async move { crate::application::ddl::execute_request_tracked(&services.connections, &connection, &request, &sql, true).await }).await;
+            cx.update(|cx| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(cx, |this, cx| {
+                    this.settle_run(id, target, done, result);
+                    cx.notify();
                 });
-            }
+            });
         })
         .detach();
     }
+
+    /// 一次执行有了结果：按编号认领，只落到发起它的那一次。没有回执时按结果未知处理。
+    fn settle_run(&mut self, id: u64, target: GridTarget, applied: Applied, result: Option<Result<crate::application::ddl::Executed, String>>) {
+        let Some(result) = result else {
+            self.runs.interrupt(id);
+            self.session.armed = false;
+            return;
+        };
+        let Some(run) = self.runs.settle(id) else { return };
+        let end = match &result {
+            Ok(executed) if receipt::outcome_unknown(&executed.receipt) => End::Unknown,
+            Ok(executed) if receipt::ReceiptOutcome::of(&executed.receipt).is_success() => End::Done,
+            Ok(executed) => End::Failed(receipt::problems(&executed.receipt).join(" ")),
+            Err(message) => End::Failed(message.clone()),
+        };
+        // 对象树、工作项与网格缓存都要知道服务器上发生了什么，与这个页面现在显示谁无关。
+        if end == End::Done {
+            if let Some(dropped_view) = applied.dropped {
+                self.dropped = Some((target.clone(), dropped_view));
+            } else if let Some(new_name) = &applied.renamed {
+                self.renamed = Some((target.clone(), new_name.clone()));
+            } else if let Some(name) = &applied.created {
+                self.created = Some(GridTarget { table: name.clone(), ..target.clone() });
+            } else {
+                self.modified = Some((target.clone(), applied.is_view));
+            }
+        }
+        if run.item != self.item_id || !self.session.target.same_object(&target) {
+            // 标签在执行期间换了目标：结果照样说明，但不套到新目标上。
+            let result = match &end {
+                End::Failed(reason) => reason.clone(),
+                End::Unknown => i18n::text(self.session.locale, "writes.unverified"),
+                End::Done => i18n::text(self.session.locale, "writes.result.done"),
+            };
+            self.session.note = Note::Filled("writes.moved", vec![("target", run.target.clone()), ("result", result)]);
+            self.runs.conclude(run, end);
+            return;
+        }
+        self.runs.conclude(run, end);
+        match result {
+            Ok(executed) => {
+                let note = execution_note(&executed);
+                let transaction_note = executed.applied_not_committed
+                    || executed.committed
+                    || executed.implicit_commit
+                    || executed.transaction_note.as_ref().is_some_and(|note| !note.trim().is_empty());
+                let outcome = self.session.apply_receipt(executed.receipt);
+                if outcome.is_success() {
+                    // 只有每一条都 Ok 才收起预览：部分成功留着看逐步状态。
+                    if applied.dropped.is_some() {
+                        // 对象没有了：外壳随后关掉这个标签。
+                    } else if let Some(new_name) = applied.renamed {
+                        self.session.target.table = new_name;
+                        self.session.rename_to.clear();
+                        self.session.danger_name.clear();
+                        self.session.section = Section::Columns;
+                        self.reload_after_execute();
+                    } else if let Some(name) = applied.created {
+                        self.session.mode = StructureMode::Existing;
+                        self.session.target.table = name;
+                        self.session.object_kind = "table".into();
+                        self.session.table_name.clear();
+                        self.reload_after_execute();
+                    } else {
+                        self.composer_open = false;
+                        self.reset_composer_drafts();
+                        self.reload_after_execute();
+                    }
+                } else if outcome.rereads_target() {
+                    // 部分成功：服务器上可能只改了一半，读回真实结构；草稿和已填输入不动。
+                    self.reread_after_partial();
+                }
+                if transaction_note {
+                    self.session.note = note;
+                }
+            }
+            Err(message) => {
+                // 执行链直接报错：逐步回执没有，草稿和已填输入一份都不丢。
+                self.session.armed = false;
+                self.session.note = Note::raw(message);
+            }
+        }
+    }
+}
+
+/// 一次执行全部成功之后，这个对象变成了什么。
+struct Applied {
+    dropped: Option<bool>,
+    created: Option<String>,
+    renamed: Option<String>,
+    is_view: bool,
 }
 
 impl StructurePane {
@@ -1518,6 +1622,9 @@ impl StructurePane {
                             this.refreshing = false;
                             match result {
                                 Ok(snapshot) => {
+                                    if std::mem::take(&mut this.verify_reload) {
+                                        this.verified();
+                                    }
                                     this.adopt_snapshot(&snapshot);
                                     this.snapshot = Some(snapshot);
                                 }
@@ -2691,7 +2798,13 @@ impl StructurePane {
 
     /// 同连接事务结束后重读结构快照：提交后的真实结构与回滚后的原结构都按数据库重新读取（R4、R5）。
     pub fn transaction_settled(&mut self, connection_id: &str) {
-        if self.session.target.connection_id == connection_id {
+        if self.session.target.connection_id != connection_id {
+            return;
+        }
+        // 没应用的改动留着，只换底下的结构对照。
+        if self.pending_changes() > 0 || self.composer_open {
+            self.reread_after_partial();
+        } else {
             self.reload_after_execute();
         }
     }
@@ -3561,7 +3674,7 @@ impl StructurePane {
             self.template_manager = None;
             return true;
         }
-        if self.session.preview_open() && !self.executing {
+        if self.session.preview_open() && !self.runs.running() {
             self.session.cancel();
             return true;
         }
@@ -3573,7 +3686,7 @@ impl StructurePane {
     }
 
     pub fn preview_enter(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.session.preview_open() || self.executing {
+        if !self.session.preview_open() || self.runs.running() {
             return false;
         }
         // 生产环境禁止回车执行，避免误触；吞掉按键不向底层透传。
@@ -5725,6 +5838,9 @@ impl StructurePane {
                     .child(SharedString::from(self.session.note())),
             );
         }
+        if !self.session.preview_open() {
+            body = body.children(self.unverified_notice("structure", &entity, &p));
+        }
         // 逐步回执：成功、部分成功、被拦下都逐条列出 label、SQL、状态与原始 message。
         if let Some(receipt) = self.session.receipt() {
             body = body.child(receipt::panel("structure", receipt, &p, self.session.locale));
@@ -5869,7 +5985,7 @@ impl StructurePane {
         let dangerous = self.session.preview_dangerous();
         let armed = self.session.armed();
         let confirm_blocked = self.session.confirm_blocked();
-        let executing = self.executing;
+        let executing = self.runs.running();
         let object = SharedString::from(self.session.object_label());
         let steps = self.session.preview_steps();
         let sql_raw = self.session.preview_sql().join("\n");
@@ -5921,7 +6037,7 @@ impl StructurePane {
             let entity = entity.clone();
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
                 entity.update(cx, |pane, cx| {
-                    if !pane.executing {
+                    if !pane.runs.running() {
                         pane.session.cancel();
                         pane.pending_focus_pane = true;
                         cx.notify();
@@ -5933,7 +6049,7 @@ impl StructurePane {
             let entity = entity.clone();
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
                 entity.update(cx, |pane, cx| {
-                    if !pane.executing {
+                    if !pane.runs.running() {
                         pane.session.cancel();
                         pane.pending_focus_pane = true;
                         cx.notify();
@@ -5963,7 +6079,7 @@ impl StructurePane {
             .justify_center()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 scrim_entity.update(cx, |pane, cx| {
-                    if !pane.executing {
+                    if !pane.runs.running() {
                         pane.session.cancel();
                         pane.pending_focus_pane = true;
                         cx.notify();
@@ -6171,6 +6287,10 @@ impl StructurePane {
                                     this.child(kit::muted(SharedString::from(note_text), p))
                                 }
                             })
+                            .when(executing, |this| {
+                                this.child(div().id("structure-preview-running").test_support().child(kit::inline_loading(t("writes.executing"), &metrics, p)))
+                            })
+                            .children(self.unverified_notice("structure", entity, p))
                             // 部分成功时预览不收起：逐步回执就显示在这张卡片里，一眼看清哪一步没过。
                             .when_some(self.session.receipt(), |this, receipt| {
                                 this.child(receipt::panel("structure-dialog", receipt, p, locale))
@@ -6192,12 +6312,12 @@ impl StructurePane {
                             .child(kit::secondary_button("structure-cancel", None, cancel_label, cancel).disabled(executing))
                             .child(if dangerous || armed {
                                 kit::danger_button("structure-confirm", Some(IconName::Check), confirm_label, confirm)
-                                    .disabled(confirm_blocked || nothing_to_run)
+                                    .disabled(confirm_blocked || nothing_to_run || self.outcome_unverified())
                                     .loading(executing)
                                     .into_any_element()
                             } else {
                                 kit::primary_button("structure-confirm", Some(IconName::Check), confirm_label, confirm)
-                                    .disabled(nothing_to_run)
+                                    .disabled(nothing_to_run || self.outcome_unverified())
                                     .loading(executing)
                                     .into_any_element()
                             }),

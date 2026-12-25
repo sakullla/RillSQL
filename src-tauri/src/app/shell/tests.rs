@@ -29,6 +29,8 @@ mod query_workspace;
 mod split;
 mod split_layers;
 mod split_sync;
+mod redis_dbs;
+mod tab_sessions;
 mod table_focus;
 
 fn services_at(dir: &std::path::Path) -> Arc<AppServices> {
@@ -1065,7 +1067,7 @@ async fn seven_engines_save(dir: &std::path::Path, services: &Arc<AppServices>, 
 async fn seven_engines_transfer(dir: &std::path::Path, services: &Arc<AppServices>, model: &mut WorkbenchModel, sqlite_id: &str) {
     model.connections.selected = Some(sqlite_id.to_owned());
     let _ = model.dispatch("conn-connect");
-    let token = model.prepare_list_token(&services.tasks);
+    let token = model.begin_owner(&services.tasks, &crate::app::views::connections::open_owner(sqlite_id));
     let done = jobs::execute_job(services, request_of(model, token)).await;
     apply_done(model, services, "connections", done);
     assert!(matches!(model.connections.status.get(sqlite_id), Some(crate::app::views::connections::LinkStatus::Connected)), "{:?}", model.connections.message_detail);
@@ -10363,8 +10365,8 @@ async fn save_and_connect_queues_one_open_and_keeps_the_action_for_retry() {
     assert!(!model.conn_modal.open);
     assert_eq!(model.connections.rows.len(), 1, "保存本身只写一条配置");
     assert_eq!(model.pending_len(), 1, "保存成功后只排一次连接");
-    assert_eq!(model.take_pending(), Some(PendingJob::OpenConnection));
     let id = model.connections.rows[0].saved.id.clone();
+    assert_eq!(model.take_pending(), Some(PendingJob::OpenConnection(id.clone())));
     assert_eq!(model.connections.status.get(&id), Some(&LinkStatus::Connecting));
     assert_eq!(model.notice_key, Some("ui.conn.connecting"));
 
@@ -10455,7 +10457,7 @@ fn on_demand_connect_queues_the_action_and_replays_it_once() {
     assert_eq!(model.notice_detail, "Atlas");
     assert!(model.gate_on_demand("open-structure"), "在途连接复用在途操作而不是再开一次");
     assert_eq!(model.pending_len(), 1);
-    assert_eq!(model.take_pending(), Some(PendingJob::OpenConnection));
+    assert_eq!(model.take_pending(), Some(PendingJob::OpenConnection("pg".into())));
 
     // 连上之后两条动作按顺序重放一次，之后就清空。
     model.connections.status.insert("pg".into(), LinkStatus::Connected);
@@ -10529,7 +10531,7 @@ fn running_a_query_on_a_closed_connection_connects_then_replays_the_run() {
     assert!(model.gate_on_demand("execute-query"), "连接没打开时先建连");
     assert_eq!(model.pending_len(), 1, "只排一次打开连接");
     assert_eq!(model.notice_key, Some("ui.conn.connecting"));
-    assert_eq!(model.take_pending(), Some(PendingJob::OpenConnection));
+    assert_eq!(model.take_pending(), Some(PendingJob::OpenConnection("pg".into())));
 
     model.connections.status.insert("pg".into(), LinkStatus::Connected);
     let ready = model.take_ready_intents();
@@ -10804,7 +10806,7 @@ async fn save_and_connect_carries_the_typed_password_into_open() {
     assert!(!model.conn_modal.open, "保存成功关闭模态");
     assert_eq!(model.pending_len(), 1);
     let job = model.take_pending().expect("保存并连接应排队一次打开连接");
-    assert_eq!(job, PendingJob::OpenConnection);
+    assert_eq!(job, PendingJob::OpenConnection("pg".into()));
     let request = jobs::job_request(&model, job, token);
     assert_eq!(request.secrets.password, "typed-only-here", "打开连接要用刚输入的密码");
     assert_eq!(request.selected.as_deref(), Some("pg"), "重试仍指向同一条连接");
@@ -13469,7 +13471,7 @@ async fn a_missing_password_prompts_and_reconnects_with_the_typed_one() {
 
     let intent = ConnectIntent::new(id.clone(), ConnectAction::Expand, None);
     model.queue_connect(intent.clone());
-    let token = model.prepare_list_token(&services.tasks);
+    let token = model.begin_owner(&services.tasks, &crate::app::views::connections::open_owner(&id));
     let done = jobs::execute_job(&services, request_of(&mut model, token)).await;
     apply_done(&mut model, &services, "connections", done);
     let prompt = model.password_prompt.clone().expect("缺密码时弹出密码框");
@@ -13496,7 +13498,7 @@ async fn a_missing_password_prompts_and_reconnects_with_the_typed_one() {
     assert_eq!(model.connections.status.get(&id), Some(&LinkStatus::Connecting));
     let token = model.prepare_list_token(&services.tasks);
     let request = request_of(&mut model, token);
-    assert_eq!(request.job, PendingJob::OpenConnection);
+    assert_eq!(request.job, PendingJob::OpenConnection(id.clone()));
     assert_eq!(request.secrets.password, "typed-secret", "这次连接用输入的密码");
     assert!(request.secrets.save_password, "勾选后把保存意图一并传给连接任务");
 

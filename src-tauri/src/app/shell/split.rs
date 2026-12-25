@@ -100,6 +100,15 @@ impl WorkbenchModel {
         self.split.side
     }
 
+    /// 标签换了对象（新建完成、改名）：正显示它的那一侧跟着换规格，两侧都看。
+    pub(super) fn rewrite_shown_specs(&mut self, rewrite: impl Fn(&str) -> Option<String>) {
+        for shown in [&mut self.table_spec, &mut self.split.parked.table_spec] {
+            if let Some(updated) = shown.as_deref().and_then(&rewrite) {
+                *shown = Some(updated);
+            }
+        }
+    }
+
     pub(super) fn hold_side(&mut self, held: bool) {
         self.split.held = held;
     }

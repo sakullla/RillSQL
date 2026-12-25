@@ -15,10 +15,77 @@ use crate::app::views::mongo::MongoPane;
 use crate::app::views::query::QueryPane;
 use crate::app::views::redis::RedisPane;
 use crate::app::views::structure::StructurePane;
+use crate::app::views::writes::Report;
 use crate::app::{Effect, FocusTarget};
 use crate::application::AppServices;
 
+/// 结构、管理、Redis 与 MongoDB 标签各自的页面。标签开着就留着，关掉就放掉。
+#[derive(Clone)]
+pub(super) enum ToolPane {
+    Structure(Entity<StructurePane>),
+    Admin(Entity<AdminPane>),
+    Redis(Entity<RedisPane>),
+    Mongo(Entity<MongoPane>),
+}
+
+impl ToolPane {
+    fn kind(&self) -> WorkItemKind {
+        match self {
+            Self::Structure(_) => WorkItemKind::Structure,
+            Self::Admin(_) => WorkItemKind::Admin,
+            Self::Redis(_) => WorkItemKind::Redis,
+            Self::Mongo(_) => WorkItemKind::Mongo,
+        }
+    }
+
+    pub fn id(&self) -> EntityId {
+        match self {
+            Self::Structure(pane) => pane.entity_id(),
+            Self::Admin(pane) => pane.entity_id(),
+            Self::Redis(pane) => pane.entity_id(),
+            Self::Mongo(pane) => pane.entity_id(),
+        }
+    }
+
+    /// 已经发出、还没有结果的写入。
+    pub fn writing(&self, cx: &App) -> bool {
+        match self {
+            Self::Structure(pane) => pane.read(cx).executing(),
+            Self::Admin(pane) => pane.read(cx).executing(),
+            Self::Redis(pane) => pane.read(cx).writing(),
+            Self::Mongo(pane) => pane.read(cx).writing(),
+        }
+    }
+
+    /// 有一次写入结果未知，还没核对。
+    fn unverified(&self, cx: &App) -> bool {
+        match self {
+            Self::Structure(pane) => pane.read(cx).outcome_unverified(),
+            Self::Admin(pane) => pane.read(cx).outcome_unverified(),
+            Self::Redis(pane) => pane.read(cx).outcome_unverified(),
+            Self::Mongo(pane) => pane.read(cx).outcome_unverified(),
+        }
+    }
+
+    fn take_report(&self, cx: &mut App) -> Option<Report> {
+        match self {
+            Self::Structure(pane) => pane.update(cx, |pane, _| pane.runs().take_report()),
+            Self::Admin(pane) => pane.update(cx, |pane, _| pane.runs().take_report()),
+            Self::Redis(pane) => pane.update(cx, |pane, _| pane.runs().take_report()),
+            Self::Mongo(pane) => pane.update(cx, |pane, _| pane.runs().take_report()),
+        }
+    }
+}
+
+/// 一个标签的页面。`epoch` 与标签一致：标签 id 会被回收，不能只按 id 认。
+pub(super) struct ToolTab {
+    pub epoch: u64,
+    pub pane: ToolPane,
+}
+
 /// 一侧的视图宿主。表数据不在这里：每个表标签自己有一张网格。
+/// 结构、管理、Redis 与 MongoDB 这四个是这一侧正在显示（或最近显示过）的页面，
+/// 由 `show_tool_tab` 换成活动标签自己的那一个；还没有标签认领时是一个空页面。
 pub(super) struct SideHost {
     pub query: Entity<QueryPane>,
     pub structure: Entity<StructurePane>,
@@ -57,15 +124,22 @@ pub(super) struct StripState {
 const SIDE_KEYBOARD_FRAMES: u8 = 4;
 
 impl SideHost {
+    fn forget_applied(&mut self, kind: WorkItemKind) {
+        match kind {
+            WorkItemKind::Redis => self.applied_redis = None,
+            WorkItemKind::Mongo => self.applied_mongo = None,
+            _ => self.applied_tool = None,
+        }
+    }
+
     pub fn new(slot: usize, services: &Arc<AppServices>, menu: &MenuSink, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let query = Self::build_query(slot, services, menu, window, cx);
-        let structure = Self::build_structure(services, cx);
         Self {
             query,
-            structure,
-            admin: cx.new(|_| AdminPane::new(Arc::clone(services))),
+            structure: Self::build_structure(services, cx),
+            admin: Self::build_admin(services, cx),
             redis: Self::build_redis(services, cx),
-            mongo: cx.new(|_| MongoPane::new(Arc::clone(services))),
+            mongo: Self::build_mongo(services, cx),
             applied_tool: None,
             applied_redis: None,
             applied_mongo: None,
@@ -109,6 +183,39 @@ impl SideHost {
             }));
         });
         query
+    }
+
+    fn build_admin(services: &Arc<AppServices>, cx: &mut Context<Workbench>) -> Entity<AdminPane> {
+        let pane = cx.new(|_| AdminPane::new(Arc::clone(services)));
+        // 页面释放时观察随之失效，不用另外保存订阅。
+        cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+        pane
+    }
+
+    fn build_mongo(services: &Arc<AppServices>, cx: &mut Context<Workbench>) -> Entity<MongoPane> {
+        let pane = cx.new(|_| MongoPane::new(Arc::clone(services)));
+        cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+        pane
+    }
+
+    /// 这一侧现在指着的某类页面。
+    fn tool(&self, kind: WorkItemKind) -> Option<ToolPane> {
+        Some(match kind {
+            WorkItemKind::Structure => ToolPane::Structure(self.structure.clone()),
+            WorkItemKind::Admin => ToolPane::Admin(self.admin.clone()),
+            WorkItemKind::Redis => ToolPane::Redis(self.redis.clone()),
+            WorkItemKind::Mongo => ToolPane::Mongo(self.mongo.clone()),
+            WorkItemKind::Table | WorkItemKind::Overview | WorkItemKind::Query => return None,
+        })
+    }
+
+    fn point_at(&mut self, pane: &ToolPane) {
+        match pane {
+            ToolPane::Structure(pane) => self.structure = pane.clone(),
+            ToolPane::Admin(pane) => self.admin = pane.clone(),
+            ToolPane::Redis(pane) => self.redis = pane.clone(),
+            ToolPane::Mongo(pane) => self.mongo = pane.clone(),
+        }
     }
 
     fn build_structure(services: &Arc<AppServices>, cx: &mut Context<Workbench>) -> Entity<StructurePane> {
@@ -187,27 +294,35 @@ impl SideHost {
             }));
             pane
         });
+        cx.observe(&structure, |_, _, cx| cx.notify()).detach();
         structure
     }
 
-    /// 键空间偏好按连接保存：两侧开着同一条连接时，一侧改了另一侧马上用同一份，之后再存也不会带回旧值。
+    /// 键空间偏好按连接保存：几个标签开着同一条连接时，一个改了其余马上用同一份，之后再存也不会带回旧值。
     fn build_redis(services: &Arc<AppServices>, cx: &mut Context<Workbench>) -> Entity<RedisPane> {
         let owner = cx.entity().downgrade();
-        cx.new(|pane_cx| {
+        let redis = cx.new(|pane_cx| {
             let origin = pane_cx.entity_id();
             let mut pane = RedisPane::new(Arc::clone(services));
             pane.set_prefs_sink(Arc::new(move |connection: &str, prefs, cx: &mut App| {
                 let (owner, connection) = (owner.clone(), connection.to_owned());
                 cx.defer(move |cx| {
                     let Some(owner) = owner.upgrade() else { return };
-                    let others: Vec<_> = owner.read(cx).hosts.iter().map(|host| host.redis.clone()).filter(|pane| pane.entity_id() != origin).collect();
+                    let others: Vec<_> = owner.read(cx).redis_panes().into_iter().filter(|pane| pane.entity_id() != origin).collect();
                     for pane in others {
                         pane.update(cx, |pane, cx| pane.adopt_prefs(&connection, &prefs, cx));
                     }
                 });
             }));
             pane
+        });
+        // 键浏览器里双击、回车或菜单「在新标签中固定打开」留下的请求：在这里取走并新建固定的 Redis 标签。
+        cx.observe(&redis, |this, redis, cx| {
+            this.drain_redis_open_requests(&redis, cx);
+            cx.notify();
         })
+        .detach();
+        redis
     }
 }
 
@@ -328,20 +443,176 @@ impl Workbench {
         self.reach_side(side, cx)
     }
 
-    /// 结构页实体换侧时整个搬走，按实体找它现在在哪一侧。
+    /// 结构页跟着自己的标签走，按实体找它现在在哪一侧。
     pub(super) fn focus_structure(&mut self, structure: EntityId, cx: &mut Context<Self>) -> bool {
+        let tab = self.tool_tabs.iter().find(|(_, tab)| tab.pane.id() == structure).map(|(id, _)| id.clone());
+        if let Some(side) = tab.and_then(|id| self.model.side_of(&id)) {
+            return self.reach_side(side, cx);
+        }
         match self.hosts.iter().position(|host| host.structure.entity_id() == structure) {
             Some(host) => self.focus_host(host, cx),
             None => false,
         }
     }
 
-    /// 常用字段模板只有外壳这一份：启动读回与每次改动之后发给两侧的结构页。
+    /// 所有还在的工具页面：标签各自的、两侧还没有标签认领的，以及标签已关但写入没结束的。
+    fn tool_panes(&self) -> Vec<ToolPane> {
+        let idle = self.hosts.iter().flat_map(|host| [WorkItemKind::Structure, WorkItemKind::Admin, WorkItemKind::Redis, WorkItemKind::Mongo].into_iter().filter_map(|kind| host.tool(kind)));
+        let mut panes: Vec<ToolPane> = self.tool_tabs.values().map(|tab| tab.pane.clone()).chain(self.departed.iter().cloned()).collect();
+        for pane in idle {
+            if panes.iter().all(|known| known.id() != pane.id()) {
+                panes.push(pane);
+            }
+        }
+        panes
+    }
+
+    pub(super) fn structure_panes(&self) -> Vec<Entity<StructurePane>> {
+        self.tool_panes().into_iter().filter_map(|pane| if let ToolPane::Structure(pane) = pane { Some(pane) } else { None }).collect()
+    }
+
+    pub(super) fn admin_panes(&self) -> Vec<Entity<AdminPane>> {
+        self.tool_panes().into_iter().filter_map(|pane| if let ToolPane::Admin(pane) = pane { Some(pane) } else { None }).collect()
+    }
+
+    pub(super) fn redis_panes(&self) -> Vec<Entity<RedisPane>> {
+        self.tool_panes().into_iter().filter_map(|pane| if let ToolPane::Redis(pane) = pane { Some(pane) } else { None }).collect()
+    }
+
+    pub(super) fn mongo_panes(&self) -> Vec<Entity<MongoPane>> {
+        self.tool_panes().into_iter().filter_map(|pane| if let ToolPane::Mongo(pane) = pane { Some(pane) } else { None }).collect()
+    }
+
+    /// 关窗口、装更新之前要等的事：任何标签里的读写，不只是眼前这一个。
+    pub(super) fn note_tools_running(&mut self, cx: &App) {
+        let (mut redis, mut mongo, mut writing) = (false, false, false);
+        for pane in self.tool_panes() {
+            writing |= pane.writing(cx);
+            match &pane {
+                ToolPane::Redis(pane) => redis |= pane.read(cx).running(),
+                ToolPane::Mongo(pane) => mongo |= pane.read(cx).running(),
+                ToolPane::Structure(_) | ToolPane::Admin(_) => {}
+            }
+        }
+        self.model.redis_running = redis;
+        self.model.mongo_running = mongo;
+        self.model.tools_writing = writing;
+    }
+
+    fn build_tool(&mut self, kind: WorkItemKind, cx: &mut Context<Self>) -> Option<ToolPane> {
+        let services = Arc::clone(&self.services);
+        Some(match kind {
+            WorkItemKind::Structure => {
+                let pane = SideHost::build_structure(&services, cx);
+                let (locale, naming, templates) = (self.model.locale(), self.model.settings.to_settings().index_naming, self.model.column_templates.clone());
+                pane.update(cx, |pane, _| {
+                    pane.set_locale(locale);
+                    pane.set_index_naming(naming);
+                    pane.set_templates(templates);
+                });
+                ToolPane::Structure(pane)
+            }
+            WorkItemKind::Admin => ToolPane::Admin(SideHost::build_admin(&services, cx)),
+            WorkItemKind::Redis => ToolPane::Redis(SideHost::build_redis(&services, cx)),
+            WorkItemKind::Mongo => ToolPane::Mongo(SideHost::build_mongo(&services, cx)),
+            WorkItemKind::Table | WorkItemKind::Overview | WorkItemKind::Query => return None,
+        })
+    }
+
+    /// 让当前侧显示这个标签自己的页面；第一次显示时才建立。
+    pub(super) fn show_tool_tab(&mut self, id: &str, epoch: u64, kind: WorkItemKind, cx: &mut Context<Self>) {
+        if self.tool_tabs.get(id).is_some_and(|tab| tab.epoch != epoch || tab.pane.kind() != kind) {
+            self.release_tool_tab(id, cx);
+        }
+        let pane = match self.tool_tabs.get(id) {
+            Some(tab) => tab.pane.clone(),
+            None => {
+                let idle = self.host().tool(kind).filter(|pane| !self.claimed(pane.id()));
+                let Some(pane) = idle.or_else(|| self.build_tool(kind, cx)) else { return };
+                self.tool_tabs.insert(id.to_owned(), ToolTab { epoch, pane: pane.clone() });
+                pane
+            }
+        };
+        self.host_mut().point_at(&pane);
+    }
+
+    fn claimed(&self, pane: EntityId) -> bool {
+        self.tool_tabs.values().any(|tab| tab.pane.id() == pane) || self.departed.iter().any(|gone| gone.id() == pane)
+    }
+
+    /// 宿主不再指着这个页面：换成一个空的，免得同一个页面被两侧认作自己的。
+    fn unpoint(&mut self, pane: &ToolPane, cx: &mut Context<Self>) {
+        for slot in 0..self.hosts.len() {
+            if self.hosts[slot].tool(pane.kind()).is_some_and(|shown| shown.id() == pane.id()) {
+                if let Some(blank) = self.build_tool(pane.kind(), cx) {
+                    self.hosts[slot].point_at(&blank);
+                }
+                self.hosts[slot].forget_applied(pane.kind());
+            }
+        }
+    }
+
+    /// 标签关掉了：放掉它的页面。写入还没结束的先留着，等结果回来用通知说明。
+    fn release_tool_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(ToolTab { pane, .. }) = self.tool_tabs.remove(id) else { return };
+        if let ToolPane::Redis(redis) = &pane {
+            redis.update(cx, |pane, _| pane.stop_background());
+        }
+        // 结果未知又没核对的，用户可能在别的标签上没看到过：关掉时也说一声。
+        if pane.writing(cx) || pane.unverified(cx) {
+            self.departed.push(pane.clone());
+        }
+        self.unpoint(&pane, cx);
+    }
+
+    /// 关掉的标签放掉页面；已经关掉的标签里，写入有了结果就通知。
+    pub(super) fn settle_tool_tabs(&mut self, cx: &mut Context<Self>) {
+        let gone: Vec<String> =
+            self.tool_tabs.iter().filter(|(id, tab)| !self.model.tabs.iter().any(|open| &open.id == *id && open.epoch == tab.epoch)).map(|(id, _)| id.clone()).collect();
+        for id in gone {
+            self.release_tool_tab(&id, cx);
+        }
+        let mut departed = std::mem::take(&mut self.departed);
+        departed.retain(|pane| {
+            if pane.writing(cx) {
+                return true;
+            }
+            if let Some(report) = pane.take_report(cx) {
+                let (key, detail) = report.notice();
+                // 同时回来几份结果时都要看得到，不能只剩最后一份。
+                let earlier = std::mem::take(&mut self.closed_reports);
+                self.closed_reports = if earlier.is_empty() { detail } else { format!("{earlier}; {detail}") };
+                self.model.notice_key = Some(key);
+                self.model.notice_detail = self.closed_reports.clone();
+                cx.notify();
+            }
+            false
+        });
+        self.departed = departed;
+        self.closed_reports.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn holds_pane(&self, pane: EntityId) -> bool {
+        self.tool_panes().iter().any(|held| held.id() == pane)
+    }
+
+    /// 某个标签的页面。
+    pub(super) fn tool_tab(&self, id: &str) -> Option<&ToolPane> {
+        self.tool_tabs.get(id).map(|tab| &tab.pane)
+    }
+
+    /// 页面属于哪个标签。
+    pub(super) fn tab_of_pane(&self, pane: EntityId) -> Option<String> {
+        self.tool_tabs.iter().find(|(_, tab)| tab.pane.id() == pane).map(|(id, _)| id.clone())
+    }
+
+    /// 常用字段模板只有外壳这一份：启动读回与每次改动之后发给所有结构页。
     pub(super) fn share_templates(&mut self, cx: &mut Context<Self>) {
-        for host in &self.hosts {
-            if host.structure.read(cx).templates() != &self.model.column_templates {
+        for structure in self.structure_panes() {
+            if structure.read(cx).templates() != &self.model.column_templates {
                 let templates = self.model.column_templates.clone();
-                host.structure.update(cx, |pane, cx| {
+                structure.update(cx, |pane, cx| {
                     pane.set_templates(templates);
                     cx.notify();
                 });
@@ -440,56 +711,10 @@ impl Workbench {
             self.hosts[to].query.update(cx, |pane, cx| pane.attach_tab(moved, cx));
             return Ok(());
         }
-        // 这几类页面每侧只有一个实体：正在画这个标签时整个实体换过去，否则到了那边再按规格打开。
-        let spec = tab.spec.as_deref().unwrap_or_default();
-        let identity = || super::model::item_identity(tab.kind, spec);
-        let (left, right) = self.hosts.split_at_mut(1);
-        let (source, dest) = if from == 0 { (&mut left[0], &mut right[0]) } else { (&mut right[0], &mut left[0]) };
-        match tab.kind {
-            WorkItemKind::Structure | WorkItemKind::Admin => {
-                let item = format!("{}#{}", tab.id, tab.epoch);
-                if tab.kind == WorkItemKind::Admin {
-                    if source.admin.read(cx).bound_item() == item {
-                        std::mem::swap(&mut source.admin, &mut dest.admin);
-                        std::mem::swap(&mut source.admin_link, &mut dest.admin_link);
-                    }
-                } else {
-                    if source.structure.read(cx).executing() || dest.structure.read(cx).executing() {
-                        return Err("shell.split.running");
-                    }
-                    if dest.structure.read(cx).pending_changes() > 0 {
-                        return Err("shell.split.structureDirty");
-                    }
-                    if source.structure.read(cx).bound_item() == item {
-                        std::mem::swap(&mut source.structure, &mut dest.structure);
-                    }
-                }
-                // 两边都按自己的活动标签重新核对绑定；已经绑着同一个标签时不会重置。
-                source.applied_tool = None;
-                dest.applied_tool = None;
-            }
-            WorkItemKind::Redis => {
-                if source.redis.read(cx).running() || dest.redis.read(cx).running() {
-                    return Err("shell.split.running");
-                }
-                if source.applied_redis.is_some() && source.applied_redis == identity() {
-                    std::mem::swap(&mut source.redis, &mut dest.redis);
-                    std::mem::swap(&mut source.applied_redis, &mut dest.applied_redis);
-                }
-            }
-            WorkItemKind::Mongo => {
-                if source.mongo.read(cx).running() || dest.mongo.read(cx).running() {
-                    return Err("shell.split.running");
-                }
-                if dest.applied_mongo.is_some() && dest.mongo.read(cx).editor_open() {
-                    return Err("shell.split.documentOpen");
-                }
-                if source.applied_mongo.is_some() && source.applied_mongo == identity() {
-                    std::mem::swap(&mut source.mongo, &mut dest.mongo);
-                    std::mem::swap(&mut source.applied_mongo, &mut dest.applied_mongo);
-                }
-            }
-            WorkItemKind::Table | WorkItemKind::Overview | WorkItemKind::Query => {}
+        // 页面跟着标签走：原来那一侧不再指着它，到了那边由 `show_tool_tab` 接上。
+        // 没应用的改动、预览、正在执行的写入都在页面里，原样带过去。
+        if let Some(pane) = self.tool_tab(&tab.id).cloned() {
+            self.unpoint(&pane, cx);
         }
         Ok(())
     }
@@ -507,7 +732,6 @@ impl Workbench {
                 this.ensure_mongo(cx);
                 this.ensure_overview(cx);
                 this.note_admin_link(cx);
-                this.consume_structure(cx);
             });
             self.background_side = false;
         } else {
@@ -524,7 +748,7 @@ impl Workbench {
         }
     }
 
-    /// 分屏收起后，空出来的那套宿主放掉已关闭标签的状态，下次分屏从头打开。
+    /// 分屏收起后，空出来的那套宿主重新核对该显示谁，下次分屏从头打开。
     fn retire_idle_host(&mut self, cx: &mut Context<Self>) {
         let idle = 1 - self.model.host_of(PaneSide::Left);
         let locale = self.model.locale();

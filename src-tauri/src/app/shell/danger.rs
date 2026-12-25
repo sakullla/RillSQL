@@ -115,6 +115,8 @@ pub struct DangerPrompt {
     pub loading: bool,
     pub armed: bool,
     pub running: bool,
+    /// 上一次执行没有收到结果：可能已经生效。重新预览（按服务器现状）之前不能再执行。
+    pub unknown: bool,
     pub error: Option<String>,
     /// `error` 拆开的各条原因（按界面语言逐条显示）。
     error_parts: Vec<String>,
@@ -139,6 +141,7 @@ impl DangerPrompt {
             loading: false,
             armed: false,
             running: false,
+            unknown: false,
             error: None,
             error_parts: Vec::new(),
             request: None,
@@ -188,6 +191,7 @@ impl DangerPrompt {
     pub fn request_preview(&mut self) {
         self.plan = None;
         self.armed = false;
+        self.unknown = false;
         self.receipt = None;
         self.clear_error();
         self.loading = true;
@@ -255,7 +259,7 @@ impl DangerPrompt {
     /// 执行按钮是否可点：有可执行的计划、不在读取或执行中，生产环境还要输对对象名。
     pub fn execute_ready(&self) -> bool {
         let plan_ok = self.plan.as_ref().is_some_and(|plan| plan.blocked.is_empty() && !plan.sql.is_empty());
-        plan_ok && !self.loading && !self.running && (!self.prod || self.typed_matches())
+        plan_ok && !self.loading && !self.running && !self.unknown && (!self.prod || self.typed_matches())
     }
 
     /// 点击“执行”：第一次只进入待确认，第二次才排队执行。返回是否真的排队了执行。
@@ -284,6 +288,7 @@ impl DangerPrompt {
         match result {
             Ok(receipt) => {
                 let problems = receipt_problems(&receipt);
+                self.unknown = crate::app::views::structure::receipt::outcome_unknown(&receipt);
                 self.receipt = Some(receipt);
                 match problems {
                     Ok(()) => true,
@@ -298,6 +303,19 @@ impl DangerPrompt {
                 false
             }
         }
+    }
+
+    /// 语句已经交出去、还没有结果。
+    pub fn in_flight(&self) -> bool {
+        self.running && self.request.is_none()
+    }
+
+    /// 没有收到结果就结束了。
+    pub fn interrupt(&mut self, message: String) {
+        self.running = false;
+        self.armed = false;
+        self.unknown = true;
+        self.set_error(vec![message]);
     }
 
     pub fn confirmed_sql(&self) -> Vec<String> {

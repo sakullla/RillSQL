@@ -17,6 +17,8 @@ pub(crate) mod console;
 pub(crate) mod diag;
 mod english;
 pub(crate) mod exec;
+#[cfg(test)]
+pub(crate) mod fake;
 pub(crate) mod keys;
 pub(crate) mod keyspace;
 pub(crate) mod scan;

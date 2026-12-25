@@ -621,6 +621,10 @@ impl Service {
             );
         }
         store.upsert(&saved).await.map_err(|err| ServiceError::Message(db_err(err)))?;
+        // 地址、认证或只读可能变了：Redis 按库开的连接不再沿用。
+        if let Some((handle, _)) = self.redis_handle(&saved.id) {
+            handle.retire();
+        }
         self.log(format!("已保存连接 {}（{}）", saved.name, saved.engine.label_zh()));
         for note in &notes {
             self.log(note.clone());

@@ -1065,6 +1065,75 @@ mod receipt_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 执行没有回执：不停在执行中，也不说成失败；核对之前不能再确认。执行期间关掉则由外壳通知。
+    #[gpui_kit::test]
+    fn an_interrupted_save_is_unknown_and_a_closed_one_is_reported(cx: &mut gpui_kit::TestAppContext) {
+        use crate::app::views::writes::End;
+        use gpui_kit::AppContext as _;
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(format!("rillsql-object-editor-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
+        let mut pane = None;
+        let window = cx
+            .update(|cx| {
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+                    let editor = cx.new(|_| ObjectEditorPane::new(services));
+                    pane = Some(editor.clone());
+                    editor
+                })
+            })
+            .unwrap()
+            .0;
+        let editor = pane.unwrap();
+        let start = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                editor.update(cx, |pane, cx| {
+                    pane.open_request(EditorRequest::blank("conn-1", "app", "", "mysql", ObjectKind::Event), cx);
+                    pane.session.name = "purge".into();
+                    pane.session.verb = EditorVerb::Drop;
+                    pane.session.plan = Some(crate::ddl::Plan { blocked: Vec::new(), risks: Vec::new(), steps: Vec::new(), rule: String::new(), rebuild: false, target: String::new() });
+                    let gate = pane.runs().hold();
+                    pane.confirm(window, cx);
+                    assert!(pane.runs().running());
+                    gate
+                })
+            })
+            .unwrap()
+        };
+        let settled = |cx: &mut gpui_kit::TestAppContext| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while cx.update(|cx| editor.update(cx, |pane, _| pane.runs().running())) {
+                assert!(std::time::Instant::now() < deadline, "没有结束");
+                cx.run_until_parked();
+            }
+        };
+
+        drop(start(cx));
+        settled(cx);
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |pane, cx| {
+                assert_eq!(pane.runs().block(), Some("writes.unverified"));
+                pane.session.plan = Some(crate::ddl::Plan { blocked: Vec::new(), risks: Vec::new(), steps: Vec::new(), rule: String::new(), rebuild: false, target: String::new() });
+                pane.confirm(window, cx);
+                assert!(!pane.runs().running(), "核对之前不再发送");
+                assert!(pane.take_closed_report().is_none(), "编辑器还开着，在里面说明");
+                assert!(pane.runs().verify());
+            });
+        })
+        .unwrap();
+
+        let gate = start(cx);
+        cx.update(|cx| editor.update(cx, |pane, _| pane.close()));
+        let _ = gate.send(());
+        settled(cx);
+        let report = cx.update(|cx| editor.update(cx, |pane, _| pane.take_closed_report())).expect("关掉后仍有结果");
+        assert!(matches!(report.end, End::Failed(_)), "{:?}", report.end);
+        assert!(report.run.target.contains("purge"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[gpui_kit::test]
     fn object_editor_pins_sticky_footer_and_localizes_labels_and_errors(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::AppContext as _;

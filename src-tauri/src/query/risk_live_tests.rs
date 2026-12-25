@@ -279,14 +279,14 @@ async fn run_redis() {
     assert_eq!(crate::adapters::redis::exec::command_risk("KEYS"), CommandRisk::Blocked);
     assert_eq!(crate::adapters::redis::exec::command_risk("FLUSHDB"), CommandRisk::Dangerous);
     assert_eq!(crate::adapters::redis::exec::command_risk("GET"), CommandRisk::Readonly);
-    let control = crate::application::redis::exec(&live.services.connections, &live.id, "DBSIZE".to_owned(), Vec::new(), false).await;
+    let control = crate::application::redis::exec(&live.services.connections, &live.id, 0, "DBSIZE".to_owned(), Vec::new(), false).await;
     assert!(control.is_ok(), "redis 只读命令失败：{control:?}");
     println!("execution-risk: redis 只读对照 DBSIZE -> 成功");
-    let refused = crate::application::redis::exec(&live.services.connections, &live.id, "FLUSHDB".to_owned(), Vec::new(), false).await;
+    let refused = crate::application::redis::exec(&live.services.connections, &live.id, 0, "FLUSHDB".to_owned(), Vec::new(), false).await;
     assert!(refused.is_err(), "redis 写命令没有二次确认就被发送");
     println!(
         "execution-risk: redis 风险操作 FLUSHDB（未确认）-> 被应用层拒绝：{}",
-        refused.err().unwrap_or_default()
+        refused.err().map(|error| error.to_string()).unwrap_or_default()
     );
 }
 
@@ -309,6 +309,6 @@ async fn run_mongo() {
     assert!(refused.is_err(), "mongo 删除没有确认就被执行");
     println!(
         "execution-risk: mongo 风险操作 deleteOne（未确认）-> 被应用层拒绝：{}",
-        refused.err().unwrap_or_default()
+        refused.err().map(|error| error.to_string()).unwrap_or_default()
     );
 }

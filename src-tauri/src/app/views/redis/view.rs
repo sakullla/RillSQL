@@ -2652,6 +2652,24 @@ impl RedisPane {
 
     /// 键页上的操作错误（删除、改 TTL 等失败）：统一的错误块，可关闭。
     pub(super) fn render_command_error(&self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>) -> Option<AnyElement> {
+        if let Some(run) = self.runs.unverified() {
+            let (reload, checked) = (entity.clone(), entity.clone());
+            return Some(
+                div()
+                    .flex_none()
+                    .px(px(m.pane_pad()))
+                    .pt(px(Space::SM))
+                    .child(writes::unverified_banner(
+                        "redis-write",
+                        run,
+                        Box::new(move |_, _, cx| reload.update(cx, |pane, cx| pane.command("redis-outcome-refresh", cx))),
+                        Box::new(move |_, _, cx| checked.update(cx, |pane, cx| pane.command("redis-outcome-verified", cx))),
+                        self.locale,
+                        p,
+                    ))
+                    .into_any_element(),
+            );
+        }
         if self.error_source != ErrorSource::Command || self.error.is_empty() || self.new_open {
             return None;
         }
@@ -3028,6 +3046,17 @@ impl RedisPane {
                     .child(kit::title(SharedString::from(title), TypeScale::MD, p)),
             )
             .child(div().text_size(px(TypeScale::SM)).text_color(p.text).child(SharedString::from(lead)))
+            .child({
+                // 库是发起时记下的；页面这时停在别的库也照这里执行。
+                let target = i18n::fill(&self.text("redis.confirm.target"), &[("target", &self.target_text(self.confirm_db))]);
+                div()
+                    .id("redis-confirm-target")
+                    .test_support()
+                    .aria_label(SharedString::from(target.clone()))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(target))
+            })
             .child(
                 div()
                     .id("redis-confirm-preview")

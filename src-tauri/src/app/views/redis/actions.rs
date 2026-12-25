@@ -89,11 +89,11 @@ impl RedisPane {
         } else if id == "redis-slow-reset" {
             let node = self.diag.node.clone();
             self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", "SLOWLOG RESET")]);
-            self.confirm = Some(Confirm::SlowlogReset { node });
+            self.ask(Confirm::SlowlogReset { node });
         } else if let Some(index) = id.strip_prefix("redis-client-kill:") {
             if let Some(client) = index.parse::<usize>().ok().and_then(|index| self.diag.clients.get(index)).cloned() {
                 self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", &format!("CLIENT KILL ID {}", client.id))]);
-                self.confirm = Some(Confirm::ClientKill { node: client.node.clone(), id: client.id.clone(), addr: client.addr.clone() });
+                self.ask(Confirm::ClientKill { node: client.node.clone(), id: client.id.clone(), addr: client.addr.clone() });
             }
         } else if id == "redis-client-kill-none" {
             self.diag.error = self.text("redis.clients.pickFirst");
@@ -251,8 +251,12 @@ impl RedisPane {
     pub(super) fn run_slowlog_reset(&mut self, node: String, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
+        if self.write_blocked() {
+            return;
+        }
         self.diag_begin();
-        self.run_bg(
+        self.run_bg_write(
+            "SLOWLOG RESET".to_owned(),
             cx,
             async move { crate::application::redis::slowlog_reset(connections.as_ref(), &connection_id, node, true).await },
             |pane, result, cx| {
@@ -271,8 +275,12 @@ impl RedisPane {
     pub(super) fn run_client_kill(&mut self, node: String, id: String, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
+        if self.write_blocked() {
+            return;
+        }
         self.diag_begin();
-        self.run_bg(
+        self.run_bg_write(
+            format!("CLIENT KILL ID {id}"),
             cx,
             async move { crate::application::redis::client_kill(connections.as_ref(), &connection_id, node, id, true).await },
             |pane, result, cx| {
@@ -306,14 +314,20 @@ impl RedisPane {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         let with_memory = self.diag.big_memory;
+        let db = self.current_db();
+        let owner = Arc::clone(&cancel);
         self.run_stream(
             cx,
             move |send| {
                 Box::pin(async move {
-                    crate::application::redis::big_keys(connections.as_ref(), &connection_id, 50, with_memory, cancel, send).await;
+                    crate::application::redis::big_keys(connections.as_ref(), &connection_id, db, 50, with_memory, cancel, send).await;
                 })
             },
             |pane: &mut Self, events: Vec<BigKeyEvent>, _| {
+                // 已停止或换了库：晚到的结果属于旧的那一次。
+                if !pane.diag.big_running {
+                    return;
+                }
                 for event in events {
                     match event {
                         BigKeyEvent::Progress { scanned, total, top } => {
@@ -334,6 +348,12 @@ impl RedisPane {
                     }
                 }
             },
+            move |pane, _| {
+                if pane.diag.big_running && pane.diag.big_cancel.as_ref().is_some_and(|cancel| Arc::ptr_eq(cancel, &owner)) {
+                    pane.diag.big_running = false;
+                    pane.diag.error = pane.text("writes.readInterrupted");
+                }
+            },
         );
     }
 
@@ -346,6 +366,7 @@ impl RedisPane {
         self.stop_subscribe();
         let cancel = Arc::new(AtomicBool::new(false));
         self.diag.sub_cancel = Some(Arc::clone(&cancel));
+        let owner = Arc::clone(&cancel);
         self.diag.sub_running = true;
         self.diag.sub_ready = false;
         self.diag.error.clear();
@@ -377,6 +398,11 @@ impl RedisPane {
                     }
                 }
             },
+            move |pane, _| {
+                if pane.diag.sub_running && pane.diag.sub_cancel.as_ref().is_some_and(|cancel| Arc::ptr_eq(cancel, &owner)) {
+                    pane.diag.sub_running = false;
+                }
+            },
         );
     }
 
@@ -396,9 +422,12 @@ impl RedisPane {
             return;
         }
         let message = self.diag.pub_message.clone();
+        if self.write_blocked() {
+            return;
+        }
         if self.prod_target {
             self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", &format!("PUBLISH {channel}"))]);
-            self.confirm = Some(Confirm::Publish { channel, message });
+            self.ask(Confirm::Publish { channel, message });
             return;
         }
         self.run_publish(channel, message, cx);
@@ -407,7 +436,8 @@ impl RedisPane {
     pub(super) fn run_publish(&mut self, channel: String, message: String, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        self.run_bg(
+        self.run_bg_write(
+            format!("PUBLISH {channel} {message}"),
             cx,
             async move { crate::application::redis::publish(connections.as_ref(), &connection_id, channel, message).await },
             |pane, result, _| match result {
@@ -525,10 +555,12 @@ impl RedisPane {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         self.template_memory.insert(template.clone(), None);
+        let db = self.current_db();
         self.run_bg(
             cx,
-            async move { crate::application::redis::memory_samples(connections.as_ref(), &connection_id, samples).await },
+            async move { crate::application::redis::memory_samples(connections.as_ref(), &connection_id, db, samples).await },
             move |pane, result, _| match result {
+                _ if pane.current_db() != db => {}
                 Ok(bytes) => {
                     pane.template_memory.insert(template, keyspace::estimate_memory(&bytes, count));
                 }
@@ -557,14 +589,27 @@ impl RedisPane {
         };
         self.confirm_prompt = i18n::fill(&self.text(key), &[("n", &preview.count.to_string()), ("template", &template)]);
         let db = self.current_db();
-        self.confirm = Some(Confirm::Batch { template, keys, op, preview, db });
+        self.ask(Confirm::Batch { template, keys, op, preview, db });
         self.note.clear();
         self.error.clear();
+    }
+
+    fn batch_text(&self, op: BatchOp, count: usize) -> String {
+        match op {
+            BatchOp::Unlink => format!("UNLINK × {count}"),
+            BatchOp::Ttl(Some(seconds)) => format!("EXPIRE {seconds} × {count}"),
+            BatchOp::Ttl(None) => format!("PERSIST × {count}"),
+        }
     }
 
     /// 批量操作是否还在进行。
     pub(super) fn batch_running(&self) -> bool {
         self.batch.as_ref().is_some_and(|batch| !batch.progress.finished)
+    }
+
+    #[cfg(test)]
+    pub fn batch_active(&self) -> bool {
+        self.batch_running()
     }
 
     /// 当前逻辑库号（解析不了按 0）。
@@ -577,9 +622,7 @@ impl RedisPane {
             self.show_error(self.text("redis.batch.busy"));
             return;
         }
-        // 确认框开着时库已经换了（比如控制台 SELECT）：键名来自旧库的索引，不在新库上执行。
-        if db != self.current_db() {
-            self.show_error(self.text("redis.batch.dbChanged"));
+        if self.write_blocked() {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -587,13 +630,20 @@ impl RedisPane {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         let done_keys = keys.clone();
+        let (id, gate) = self.runs.begin(&self.item, self.target_text(db), vec![self.batch_text(op, keys.len())]);
+        self.batch_db = db;
         self.run_stream(
             cx,
             move |send| {
                 Box::pin(async move {
+                    if let Some(gate) = gate {
+                        if gate.await.is_err() {
+                            return;
+                        }
+                    }
                     let outcome = crate::application::redis::batch(connections.as_ref(), &connection_id, crate::application::redis::BatchRequest { db, keys, op }, true, cancel, |progress| send(Ok(progress))).await;
                     if let Err(message) = outcome {
-                        send(Err(message));
+                        send(Err(String::from(message)));
                     }
                 })
             },
@@ -617,6 +667,26 @@ impl RedisPane {
                     }
                 }
             },
+            move |pane, _| {
+                let progress = pane.batch.as_ref().map(|batch| batch.progress).unwrap_or_default();
+                if !progress.finished || progress.unknown > 0 {
+                    // 没有说过结果就结束，或者有一批发出后连接断了：不重发，等用户核对。
+                    if let Some(batch) = &mut pane.batch {
+                        batch.progress.finished = true;
+                    }
+                    pane.runs.interrupt(id);
+                    return;
+                }
+                let Some(run) = pane.runs.settle(id) else { return };
+                let end = if progress.done == progress.total && progress.failed == 0 {
+                    End::Done
+                } else if pane.error.is_empty() {
+                    End::Failed(format!("{}/{}", progress.done, progress.total))
+                } else {
+                    End::Failed(pane.error.clone())
+                };
+                pane.runs.conclude(run, end);
+            },
         );
         self.batch_keys = done_keys;
     }
@@ -625,8 +695,13 @@ impl RedisPane {
     fn finish_batch(&mut self, cx: &mut Context<Self>) {
         let Some(batch) = self.batch.clone() else { return };
         let keys = std::mem::take(&mut self.batch_keys);
+        if self.batch_db != self.current_db() {
+            // 页面已经在另一个库：那边同名的键没有动过。
+            self.refresh_keyspace_counts(cx);
+            return;
+        }
         match batch.op {
-            BatchOp::Unlink if !batch.progress.cancelled && batch.progress.failed == 0 => {
+            BatchOp::Unlink if !batch.progress.cancelled && batch.progress.done == batch.progress.total => {
                 let gone: std::collections::HashSet<String> = keys.into_iter().collect();
                 if gone.contains(&self.selected) {
                     self.selected.clear();
@@ -698,13 +773,14 @@ impl RedisPane {
         let generation = self.guard_generation;
         self.stale_value = false;
         self.note = self.text("redis.value.checking");
+        let db = self.current_db();
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         self.run_bg(
             cx,
             {
                 let probe = probe.clone();
-                async move { crate::application::redis::probe_value(connections.as_ref(), &connection_id, probe).await }
+                async move { crate::application::redis::probe_value(connections.as_ref(), &connection_id, db, probe).await }
             },
             move |pane, result, _| {
                 if pane.guard_generation == generation {
@@ -737,10 +813,12 @@ impl RedisPane {
         }
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
+        let db = self.current_db();
         self.run_bg(
             cx,
-            async move { crate::application::redis::read_full_string(connections.as_ref(), &connection_id, key.clone()).await.map(|text| (key, text)) },
-            |pane, result: Result<(String, String), String>, cx| match result {
+            async move { crate::application::redis::read_full_string(connections.as_ref(), &connection_id, db, key.clone()).await.map(|text| (key, text)) },
+            move |pane, result: Result<(String, String), String>, cx| match result {
+                _ if pane.current_db() != db => {}
                 Ok((key, text)) if key == pane.selected && pane.detail_key == key => {
                     if let Some(detail) = pane.detail.as_deref() {
                         let mut next = detail.clone();
@@ -775,10 +853,15 @@ impl RedisPane {
         let connection_id = self.connection_id.clone();
         let key = self.selected.clone();
         let key_type = detail.key_type.clone();
+        let db = self.current_db();
         self.run_bg(
             cx,
-            async move { crate::application::redis::read_page(connections.as_ref(), &connection_id, key.clone(), key_type, Some(token)).await.map(|page| (key, page)) },
-            |pane, result: Result<(String, ValuePage), String>, _| pane.finish_value_page(result),
+            async move { crate::application::redis::read_page(connections.as_ref(), &connection_id, db, key.clone(), key_type, Some(token)).await.map(|page| (key, page)) },
+            move |pane, result: Result<(String, ValuePage), String>, _| {
+                if pane.current_db() == db {
+                    pane.finish_value_page(result);
+                }
+            },
         );
     }
 
