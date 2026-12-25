@@ -7,10 +7,10 @@ use crate::adapters::redis::fake::FakeRedis;
 use crate::app::views::redis::RedisPane;
 use crate::connections::model::{ConnectionDraft, SecretInput, TlsMode};
 
-type Pane = gpui_kit::Entity<RedisPane>;
+pub(super) type Pane = gpui_kit::Entity<RedisPane>;
 
 /// 在单独的线程里等一段异步工作，界面线程不参与。
-fn block<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> T {
+pub(super) fn block<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::app::views::grid::runtime_for_views().spawn(async move {
         let _ = tx.send(work.await);
@@ -73,7 +73,7 @@ fn bench(cx: &mut Cx, split: bool) -> Bench {
     Bench { two, fake, services, tabs }
 }
 
-fn idle(cx: &mut Cx, two: &Two, pane: &Pane) {
+pub(super) fn idle(cx: &mut Cx, two: &Two, pane: &Pane) {
     let pane = pane.clone();
     two.wait(cx, "Redis 还没忙完", move |_, cx| {
         let pane = pane.read(cx);
@@ -251,7 +251,7 @@ fn exec(services: &Arc<AppServices>, db: u8, line: &str) -> Exec {
     let mut words = line.split(' ').map(str::to_owned);
     let command = words.next().unwrap();
     let args = words.collect();
-    block(async move { crate::application::redis::exec(&services.connections, "cache", db, command, args, true).await })
+    block(async move { crate::application::redis::exec(&services.connections, "cache", "live#1", db, command, args, true).await })
 }
 
 /// 集群客户端自己会重试：写入发出后断线不能再发一次；服务器明确没执行（MOVED / ASK / TRYAGAIN）才转发。

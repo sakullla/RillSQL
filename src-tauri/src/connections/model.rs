@@ -225,6 +225,14 @@ pub struct SavedConnection {
     pub read_only: bool,
 }
 
+impl SavedConnection {
+    /// 连到同一处、用同一身份、读写权限也一样：名称、环境标签与是否保存密码不影响已经打开的会话。
+    pub fn same_link(&self, other: &Self) -> bool {
+        let link = |saved: &Self| Self { name: String::new(), env: String::new(), password_saved: false, ssh_password_saved: false, ..saved.clone() };
+        link(self) == link(other)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -255,6 +263,13 @@ pub struct SecretInput {
     pub ssh_password: Option<Secret>,
     pub ssh_passphrase: Option<Secret>,
     pub save_password: bool,
+}
+
+impl SecretInput {
+    /// 这次输入了新的机密：已经打开的会话用的是旧的。
+    pub fn changes_link(&self) -> bool {
+        [&self.password, &self.ssh_password, &self.ssh_passphrase].into_iter().flatten().any(|secret| !secret.is_empty())
+    }
 }
 
 impl fmt::Debug for SecretInput {

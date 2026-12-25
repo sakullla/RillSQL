@@ -357,8 +357,16 @@ pub struct RedisPane {
     opened: String,
     /// 已经确认的写入：进行中的那一次，以及结果未知、还没核对的那一次。
     runs: Runs,
+    /// 最近一次写入落在哪里：结果未知时回到那里核对。
+    written: Option<Written>,
     /// 用户为核对未知结果发起的重新读取。
-    verify_reload: bool,
+    verifying: Option<Verifying>,
+    /// 事务还开着时要换去的库：等外壳问过用户。
+    leave: Option<u8>,
+    /// 刚收到的回执只说明命令排进了事务。
+    queued_only: bool,
+    /// 收到了回执，但没有全部做成（EXEC 整批没执行，或者个别命令出错）。
+    fell_short: Option<String>,
     /// 待确认的写入属于哪个库：发起时记下，确认时照用，不看页面这时停在哪个库。
     confirm_db: u8,
     locale: Locale,
@@ -535,7 +543,11 @@ impl RedisPane {
             item: String::new(),
             opened: String::new(),
             runs: Runs::default(),
-            verify_reload: false,
+            written: None,
+            verifying: None,
+            leave: None,
+            queued_only: false,
+            fell_short: None,
             confirm_db: 0,
             locale: Locale::ZhCn,
             connection_id: String::new(),
@@ -873,7 +885,8 @@ impl RedisPane {
         self.view_mode = ViewMode::Flat;
         self.open_templates.clear();
         self.template_memory.clear();
-        self.verify_reload = false;
+        self.verifying = None;
+        self.leave = None;
         self.batch = None;
         self.batch_keys.clear();
         self.batch_ttl_for = None;
@@ -1017,10 +1030,24 @@ impl RedisPane {
         }
     }
 
-    /// 等用户确认的写入。属于发起它的库。
+    /// 等用户确认的写入。属于发起它的库。事务期间只有控制台命令能进到这里。
     fn ask(&mut self, confirm: Confirm) {
+        self.note.clear();
+        self.error.clear();
+        if !matches!(confirm, Confirm::Exec { .. }) && self.transaction().is_some() {
+            self.confirm_prompt.clear();
+            self.browse_blocked();
+            return;
+        }
         self.confirm_db = self.current_db();
         self.confirm = Some(confirm);
+    }
+
+    /// 记下这次写入落在哪里，再登记它。
+    fn begin_run(&mut self, at: WrittenAt, target: String, statement: String) -> (u64, writes::Gate) {
+        self.written = Some(Written { connection: self.connection_id.clone(), at });
+        self.verifying = None;
+        self.runs.begin(&self.item, target, vec![statement])
     }
 
     fn target_text(&self, db: u8) -> String {
@@ -1158,16 +1185,17 @@ impl RedisPane {
     /// 诊断页上已经确认的写入（清慢日志、断开客户端、发布）：结果按编号落地，没有回执时按结果未知处理。
     fn run_bg_write<T: Send + 'static>(
         &mut self,
+        at: WrittenAt,
         statement: String,
         cx: &mut Context<Self>,
         work: impl std::future::Future<Output = Result<T, WriteError>> + Send + 'static,
         finish: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
     ) {
-        if self.write_blocked() {
+        if self.browse_blocked() {
             return;
         }
         let epoch = self.epoch;
-        let (id, gate) = self.runs.begin(&self.item, self.target_text(self.current_db()), vec![statement]);
+        let (id, gate) = self.begin_run(at, self.target_text(self.current_db()), statement);
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = writes::deliver(gate, work).await;
@@ -1304,7 +1332,7 @@ impl RedisPane {
         self.topology.cluster || self.topology.fallback.is_some()
     }
 
-    fn switch_db(&mut self, db: u8, cx: &mut Context<Self>) {
+    pub fn switch_db(&mut self, db: u8, cx: &mut Context<Self>) {
         self.db_picker_open = false;
         self.context_menu = None;
         let target_db = db.to_string();
@@ -1319,6 +1347,11 @@ impl RedisPane {
         // 批量操作结束后要按发起库更新键索引；进行中不切库（可先取消）。
         if self.batch_running() {
             self.show_error_from(ErrorSource::Scan, self.text("redis.batch.switchBlocked"));
+            return;
+        }
+        // 事务留在原来的库：先问用户放不放弃，放弃之后外壳再来切。
+        if self.transaction().is_some_and(|tx| !tx.lost && tx.db != db) {
+            self.leave = Some(db);
             return;
         }
         // 服务器确认能用这个库之后才换：失败时留在原来的库，列表与内容都不动。
@@ -1463,6 +1496,10 @@ impl RedisPane {
             return;
         }
 
+        if self.transaction_command(id) {
+            cx.notify();
+            return;
+        }
         if id == "redis-filter" || id == "redis-refresh" || id == "redis-retry-scan" {
             self.scan_from_start(cx);
         } else if id == "redis-use-scan" {
@@ -1560,8 +1597,6 @@ impl RedisPane {
                     self.selected = name.clone();
                     self.confirm_prompt = i18n::fill(&self.text("redis.tab.deletePrompt"), &[("key", &name)]);
                     self.ask(Confirm::Delete { key: name });
-                    self.note.clear();
-                    self.error.clear();
                 }
             }
         } else if let Some(index) = id.strip_prefix("redis-key-copy-name:") {
@@ -1607,12 +1642,7 @@ impl RedisPane {
                 let _ = self.accept_completion(idx);
             }
         } else if id == "redis-outcome-refresh" {
-            self.scan_from_start(cx);
-            self.verify_reload = self.scan.running;
-            if !self.selected.is_empty() {
-                let name = self.selected.clone();
-                self.select_key(name, cx);
-            }
+            self.reload_to_verify(cx);
         } else if id == "redis-outcome-verified" {
             self.verified();
         } else if id == "redis-confirm" {
@@ -1935,9 +1965,7 @@ impl RedisPane {
                     self.scan.resume = resume;
                     self.scan.cancelled = cancelled;
                     self.scan.capped = capped;
-                    if !cancelled && std::mem::take(&mut self.verify_reload) {
-                        self.verified();
-                    }
+                    self.read_back(Verifying::Scan(epoch), !cancelled);
                     if self.follow == Follow::Read && !self.selected.is_empty() {
                         self.follow = Follow::None;
                         let name = self.selected.clone();
@@ -1945,7 +1973,7 @@ impl RedisPane {
                     }
                 }
                 ScanEvent::Failed(message) => {
-                    self.verify_reload = false;
+                    self.verifying = None;
                     self.show_error_from(ErrorSource::Scan, message);
                 }
             }
@@ -2151,8 +2179,6 @@ impl RedisPane {
         };
         self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", &preview)]);
         self.ask(Confirm::Ttl { key, seconds });
-        self.note.clear();
-        self.error.clear();
         let _ = cx;
     }
 
@@ -2181,8 +2207,6 @@ impl RedisPane {
         let key = self.selected.clone();
         self.confirm_prompt = i18n::fill(&self.text("redis.tab.deletePrompt"), &[("key", &key)]);
         self.ask(Confirm::Delete { key });
-        self.note.clear();
-        self.error.clear();
     }
 
     fn ask_rename(&mut self) {
@@ -2198,8 +2222,6 @@ impl RedisPane {
         }
         self.confirm_prompt = i18n::fill(&self.text("redis.tab.renamePrompt"), &[("key", &from), ("target", &to)]);
         self.ask(Confirm::Rename { from, to });
-        self.note.clear();
-        self.error.clear();
     }
 
     fn ask_exec(&mut self, cx: &mut Context<Self>) {
@@ -2208,23 +2230,23 @@ impl RedisPane {
             self.show_error(self.text("redis.tab.emptyCommand"));
             return;
         }
+        let line = self.command_input.clone();
+        if self.console_refused(&command, &args, &line) {
+            return;
+        }
         match exec::command_risk(&command) {
             CommandRisk::Blocked => {
                 // 拒绝写在控制台记录里，紧跟这条命令。
-                let line = self.command_input.clone();
                 let message = self.text("redis.tab.keysRefused");
                 self.note.clear();
                 self.push_console(line, message, false, None);
             }
             _ if self.topology.cluster && self.crossslot_refused(&command, &args) => {}
             CommandRisk::Dangerous => {
-                let line = self.command_input.clone();
                 self.confirm_prompt = danger_prompt(self.locale, &command);
                 self.ask(Confirm::Exec { command, args, line });
-                self.note.clear();
-                self.error.clear();
             }
-            CommandRisk::Readonly => self.exec_command(command, args, false, self.command_input.clone(), cx),
+            CommandRisk::Readonly => self.exec_command(command, args, false, line, cx),
         }
     }
 
@@ -2238,7 +2260,8 @@ impl RedisPane {
             return;
         }
         // 上一次写入还没有结果，或者结果未知：确认框留着，不发送。
-        if self.write_blocked() {
+        let console = matches!(self.confirm, Some(Confirm::Exec { .. }));
+        if if console { self.write_blocked() } else { self.browse_blocked() } {
             return;
         }
         let db = self.confirm_db;
@@ -2325,8 +2348,6 @@ impl RedisPane {
         let key = mutation_key(&mutation);
         self.confirm_prompt = i18n::fill(&self.text("redis.confirm.pending"), &[("command", &preview)]);
         self.ask(Confirm::Mutation { mutation, key, guard });
-        self.note.clear();
-        self.error.clear();
     }
 
     fn run_delete(&mut self, key: String, db: u8, cx: &mut Context<Self>) {
@@ -2435,6 +2456,9 @@ impl RedisPane {
             self.push_console(line, refused, false, None);
             return;
         }
+        if self.console_refused(&command, &args, &line) {
+            return;
+        }
         if command.eq_ignore_ascii_case("SELECT") {
             if self.db_zero_only() && args.first().is_some_and(|arg| arg.trim() != "0") {
                 self.show_error(self.text("redis.cluster.dbOnlyZero"));
@@ -2453,9 +2477,10 @@ impl RedisPane {
         }
         self.remember_command(line.clone());
         self.console_pending = Some((line.clone(), db.to_string(), std::time::Instant::now()));
+        let owner = self.item.clone();
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        let work = async move { crate::application::redis::exec(connections.as_ref(), &connection_id, db, command, args, confirmed).await };
+        let work = async move { crate::application::redis::exec(connections.as_ref(), &connection_id, &owner, db, command, args, confirmed).await };
         if let Some(select) = select {
             // 服务器确认之后标签才换库；失败时和真实的 redis-cli 一样，留在原来的库。
             self.spawn(cx, false, async move { work.await.map(|outcome| (select, outcome)).map_err(String::from) }, Self::finish_select);
@@ -2471,7 +2496,7 @@ impl RedisPane {
             Ok((arg, outcome)) => match arg.trim().parse::<u8>() {
                 Ok(db) => {
                     // 回显记在原来的库下面，之后的命令才属于新的库。
-                    self.finish_exec(Ok(ExecOutcome { command: "SELECT".into(), reply: outcome.reply }), cx);
+                    self.finish_exec(Ok(ExecOutcome { command: "SELECT".into(), ..outcome }), cx);
                     self.enter_db(db);
                     self.follow = Follow::None;
                     self.rescan(cx);
@@ -2489,16 +2514,44 @@ impl RedisPane {
                 let pending = self.console_pending.take();
                 let elapsed = pending.as_ref().map(|(_, _, at)| at.elapsed());
                 let (line, db) = pending.map(|(line, db, _)| (line, db)).unwrap_or_default();
-                self.push_console_in(db, line, reply_pretty(&outcome.reply, 0), true, elapsed);
-                // 和 redis-cli 一样：执行成功后输入框清空，↑ 可以取回刚才的命令。
-                self.command_input.clear();
+                let head = exec::expand_command(&outcome.command, &[]).0.to_ascii_uppercase();
+                // EXEC 的结果逐条看：WATCH 的键变了整批不执行；个别命令出错时别的已经执行。
+                let aborted = head == "EXEC" && outcome.reply.kind == "nil";
+                let failed = if head == "EXEC" { outcome.reply.items.iter().flatten().filter(|item| item.kind == "error").count() } else { 0 };
+                let output = if outcome.queued {
+                    self.text("redis.tx.queuedReply")
+                } else if aborted {
+                    format!("(nil)\n{}", self.text("redis.tx.aborted"))
+                } else {
+                    reply_pretty(&outcome.reply, 0)
+                };
+                // 和 redis-cli 一样：执行成功后输入框清空，↑ 可以取回刚才的命令。按钮发出的命令不动正在写的那条。
+                if self.command_input.trim() == line.trim() {
+                    self.command_input.clear();
+                }
+                self.push_console_in(db, line, output, !aborted && failed == 0, elapsed);
                 self.history_at = None;
                 self.complete_open = false;
-                self.note = self.text("redis.tab.executed");
+                if outcome.queued {
+                    self.note_queued();
+                    return;
+                }
+                let ended = head == "EXEC";
+                self.note = match head.as_str() {
+                    _ if aborted => self.text("redis.tx.aborted"),
+                    _ if failed > 0 => i18n::fill(&self.text("redis.tx.partly"), &[("n", &failed.to_string())]),
+                    "MULTI" => self.text("redis.tx.began"),
+                    "DISCARD" => self.text("redis.tx.discarded"),
+                    _ => self.text("redis.tab.executed"),
+                };
                 self.error.clear();
+                self.fell_short = (aborted || failed > 0).then(|| self.note.clone());
+                if matches!(head.as_str(), "MULTI" | "DISCARD" | "WATCH" | "UNWATCH") {
+                    return;
+                }
                 self.refresh_keyspace_counts(cx);
                 // 写命令可能增删任意键：重扫键空间（选中的键在扫描结束后重读）；只读命令不动列表。
-                if exec::command_risk(&outcome.command) == CommandRisk::Dangerous {
+                if ended || exec::command_risk(&outcome.command) == CommandRisk::Dangerous {
                     self.follow = if self.selected.is_empty() { Follow::None } else { Follow::Read };
                     self.rescan(cx);
                 }
@@ -2506,6 +2559,7 @@ impl RedisPane {
             Err(message) => match self.console_pending.take() {
                 // 命令出错写进控制台记录，紧跟在命令下面，不再弹到别处。
                 Some((line, db, at)) => {
+                    let message = self.transaction().filter(|tx| tx.lost).map_or(message, |tx| self.lost_text(&tx));
                     self.note.clear();
                     self.push_console_in(db, line, message, false, Some(at.elapsed()));
                 }
@@ -3054,7 +3108,7 @@ impl RedisPane {
         finish: fn(&mut Self, Result<T, String>, &mut Context<Self>),
     ) {
         let generation = self.begin(false);
-        let (id, gate) = self.runs.begin(&self.item, self.target_text(db), vec![statement]);
+        let (id, gate) = self.begin_run(WrittenAt::Keys { db }, self.target_text(db), statement);
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = writes::deliver(gate, work).await;
@@ -3078,15 +3132,23 @@ impl RedisPane {
                         Some(result) => result.map_err(String::from),
                     };
                     let Some(run) = pane.runs.settle(id) else { return };
-                    let end = result.as_ref().err().map_or(End::Done, |message| End::Failed(message.clone()));
+                    let mut end = result.as_ref().err().map_or(End::Done, |message| End::Failed(message.clone()));
                     // 控制台的记录自带库号，任何时候都照实写进去。
+                    pane.queued_only = false;
+                    pane.fell_short = None;
                     if current && (db == pane.current_db() || pane.console_pending.is_some()) {
                         finish(pane, result, cx);
                     } else {
                         pane.note_moved(&run, &end);
                         pane.refresh_keyspace_counts(cx);
                     }
-                    pane.runs.conclude(run, end);
+                    if let Some(reason) = pane.fell_short.take() {
+                        end = End::Failed(reason);
+                    }
+                    // 只是排进了事务：没有写入完成这回事，不留结局。
+                    if !std::mem::take(&mut pane.queued_only) {
+                        pane.runs.conclude(run, end);
+                    }
                     cx.notify();
                 });
             });
@@ -3458,7 +3520,10 @@ pub(crate) fn one_line(text: &str) -> String {
 mod actions;
 mod pages;
 mod tables;
+mod tx;
 mod view;
+
+use tx::{Verifying, Written, WrittenAt};
 
 /// 确认门槛：非生产库直接可确认；生产库要求输入的文本（去首尾空白）与连接名完全一致。
 pub(crate) fn confirm_gate(prod: bool, typed: &str, expected: &str) -> bool {

@@ -279,6 +279,8 @@ pub struct Service {
     /// 已断开连接保留的事务协调器：连接不在了，旧事务的未知结果仍要能读到（R10）。
     /// 重新打开同一连接时取回并按新会话处理；删除连接时清掉。
     retired: Mutex<HashMap<String, Arc<TransactionCoordinator>>>,
+    /// Redis 控制台里打开的事务，按标签归属。会话换掉时标为失效，不悄悄清掉。
+    redis_transactions: Arc<crate::adapters::redis::transactions::Transactions>,
 }
 
 impl Service {
@@ -301,7 +303,12 @@ impl Service {
             reconnects: Mutex::new(HashMap::new()),
             typed: Mutex::new(HashMap::new()),
             retired: Mutex::new(HashMap::new()),
+            redis_transactions: Default::default(),
         }
+    }
+
+    pub fn redis_transactions(&self) -> &Arc<crate::adapters::redis::transactions::Transactions> {
+        &self.redis_transactions
     }
 
     pub fn config_path(&self) -> &Path {
@@ -582,6 +589,7 @@ impl Service {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut saved = crate::connections::model::normalize(&draft, id).map_err(ServiceError::Fields)?;
+        let new_secret = input.changes_link();
         let store = self.store().await.map_err(ServiceError::Message)?;
         let existing = store.get(&saved.id).await.map_err(|err| ServiceError::Message(db_err(err)))?;
         // 配置要改了：这次运行里手输的机密可能已对不上新配置，作废，下次连接按新配置再要。
@@ -621,9 +629,11 @@ impl Service {
             );
         }
         store.upsert(&saved).await.map_err(|err| ServiceError::Message(db_err(err)))?;
-        // 地址、认证或只读可能变了：Redis 按库开的连接不再沿用。
-        if let Some((handle, _)) = self.redis_handle(&saved.id) {
+        // 地址、认证或只读变了：Redis 按库开的连接与事务不再沿用。只改名称、环境时原样留着。
+        let relinked = existing.as_ref().is_some_and(|existing| !existing.same_link(&saved)) || new_secret;
+        if let Some((handle, _)) = self.redis_handle(&saved.id).filter(|_| relinked) {
             handle.retire();
+            self.redis_transactions.lose_all(&saved.id);
         }
         self.log(format!("已保存连接 {}（{}）", saved.name, saved.engine.label_zh()));
         for note in &notes {
@@ -824,6 +834,7 @@ impl Service {
     }
 
     pub fn disconnect(&self, id: &str) {
+        self.redis_transactions.lose_all(id);
         let session = {
             let mut epochs = self.operation_epochs.lock().expect("connection epochs");
             epochs.insert(id.to_owned(), self.operation_sequence.fetch_add(1, Ordering::SeqCst));
@@ -1227,6 +1238,7 @@ impl Service {
             };
             // 重连或手动重开沿用同一个协调器：新会话从无活动事务开始，旧事务的未知记录保留（R10）。
             let transaction = self.take_transaction(session_id, adapter(config.engine).transaction());
+            self.redis_transactions.lose_all(session_id);
             self.sessions.lock().expect("sessions").insert(
                 session_id.to_owned(),
                 LiveEntry {
@@ -1339,6 +1351,7 @@ impl Service {
 
     /// 探活确认断线：旧事务的最终结果无法再从数据库确认，登记为未知（R10）。
     fn note_transaction_lost(&self, id: &str) {
+        self.redis_transactions.lose_all(id);
         if let Some(entry) = self.sessions.lock().expect("sessions").get(id) {
             entry.transaction.reconnect(UnknownReason::ConnectionLost);
         }

@@ -119,6 +119,14 @@ impl Runs {
         self.report.take()
     }
 
+    /// 当作正在执行的那一次没了消息：结果未知，它的回执之后才到。
+    #[cfg(test)]
+    pub fn lose(&mut self) {
+        if let Some(id) = self.current.as_ref().map(|run| run.id) {
+            self.interrupt(id);
+        }
+    }
+
     /// 下一次写入停在执行中：发送信号后继续，丢掉发送端则没有回执就结束。
     #[cfg(test)]
     pub fn hold(&mut self) -> tokio::sync::oneshot::Sender<()> {

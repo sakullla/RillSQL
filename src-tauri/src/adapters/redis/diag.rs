@@ -409,13 +409,15 @@ async fn measure(conn: &mut RedisConn, names: &[String], with_memory: bool, node
 }
 
 /// 抽样 MEMORY USAGE（模板内存估算）。读不到的记为 -1。
-pub async fn memory_usage(conn: &mut RedisConn, keys: &[String]) -> Vec<i64> {
+pub async fn memory_usage(conn: &mut RedisConn, keys: &[String]) -> Result<Vec<i64>, redis::RedisError> {
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
-        let bytes: Option<i64> = redis::cmd("MEMORY").arg("USAGE").arg(key).arg("SAMPLES").arg(5).query_async(conn).await.ok().flatten();
-        out.push(bytes.unwrap_or(-1));
+        match redis::cmd("MEMORY").arg("USAGE").arg(key).arg("SAMPLES").arg(5).query_async::<Option<i64>>(conn).await {
+            Err(err) if err.is_io_error() => return Err(err),
+            bytes => out.push(bytes.ok().flatten().unwrap_or(-1)),
+        }
     }
-    out
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ Pub/Sub

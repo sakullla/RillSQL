@@ -1119,6 +1119,26 @@ mod receipt_tests {
                 pane.confirm(window, cx);
                 assert!(!pane.runs().running(), "核对之前不再发送");
                 assert!(pane.take_closed_report().is_none(), "编辑器还开着，在里面说明");
+                // 换到别的对象再重新加载：读到的不是那一个，不解除。
+                pane.open_request(EditorRequest::blank("conn-1", "app", "", "mysql", ObjectKind::Event), cx);
+                pane.session.name = "other".into();
+                pane.reload_to_verify(cx);
+                assert_eq!(pane.runs().block(), Some("writes.unverified"));
+                assert!(pane.session.note.contains("purge") && pane.session.note.contains("没有解除限制"), "{}", pane.session.note);
+                pane.session.name = "purge".into();
+                pane.reload_to_verify(cx);
+            });
+        })
+        .unwrap();
+        // 同一个对象，但连接没开着：没读到，也不解除。
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, _, cx| {
+            editor.update(cx, |pane, _| {
+                assert!(!pane.session.detail_error.is_empty(), "确实读过了");
+                assert_eq!(pane.runs().block(), Some("writes.unverified"));
                 assert!(pane.runs().verify());
             });
         })

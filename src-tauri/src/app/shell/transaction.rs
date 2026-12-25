@@ -355,6 +355,8 @@ pub struct TransactionRequest {
     pub target: TransactionTarget,
     pub command: TransactionCommand,
     pub guard: Option<GuardDecision>,
+    /// Redis 控制台事务的归属标签；关系型为空。
+    pub redis_owner: Option<String>,
 }
 
 // ---------------------------------------------------------------- 关闭保护
@@ -364,6 +366,11 @@ pub enum GuardCause {
     Quit,
     Update,
     Disconnect,
+    CloseTab,
+    DeleteConnection,
+    /// 保存的改动要重新连接。
+    SaveConnection,
+    SwitchDb,
 }
 
 impl GuardCause {
@@ -372,6 +379,10 @@ impl GuardCause {
             Self::Quit => "transaction.guard.quitTitle",
             Self::Update => "transaction.guard.updateTitle",
             Self::Disconnect => "transaction.guard.disconnectTitle",
+            Self::CloseTab => "transaction.guard.closeTabTitle",
+            Self::DeleteConnection => "transaction.guard.deleteTitle",
+            Self::SaveConnection => "transaction.guard.saveTitle",
+            Self::SwitchDb => "transaction.guard.switchDbTitle",
         }
     }
 }
@@ -386,6 +397,16 @@ pub struct GuardFact {
     pub state: TransactionState,
     /// 这条连接上还有更早事务的最终结果没有核对（断线/重连后 state 可能是 Idle）。
     pub unresolved: bool,
+    /// Redis 控制台事务：归一个标签，只能放弃，不能替用户 EXEC。
+    pub redis: Option<RedisHold>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedisHold {
+    pub owner: String,
+    pub tab: String,
+    pub queued: usize,
+    pub executing: bool,
 }
 
 impl GuardFact {
@@ -431,8 +452,8 @@ pub struct TransactionGuard {
     pub pending: Option<GuardDecision>,
     pub busy: bool,
     pub error: Option<String>,
-    /// 断开连接时原本要断开的那条连接；提交/回滚确认成功后完成这次断开。
-    pub disconnect: Option<String>,
+    /// 全部确认结束之后要继续的流程。
+    pub followup: GuardFollowup,
 }
 
 /// 关闭保护完成后要继续的流程。只有确认成功才会产生它。
@@ -441,6 +462,10 @@ pub enum GuardFollowup {
     Quit,
     Update,
     Disconnect(String),
+    CloseTabs(Vec<String>),
+    /// 重新执行被拦下的那条命令。
+    Perform(String),
+    SwitchDb { owner: String, db: u8 },
 }
 
 /// 当前这条连接的提交/回滚结果。
@@ -473,7 +498,7 @@ impl TransactionGuard {
     /// 当前这条连接上允许的选择。中止事务不能提交；未知状态在打开保护前就会被拦下。
     pub fn allows(&self, decision: GuardDecision) -> bool {
         match decision {
-            GuardDecision::Commit => self.current.state == TransactionState::Active,
+            GuardDecision::Commit => self.current.state == TransactionState::Active && self.current.redis.is_none(),
             GuardDecision::Rollback => matches!(
                 self.current.state,
                 TransactionState::Active | TransactionState::Aborted
@@ -501,19 +526,7 @@ impl TransactionGuard {
                 self.current = next;
                 GuardStep::Next
             }
-            None => GuardStep::Complete(self.followup()),
-        }
-    }
-
-    fn followup(&self) -> GuardFollowup {
-        match self.cause {
-            GuardCause::Quit => GuardFollowup::Quit,
-            GuardCause::Update => GuardFollowup::Update,
-            GuardCause::Disconnect => GuardFollowup::Disconnect(
-                self.disconnect
-                    .clone()
-                    .unwrap_or_else(|| self.current.connection_id.clone()),
-            ),
+            None => GuardStep::Complete(self.followup.clone()),
         }
     }
 }
@@ -1214,6 +1227,7 @@ mod tests {
             database: "main".to_owned(),
             state,
             unresolved: false,
+            redis: None,
         }
     }
 
@@ -1227,12 +1241,16 @@ mod tests {
     fn guard(cause: GuardCause, current: GuardFact, queue: Vec<GuardFact>) -> TransactionGuard {
         TransactionGuard {
             cause,
+            followup: match cause {
+                GuardCause::Disconnect => GuardFollowup::Disconnect(current.connection_id.clone()),
+                GuardCause::Update => GuardFollowup::Update,
+                _ => GuardFollowup::Quit,
+            },
             current,
             queue,
             pending: None,
             busy: false,
             error: None,
-            disconnect: None,
         }
     }
 

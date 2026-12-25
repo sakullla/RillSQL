@@ -381,6 +381,7 @@ impl Workbench {
             child_subscriptions.push(cx.observe(&host.query, |_, _, cx| cx.notify()));
         }
         let mut model = WorkbenchModel::new(Shell::default());
+        model.redis_transactions = Arc::clone(services.connections.redis_transactions());
         let _ = model.shell.set_prefers_dark(matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
         crate::ui::kit::set_theme_preset(crate::ui::kit::ThemePreset::parse(&model.settings.editor_theme), cx);
         crate::ui::kit::apply_theme(matches!(model.shell.resolved_theme(), crate::app::ResolvedTheme::Dark), cx);
@@ -645,6 +646,20 @@ impl Workbench {
             let selected = self.model.connections.selected.clone();
             if self.begin_transaction_guard(GuardCause::Disconnect, selected.as_deref(), cx) {
                 return;
+            }
+        }
+        if id == "conn-delete-confirm" {
+            let selected = self.model.connections.selected.clone().unwrap_or_default();
+            if self.guard_redis(GuardCause::DeleteConnection, &selected, id, cx) {
+                self.model.connections.confirm_delete = false;
+                return;
+            }
+        }
+        if matches!(id, "conn-save" | "conn-save-connect") {
+            if let Some(changed) = self.model.connections.relinked() {
+                if self.guard_redis(GuardCause::SaveConnection, &changed, id, cx) {
+                    return;
+                }
             }
         }
         if id == "update-install" && self.begin_transaction_guard(GuardCause::Update, None, cx) {
@@ -3195,6 +3210,7 @@ impl Workbench {
     /// 已打开连接里还有未结束事务或结果未知的那些，供关闭保护逐条询问。
     /// 事实从连接服务的共享快照读，不从标签或页面本地推断。
     fn transaction_facts(&self, only: Option<&str>) -> Vec<GuardFact> {
+        let redis = self.model.redis_facts(|connection, _| only.is_none_or(|wanted| wanted == connection));
         let mut known: Vec<(String, String, String, String)> = self
             .model
             .connections
@@ -3224,8 +3240,9 @@ impl Workbench {
                 if snapshot.state == TransactionState::Idle && !unresolved {
                     return None;
                 }
-                Some(GuardFact { connection_id, connection_name, engine, database, state: snapshot.state, unresolved })
+                Some(GuardFact { connection_id, connection_name, engine, database, state: snapshot.state, unresolved, redis: None })
             })
+            .chain(redis)
             .collect()
     }
 
@@ -3242,6 +3259,30 @@ impl Workbench {
             cx.notify();
         }
         blocked
+    }
+
+    /// 一条连接上还有没结束的 Redis 事务：先问，放弃之后重新执行 `command`。
+    fn guard_redis(&mut self, cause: GuardCause, connection: &str, command: &str, cx: &mut Context<Self>) -> bool {
+        if self.model.guard_open() {
+            return true;
+        }
+        let facts = self.model.redis_facts(|held, _| held == connection);
+        let blocked = self.model.guard_until(cause, facts, GuardFollowup::Perform(command.to_owned()));
+        if blocked {
+            cx.notify();
+        }
+        blocked
+    }
+
+    /// 键浏览器要换库，而这个标签的事务还开着：先问，放弃之后再换。
+    pub(super) fn drain_redis_leave(&mut self, redis: &Entity<RedisPane>, cx: &mut Context<Self>) {
+        let Some(db) = redis.update(cx, |pane, _| pane.take_leave_request()) else { return };
+        if self.model.guard_open() {
+            return;
+        }
+        let owner = redis.read(cx).item().to_owned();
+        let facts = self.model.redis_facts(|_, held| held == owner);
+        self.model.guard_until(GuardCause::SwitchDb, facts, GuardFollowup::SwitchDb { owner, db });
     }
 
     /// 共享事务控件是否正在执行一条命令（只对命令所属连接显示忙碌）。
@@ -3299,8 +3340,13 @@ impl Workbench {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let target = request.target.clone();
             let command = request.command.clone();
+            let redis_owner = request.redis_owner.clone();
             jobs::runtime().spawn(async move {
-                let result = super::transaction::execute(&services.connections, &target, &command).await;
+                let result = match redis_owner {
+                    // 放弃一个标签的 Redis 事务：连接断了也算放弃，没有 EXEC 的队列不会执行。
+                    Some(owner) => crate::application::redis::discard_transaction(&services.connections, &target.connection_id, &owner).await.map(|_| TransactionEffect::RolledBack),
+                    None => super::transaction::execute(&services.connections, &target, &command).await,
+                };
                 let _ = tx.send(result);
             });
             let result = rx.await.unwrap_or_else(|_| Err("事务命令没有完成".to_owned()));
@@ -3319,7 +3365,11 @@ impl Workbench {
     fn finish_transaction(&mut self, request: TransactionRequest, result: Result<TransactionEffect, String>, cx: &mut Context<Self>) {
         self.model.apply_transaction_result(&request.target, &request.command, &result);
         // 事务结束后业务结果与目录代次都要更新；活动事务里的中间结果不需要重读。
-        if let Ok(effect) = result {
+        if request.redis_owner.is_some() {
+            for pane in self.redis_panes() {
+                pane.update(cx, |_, cx| cx.notify());
+            }
+        } else if let Ok(effect) = result {
             self.refresh_after_transaction(&request, effect, cx);
         }
         if request.guard.is_some() {
@@ -3345,6 +3395,22 @@ impl Workbench {
                 }
             }
             GuardFollowup::Update => self.perform("update-install", cx),
+            GuardFollowup::Perform(command) => self.perform(&command, cx),
+            GuardFollowup::CloseTabs(ids) => {
+                match ids.as_slice() {
+                    [id] => self.model.request_close_tab(id),
+                    _ => self.model.close_sequence(ids),
+                }
+                self.persist_if_needed(cx);
+            }
+            GuardFollowup::SwitchDb { owner, db } => {
+                if let Some(pane) = self.redis_panes().into_iter().find(|pane| pane.read(cx).item() == owner) {
+                    pane.update(cx, |pane, cx| {
+                        pane.switch_db(db, cx);
+                        cx.notify();
+                    });
+                }
+            }
             GuardFollowup::Disconnect(id) => {
                 if self.model.connections.selected.as_deref() == Some(id.as_str()) {
                     self.model.enqueue(PendingJob::Disconnect);

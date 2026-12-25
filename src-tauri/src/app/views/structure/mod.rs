@@ -873,6 +873,8 @@ pub struct StructurePane {
     preview_gen: u64,
     /// 用户为核对未知结果发起的重新读取。
     verify_reload: bool,
+    /// 最近一次执行的目标，以及它新建的表名：结果未知时只有重新读到它才算核对过。
+    written: Option<(GridTarget, Option<String>)>,
     load_error: String,
     item_id: String,
     /// 刚删除成功的表或视图 `(target, is_view)`。
@@ -961,6 +963,7 @@ impl StructurePane {
             runs: Runs::default(),
             preview_gen: 0,
             verify_reload: false,
+            written: None,
             load_error: String::new(),
             item_id: String::new(),
             dropped: None,
@@ -1203,7 +1206,7 @@ impl StructurePane {
         self.runs.unverified().is_some()
     }
 
-    fn verified(&mut self) {
+    pub(crate) fn verified(&mut self) {
         if self.runs.verify() {
             // 旧预览对应的结构可能已经变了：要再执行就重新预览。
             self.session.cancel();
@@ -1212,7 +1215,16 @@ impl StructurePane {
     }
 
     /// 重新读取现在的结构来核对；填的内容不动。
-    fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.runs.unverified().map(|run| run.target.clone()) else { return };
+        let creating = (self.session.mode == StructureMode::Create).then(|| self.session.table_name.trim().to_owned());
+        let same = self.written.as_ref().is_some_and(|(written, created)| written.same_object(&self.session.target) && *created == creating);
+        if !same {
+            // 页面已经换到别的对象，或者新表改了名字：读到的不是那次写入的目标。
+            self.session.note = Note::Filled("writes.elsewhere", vec![("target", target)]);
+            cx.notify();
+            return;
+        }
         self.verify_reload = true;
         if self.session.mode == StructureMode::Create {
             // 新表还没有可读的结构：按服务器现状重新生成预览，表已经建好时计划会拦下来。
@@ -1382,6 +1394,8 @@ impl StructurePane {
             cx.notify();
             return;
         }
+        // 核对跟着这一次读取走：别的读取先回来不算。
+        let verifying = std::mem::take(&mut self.verify_reload);
         let Ok(request) = self.session.request() else {
             self.session.note = Note::Key("structure.preview.need");
             cx.notify();
@@ -1407,7 +1421,7 @@ impl StructurePane {
                     this.previewing = false;
                     match result {
                         Some(Ok(plan)) => {
-                            if std::mem::take(&mut this.verify_reload) {
+                            if verifying {
                                 this.verified();
                             }
                             this.session.arm_live(plan);
@@ -1464,10 +1478,12 @@ impl StructurePane {
             _ => None,
         };
         let is_view = self.session.object_kind == "view";
+        let created_table = created_name.clone();
         let done = Applied { dropped: drop_kind, created: created_name, renamed: renamed_to, is_view };
         let services = Arc::clone(&self.services);
         let target = self.session.target.clone();
         let connection = target.connection_id.clone();
+        self.written = Some((target.clone(), created_table));
         let (id, gate) = self.runs.begin(&self.item_id, target.path(), sql.clone());
         cx.notify();
         let view = cx.entity().downgrade();
@@ -1589,6 +1605,7 @@ impl StructurePane {
         }
         self.loaded_for = key.clone();
         self.load_error.clear();
+        let verifying = std::mem::take(&mut self.verify_reload);
         if self.snapshot.is_some() {
             self.refreshing = true;
         } else {
@@ -1622,7 +1639,7 @@ impl StructurePane {
                             this.refreshing = false;
                             match result {
                                 Ok(snapshot) => {
-                                    if std::mem::take(&mut this.verify_reload) {
+                                    if verifying {
                                         this.verified();
                                     }
                                     this.adopt_snapshot(&snapshot);

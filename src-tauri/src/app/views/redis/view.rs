@@ -243,6 +243,7 @@ impl Render for RedisPane {
         } else {
             None
         };
+        let transaction = self.render_transaction(&p, &m, &entity);
         let command_error = self.render_command_error(&p, &m, &entity);
         let new_layer = if self.new_open { Some(stack_frame(|| self.render_new_key_dialog(&p, &m, &entity, window, cx))) } else { None };
         let mono = cx.theme().mono_font_family.clone();
@@ -402,7 +403,7 @@ impl Render for RedisPane {
                 .left_0()
                 .size_full()
             };
-            root.child(probe).child(top_bar).children(command_error).child(body).children(new_layer).children(confirm_layer).children(menu_layer).into_any_element()
+            root.child(probe).child(top_bar).children(transaction).children(command_error).child(body).children(new_layer).children(confirm_layer).children(menu_layer).into_any_element()
         })
     }
 }

@@ -172,6 +172,7 @@ impl RedisPane {
                     |pane, result, _| {
                         pane.diag.busy = false;
                         pane.diag.slow_loaded = true;
+                        pane.read_back(Verifying::Page(Page::Slowlog), result.is_ok());
                         match result {
                             Ok(entries) => {
                                 pane.diag.slowlog = entries;
@@ -205,6 +206,7 @@ impl RedisPane {
                     |pane, result, _| {
                         pane.diag.busy = false;
                         pane.diag.clients_loaded = true;
+                        pane.read_back(Verifying::Page(Page::Clients), result.is_ok());
                         match result {
                             Ok(clients) => pane.diag.clients = clients,
                             Err(message) => pane.diag.error = message,
@@ -251,11 +253,12 @@ impl RedisPane {
     pub(super) fn run_slowlog_reset(&mut self, node: String, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        if self.write_blocked() {
+        if self.browse_blocked() {
             return;
         }
         self.diag_begin();
         self.run_bg_write(
+            WrittenAt::Slowlog { node: node.clone() },
             "SLOWLOG RESET".to_owned(),
             cx,
             async move { crate::application::redis::slowlog_reset(connections.as_ref(), &connection_id, node, true).await },
@@ -275,11 +278,12 @@ impl RedisPane {
     pub(super) fn run_client_kill(&mut self, node: String, id: String, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
-        if self.write_blocked() {
+        if self.browse_blocked() {
             return;
         }
         self.diag_begin();
         self.run_bg_write(
+            WrittenAt::Clients { node: node.clone() },
             format!("CLIENT KILL ID {id}"),
             cx,
             async move { crate::application::redis::client_kill(connections.as_ref(), &connection_id, node, id, true).await },
@@ -422,7 +426,7 @@ impl RedisPane {
             return;
         }
         let message = self.diag.pub_message.clone();
-        if self.write_blocked() {
+        if self.browse_blocked() {
             return;
         }
         if self.prod_target {
@@ -437,6 +441,7 @@ impl RedisPane {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         self.run_bg_write(
+            WrittenAt::Nowhere,
             format!("PUBLISH {channel} {message}"),
             cx,
             async move { crate::application::redis::publish(connections.as_ref(), &connection_id, channel, message).await },
@@ -590,8 +595,6 @@ impl RedisPane {
         self.confirm_prompt = i18n::fill(&self.text(key), &[("n", &preview.count.to_string()), ("template", &template)]);
         let db = self.current_db();
         self.ask(Confirm::Batch { template, keys, op, preview, db });
-        self.note.clear();
-        self.error.clear();
     }
 
     fn batch_text(&self, op: BatchOp, count: usize) -> String {
@@ -622,7 +625,7 @@ impl RedisPane {
             self.show_error(self.text("redis.batch.busy"));
             return;
         }
-        if self.write_blocked() {
+        if self.browse_blocked() {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -630,7 +633,7 @@ impl RedisPane {
         let connections = Arc::clone(&self.services.connections);
         let connection_id = self.connection_id.clone();
         let done_keys = keys.clone();
-        let (id, gate) = self.runs.begin(&self.item, self.target_text(db), vec![self.batch_text(op, keys.len())]);
+        let (id, gate) = self.begin_run(WrittenAt::Keys { db }, self.target_text(db), self.batch_text(op, keys.len()));
         self.batch_db = db;
         self.run_stream(
             cx,

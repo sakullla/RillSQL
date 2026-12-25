@@ -2304,6 +2304,9 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("redis-console", &["redis-pane", "redis-console"]),
     ("redis-confirm", &["redis-pane", "redis-confirm-target"]),
     ("redis-outcome-unknown", &["redis-pane", "redis-write-outcome-unknown"]),
+    ("redis-transaction", &["redis-pane", "redis-transaction", "redis-tx-queued", "redis-tx-exec", "redis-tx-discard"]),
+    ("redis-transaction-lost", &["redis-pane", "redis-transaction", "redis-tx-ack"]),
+    ("redis-transaction-close", &["redis-pane", "transaction-guard-dialog", "tx-guard-rollback"]),
     ("redis-slowlog", &["redis-pane", "redis-diag-slowlog"]),
     ("redis-info", &["redis-pane", "redis-diag-info"]),
     ("redis-bigkeys", &["redis-pane", "redis-diag-bigkeys"]),
@@ -2801,6 +2804,7 @@ fn serve_redis(stream: TcpStream) -> std::io::Result<()> {
     let mut output = stream.try_clone()?;
     let mut input = BufReader::new(stream);
     let mut line = String::new();
+    let mut queuing = false;
     loop {
         line.clear();
         if input.read_line(&mut line)? == 0 {
@@ -2828,6 +2832,11 @@ fn serve_redis(stream: TcpStream) -> std::io::Result<()> {
             for id in 1..=4 {
                 Reply::List(vec![Reply::Text("message".into()), Reply::Text(args[1].clone()), Reply::Text(format!("{{\"order_no\":\"SO-2026-{id:05}\",\"status\":\"paid\"}}"))]).write(&mut out);
             }
+        } else if queuing && args[0] != "DISCARD" {
+            out.extend_from_slice(b"+QUEUED\r\n");
+        } else if args[0] == "MULTI" || args[0] == "DISCARD" {
+            queuing = args[0] == "MULTI";
+            out.extend_from_slice(b"+OK\r\n");
         } else {
             redis_reply(&keys, &args).write(&mut out);
         }
@@ -3305,6 +3314,29 @@ async fn scene(
                     })
                 });
                 stage.until(cx, "结果未知", |view, cx| view.redis().read(cx).outcome_unverified()).await?;
+            }
+        }
+        "redis-transaction" | "redis-transaction-lost" | "redis-transaction-close" => {
+            stage.open_redis(cx, "console").await?;
+            // 前面场景留下的事务不混进来。
+            let owner = cx.update(|cx| view.read(cx).redis().read(cx).item().to_owned());
+            fixture.services.connections.redis_transactions().forget_owner(&owner);
+            for line in ["MULTI", "SET cart:1003:note paid", "INCR stats:orders"] {
+                stage.edit(cx, |view, cx| view.redis().update(cx, |pane, _| pane.set_command(line)));
+                let before = cx.update(|cx| view.read(cx).redis().read(cx).console_log().len());
+                stage.act(cx, &["redis-exec"]);
+                if cx.update(|cx| view.read(cx).redis().read(cx).confirm_open()) {
+                    stage.act(cx, &["redis-confirm"]);
+                }
+                stage.until(cx, "控制台回复", |view, cx| view.redis().read(cx).console_log().len() > before && !view.redis().read(cx).running()).await?;
+            }
+            match name {
+                "redis-transaction-lost" => stage.edit(cx, |view, cx| {
+                    view.services.connections.redis_transactions().lose_all("cache");
+                    view.redis().update(cx, |_, cx| cx.notify());
+                }),
+                "redis-transaction-close" => stage.act(cx, &["close-tab"]),
+                _ => {}
             }
         }
         "redis-slowlog" | "redis-info" | "redis-clients" => {

@@ -37,7 +37,7 @@ use super::layout::{
 use super::shortcuts::SidebarShortcuts;
 use super::menus::{flatten_items, tree_menu_items_with_selection, MenuPlace, MenuTarget, NavKey, ObjectFacts, OpenMenu};
 use super::transaction::{
-    self, GuardCause, GuardDecision, GuardFact, GuardOutcome, GuardStep, TransactionBarState, TransactionCommand, TransactionGuard, TransactionMenu,
+    self, GuardCause, GuardDecision, GuardFact, GuardFollowup, GuardOutcome, GuardStep, RedisHold, TransactionBarState, TransactionCommand, TransactionGuard, TransactionMenu,
     TransactionRequest, TransactionTarget,
 };
 
@@ -955,6 +955,8 @@ pub struct WorkbenchModel {
     pub transaction_request: Option<TransactionRequest>,
     /// 断开/退出/更新前的逐连接事务保护。
     pub transaction_guard: Option<TransactionGuard>,
+    /// Redis 控制台事务的登记表，与连接服务同一份：关标签的入口很多，都要先看它。
+    pub redis_transactions: std::sync::Arc<crate::adapters::redis::transactions::Transactions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1105,6 +1107,7 @@ impl WorkbenchModel {
             transactions: TransactionBarState::default(),
             transaction_request: None,
             transaction_guard: None,
+            redis_transactions: Default::default(),
         }
     }
 
@@ -6677,7 +6680,7 @@ impl WorkbenchModel {
         };
         self.transactions.align(&target.connection_id);
         self.transactions.begin_request();
-        self.transaction_request = Some(TransactionRequest { target, command, guard: None });
+        self.transaction_request = Some(TransactionRequest { target, command, guard: None, redis_owner: None });
         true
     }
 
@@ -6728,6 +6731,54 @@ impl WorkbenchModel {
     /// 或更早事务的结果仍未核对（`state` 可能已是 Idle）时直接中止，要求先独立核对——这两种情况
     /// 都不提供“直接离开”的旁路（R10、R11）。
     pub fn open_transaction_guard(&mut self, cause: GuardCause, facts: Vec<GuardFact>) -> bool {
+        let followup = match cause {
+            GuardCause::Update => GuardFollowup::Update,
+            GuardCause::Disconnect => GuardFollowup::Disconnect(facts.iter().find(|fact| fact.state != TransactionState::Idle).map(|fact| fact.connection_id.clone()).unwrap_or_default()),
+            _ => GuardFollowup::Quit,
+        };
+        self.guard_until(cause, facts, followup)
+    }
+
+    /// 还开着的 Redis 控制台事务里，符合条件的那些（参数：连接 id、归属标签）。
+    pub fn redis_facts(&self, wanted: impl Fn(&str, &str) -> bool) -> Vec<GuardFact> {
+        let held = self.redis_transactions.open();
+        held.into_iter()
+            .filter(|tx| wanted(&tx.connection, &tx.owner))
+            .map(|tx| {
+                let tab = self.tabs.iter().find(|tab| format!("{}#{}", tab.id, tab.epoch) == tx.owner);
+                let saved = self.connections.rows.iter().find(|row| row.saved.id == tx.connection).map(|row| &row.saved);
+                GuardFact {
+                    connection_name: saved.map(|saved| saved.name.clone()).or_else(|| tab.and_then(|tab| tab.connection_name.clone())).unwrap_or_default(),
+                    connection_id: tx.connection,
+                    engine: saved.map(|saved| saved.engine.as_str().to_owned()).unwrap_or_default(),
+                    database: tx.view.db.to_string(),
+                    state: TransactionState::Active,
+                    unresolved: false,
+                    redis: Some(RedisHold {
+                        owner: tx.owner,
+                        tab: tab.map(|tab| tab.title.clone()).unwrap_or_default(),
+                        queued: tx.view.queued.len(),
+                        executing: tx.view.executing,
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// 要关的标签里还有没结束的 Redis 事务：先问，放弃之后再接着关。
+    fn redis_holds_tabs(&mut self, ids: &[String]) -> bool {
+        let owners: Vec<String> = self.tabs.iter().filter(|tab| ids.contains(&tab.id)).map(|tab| format!("{}#{}", tab.id, tab.epoch)).collect();
+        let facts = self.redis_facts(|_, owner| owners.iter().any(|held| held == owner));
+        self.guard_until(GuardCause::CloseTab, facts, GuardFollowup::CloseTabs(ids.to_vec()))
+    }
+
+    /// 同 [`Self::open_transaction_guard`]，全部确认结束后继续 `followup`。
+    pub fn guard_until(&mut self, cause: GuardCause, facts: Vec<GuardFact>, followup: GuardFollowup) -> bool {
+        if let Some(sent) = facts.iter().find(|fact| fact.redis.as_ref().is_some_and(|hold| hold.executing)) {
+            self.notice_key = Some("transaction.guard.redisExecuting");
+            self.notice_detail = sent.connection_name.clone();
+            return true;
+        }
         if let Some(unknown) = facts.iter().find(|fact| fact.state == TransactionState::Unknown || fact.unresolved) {
             self.notice_key = Some("transaction.guard.unknown");
             self.notice_detail = unknown.connection_name.clone();
@@ -6739,8 +6790,7 @@ impl WorkbenchModel {
             return false;
         }
         let current = blocked.remove(0);
-        let disconnect = (cause == GuardCause::Disconnect).then(|| current.connection_id.clone());
-        self.transaction_guard = Some(TransactionGuard { cause, current, queue: blocked, pending: None, busy: false, error: None, disconnect });
+        self.transaction_guard = Some(TransactionGuard { cause, current, queue: blocked, pending: None, busy: false, error: None, followup });
         true
     }
 
@@ -6803,7 +6853,8 @@ impl WorkbenchModel {
         guard.pending = Some(decision);
         guard.error = None;
         let target = guard.current.target();
-        self.transaction_request = Some(TransactionRequest { target, command: decision.command(), guard: Some(decision) });
+        let redis_owner = guard.current.redis.as_ref().map(|hold| hold.owner.clone());
+        self.transaction_request = Some(TransactionRequest { target, command: decision.command(), guard: Some(decision), redis_owner });
     }
 
     /// 关闭保护里当前连接的结果。`Pending` 表示还要问下一条；`Continue` 是所有连接都确认后
@@ -6870,6 +6921,9 @@ impl WorkbenchModel {
             self.notice_key = Some("shell.closeGuard.submitting");
             self.notice_detail.clear();
             self.close_prompt = None;
+            return;
+        }
+        if self.redis_holds_tabs(&[id.to_owned()]) {
             return;
         }
         let facts = self.tab_facts(id);
@@ -6992,6 +7046,10 @@ impl WorkbenchModel {
             if self.connect_retry.as_ref().is_some_and(owns) {
                 self.connect_retry = None;
             }
+        }
+        // 走到这里的 Redis 事务已经放弃或失效：记录不再留着。
+        if let Some(tab) = &removed {
+            self.redis_transactions.forget_owner(&format!("{}#{}", tab.id, tab.epoch));
         }
         // 关的是另一侧的标签：在那一侧里挑邻居，做完换回来，不把用户带过去。
         let side = removed.as_ref().map_or(self.side(), |tab| tab.side);
@@ -7157,6 +7215,7 @@ impl WorkbenchModel {
         self.tabs
             .iter()
             .filter(|tab| !tab.pinned && self.in_strip(tab) && evaluate(self.tab_facts(&tab.id)) == CloseKind::Allow)
+            .filter(|tab| self.redis_facts(|_, owner| owner == format!("{}#{}", tab.id, tab.epoch)).is_empty())
             .map(|tab| tab.id.clone())
             .collect()
     }
@@ -7217,7 +7276,10 @@ impl WorkbenchModel {
     }
 
     /// 逐项关闭：需要确认时停下；确认后从断点继续，运行中的项保留在原位。
-    fn close_sequence(&mut self, ids: Vec<String>) {
+    pub(super) fn close_sequence(&mut self, ids: Vec<String>) {
+        if self.redis_holds_tabs(&ids) {
+            return;
+        }
         self.close_batch = ids;
         self.close_next_queued();
     }

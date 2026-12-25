@@ -236,7 +236,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let missed = block({
         let services = Arc::clone(&services);
         let key = key.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![key], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "live#1", 0, "GET".into(), vec![key], false).await }
     });
     let missed = missed.expect("GET");
     assert_eq!(missed.reply.kind, "nil", "未确认的 SET 写进了 Redis");
@@ -251,7 +251,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let written = block({
         let services = Arc::clone(&services);
         let key = key.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![key], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "live#1", 0, "GET".into(), vec![key], false).await }
     })
     .expect("GET after SET");
     assert_eq!(written.reply.text.as_deref(), Some("hello-t8"));
@@ -303,7 +303,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let old = block({
         let services = Arc::clone(&services);
         let key = key.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![key], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "live#1", 0, "GET".into(), vec![key], false).await }
     })
     .expect("GET old");
     assert_eq!(old.reply.kind, "nil");
@@ -318,7 +318,7 @@ fn live_redis_scans_filters_reads_ttl_rename_delete_and_confirms(cx: &mut TestAp
     let gone = block({
         let services = Arc::clone(&services);
         let renamed = renamed.clone();
-        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec![renamed], false).await }
+        async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis", "live#1", 0, "GET".into(), vec![renamed], false).await }
     })
     .expect("GET renamed");
     assert_eq!(gone.reply.kind, "nil");
@@ -369,7 +369,7 @@ fn confirm_keeps_the_target_opened_with(cx: &mut TestAppContext) {
         let pairs = vec![(key_a.clone(), "va".into()), (key_b.clone(), "vb".into()), (key_c.clone(), "vc".into()), (key_e.clone(), "ve".into())];
         async move {
             for (key, value) in pairs {
-                crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", 0, "SET".into(), vec![key, value], true).await?;
+                crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", "live#1", 0, "SET".into(), vec![key, value], true).await?;
             }
             Ok::<(), String>(())
         }
@@ -500,7 +500,7 @@ fn click_listed(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, view
 fn redis_get(services: &Arc<AppServices>, key: &str) -> (String, Option<String>) {
     let services = Arc::clone(services);
     let key = key.to_owned();
-    let outcome = block(async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", 0, "GET".into(), vec![key], false).await }).expect("GET");
+    let outcome = block(async move { crate::application::redis::exec(services.connections.as_ref(), "live-redis-snap", "live#1", 0, "GET".into(), vec![key], false).await }).expect("GET");
     (outcome.reply.kind.to_owned(), outcome.reply.text)
 }
 
@@ -648,11 +648,12 @@ fn open_workbench(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_
 }
 
 async fn restore_token(services: Arc<AppServices>) -> Result<(), String> {
-    let current = crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "GET".into(), vec!["rillsql:string:temp-token".into()], false).await?;
+    let current = crate::application::redis::exec(services.connections.as_ref(), "live-redis", "live#1", 0, "GET".into(), vec!["rillsql:string:temp-token".into()], false).await?;
     if current.reply.kind == "nil" {
         crate::application::redis::exec(
             services.connections.as_ref(),
             "live-redis",
+            "live#1",
             0,
             "SET".into(),
             vec!["rillsql:string:temp-token".into(), "短时令牌".into()],
@@ -660,7 +661,7 @@ async fn restore_token(services: Arc<AppServices>) -> Result<(), String> {
         )
         .await?;
     }
-    crate::application::redis::exec(services.connections.as_ref(), "live-redis", 0, "EXPIRE".into(), vec!["rillsql:string:temp-token".into(), "3600".into()], true).await?;
+    crate::application::redis::exec(services.connections.as_ref(), "live-redis", "live#1", 0, "EXPIRE".into(), vec!["rillsql:string:temp-token".into(), "3600".into()], true).await?;
     Ok(())
 }
 
@@ -909,7 +910,7 @@ fn live_cluster_scans_every_primary_explains_crossslot_and_batches_by_slot() {
 
     let services_exec = Arc::clone(&services);
     let (a, b) = (names[0].clone(), names.iter().find(|name| crate::adapters::redis::cluster::key_slot(name) != crate::adapters::redis::cluster::key_slot(&names[0])).cloned().unwrap());
-    let refused = block(async move { crate::application::redis::exec(services_exec.connections.as_ref(), "live-cluster", 0, "MGET".into(), vec![a, b], false).await });
+    let refused = block(async move { crate::application::redis::exec(services_exec.connections.as_ref(), "live-cluster", "live#1", 0, "MGET".into(), vec![a, b], false).await });
     assert!(refused.as_ref().err().is_some_and(|message| message.message().contains("CROSSSLOT")), "{:?}", refused.map(|outcome| outcome.command));
 
     let services_diag = Arc::clone(&services);
@@ -1048,7 +1049,7 @@ fn live_cluster_with_unreachable_announced_nodes_falls_back_to_the_seed() {
     let services_read = Arc::clone(&services);
     let id_read = id.clone();
     let pong = block(async move {
-        crate::application::redis::exec(services_read.connections.as_ref(), &id_read, 0, "PING".into(), Vec::new(), false).await
+        crate::application::redis::exec(services_read.connections.as_ref(), &id_read, "live#1", 0, "PING".into(), Vec::new(), false).await
     })
     .expect("单节点会话可用");
     assert_eq!(pong.command, "PING");

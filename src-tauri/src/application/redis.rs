@@ -8,12 +8,13 @@ use crate::connections::{Service, SessionHealth};
 use serde::Serialize;
 
 use crate::adapters::redis::batch::{self, BatchOp, BatchProgress};
-use crate::adapters::redis::conn::{NodeTarget, RedisConn, RedisHandle, Topology};
+use crate::adapters::redis::conn::{dropped, NodeTarget, RedisConn, RedisHandle, Topology};
 use crate::adapters::redis::diag::{self, BigKeyEvent, ClientInfo, InfoSection, PubSubMessage, SlowEntry};
 use crate::adapters::redis::exec::{self, RespReply};
 use crate::adapters::redis::keys::{self, RedisKeyDetail, RedisMutation, ScanPage, ValuePage};
 use crate::adapters::redis::keyspace::KeyspacePrefs;
 use crate::adapters::redis::scan::{self, ScanEvent, ScanOptions, ScanResume};
+use crate::adapters::redis::transactions::{TxView, BREAKS_TRANSACTION, TRANSACTION_COMMANDS};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +46,8 @@ pub struct KeyspaceDb {
 pub struct ExecOutcome {
     pub command: String,
     pub reply: RespReply,
+    /// 服务器只是把它排进了事务，还没有执行。
+    pub queued: bool,
 }
 
 /// 命令已经发出之后的错误。
@@ -85,46 +88,76 @@ async fn scan_targets(handle: &RedisHandle, health: &SessionHealth, db: u8) -> R
     })
 }
 
-/// 诊断目标：指定节点（集群），或全部节点（空串）。
-async fn targets(handle: &RedisHandle, health: &SessionHealth, node: &str) -> Result<Vec<NodeTarget>, String> {
-    let outcome = if node.trim().is_empty() { handle.node_targets().await } else { handle.node_target(node).await.map(|target| vec![target]) };
+/// 诊断写入的目标：指定节点（集群），或全部节点（空串）。单机的主连接先确认还活着。
+async fn targets_for_write(handle: &RedisHandle, health: &SessionHealth, node: &str) -> Result<Vec<NodeTarget>, String> {
+    let outcome = match handle.server_for_write().await {
+        Ok(_) => node_targets(handle, node).await,
+        Err(err) => Err(err),
+    };
     outcome.map_err(|err| {
         note_io(health, &err);
         crate::error_text::chain(&err)
     })
 }
 
-/// 与库无关的命令：走主连接。
-async fn with_server<T, F, Fut>(service: &Service, connection_id: &str, run: F) -> Result<T, String>
-where
-    F: FnOnce(RedisConn) -> Fut,
-    Fut: std::future::Future<Output = Result<T, redis::RedisError>>,
-{
-    let (handle, health) = handle(service, connection_id)?;
-    run(handle.server()).await.map_err(|err| {
-        note_io(&health, &err);
-        err.to_string()
-    })
+async fn node_targets(handle: &RedisHandle, node: &str) -> redis::RedisResult<Vec<NodeTarget>> {
+    if node.trim().is_empty() { handle.node_targets().await } else { handle.node_target(node).await.map(|target| vec![target]) }
 }
 
-/// 在指定库上读。连接断开时丢掉它，下一次读重新建立并切库。
-async fn read_in<T, F, Fut>(service: &Service, connection_id: &str, db: u8, run: F) -> Result<T, String>
+/// 与库无关的读取：走主连接或各节点的直连。断线时换掉主连接再读一次。
+async fn read_nodes<T, F, Fut>(service: &Service, connection_id: &str, node: &str, run: F) -> Result<T, String>
 where
-    F: FnOnce(RedisConn) -> Fut,
+    F: Fn(RedisHandle, Vec<NodeTarget>) -> Fut,
     Fut: std::future::Future<Output = Result<T, redis::RedisError>>,
 {
     let (handle, health) = handle(service, connection_id)?;
-    let outcome = match handle.db(db).await {
-        Ok(conn) => run(conn).await,
-        Err(err) => Err(err),
+    let read = || async {
+        let targets = node_targets(&handle, node).await?;
+        run(handle.clone(), targets).await
+    };
+    let outcome = match read().await {
+        Err(err) if dropped(&err) => match handle.renew_server().await {
+            Ok(()) => read().await,
+            Err(err) => Err(err),
+        },
+        settled => settled,
     };
     outcome.map_err(|err| {
         note_io(&health, &err);
+        crate::error_text::chain(&err)
+    })
+}
+
+/// 在指定库上读。断线时丢掉旧连接，重新建立并切库后自动再读一次；只用于没有副作用的命令。
+async fn read_in<T, F, Fut>(service: &Service, connection_id: &str, db: u8, run: F) -> Result<T, String>
+where
+    F: Fn(RedisConn) -> Fut,
+    Fut: std::future::Future<Output = Result<T, redis::RedisError>>,
+{
+    let (handle, health) = handle(service, connection_id)?;
+    read_again(&handle, &health, db, run).await.map_err(|err| err.to_string())
+}
+
+async fn read_again<T, F, Fut>(handle: &RedisHandle, health: &SessionHealth, db: u8, run: F) -> Result<T, redis::RedisError>
+where
+    F: Fn(RedisConn) -> Fut,
+    Fut: std::future::Future<Output = Result<T, redis::RedisError>>,
+{
+    let read = || async { run(handle.db(db).await?).await };
+    let outcome = match read().await {
+        Err(err) if dropped(&err) => {
+            handle.discard(db);
+            read().await
+        }
+        settled => settled,
+    };
+    if let Err(err) = &outcome {
+        note_io(health, err);
         if err.is_io_error() {
             handle.discard(db);
         }
-        err.to_string()
-    })
+    }
+    outcome
 }
 
 /// 在指定库上写。连接建不起来就是没有发出；发出之后断开则结果未知，不重发也不换连接。
@@ -150,11 +183,19 @@ where
 pub async fn scan_keys(service: &Service, connection_id: &str, db: u8, cursor: Option<u64>, pattern: Option<String>, count: Option<usize>) -> Result<ScanPage, String> {
     let cursor = cursor.unwrap_or(0);
     let count = count.unwrap_or(keys::DEFAULT_SCAN_COUNT);
-    read_in(service, connection_id, db, move |mut conn| async move { keys::scan_keys(&mut conn, cursor, pattern.as_deref(), count).await }).await
+    read_in(service, connection_id, db, |mut conn| {
+        let pattern = pattern.clone();
+        async move { keys::scan_keys(&mut conn, cursor, pattern.as_deref(), count).await }
+    })
+    .await
 }
 
 pub async fn read_key(service: &Service, connection_id: &str, db: u8, key: String) -> Result<RedisKeyDetail, String> {
-    read_in(service, connection_id, db, move |mut conn| async move { keys::read_key(&mut conn, &key).await }).await
+    read_in(service, connection_id, db, |mut conn| {
+        let key = key.clone();
+        async move { keys::read_key(&mut conn, &key).await }
+    })
+    .await
 }
 
 pub async fn set_ttl(service: &Service, connection_id: &str, db: u8, key: String, seconds: Option<i64>, confirmed: bool) -> Result<TtlOutcome, WriteError> {
@@ -214,13 +255,92 @@ pub async fn rename_key(service: &Service, connection_id: &str, db: u8, from: St
 /// 单独开一条连接执行，用完就丢，状态不会带给同一个库的其他命令。
 ///
 /// 脚本也在这里：Redis 2.8.12 起脚本里的 SELECT 只在脚本内有效，更早的版本会把库留在调用它的连接上。
+/// 会阻塞的命令也单独开：它等待期间，同一条连接上别的标签的命令都排在后面。
 const ISOLATED_COMMANDS: &[&str] = &[
     "RESET", "HELLO", "AUTH", "CLIENT", "READONLY", "READWRITE", "MONITOR", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE",
-    "SUNSUBSCRIBE", "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO",
+    "SUNSUBSCRIBE", "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO", "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BLMPOP", "BZPOPMIN",
+    "BZPOPMAX", "BZMPOP", "XREAD", "XREADGROUP",
 ];
 
-/// 控制台命令。`SELECT` 只确认能不能切过去：切库是标签的事，由调用方在成功后改自己的库。
-pub async fn exec(service: &Service, connection_id: &str, db: u8, command: String, args: Vec<String>, confirmed: bool) -> Result<ExecOutcome, WriteError> {
+/// 事务连接已经断开。
+fn lost_text(queued: usize) -> String {
+    format!("事务连接已断开，事务作废：排队的 {queued} 条命令没有执行，这一条也没有。先确认事务已结束，再继续。")
+}
+
+/// 放弃一个标签的事务：发 DISCARD（只有 WATCH 时是 UNWATCH）再放掉连接。
+/// 连接断了或迟迟不回也算放弃：没有 EXEC 的队列随连接一起被服务器丢弃。没有打开的事务时返回 `None`。
+/// EXEC 已经发出时不能放弃：它可能已经执行。
+pub async fn discard_transaction(service: &Service, connection_id: &str, owner: &str) -> Result<Option<TxView>, String> {
+    let book = service.redis_transactions();
+    if book.view(connection_id, owner).is_some_and(|view| view.executing) {
+        return Err("EXEC 已经发出，结果还没回来，这时不能放弃事务。".to_owned());
+    }
+    let Some((view, conn)) = book.take(connection_id, owner) else { return Ok(None) };
+    if let Some(mut conn) = conn {
+        let word = if view.multi { "DISCARD" } else { "UNWATCH" };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), redis::cmd(word).query_async::<redis::Value>(&mut conn)).await;
+    }
+    Ok(Some(view))
+}
+
+/// 在标签自己的事务连接上执行。这里的命令不重发，也不会改到别的连接上执行。
+async fn exec_in_transaction(
+    service: &Service,
+    health: &SessionHealth,
+    held: crate::adapters::redis::transactions::Held,
+    head: &str,
+    word: String,
+    args: &[String],
+) -> Result<ExecOutcome, WriteError> {
+    let book = service.redis_transactions();
+    let crate::adapters::redis::transactions::Held { id, mut conn, view } = held;
+    book.update(id, |view| view.executing = head == "EXEC");
+    match exec::run_command(&mut conn, &word, args).await {
+        Ok(reply) => {
+            let queued = view.multi && reply.kind == "status" && reply.text.as_deref() == Some("QUEUED");
+            match head {
+                "EXEC" | "DISCARD" | "RESET" => book.finish(id),
+                "UNWATCH" if !view.multi => book.finish(id),
+                "MULTI" => book.update(id, |view| view.multi = true),
+                _ if queued => {
+                    let line = std::iter::once(word.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+                    book.update(id, |view| view.queued.push(line));
+                }
+                _ => {}
+            }
+            Ok(ExecOutcome { command: word, reply, queued })
+        }
+        Err(err) if err.is_io_error() => {
+            note_io(health, &err);
+            if view.multi && head == "EXEC" {
+                // 发出去了却没有回执：可能已经整批执行。
+                book.finish(id);
+                return Err(WriteError::Unknown(err.to_string()));
+            }
+            if view.multi && head == "DISCARD" {
+                book.finish(id);
+                return Err(WriteError::Failed("连接已断开。事务没有提交，排队的命令没有执行。".to_owned()));
+            }
+            book.lose(id);
+            // 只有 WATCH 时命令是立即执行的：写入断在半路，结果未知。
+            let direct = !view.multi && !TRANSACTION_COMMANDS.contains(&head) && !exec::read_only_invocation(&word, args);
+            Err(if direct { WriteError::Unknown(err.to_string()) } else { WriteError::Failed(lost_text(view.queued.len())) })
+        }
+        Err(err) => {
+            // EXEC 被服务器拒绝（EXECABORT）时事务已经结束。
+            if view.multi && head == "EXEC" {
+                book.finish(id);
+            } else if view.multi && !matches!(head, "MULTI" | "WATCH") {
+                book.update(id, |view| view.refused = true);
+            }
+            Err(WriteError::Failed(err.to_string()))
+        }
+    }
+}
+
+/// 控制台命令。`owner` 是发起它的标签（工作项加代次）：事务只归它，别的标签看不到也动不了。
+/// `SELECT` 只确认能不能切过去：切库是标签的事，由调用方在成功后改自己的库。
+pub async fn exec(service: &Service, connection_id: &str, owner: &str, db: u8, command: String, args: Vec<String>, confirmed: bool) -> Result<ExecOutcome, WriteError> {
     let word = command.trim().to_string();
     if word.is_empty() {
         return Err("请输入要执行的命令。".to_owned().into());
@@ -237,9 +357,17 @@ pub async fn exec(service: &Service, connection_id: &str, db: u8, command: Strin
     let (head, expanded) = exec::expand_command(&word, &args);
     let head = head.to_ascii_uppercase();
     if handle.is_cluster() {
+        if let Some(reason) = crate::adapters::redis::console::cluster_refusal(&head, expanded.first().map(String::as_str)) {
+            return Err(reason.into());
+        }
         if let Some(message) = exec::crossslot_message(&head, &expanded) {
             return Err(message.into());
         }
+    }
+    let book = service.redis_transactions();
+    let view = book.view(connection_id, owner);
+    if let Some(view) = view.as_ref().filter(|view| view.lost) {
+        return Err(lost_text(view.queued.len()).into());
     }
     let fail = |err: redis::RedisError| {
         note_io(&health, &err);
@@ -247,40 +375,58 @@ pub async fn exec(service: &Service, connection_id: &str, db: u8, command: Strin
     };
     if head == "SELECT" && !handle.is_cluster() && expanded.len() == 1 {
         // 事务留在原来的库：换走之后 EXEC 会找不到它。
-        if handle.transaction(db).is_some() {
-            return Err(format!("{db} 号库的事务还没有结束，先执行 EXEC 或 DISCARD 再切库。").into());
+        if let Some(view) = &view {
+            return Err(format!("{} 号库的事务还没有结束，先执行 EXEC 或 DISCARD 再切库。", view.db).into());
         }
         handle.select(&expanded[0]).await.map_err(fail)?;
-        return Ok(ExecOutcome { command: word, reply: exec::classify_reply(&redis::Value::Okay) });
+        return Ok(ExecOutcome { command: word, reply: exec::classify_reply(&redis::Value::Okay), queued: false });
+    }
+    if let Some(held) = book.held(connection_id, owner) {
+        if BREAKS_TRANSACTION.contains(&head.as_str()) {
+            return Err(format!("事务进行中不能执行 {head}：它会改变这条连接的状态。先 EXEC 或 DISCARD。").into());
+        }
+        if held.view.db != db {
+            return Err(format!("这个标签的事务在 {} 号库，先 EXEC 或 DISCARD。", held.view.db).into());
+        }
+        return exec_in_transaction(service, &health, held, &head, word, &args).await;
     }
     let single = !handle.is_cluster();
-    let mut in_transaction = handle.transaction(db);
-    let mut conn = if let Some(conn) = in_transaction.clone() {
-        conn
-    } else if single && matches!(head.as_str(), "MULTI" | "WATCH") {
-        let conn = handle.begin_transaction(db).await.map_err(fail)?;
-        in_transaction = Some(conn.clone());
-        conn
-    } else if single && ISOLATED_COMMANDS.contains(&head.as_str()) {
-        handle.pinned(db).await.map_err(fail)?
-    } else {
-        handle.db_for_write(db).await.map_err(fail)?
-    };
-    let read_only = exec::read_only_invocation(&word, &args);
-    let outcome = exec::run_command(&mut conn, &word, &args).await;
-    let broken = outcome.as_ref().err().is_some_and(redis::RedisError::is_io_error);
-    if in_transaction.is_some() {
-        if broken || matches!(head.as_str(), "EXEC" | "DISCARD" | "RESET") {
-            handle.end_transaction(db);
+    if single && matches!(head.as_str(), "MULTI" | "WATCH") {
+        if owner.is_empty() {
+            return Err("事务要在一个打开的标签里开始。".to_owned().into());
         }
-    } else if broken {
-        handle.discard(db);
+        let conn = handle.open_transaction(db).await.map_err(fail)?;
+        // 没有成功就没有开始：连接随手放掉，不留登记。
+        let reply = exec::run_command(&mut RedisConn::Single(conn.clone()), &word, &args).await.map_err(fail)?;
+        if handle.is_closed() {
+            return Err("连接已断开，事务没有开始。".to_owned().into());
+        }
+        book.begin(connection_id, owner, db, head == "MULTI", conn);
+        return Ok(ExecOutcome { command: word, reply, queued: false });
     }
+    let isolated = single && ISOLATED_COMMANDS.contains(&head.as_str());
+    let outcome = if isolated {
+        let mut conn = handle.pinned(db).await.map_err(fail)?;
+        exec::run_command(&mut conn, &word, &args).await
+    } else if exec::read_only_invocation(&word, &args) {
+        let run = |mut conn: RedisConn| {
+            let (word, args) = (word.clone(), args.clone());
+            async move { exec::run_command(&mut conn, &word, &args).await }
+        };
+        let reply = read_again(&handle, &health, db, run).await.map_err(|err| WriteError::Failed(err.to_string()))?;
+        return Ok(ExecOutcome { command: word, reply, queued: false });
+    } else {
+        let mut conn = handle.db_for_write(db).await.map_err(fail)?;
+        exec::run_command(&mut conn, &word, &args).await
+    };
     match outcome {
-        Ok(reply) => Ok(ExecOutcome { command: word, reply }),
+        Ok(reply) => Ok(ExecOutcome { command: word, reply, queued: false }),
         Err(err) => {
             note_io(&health, &err);
-            Err(if read_only { WriteError::Failed(err.to_string()) } else { sent(&err) })
+            if err.is_io_error() && !isolated {
+                handle.discard(db);
+            }
+            Err(if exec::read_only_invocation(&word, &args) { WriteError::Failed(err.to_string()) } else { sent(&err) })
         }
     }
 }
@@ -309,16 +455,18 @@ pub fn parse_info_keyspace(info: &str) -> Vec<KeyspaceDb> {
 
 /// 读取实例各逻辑库（db0–db15）的键数量统计。
 pub async fn list_keyspaces(service: &Service, connection_id: &str) -> Result<Vec<KeyspaceDb>, String> {
-    let (handle, health) = handle(service, connection_id)?;
-    if handle.is_cluster() {
-        // 集群只有 0 号库：各主节点 DBSIZE 之和。
-        let targets = targets(&handle, &health, "").await?;
-        let keys = scan::dbsize_total(&targets).await.unwrap_or(0);
-        return Ok(vec![KeyspaceDb { db: 0, keys }]);
-    }
-    with_server(service, connection_id, move |mut conn| async move {
-        let info: String = redis::cmd("INFO").arg("keyspace").query_async(&mut conn).await.unwrap_or_default();
-        Ok(parse_info_keyspace(&info))
+    read_nodes(service, connection_id, "", |handle, targets| async move {
+        if handle.is_cluster() {
+            // 集群只有 0 号库：各主节点 DBSIZE 之和。
+            let keys = scan::dbsize_total(&targets).await.unwrap_or(0);
+            return Ok(vec![KeyspaceDb { db: 0, keys }]);
+        }
+        let info = redis::cmd("INFO").arg("keyspace").query_async::<String>(&mut handle.server()).await;
+        match info {
+            // 断线不能看成“没有键”；被 ACL 拒绝时按没有统计处理。
+            Err(err) if err.is_io_error() => Err(err),
+            info => Ok(parse_info_keyspace(&info.unwrap_or_default())),
+        }
     })
     .await
 }
@@ -363,15 +511,16 @@ pub async fn save_prefs(service: &Service, connection_id: &str, prefs: &Keyspace
 
 /// 各主节点的键数（集群节点页）。
 pub async fn node_key_counts(service: &Service, connection_id: &str) -> Result<Vec<(String, u64)>, String> {
-    let (handle, health) = handle(service, connection_id)?;
-    let targets = targets(&handle, &health, "").await?;
-    let mut out = Vec::new();
-    for target in targets {
-        let mut conn = target.conn.clone();
-        let size: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await.unwrap_or(0);
-        out.push((target.addr, size));
-    }
-    Ok(out)
+    read_nodes(service, connection_id, "", |_, targets| async move {
+        let mut out = Vec::new();
+        for target in targets {
+            let mut conn = target.conn.clone();
+            let size: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await.unwrap_or(0);
+            out.push((target.addr, size));
+        }
+        Ok(out)
+    })
+    .await
 }
 
 // ------------------------------------------------------------------ 扫描与值
@@ -394,38 +543,58 @@ pub async fn scan_keyspace(
             return;
         }
     };
-    let targets = match scan_targets(&handle, &health, db).await {
-        Ok(targets) => targets,
-        Err(message) => {
-            send(ScanEvent::Failed(message));
-            send(ScanEvent::Finished { resume, cancelled: false, capped: false });
-            return;
-        }
-    };
-    scan::scan_keyspace(targets, resume, options, cancel, send).await;
+    let (mut resume, mut options) = (resume, options);
+    // 断线时换好连接，从断开的游标接着扫，只换一次。
+    for may_reopen in [true, false] {
+        let targets = match scan_targets(&handle, &health, db).await {
+            Ok(targets) => targets,
+            Err(message) => {
+                send(ScanEvent::Failed(message));
+                send(ScanEvent::Finished { resume, cancelled: false, capped: false });
+                return;
+            }
+        };
+        let Some(broken) = scan::scan_keyspace(targets, resume, options.clone(), Arc::clone(&cancel), &send, may_reopen).await else { return };
+        handle.discard(db);
+        options.budget = options.budget.saturating_sub(broken.read);
+        resume = broken.resume;
+    }
 }
 
 /// 读当前值（写回前核对是否被别人改过）。
 pub async fn probe_value(service: &Service, connection_id: &str, db: u8, probe: keys::ValueProbe) -> Result<Option<String>, String> {
-    read_in(service, connection_id, db, move |mut conn| async move { keys::probe_value(&mut conn, &probe).await }).await
+    read_in(service, connection_id, db, |mut conn| {
+        let probe = probe.clone();
+        async move { keys::probe_value(&mut conn, &probe).await }
+    })
+    .await
 }
 
 /// 大字符串「加载全部」：GET 整个值。
 pub async fn read_full_string(service: &Service, connection_id: &str, db: u8, key: String) -> Result<String, String> {
-    read_in(service, connection_id, db, move |mut conn| async move { keys::read_full_string(&mut conn, &key).await }).await
+    read_in(service, connection_id, db, |mut conn| {
+        let key = key.clone();
+        async move { keys::read_full_string(&mut conn, &key).await }
+    })
+    .await
 }
 
 /// 读下一页值。
 pub async fn read_page(service: &Service, connection_id: &str, db: u8, key: String, key_type: String, token: Option<String>) -> Result<ValuePage, String> {
-    read_in(service, connection_id, db, move |mut conn| async move {
-        keys::read_page(&mut conn, &key, &key_type, token.as_deref(), keys::VALUE_PAGE_SIZE).await
+    read_in(service, connection_id, db, |mut conn| {
+        let (key, key_type, token) = (key.clone(), key_type.clone(), token.clone());
+        async move { keys::read_page(&mut conn, &key, &key_type, token.as_deref(), keys::VALUE_PAGE_SIZE).await }
     })
     .await
 }
 
 /// 抽样 MEMORY USAGE。
 pub async fn memory_samples(service: &Service, connection_id: &str, db: u8, keys: Vec<String>) -> Result<Vec<i64>, String> {
-    read_in(service, connection_id, db, move |mut conn| async move { Ok(diag::memory_usage(&mut conn, &keys).await) }).await
+    read_in(service, connection_id, db, |mut conn| {
+        let keys = keys.clone();
+        async move { diag::memory_usage(&mut conn, &keys).await }
+    })
+    .await
 }
 
 /// 一次模板批量操作：发起时的逻辑库、键与操作。
@@ -461,38 +630,37 @@ pub async fn batch(
 // ------------------------------------------------------------------ 诊断
 
 pub async fn slowlog(service: &Service, connection_id: &str, node: String, count: usize) -> Result<Vec<SlowEntry>, String> {
-    let (handle, health) = handle(service, connection_id)?;
-    let targets = targets(&handle, &health, &node).await?;
-    diag::slowlog(&targets, count).await.map_err(|err| crate::error_text::chain(&err))
+    read_nodes(service, connection_id, &node, |_, targets| async move { diag::slowlog(&targets, count).await }).await
 }
 
 pub async fn slowlog_reset(service: &Service, connection_id: &str, node: String, confirmed: bool) -> Result<(), WriteError> {
     exec::guard_invocation("SLOWLOG RESET", &[], confirmed)?;
     ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
-    let targets = targets(&handle, &health, &node).await?;
+    let targets = targets_for_write(&handle, &health, &node).await?;
     diag::slowlog_reset(&targets).await.map_err(|err| sent(&err))
 }
 
 /// 单个节点的 INFO（空串 = 单机或第一个主节点）。
 pub async fn info(service: &Service, connection_id: &str, node: String) -> Result<Vec<InfoSection>, String> {
-    let (handle, health) = handle(service, connection_id)?;
-    let targets = targets(&handle, &health, &node).await?;
-    let target = targets.first().ok_or_else(|| "没有可读取的节点。".to_owned())?;
-    diag::info(target).await.map_err(|err| crate::error_text::chain(&err))
+    read_nodes(service, connection_id, &node, |_, targets| async move {
+        match targets.first() {
+            Some(target) => diag::info(target).await,
+            None => Err(redis::RedisError::from((redis::ErrorKind::ClientError, "没有可读取的节点。"))),
+        }
+    })
+    .await
 }
 
 pub async fn clients(service: &Service, connection_id: &str, node: String) -> Result<Vec<ClientInfo>, String> {
-    let (handle, health) = handle(service, connection_id)?;
-    let targets = targets(&handle, &health, &node).await?;
-    diag::clients(&targets).await.map_err(|err| crate::error_text::chain(&err))
+    read_nodes(service, connection_id, &node, |_, targets| async move { diag::clients(&targets).await }).await
 }
 
 pub async fn client_kill(service: &Service, connection_id: &str, node: String, client_id: String, confirmed: bool) -> Result<i64, WriteError> {
     exec::guard_invocation("CLIENT KILL", &[], confirmed)?;
     ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
-    let targets = targets(&handle, &health, &node).await?;
+    let targets = targets_for_write(&handle, &health, &node).await?;
     let target = targets.first().ok_or_else(|| "没有可操作的节点。".to_owned())?;
     diag::client_kill(target, &client_id).await.map_err(|err| sent(&err))
 }
@@ -507,7 +675,11 @@ pub async fn big_keys(
     send: impl Fn(BigKeyEvent) -> bool,
 ) {
     let found = match handle(service, connection_id) {
-        Ok((handle, health)) => scan_targets(&handle, &health, db).await,
+        Ok((handle, health)) => {
+            // 扫描很长，先把空闲时断掉的连接换掉；建不起来由下一步报出原因。
+            let _ = handle.db_for_write(db).await;
+            scan_targets(&handle, &health, db).await
+        }
         Err(message) => Err(message),
     };
     match found {
@@ -521,7 +693,11 @@ pub async fn big_keys(
 pub async fn publish(service: &Service, connection_id: &str, channel: String, message: String) -> Result<i64, WriteError> {
     ensure_writable(service, connection_id).await?;
     let (handle, health) = handle(service, connection_id)?;
-    diag::publish(&mut handle.server(), &channel, &message).await.map_err(|err| {
+    let mut conn = handle.server_for_write().await.map_err(|err| {
+        note_io(&health, &err);
+        WriteError::Failed(err.to_string())
+    })?;
+    diag::publish(&mut conn, &channel, &message).await.map_err(|err| {
         note_io(&health, &err);
         sent(&err)
     })

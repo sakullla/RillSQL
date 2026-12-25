@@ -22,6 +22,7 @@ pub(crate) mod fake;
 pub(crate) mod keys;
 pub(crate) mod keyspace;
 pub(crate) mod scan;
+pub(crate) mod transactions;
 
 use crate::adapters::{Capabilities, CatalogDialect, Connector, EngineAdapter, EngineMeta, FieldHint, FormField, UrlScheme, Workbench};
 use crate::connections::model::{Engine, SavedConnection, TlsMode};

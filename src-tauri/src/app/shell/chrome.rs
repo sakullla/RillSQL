@@ -2884,7 +2884,14 @@ impl Workbench {
         let p = Palette::of(cx);
         let Some(guard) = self.model.transaction_guard.clone() else { return div().into_any_element() };
         let name = if guard.current.connection_name.trim().is_empty() { guard.current.connection_id.clone() } else { guard.current.connection_name.clone() };
-        let body = i18n::fill(&self.model.text("transaction.guard.body"), &[("name", &name)]);
+        let redis = guard.current.redis.as_ref();
+        let body = match redis {
+            Some(hold) => i18n::fill(
+                &self.model.text("transaction.guard.redisBody"),
+                &[("tab", &hold.tab), ("name", &name), ("db", &guard.current.database), ("n", &hold.queued.to_string())],
+            ),
+            None => i18n::fill(&self.model.text("transaction.guard.body"), &[("name", &name)]),
+        };
         let state = self.model.text(transaction::state_key(guard.current.state));
         let remaining = guard.remaining();
         let detail = if remaining > 0 {
@@ -2904,7 +2911,7 @@ impl Workbench {
             .child(kit::secondary_button(transaction::GUARD_CANCEL, None, self.t("transaction.guard.cancel"), cancel).disabled(in_flight));
         if guard.allows(GuardDecision::Rollback) {
             buttons = buttons.child(
-                kit::danger_button(transaction::GUARD_ROLLBACK, Some(IconName::RotateCcw), self.t("transaction.guard.rollback"), rollback)
+                kit::danger_button(transaction::GUARD_ROLLBACK, Some(IconName::RotateCcw), self.t(if redis.is_some() { "transaction.guard.redisDiscard" } else { "transaction.guard.rollback" }), rollback)
                     .disabled(in_flight),
             );
         }

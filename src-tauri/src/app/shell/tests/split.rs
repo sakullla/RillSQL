@@ -173,6 +173,21 @@ impl Two {
         .unwrap()
     }
 
+    /// 绕过应用直接改库。
+    pub fn alter(&self, connection: &str, sql: &'static str) {
+        let path = self.dir.join(format!("{connection}.sqlite"));
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).busy_timeout(std::time::Duration::from_secs(10));
+                let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+                sqlx::query(sql).execute(&pool).await.unwrap();
+                pool.close().await;
+            })
+        })
+        .join()
+        .unwrap()
+    }
+
     /// 一侧此刻的全部可观察状态：动作落在另一侧时这一份必须一个字都不变。
     pub fn facts(&self, cx: &mut Cx, side: PaneSide) -> String {
         self.act(cx, |view, cx| {

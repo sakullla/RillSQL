@@ -412,6 +412,166 @@ fn close(cx: &mut Cx, stage: &Stage, state: State, gate: Option<tokio::sync::one
     assert!(!two.act(cx, |view, _| view.holds_pane(pane)), "{what}: 有了结果就不再留着");
 }
 
+/// 核对的两个办法。
+#[derive(Clone, Copy)]
+enum Check {
+    Reload,
+    Confirmed,
+}
+
+fn check(cx: &mut Cx, pane: &ToolPane, how: Check) {
+    cx.update(|cx| match (pane, how) {
+        (ToolPane::Structure(pane), Check::Reload) => pane.update(cx, |pane, cx| pane.reload_to_verify(cx)),
+        (ToolPane::Structure(pane), Check::Confirmed) => pane.update(cx, |pane, _| pane.verified()),
+        (ToolPane::Admin(pane), Check::Reload) => pane.update(cx, |pane, cx| pane.reload_to_verify(cx)),
+        (ToolPane::Admin(pane), Check::Confirmed) => pane.update(cx, |pane, cx| pane.mark_verified(cx)),
+        (ToolPane::Redis(pane), Check::Reload) => pane.update(cx, |pane, cx| pane.command("redis-outcome-refresh", cx)),
+        (ToolPane::Redis(pane), Check::Confirmed) => pane.update(cx, |pane, cx| pane.command("redis-outcome-verified", cx)),
+        (ToolPane::Mongo(pane), Check::Reload) => pane.update(cx, |pane, cx| pane.command("mongo-outcome-refresh", cx)),
+        (ToolPane::Mongo(pane), Check::Confirmed) => pane.update(cx, |pane, cx| pane.command("mongo-outcome-verified", cx)),
+    });
+}
+
+/// 多画几帧，等可能到来的回执或读取结果。
+fn linger(cx: &mut Cx, two: &Two) {
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        two.frames(cx);
+    }
+}
+
+/// 第一次写入没了消息，用户核对后又发出第二次；这时第一次的回执才到：不能把第二次说成已经结束。
+#[gpui_kit::test]
+fn a_late_receipt_never_settles_the_next_write(cx: &mut gpui_kit::TestAppContext) {
+    for kind in [Kind::Structure, Kind::Admin, Kind::Redis, Kind::Mongo] {
+        let cx = &mut cx.new_app();
+        let stage = Stage::new(cx, kind);
+        let pane = stage.pane(cx, 0);
+        let first = stage.enter(cx, State::Executing).expect("停在执行中");
+        cx.update(|cx| match &pane {
+            ToolPane::Structure(pane) => pane.update(cx, |pane, _| pane.runs().lose()),
+            ToolPane::Admin(pane) => pane.update(cx, |pane, _| pane.runs().lose()),
+            // 重新打开同一个目标，页面不再等第一次。
+            ToolPane::Redis(pane) => pane.update(cx, |pane, cx| {
+                pane.runs().lose();
+                pane.open_spec("redis-west|redis-west|0", cx);
+            }),
+            ToolPane::Mongo(pane) => pane.update(cx, |pane, cx| {
+                pane.runs().lose();
+                pane.open_spec("mongo-west|mongo-west|shop|products", cx);
+            }),
+        });
+        linger(cx, &stage.two);
+        assert!(Stage::kept(cx, &pane).unknown, "{kind:?}");
+        check(cx, &pane, Check::Confirmed);
+        let second = stage.enter(cx, State::Executing).expect("停在执行中");
+        let _ = first.send(());
+        linger(cx, &stage.two);
+        let kept = Stage::kept(cx, &pane);
+        assert!(kept.writing && !kept.unknown, "{kind:?}: 第二次还在执行：{kept:?}");
+        let _ = second.send(());
+        stage.two.wait(cx, "第二次没有结束", |_, cx| !pane.writing(cx));
+        two_done(cx, stage);
+    }
+}
+
+/// 重新加载核对：回到那次写入所在的库、集合或对象，读到了才解除；目标不同或读不到时不解除。
+#[gpui_kit::test]
+fn reloading_verifies_only_the_target_of_the_write(cx: &mut gpui_kit::TestAppContext) {
+    for kind in [Kind::Structure, Kind::Admin, Kind::Redis, Kind::Mongo] {
+        let cx = &mut cx.new_app();
+        let stage = Stage::new(cx, kind);
+        let two = &stage.two;
+        let pane = stage.pane(cx, 0);
+        assert!(stage.enter(cx, State::Unknown).is_none());
+        // 页面换到同类的另一个目标：不解除，并说出原来的目标。
+        let said = match &pane {
+            ToolPane::Structure(pane) => cx.update(|cx| {
+                pane.update(cx, |pane, cx| {
+                    let mut other = pane.session.target.clone();
+                    other.table = "note".into();
+                    let home = std::mem::replace(&mut pane.session.target, other);
+                    pane.reload_to_verify(cx);
+                    pane.session.target = home;
+                    pane.session.note()
+                })
+            }),
+            ToolPane::Admin(pane) => cx.update(|cx| {
+                pane.update(cx, |pane, cx| {
+                    let mut other = pane.session.target.clone();
+                    other.connection_id = "east".into();
+                    let home = std::mem::replace(&mut pane.session.target, other);
+                    pane.reload_to_verify(cx);
+                    pane.session.target = home;
+                    pane.session.note_text()
+                })
+            }),
+            // 同一次更新里换走再换回来：外壳按标签的连接画页面，中间不画帧。
+            ToolPane::Redis(pane) => pane.update(cx, |pane, cx| {
+                pane.open_spec("redis-east|redis-east|1", cx);
+                pane.reload_to_verify(cx);
+                let said = pane.error().to_owned();
+                pane.open_spec("redis-west|redis-west|1", cx);
+                said
+            }),
+            ToolPane::Mongo(pane) => pane.update(cx, |pane, cx| {
+                pane.open_spec("mongo-east|mongo-east|archive|orders_2025", cx);
+                pane.reload_to_verify(cx);
+                let said = pane.error().to_owned();
+                pane.open_spec("mongo-west|mongo-west|archive|orders_2025", cx);
+                said
+            }),
+        };
+        linger(cx, two);
+        assert!(said.contains("没有解除限制") && said.contains("west"), "{kind:?}: {said}");
+        assert!(Stage::kept(cx, &pane).unknown, "{kind:?}: 目标不同，不解除");
+
+        // 同一个目标，但没读到（连接断开，或者表不在了）：不解除。
+        let unread = |cx: &mut Cx| {
+            check(cx, &pane, Check::Reload);
+            linger(cx, two);
+            assert!(Stage::kept(cx, &pane).unknown, "{kind:?}: 没读到，不解除");
+        };
+        match kind {
+            Kind::Structure => {
+                two.alter("west", "ALTER TABLE item RENAME TO item_away");
+                unread(cx);
+                two.alter("west", "ALTER TABLE item_away RENAME TO item");
+            }
+            Kind::Admin => {
+                let services = two.act(cx, |view, _| {
+                    view.model.connections.status.insert("west".into(), LinkStatus::Disconnected);
+                    std::sync::Arc::clone(&view.services)
+                });
+                services.connections.disconnect("west");
+                unread(cx);
+                let (tx, rx) = std::sync::mpsc::channel();
+                crate::app::views::grid::runtime_for_views().spawn(async move { tx.send(services.connections.open("west", Default::default()).await.map(|opened| opened.connected)) });
+                assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap(), Ok(true));
+                two.act(cx, |view, _| {
+                    view.model.connections.status.insert("west".into(), LinkStatus::Connected);
+                });
+            }
+            Kind::Redis | Kind::Mongo => {}
+        }
+
+        check(cx, &pane, Check::Reload);
+        two.wait(cx, "核对没有完成", |_, cx| match &pane {
+            ToolPane::Structure(pane) => !pane.read(cx).outcome_unverified(),
+            ToolPane::Admin(pane) => !pane.read(cx).outcome_unverified(),
+            ToolPane::Redis(pane) => !pane.read(cx).outcome_unverified() && !pane.read(cx).running(),
+            ToolPane::Mongo(pane) => !pane.read(cx).outcome_unverified() && !pane.read(cx).running(),
+        });
+        cx.update(|cx| match &pane {
+            ToolPane::Redis(pane) => assert_eq!(pane.read(cx).database(), "0", "回到写入所在的库"),
+            ToolPane::Mongo(pane) => assert_eq!((pane.read(cx).database(), pane.read(cx).collection()), ("shop", "products"), "回到写入所在的集合"),
+            _ => {}
+        });
+        two_done(cx, stage);
+    }
+}
+
 /// 对象树的删除、清空、重命名：执行中收起确认层不丢结果；没有回执不说成失败，重新预览之前不能再执行。
 #[test]
 fn a_closed_or_interrupted_tree_operation_still_reports() {

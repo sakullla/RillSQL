@@ -410,6 +410,8 @@ pub struct AdminPane {
     preview_gen: u64,
     /// 用户为核对未知结果发起的重新读取。
     verify_reload: bool,
+    /// 最近一次执行的目标：结果未知时只有重新读到它才算核对过。
+    written: Option<GridTarget>,
     probe_gen: u64,
     link_open: Option<bool>,
     /// 离线时“立即连接”交给外壳。
@@ -435,6 +437,7 @@ impl AdminPane {
             runs: Runs::default(),
             preview_gen: 0,
             verify_reload: false,
+            written: None,
             probe_gen: 0,
             link_open: None,
             connect_request: None,
@@ -618,8 +621,13 @@ impl AdminPane {
                             this.probing = false;
                             this.link_open = Some(inventory.connected);
                             // 用户为核对而重新读取，而且真的读到了现状。
+                            // 有一部分没读到（多半是断线或没有权限）就不能算。
+                            // 核对之前开始的读取已经按代数作废，走到这里的都是之后读的。
                             if std::mem::take(&mut this.verify_reload) && inventory.connected {
-                                this.verified();
+                                match inventory.faults.first() {
+                                    None => this.verified(),
+                                    Some(fault) => this.session.note = Note::Filled("writes.unread", vec![("reason", fault.message.clone())]),
+                                }
                             }
                             this.session.inventory = inventory;
                             if !this.session.inventory.connected {
@@ -706,14 +714,19 @@ impl AdminPane {
         }
     }
 
-    fn mark_verified(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn mark_verified(&mut self, cx: &mut Context<Self>) {
         self.verified();
         cx.notify();
     }
 
-    fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
-        self.refresh(cx);
-        self.verify_reload = true;
+    pub(crate) fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.runs.unverified().map(|run| run.target.clone()) else { return };
+        if self.written.as_ref().is_some_and(|written| written.same_object(&self.session.target)) {
+            self.verify_reload = true;
+            self.refresh(cx);
+        } else {
+            self.session.note = Note::Filled("writes.elsewhere", vec![("target", target)]);
+        }
         cx.notify();
     }
 
@@ -747,6 +760,7 @@ impl AdminPane {
         let services = Arc::clone(&self.services);
         let target = self.session.target.clone();
         let connection = target.connection_id.clone();
+        self.written = Some(target.clone());
         let (id, gate) = self.runs.begin(&self.item_id, target.path(), sql.clone());
         let view = cx.entity().downgrade();
         let locale = self.session.locale;

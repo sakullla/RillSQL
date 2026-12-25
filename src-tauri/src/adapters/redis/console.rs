@@ -37,6 +37,7 @@ fn redis_scalar_text(value: &redis::Value) -> Option<String> {
         redis::Value::Okay => Some("OK".to_owned()),
         redis::Value::Boolean(b) => Some(b.to_string()),
         redis::Value::Double(f) => Some(f.to_string()),
+        redis::Value::ServerError(err) => Some(format!("(error) {} {}", err.code(), err.details().unwrap_or_default()).trim_end().to_owned()),
         other => Some(format!("{other:?}")),
     }
 }
@@ -60,6 +61,9 @@ pub(in crate::adapters) async fn redis_query_run(
     }
 
     let mut last_result: Option<StatementValue> = None;
+    // 每批脚本独占一条连接，跑完就关：没有 EXEC 的事务到此作废，要说出来。
+    let mut open: Option<usize> = None;
+    let cluster = conn.lock().await.is_cluster();
     for line in lines {
         if cancel.load(Ordering::SeqCst) {
             return Err("已取消".to_owned());
@@ -134,14 +138,27 @@ pub(in crate::adapters) async fn redis_query_run(
             continue;
         }
 
+        if let Some(reason) = cluster_refusal(&head_upper, tokens.get(1).map(String::as_str)).filter(|_| cluster) {
+            return Err(reason);
+        }
         let value: redis::Value = {
             let mut guard = conn.lock().await;
             let mut cmd = redis::cmd(&tokens[0]);
             for arg in &tokens[1..] {
                 cmd.arg(arg);
             }
-            cmd.query_async(&mut *guard).await.map_err(|err| err.to_string())?
+            if head_upper == "EXEC" {
+                super::exec::exec_reply(&mut guard, &cmd).await.map_err(|err| err.to_string())?
+            } else {
+                cmd.query_async(&mut *guard).await.map_err(|err| err.to_string())?
+            }
         };
+        match (head_upper.as_str(), &mut open) {
+            ("MULTI", _) => open = Some(0),
+            ("EXEC" | "DISCARD" | "RESET", _) => open = None,
+            (_, Some(queued)) => *queued += 1,
+            _ => {}
+        }
 
         let (columns, column_types, mut rows) = match (head_upper.as_str(), value) {
             ("HGETALL", redis::Value::Array(items)) => {
@@ -210,5 +227,28 @@ pub(in crate::adapters) async fn redis_query_run(
         last_result = Some(reveal_rows(sink, index, columns, column_types, rows, truncated, None, cap, cancel).await?);
     }
 
+    if let Some(queued) = open {
+        return Err(format!("这段脚本里的 MULTI 没有 EXEC：脚本结束时事务已放弃，排队的 {queued} 条命令没有执行。把 MULTI 到 EXEC 放在同一次执行里，或在 Redis 控制台里逐条执行。"));
+    }
     last_result.ok_or_else(|| "请输入要执行的 Redis 命令。".to_owned())
+}
+
+/// 集群上不能发的命令：它们改的是一条连接的状态，而集群连接由所有标签共用，还会落到随便哪个节点上。
+/// 按键路由的脚本不改连接状态，照常执行。
+pub(crate) fn cluster_refusal(word: &str, first: Option<&str>) -> Option<String> {
+    use super::transactions::{BREAKS_TRANSACTION, TRANSACTION_COMMANDS};
+    if TRANSACTION_COMMANDS.contains(&word) {
+        return Some(cluster_transaction_text(word));
+    }
+    let keeps_state = match word {
+        "RESET" => true,
+        // 只读取或断开别的客户端的子命令不改变这条连接。
+        "CLIENT" => !first.is_some_and(|sub| ["LIST", "INFO", "ID", "GETNAME", "GETREDIR", "TRACKINGINFO", "KILL", "UNBLOCK", "PAUSE", "UNPAUSE", "HELP"].iter().any(|known| sub.eq_ignore_ascii_case(known))),
+        _ => BREAKS_TRANSACTION.contains(&word),
+    };
+    keeps_state.then(|| format!("集群里不执行 {word}，没有发送：它只改变一条连接的状态，而集群连接由所有标签共用。"))
+}
+
+fn cluster_transaction_text(word: &str) -> String {
+    format!("集群里不支持 {word}，没有发送：命令按键分到不同节点，事务只能在一个节点的同一条连接上进行。需要一次完成多步时，用同一个 hash tag 的 EVAL 脚本。")
 }

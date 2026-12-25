@@ -149,11 +149,16 @@ fn bulk(text: &str) -> String {
     format!("${}\r\n{text}\r\n", text.len())
 }
 
+const TRANSACTION_WORDS: [&str; 5] = ["MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH"];
+
 fn serve(id: usize, stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut db = 0u8;
     let mut queue: Option<Vec<Vec<String>>> = None;
+    // WATCH 时记下的值：EXEC 时对不上就整批放弃。
+    let mut watched: Vec<(u8, String, Option<String>)> = Vec::new();
+    let mut poisoned = false;
     loop {
         let args = read_command(&mut reader)?;
         if args.is_empty() {
@@ -163,20 +168,47 @@ fn serve(id: usize, stream: TcpStream, state: &Mutex<State>) -> std::io::Result<
         let (reply, dropped) = {
             let mut state = state.lock().unwrap();
             let dropped = state.drop_on.as_deref() == Some(word.as_str());
+            if TRANSACTION_WORDS.contains(&word.as_str()) {
+                state.ran.push(Ran { conn: id, db, args: args.clone() });
+            }
+            let value_of = |state: &State, db: u8, key: &str| state.dbs.get(&db).and_then(|keys| keys.get(key).cloned());
             let reply = match (word.as_str(), queue.as_mut()) {
+                ("WATCH", None) => {
+                    watched.extend(args[1..].iter().map(|key| (db, key.clone(), value_of(&state, db, key))));
+                    "+OK\r\n".to_owned()
+                }
+                ("WATCH", Some(_)) => "-ERR WATCH inside MULTI is not allowed\r\n".to_owned(),
+                ("MULTI", Some(_)) => "-ERR MULTI calls can not be nested\r\n".to_owned(),
+                ("UNWATCH", None) => {
+                    watched.clear();
+                    "+OK\r\n".to_owned()
+                }
                 ("MULTI", None) => {
+                    poisoned = false;
                     queue = Some(Vec::new());
                     "+OK\r\n".to_owned()
                 }
                 ("EXEC", Some(_)) => {
                     let queued = queue.take().unwrap_or_default();
+                    let changed = watched.drain(..).any(|(db, key, value)| value_of(&state, db, &key) != value);
+                    if poisoned || changed {
+                        let reply = if poisoned { "-EXECABORT Transaction discarded because of previous errors.\r\n" } else { "*-1\r\n" };
+                        out.write_all(reply.as_bytes())?;
+                        continue;
+                    }
                     let replies: Vec<String> = queued.iter().map(|args| run(id, &mut db, args, &mut state)).collect();
                     format!("*{}\r\n{}", replies.len(), replies.concat())
                 }
                 ("EXEC", None) => "-ERR EXEC without MULTI\r\n".to_owned(),
+                ("DISCARD", None) => "-ERR DISCARD without MULTI\r\n".to_owned(),
                 ("DISCARD", Some(_)) => {
                     queue = None;
+                    watched.clear();
                     "+OK\r\n".to_owned()
+                }
+                ("NOSUCH", Some(_)) => {
+                    poisoned = true;
+                    "-ERR unknown command\r\n".to_owned()
                 }
                 (_, Some(queued)) => {
                     queued.push(args.clone());
@@ -258,6 +290,13 @@ fn run(conn: usize, db: &mut u8, args: &[String], state: &mut State) -> String {
                 "+OK\r\n".into()
             }
             None => "-ERR no such key\r\n".into(),
+        },
+        "INCR" => match keys.get(&arg(1)).map_or(Ok(0), |value| value.parse::<i64>()) {
+            Ok(count) => {
+                keys.insert(arg(1), (count + 1).to_string());
+                format!(":{}\r\n", count + 1)
+            }
+            Err(_) => "-ERR value is not an integer or out of range\r\n".into(),
         },
         "EXPIRE" | "PERSIST" => format!(":{}\r\n", i32::from(keys.contains_key(&arg(1)))),
         "MEMORY" => ":64\r\n".into(),

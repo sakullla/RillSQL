@@ -5,7 +5,8 @@
 //!
 //! 当前库是整条网络连接的状态：单机下每个逻辑库各用一条连接，建好时就切到那个库，之后不再换。
 //! 主连接只做与库无关的事（探活、INFO、慢日志、客户端列表）。`MultiplexedConnection` 自己不会重连，
-//! 断开后只会一直报错；这里把它丢掉，下一条命令再建新连接并重新切库，出错的那条命令不重发。
+//! 断开后只会一直报错；这里把它丢掉再建新连接并重新切库。读取自动重读一次，写入绝不重发。
+//! 控制台事务的连接不在这里，归发起它的标签（见 [`super::transactions`]）。
 //! 集群客户端会自己重连，但它的重试已经关掉：只有服务器明确没执行的命令才转发（见 [`send_to_cluster`]）。
 
 use std::collections::HashMap;
@@ -231,8 +232,8 @@ pub(crate) struct DbConns {
     closed: bool,
     clock: u64,
     shared: HashMap<u8, (u64, DbCell)>,
-    /// 控制台里 MULTI / WATCH 之后的连接：事务状态不能混进同一个库的浏览与写入。
-    transactions: HashMap<u8, MultiplexedConnection>,
+    /// 建会话时的主连接断了之后换上的那一条。
+    server: Option<MultiplexedConnection>,
 }
 
 /// 会话句柄：克隆即得，供应用层在后台任务里并发使用。
@@ -246,6 +247,11 @@ pub struct RedisHandle {
     pub(crate) dbs: Arc<Mutex<DbConns>>,
 }
 
+/// 连接断了（不是超时）：换一条连接再读一次是安全的，也不会让人等两遍超时。
+pub fn dropped(err: &redis::RedisError) -> bool {
+    err.is_io_error() && !err.is_timeout()
+}
+
 fn client_error(text: &'static str) -> redis::RedisError {
     redis::RedisError::from((redis::ErrorKind::ClientError, text))
 }
@@ -253,7 +259,30 @@ fn client_error(text: &'static str) -> redis::RedisError {
 impl RedisHandle {
     /// 与库无关的命令用的主连接（单机多路复用 / 集群自动路由）。读写键一律用 [`Self::db`]。
     pub fn server(&self) -> RedisConn {
-        self.conn.clone()
+        self.pool().server.clone().map_or_else(|| self.conn.clone(), RedisConn::Single)
+    }
+
+    /// 主连接断了：换一条新的。集群客户端自己会重连，这里不动。
+    pub async fn renew_server(&self) -> redis::RedisResult<()> {
+        if self.is_cluster() {
+            return Ok(());
+        }
+        let conn = self.open_db("0".to_owned()).await?;
+        let mut pool = self.pool();
+        if pool.closed {
+            return Err(client_error("连接已断开"));
+        }
+        pool.server = Some(conn);
+        Ok(())
+    }
+
+    /// 写入用的主连接：先确认还活着，断了就换掉，写入本身只发一次。
+    pub async fn server_for_write(&self) -> redis::RedisResult<RedisConn> {
+        let mut conn = self.server();
+        if redis::cmd("PING").query_async::<redis::Value>(&mut conn).await.is_err_and(|err| err.is_io_error()) {
+            self.renew_server().await?;
+        }
+        Ok(self.server())
     }
 
     fn pool(&self) -> std::sync::MutexGuard<'_, DbConns> {
@@ -295,7 +324,7 @@ impl RedisHandle {
         Ok(RedisConn::Single(conn))
     }
 
-    /// 写入用：先确认连接还活着。空闲时被服务器断开的连接在这里换掉，写入本身只发一次。
+    /// 写入与长时间扫描用：先确认连接还活着。空闲时被服务器断开的连接在这里换掉，写入本身只发一次。
     pub async fn db_for_write(&self, db: u8) -> redis::RedisResult<RedisConn> {
         let mut conn = self.db(db).await?;
         if redis::cmd("PING").query_async::<redis::Value>(&mut conn).await.is_ok() {
@@ -343,43 +372,27 @@ impl RedisHandle {
         self.pool().shared.remove(&db);
     }
 
-    /// 控制台在这个库上打开的事务连接。
-    pub fn transaction(&self, db: u8) -> Option<RedisConn> {
-        self.pool().transactions.get(&db).cloned().map(RedisConn::Single)
-    }
-
-    /// MULTI / WATCH：给这个库单独开一条连接，直到 EXEC 或 DISCARD。
-    pub async fn begin_transaction(&self, db: u8) -> redis::RedisResult<RedisConn> {
-        if let Some(conn) = self.transaction(db) {
-            return Ok(conn);
-        }
-        if self.pool().transactions.len() >= MAX_DB_CONNS {
-            return Err(client_error("打开的事务太多，先提交或放弃其中一个"));
-        }
+    /// MULTI / WATCH：另开一条连接，由调用方登记到发起它的标签名下。
+    pub async fn open_transaction(&self, db: u8) -> redis::RedisResult<MultiplexedConnection> {
         let conn = self.open_db(db.to_string()).await?;
-        let mut pool = self.pool();
-        if pool.closed {
-            return Err(client_error("连接已断开"));
-        }
-        pool.transactions.insert(db, conn.clone());
-        Ok(RedisConn::Single(conn))
+        if self.is_closed() { Err(client_error("连接已断开")) } else { Ok(conn) }
     }
 
-    pub fn end_transaction(&self, db: u8) {
-        self.pool().transactions.remove(&db);
+    pub fn is_closed(&self) -> bool {
+        self.pool().closed
     }
 
-    /// 连接配置或只读设置改了：已有的各库连接全部作废，之后按需重建。
+    /// 地址、认证或只读设置改了：已有的各库连接全部作废，之后按需重建。
     pub fn retire(&self) {
-        let mut pool = self.pool();
-        pool.shared.clear();
-        pool.transactions.clear();
+        self.pool().shared.clear();
     }
 
     /// 会话结束：各库连接作废，还拿着句柄的后台任务也不能再开新连接。
     pub fn close(&self) {
-        self.pool().closed = true;
-        self.retire();
+        let mut pool = self.pool();
+        pool.closed = true;
+        pool.shared.clear();
+        pool.server = None;
     }
 
     #[cfg(test)]
@@ -402,8 +415,14 @@ impl RedisHandle {
         if !self.is_cluster() {
             return Ok(self.topology());
         }
-        let mut conn = self.server();
-        let text: String = redis::cmd("CLUSTER").arg("NODES").query_async(&mut conn).await?;
+        // 只读命令，由驱动随便挑一个节点发：各节点的连接可能都断了，每个最多撞上一次。
+        let mut spare = self.topology().masters().len().max(1);
+        let text = loop {
+            match redis::cmd("CLUSTER").arg("NODES").query_async::<String>(&mut self.server()).await {
+                Err(err) if dropped(&err) && spare > 0 => spare -= 1,
+                settled => break settled?,
+            }
+        };
         let nodes = cluster::parse_cluster_nodes(&text);
         if let Ok(mut topology) = self.topology.write() {
             topology.nodes = nodes;

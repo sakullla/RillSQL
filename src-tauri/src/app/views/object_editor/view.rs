@@ -99,11 +99,14 @@ pub struct ObjectEditorPane {
     /// 执行成功后要让外壳刷新的对象：连接、库、种类、名字。
     changed: Option<(String, String, ObjectKind, String)>,
     runs: Runs,
-    /// 用户为核对未知结果发起的重新读取。
-    verify_reload: bool,
+    /// 最近一次执行的目标：结果未知时只有重新读到它才算核对过。
+    written: Option<WrittenObject>,
     /// 执行期间编辑器被关掉或换了对象：结局交给外壳用通知说明。
     closed_report: Option<Report>,
 }
+
+/// 一次执行落在哪个对象上：连接、库、模式、种类、名字。
+type WrittenObject = (String, String, String, ObjectKind, String);
 
 impl ObjectEditorPane {
     pub fn new(services: Arc<AppServices>) -> Self {
@@ -125,7 +128,7 @@ impl ObjectEditorPane {
             epoch: 0,
             changed: None,
             runs: Runs::default(),
-            verify_reload: false,
+            written: None,
             closed_report: None,
         }
     }
@@ -220,18 +223,35 @@ impl ObjectEditorPane {
 
     /// 首次打开时读回对象定义并填进表单。执行后不要走这条路径：seed 会覆盖草稿并清掉回执。
     pub fn load(&mut self, cx: &mut Context<Self>) {
-        self.read_detail(true, cx);
+        self.read_detail(true, false, cx);
     }
 
     /// 执行结束后读回对象真实状态：只更新 detail，不清表单、不清回执、不动提示、不关窗口。
     pub fn refresh_detail(&mut self, cx: &mut Context<Self>) {
-        self.read_detail(false, cx);
+        self.read_detail(false, false, cx);
+    }
+
+    fn current_object(&self) -> WrittenObject {
+        let session = &self.session;
+        (session.connection_id.clone(), session.database.clone(), session.schema.clone(), session.kind, session.name.trim().to_owned())
+    }
+
+    /// 重新读取结果未知的那次执行所在的对象；读到之后才解除限制。
+    pub(crate) fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.runs.unverified().map(|run| run.target.clone()) else { return };
+        if self.written.as_ref() == Some(&self.current_object()) {
+            self.read_detail(false, true, cx);
+        } else {
+            // 编辑器已经换到别的对象，或者改了名字。
+            self.session.note = i18n::fill(&i18n::text(self.session.locale, "writes.elsewhere"), &[("target", &target)]);
+        }
+        cx.notify();
     }
 
     /// 读回对象当前状态。读失败只把原始原因记进 detail_error，不动服务器。
     ///
     /// `seed_form` 决定读回之后要不要用服务器状态填表单：首次打开要，执行后不要。
-    fn read_detail(&mut self, seed_form: bool, cx: &mut Context<Self>) {
+    fn read_detail(&mut self, seed_form: bool, verifying: bool, cx: &mut Context<Self>) {
         if self.session.name.trim().is_empty() {
             return;
         }
@@ -267,7 +287,7 @@ impl ObjectEditorPane {
                         return;
                     }
                     this.loading = false;
-                    if std::mem::take(&mut this.verify_reload) && result.is_ok() {
+                    if verifying && result.is_ok() {
                         this.verified();
                     }
                     match result {
@@ -445,6 +465,7 @@ impl ObjectEditorPane {
         let name = self.session.name.trim().to_owned();
         let database = self.session.database.clone();
         self.executing = true;
+        self.written = Some(self.current_object());
         let (id, gate) = self.runs.begin("", format!("{connection} / {database}.{name}"), sql.clone());
         cx.notify();
         cx.spawn_in(window, async move |pane, cx| {
@@ -1074,11 +1095,7 @@ impl ObjectEditorPane {
                 "object-editor",
                 run,
                 Box::new(move |_, _, cx| {
-                    reload.update(cx, |pane, cx| {
-                        pane.verify_reload = true;
-                        pane.refresh_detail(cx);
-                        cx.notify();
-                    })
+                    reload.update(cx, |pane, cx| pane.reload_to_verify(cx))
                 }),
                 Box::new(move |_, _, cx| {
                     checked.update(cx, |pane, cx| {

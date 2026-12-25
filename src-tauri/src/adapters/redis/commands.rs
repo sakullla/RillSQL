@@ -55,10 +55,11 @@ pub async fn redis_rename_key(
 pub async fn redis_exec(
     state: &ConnectionsState,
     connection_id: String,
+    owner: String,
     db: u8,
     command: String,
     args: Vec<String>,
     confirmed: Option<bool>,
 ) -> Result<ExecOutcome, String> {
-    redis::exec(&state.service, &connection_id, db, command, args, confirmed.unwrap_or(false)).await.map_err(String::from)
+    redis::exec(&state.service, &connection_id, &owner, db, command, args, confirmed.unwrap_or(false)).await.map_err(String::from)
 }

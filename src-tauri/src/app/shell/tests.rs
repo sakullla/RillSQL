@@ -30,6 +30,7 @@ mod split;
 mod split_layers;
 mod split_sync;
 mod redis_dbs;
+mod redis_tx;
 mod tab_sessions;
 mod table_focus;
 

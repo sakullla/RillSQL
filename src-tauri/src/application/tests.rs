@@ -84,11 +84,11 @@ async fn redis_mongo_and_grid_confirmation_rejects_before_a_session() {
     let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
     let redis_deleted = redis::delete_keys(&service, "missing", 0, vec!["user:1".to_owned()], false).await.unwrap_err();
     assert!(redis_deleted.message().contains("确认"), "{redis_deleted}");
-    let redis_keys = redis::exec(&service, "missing", 0, "KEYS".to_owned(), vec!["*".to_owned()], true).await.unwrap_err();
+    let redis_keys = redis::exec(&service, "missing", "live#1", 0, "KEYS".to_owned(), vec!["*".to_owned()], true).await.unwrap_err();
     assert!(redis_keys.message().contains("已禁用"), "{redis_keys}");
-    let redis_set = redis::exec(&service, "missing", 0, "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], false).await.unwrap_err();
+    let redis_set = redis::exec(&service, "missing", "live#1", 0, "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], false).await.unwrap_err();
     assert!(redis_set.message().contains("确认"), "{redis_set}");
-    let redis_ok_guard = redis::exec(&service, "missing", 0, "GET".to_owned(), vec!["a".to_owned()], false).await.unwrap_err();
+    let redis_ok_guard = redis::exec(&service, "missing", "live#1", 0, "GET".to_owned(), vec!["a".to_owned()], false).await.unwrap_err();
     assert!(redis_ok_guard.message().contains("还没有打开"), "{redis_ok_guard}");
 
     let mongo_bad = crate::application::mongo::replace_document(&service, "missing", "订单", "customers", "1", "{\"status\": paid}").await.unwrap_err();
@@ -1246,7 +1246,7 @@ async fn read_only_redis_and_mongo_writes_are_blocked_before_the_session() {
     // Redis 的类型化写入口：连接没打开时照旧给「还没有打开」，不再往后发命令；
     // 连接打开后由守卫拦下（白名单之外的命令含认不出的命令一律拦截，见下一条纯判定测试）。
     for refused in [
-        redis::exec(&service, "cache", 0, "SET".to_owned(), vec!["user:1".to_owned(), "x".to_owned()], true).await.unwrap_err(),
+        redis::exec(&service, "cache", "live#1", 0, "SET".to_owned(), vec!["user:1".to_owned(), "x".to_owned()], true).await.unwrap_err(),
         redis::mutate(&service, "cache", 0, RedisMutation::SetString { key: "user:1".to_owned(), value: "x".to_owned() }, true).await.unwrap_err(),
         redis::set_ttl(&service, "cache", 0, "user:1".to_owned(), Some(60), true).await.unwrap_err(),
         redis::delete_keys(&service, "cache", 0, vec!["user:1".to_owned()], true).await.unwrap_err(),
@@ -1257,7 +1257,7 @@ async fn read_only_redis_and_mongo_writes_are_blocked_before_the_session() {
     ] {
         assert!(refused.message().contains("还没有打开"), "{refused}");
     }
-    let get = redis::exec(&service, "cache", 0, "GET".to_owned(), vec!["user:1".to_owned()], false).await.unwrap_err();
+    let get = redis::exec(&service, "cache", "live#1", 0, "GET".to_owned(), vec!["user:1".to_owned()], false).await.unwrap_err();
     assert!(get.message().contains("还没有打开"), "只读命令不在拦截范围：{get}");
 
     // MongoDB：连接没打开之前就由守卫拦下，原因写明连接为只读。
@@ -1266,7 +1266,7 @@ async fn read_only_redis_and_mongo_writes_are_blocked_before_the_session() {
     read_only(crate::application::mongo::delete_document(&service, "docs", "shop", "customers", "\"65f2c1e4a1b2c3d4e5f60718\"", true).await.unwrap_err().to_string());
 
     // 没开只读的连接行为不变。
-    let writable = redis::exec(&service, "open-cache", 0, "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], true).await.unwrap_err();
+    let writable = redis::exec(&service, "open-cache", "live#1", 0, "SET".to_owned(), vec!["a".to_owned(), "b".to_owned()], true).await.unwrap_err();
     assert!(writable.message().contains("还没有打开"), "{writable}");
     let _ = std::fs::remove_dir_all(&dir);
 }

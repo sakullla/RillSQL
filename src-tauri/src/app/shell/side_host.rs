@@ -319,6 +319,7 @@ impl SideHost {
         // 键浏览器里双击、回车或菜单「在新标签中固定打开」留下的请求：在这里取走并新建固定的 Redis 标签。
         cx.observe(&redis, |this, redis, cx| {
             this.drain_redis_open_requests(&redis, cx);
+            this.drain_redis_leave(&redis, cx);
             cx.notify();
         })
         .detach();

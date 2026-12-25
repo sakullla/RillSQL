@@ -174,7 +174,7 @@ fn console_tokens(line: &str) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RespReply {
-    /// status | int | bulk | array | nil
+    /// status | int | bulk | array | nil | error（只出现在 EXEC 的逐条结果里）
     pub kind: &'static str,
     pub text: Option<String>,
     pub int: Option<i64>,
@@ -219,6 +219,12 @@ pub fn classify_reply(value: &redis::Value) -> RespReply {
                     .flat_map(|(field, value)| [classify_reply(field), classify_reply(value)])
                     .collect(),
             ),
+        },
+        redis::Value::ServerError(err) => RespReply {
+            kind: "error",
+            text: Some(format!("(error) {} {}", err.code(), err.details().unwrap_or_default()).trim_end().to_owned()),
+            int: None,
+            items: None,
         },
         other => RespReply {
             kind: "bulk",
@@ -300,6 +306,18 @@ pub async fn run_command(
     for arg in &args {
         cmd.arg(arg);
     }
+    if command.eq_ignore_ascii_case("EXEC") {
+        return Ok(classify_reply(&exec_reply(conn, &cmd).await?));
+    }
     let value: redis::Value = cmd.query_async(conn).await?;
     Ok(classify_reply(&value))
+}
+
+/// EXEC 的回复逐条对应排队的命令：其中一条报错时别的已经执行，不能把整个回复当成失败。
+pub async fn exec_reply(conn: &mut super::conn::RedisConn, cmd: &redis::Cmd) -> Result<redis::Value, redis::RedisError> {
+    use redis::aio::ConnectionLike as _;
+    match conn.req_packed_command(cmd).await? {
+        redis::Value::ServerError(err) => Err(err.into()),
+        value => Ok(value),
+    }
 }

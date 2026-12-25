@@ -361,6 +361,15 @@ impl ConnectionPage {
         Ok(())
     }
 
+    /// 正在编辑的改动保存后要重新连接时，返回那条连接的 id。只改名称、环境标签不算。
+    pub fn relinked(&self) -> Option<String> {
+        let draft = self.editor.as_ref()?;
+        let id = draft.id.clone()?;
+        let saved = &self.rows.iter().find(|row| row.saved.id == id)?.saved;
+        let next = crate::connections::model::normalize(draft, id.clone()).ok()?;
+        (!saved.same_link(&next) || secret_input(&self.secrets).changes_link()).then_some(id)
+    }
+
     pub fn validate(&self) -> Vec<FieldIssue> {
         let Some(draft) = &self.editor else { return Vec::new() };
         validate_draft(draft)

@@ -78,7 +78,9 @@ pub struct MongoPane {
     /// 已经确认的写入：进行中的那一次，以及结果未知、还没核对的那一次。
     runs: Runs,
     /// 用户为核对未知结果发起的重新读取。
-    verify_reload: bool,
+    verifying: bool,
+    /// 最近一次写入的连接、库和集合：结果未知时回到那里核对。
+    written: Option<(String, String, String)>,
     locale: Locale,
     connection_id: String,
     connection_name: String,
@@ -149,7 +151,8 @@ impl MongoPane {
             item: String::new(),
             opened: String::new(),
             runs: Runs::default(),
-            verify_reload: false,
+            verifying: false,
+            written: None,
             locale: Locale::ZhCn,
             connection_id: String::new(),
             connection_name: String::new(),
@@ -516,8 +519,33 @@ impl MongoPane {
         }
     }
 
+    /// 回到结果未知的那次写入所在的集合再读；读到之后才解除限制。
+    pub(crate) fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.runs.unverified().map(|run| run.target.clone()) else { return };
+        let Some((_, database, collection)) = self.written.clone().filter(|(connection, ..)| *connection == self.connection_id) else {
+            self.show_error(i18n::fill(&self.text("writes.elsewhere"), &[("target", &target)]));
+            return;
+        };
+        // 带着筛选或停在后面的页，看不到那次写入的结果。
+        self.clear_confirm();
+        self.filter_input.clear();
+        self.applied_filter.clear();
+        self.skip = 0;
+        self.collection = collection;
+        if self.database == database {
+            self.load_page(AfterFind::Stay, cx);
+        } else {
+            self.database = database;
+            self.collections.clear();
+            self.documents.clear();
+            self.load_collections(cx);
+        }
+        self.verifying = self.busy;
+    }
+
     pub fn open_spec(&mut self, spec: &str, cx: &mut Context<Self>) {
         self.reset_target_state();
+        self.verifying = false;
         let Some((id, name, database, collection)) = parse_spec(spec) else {
             self.show_error(self.text("mongo.tab.needConnection"));
             cx.notify();
@@ -590,8 +618,7 @@ impl MongoPane {
         } else if let Some(index) = id.strip_prefix("mongo-delete:") {
             self.ask_delete(index);
         } else if id == "mongo-outcome-refresh" {
-            self.load_page(AfterFind::Stay, cx);
-            self.verify_reload = self.busy;
+            self.reload_to_verify(cx);
         } else if id == "mongo-outcome-verified" {
             self.verified();
         } else if id == "mongo-confirm" {
@@ -698,7 +725,10 @@ impl MongoPane {
                     self.load_page(AfterFind::Stay, cx);
                 }
             }
-            Err(message) => self.show_error_as("mongo.tab.listCollectionsFailed", message),
+            Err(message) => {
+                self.verifying = false;
+                self.show_error_as("mongo.tab.listCollectionsFailed", message);
+            }
         }
     }
 
@@ -734,7 +764,9 @@ impl MongoPane {
     }
 
     fn finish_find(&mut self, result: Result<DocumentsPage, String>, _: &mut Context<Self>) {
-        let verifying = std::mem::take(&mut self.verify_reload);
+        // 读的正是那次写入所在的集合，才算核对过。
+        let verifying = std::mem::take(&mut self.verifying)
+            && self.written.as_ref().is_some_and(|(connection, database, collection)| (connection, database, collection) == (&self.connection_id, &self.database, &self.collection));
         match result {
             Ok(page) => {
                 if verifying {
@@ -1009,6 +1041,8 @@ impl MongoPane {
         let generation = self.begin(false);
         let name = if self.connection_name.trim().is_empty() { &self.connection_id } else { &self.connection_name };
         let target = format!("{name} / {}.{}", self.database, self.collection);
+        self.written = Some((self.connection_id.clone(), self.database.clone(), self.collection.clone()));
+        self.verifying = false;
         let (id, gate) = self.runs.begin(&self.item, target, vec![statement]);
         let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
