@@ -198,6 +198,22 @@ pub async fn find_documents(
     })
 }
 
+/// 数一数排在前面的有几篇，最多等这么久：集合很大时宁可不定位，也不让保存显得卡住。
+const RANK_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 文档按 [`find_documents`] 的顺序排第几（从 0 起）；不满足过滤条件时为空。
+/// _id 可以混用类型，比较放在 $expr 里做，与排序用同一套跨类型次序。
+pub async fn document_rank(client: &mongodb::Client, database: &str, collection: &str, filter: Document, id: Bson) -> mongodb::error::Result<Option<u64>> {
+    use mongodb::bson::doc;
+    let handle = client.database(database).collection::<Document>(collection);
+    let listed = handle.count_documents(doc! { "$and": [filter.clone(), id_filter(id.clone())] }).max_time(RANK_LIMIT).await?;
+    if listed == 0 {
+        return Ok(None);
+    }
+    let before = doc! { "$expr": { "$lt": ["$_id", { "$literal": id }] } };
+    handle.count_documents(doc! { "$and": [filter, before] }).max_time(RANK_LIMIT).await.map(Some)
+}
+
 /// 读单个文档（按 _id），返回整档 relaxed JSON 文本；None = 文档不存在。
 pub async fn read_document(
     client: &mongodb::Client,

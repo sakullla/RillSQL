@@ -157,16 +157,19 @@ impl RedisPane {
         })];
         if key == ENTRY_TABLE {
             let inner = table.read(cx).table().clone();
-            subscriptions.push(cx.subscribe(&inner, |this, _, event: &TableEvent, cx| {
+            subscriptions.push(cx.subscribe(&inner, |this, table, event: &TableEvent, cx| {
                 let row = match event {
                     TableEvent::SelectCell(row, _) | TableEvent::SelectRow(row) => *row,
                     _ => return,
                 };
                 if let Some(index) = this.entry_rows.get(row).copied() {
-                    if this.entry_focus != Some(index) {
-                        this.entry_focus = Some(index);
-                        cx.notify();
+                    if this.entry_focus != Some(index) && !this.focus_entry(index, cx) {
+                        // 先问要不要保存：表里的选中退回正在改的那一条。
+                        if let Some(row) = this.entry_focus.and_then(|focus| this.entry_rows.iter().position(|item| *item == focus)) {
+                            table.update(cx, |table, cx| table.set_selected_row(row, cx));
+                        }
                     }
+                    cx.notify();
                 }
             }));
         }
@@ -194,7 +197,9 @@ impl RedisPane {
         match key {
             ENTRY_TABLE => {
                 let Some(index) = self.entry_rows.get(row).copied() else { return };
-                self.entry_focus = Some(index);
+                if self.entry_focus != Some(index) && !self.focus_entry(index, cx) {
+                    return;
+                }
                 let id = match self.detail.as_deref().map(|detail| &detail.value) {
                     Some(RedisValue::Hash { .. }) => format!("redis-hash-edit:{index}"),
                     Some(RedisValue::List { .. }) => format!("redis-list-edit:{index}"),

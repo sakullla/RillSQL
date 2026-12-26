@@ -688,6 +688,7 @@ fn staged_receipt(steps: Vec<(&str, StepStatus, &str)>) -> crate::ddl::Receipt {
             .collect(),
         target: String::new(),
         rebuild: false,
+        ..Default::default()
     }
 }
 

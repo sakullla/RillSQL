@@ -465,6 +465,11 @@ pub trait DdlDialect: Sync {
         false
     }
 
+    /// 就地替换视图用的动词。CREATE OR REPLACE 之外的写法（SQL Server 的 ALTER）由方言给出。
+    fn replace_view_verb(&self) -> &'static str {
+        "CREATE OR REPLACE"
+    }
+
     /// 视图语句头 CREATE 与 VIEW 之间、通用写法（OR REPLACE、TEMP、RECURSIVE）之外的修饰：从 `index` 读一个。
     /// 不认识或写法不对返回 None（整段定义按不能安全替换处理）。
     fn view_modifier(&self, _tokens: &[Tok], _index: usize) -> Option<ViewModifier> {

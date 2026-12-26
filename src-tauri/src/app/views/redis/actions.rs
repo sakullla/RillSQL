@@ -108,8 +108,10 @@ impl RedisPane {
             self.diag.big_memory = !self.diag.big_memory;
         } else if let Some(index) = id.strip_prefix("redis-big-open:") {
             if let Some(item) = index.parse::<usize>().ok().and_then(|index| self.diag.big.get(index)).cloned() {
-                self.page = Page::Keys;
-                self.select_key(item.key, cx);
+                if item.key == self.selected || !self.leave_first(LeaveTo::Key(item.key.clone()), cx) {
+                    self.page = Page::Keys;
+                    self.select_key(item.key, cx);
+                }
             }
         } else if id == "redis-sub-start" {
             self.start_subscribe(cx);
@@ -775,7 +777,7 @@ impl RedisPane {
             self.show_error(self.text("redis.tab.needKey"));
             return;
         }
-        if self.reading && self.detail_key != self.selected {
+        if self.detail_key != self.selected {
             self.show_error(self.text("redis.value.reading"));
             return;
         }

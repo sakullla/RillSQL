@@ -2494,6 +2494,7 @@ fn partial_receipt(target: &str, steps: Vec<(&str, crate::ddl::StepStatus, &str)
             .collect(),
         target: target.to_owned(),
         rebuild: false,
+        ..Default::default()
     }
 }
 
@@ -2504,6 +2505,7 @@ fn blocked_receipt(target: &str, reasons: &[&str]) -> crate::ddl::Receipt {
         steps: Vec::new(),
         target: target.to_owned(),
         rebuild: false,
+        ..Default::default()
     }
 }
 

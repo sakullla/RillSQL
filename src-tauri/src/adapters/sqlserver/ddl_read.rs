@@ -392,6 +392,7 @@ pub(super) async fn load_sqlserver(client: &TdsHandle, database: &str, schema: &
                 snapshot.definition_error = Some(message);
             }
         }
+        snapshot.view_obstacles = tds_view_obstacles(client, schema, table).await?;
     } else {
         snapshot.table_sql = format!("-- {}.{table}", schema);
     }
@@ -431,6 +432,15 @@ async fn tds_view_definition(client: &TdsHandle, schema: &str, table: &str) -> R
     Ok(text)
 }
 
+/// ALTER VIEW 保不住的东西：视图上的索引会一起删掉，创建时关掉的 SET 选项会按现在的会话重记。
+async fn tds_view_obstacles(client: &TdsHandle, schema: &str, table: &str) -> Result<Vec<String>, String> {
+    let object = format!("OBJECT_ID(QUOTENAME(N'{}') + N'.' + QUOTENAME(N'{}'))", tds_escape(schema), tds_escape(table));
+    let sql = format!(
+        "SELECT N'INDEX ' + name FROM sys.indexes WHERE object_id = {object} AND index_id > 0 AND name IS NOT NULL UNION ALL SELECT N'QUOTED_IDENTIFIER OFF' FROM sys.sql_modules WHERE object_id = {object} AND uses_quoted_identifier = 0 UNION ALL SELECT N'ANSI_NULLS OFF' FROM sys.sql_modules WHERE object_id = {object} AND uses_ansi_nulls = 0"
+    );
+    Ok(tds_strings(client, &sql).await?.into_iter().filter_map(|row| row.into_iter().next()).collect())
+}
+
 /// T-SQL 的引用动作描述（CASCADE / NO_ACTION / SET_NULL / SET_DEFAULT）映射回统一文案。
 fn tsql_fk_action(value: &str) -> String {
     let normalized = value.to_ascii_uppercase().replace('_', " ");
@@ -450,8 +460,13 @@ pub(in crate::adapters) async fn run_steps(client: &std::sync::Arc<tokio::sync::
             results.push(receipt(step, StepStatus::Skipped, "前面的语句没有成功，这条没有执行。"));
             continue;
         }
-        match locked.execute(step.sql.clone(), &[]).await {
-            Ok(_) => results.push(receipt(step, StepStatus::Ok, "")),
+        // 整条作为一批直接发送：参数化执行会在前面加内容，CREATE / ALTER VIEW 要求独占一批，会被服务器拒绝。
+        let sent = match locked.simple_query(step.sql.clone()).await {
+            Ok(stream) => stream.into_results().await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        match sent {
+            Ok(()) => results.push(receipt(step, StepStatus::Ok, "")),
             Err(tiberius::error::Error::Server(err)) => {
                 stop = true;
                 results.push(receipt(step, StepStatus::Failed, &crate::error_text::chain(&err)));

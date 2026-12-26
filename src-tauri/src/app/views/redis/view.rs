@@ -238,7 +238,9 @@ impl Render for RedisPane {
         let show_keys = self.keys_visible(viewport_w);
         let keys_page = self.page == Page::Keys;
         let fallback = self.key_focus.clone();
-        self.dialog_return.track(self.new_open || self.confirm.is_some(), fallback.as_ref(), window, cx);
+        // 确认框可能盖在新建键弹窗上：先关的先还，最后停在最外面那层打开之前的位置。
+        let confirm_focus = self.confirm_dialog_focus.track(self.confirm.is_some() || self.leaving.is_some(), fallback.as_ref(), window, cx);
+        let new_focus = self.new_dialog_focus.track(self.new_open, fallback.as_ref(), window, cx);
         let top_bar = self.render_top_bar(&p, &m, &entity);
         let diag_page = if keys_page { None } else { Some(stack_frame(|| self.render_diag_page(&p, &m, &entity, window, cx))) };
 
@@ -257,9 +259,10 @@ impl Render for RedisPane {
         };
         let transaction = self.render_transaction(&p, &m, &entity);
         let command_error = self.render_command_error(&p, &m, &entity);
-        let new_layer = if self.new_open { Some(stack_frame(|| self.render_new_key_dialog(&p, &m, &entity, window, cx))) } else { None };
-        let mono = cx.theme().mono_font_family.clone();
-        let confirm_layer = if self.confirm.is_some() { Some(stack_frame(|| self.render_confirm_dialog(&p, &m, &entity, mono, window, cx))) } else { None };
+        let new_layer = if self.new_open { Some(stack_frame(|| self.render_new_key_dialog(&new_focus, &p, &m, &entity, window, cx))) } else { None };
+        let confirm_layer = if self.leaving.is_some() {
+            Some(stack_frame(|| self.render_leaving(&confirm_focus, &p, &entity)))
+        } else if self.confirm.is_some() { Some(stack_frame(|| self.render_confirm_dialog(&confirm_focus, &p, &m, &entity, window, cx))) } else { None };
         let menu_layer = self.render_context_menu(&p, &entity);
 
         if let Some(field) = self.focus_request.take() {
@@ -433,6 +436,9 @@ impl RedisPane {
                 self.complete_open = false;
                 self.db_picker_open = false;
                 self.type_picker_open = false;
+                true
+            } else if self.leaving.is_some() {
+                self.command("redis-leave-stay", cx);
                 true
             } else if self.confirm.is_some() {
                 self.command("redis-cancel", cx);
@@ -2403,7 +2409,7 @@ impl RedisPane {
                 .into_any_element();
         };
         let read_only = target.is_none();
-        let tag = content_tag(&self.selected, idx, &raw);
+        let tag = content_tag(&self.detail_key, idx, &raw);
         let viewer = self.ensure_entry_viewer(&tag, &label, &raw, target, window, cx);
         // 只读条目（Set 成员、ZSet 成员、Stream 消息）：查看器上方一条统一的只读提示，不让人以为能直接改。
         let notice = read_only.then(|| {
@@ -2442,7 +2448,8 @@ impl RedisPane {
                         }
                         let value = value.clone();
                         let original = viewer.read(cx).source().to_owned();
-                        let key = this.selected.clone();
+                        // 写回的是正在显示的那个键。
+                        let key = this.detail_key.clone();
                         let json = this.detail.as_deref().is_some_and(|detail| matches!(detail.value, RedisValue::Json { .. }));
                         let (mutation, probe) = if json {
                             (RedisMutation::JsonSet { key: key.clone(), value }, keys::ValueProbe::Json { key })
@@ -2509,7 +2516,7 @@ impl RedisPane {
                         return;
                     }
                     let FormatViewerEvent::Commit(value) = event else { return };
-                    let key = this.selected.clone();
+                    let key = this.detail_key.clone();
                     let original = viewer.read(cx).source().to_owned();
                     let (mutation, probe) = match this.entry_target.clone() {
                         Some(EntryTarget::Hash(field)) => (
@@ -2526,7 +2533,13 @@ impl RedisPane {
                 self.entry_viewer_sub = Some(sub);
             }
             Some(viewer) => {
-                if self.entry_viewer_tag != tag || self.entry_target != target {
+                // 同一条重读回来的值变了，而这里有没保存的草稿：草稿留着，保存时的核对会说明值已被改过。
+                let same_entry = target.is_some() && self.entry_target == target && self.entry_viewer_key == self.detail_key;
+                let keeps_draft = same_entry && {
+                    let current = viewer.read(cx);
+                    current.dirty() && current.draft() != text
+                };
+                if !keeps_draft && (self.entry_viewer_tag != tag || self.entry_target != target) {
                     viewer.update(cx, |viewer, cx| {
                         viewer.set_content(spec, window, cx);
                         viewer.set_title(title, cx);
@@ -2536,6 +2549,7 @@ impl RedisPane {
             }
         }
         self.entry_viewer_tag = tag.to_owned();
+        self.entry_viewer_key = self.detail_key.clone();
         self.entry_target = target;
         self.entry_viewer.clone().expect("entry viewer")
     }
@@ -2950,7 +2964,8 @@ impl RedisPane {
 
     // ------------------------------------------------------------------ 对话框
 
-    fn render_confirm_dialog(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, mono: SharedString, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_confirm_dialog(&mut self, trap: &gpui_kit::FocusHandle, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
         let destructive = self.confirm_destructive();
         let write_only = matches!(self.confirm, Some(Confirm::Mutation { .. }) | Some(Confirm::Ttl { .. }) | Some(Confirm::Batch { .. }));
         let ready = self.confirm_ready();
@@ -2984,12 +2999,11 @@ impl RedisPane {
             (IconName::ShieldCheck, p.accent_text, p.accent_soft)
         };
         let title = if destructive { self.text("redis.confirm.dangerTitle") } else { self.text("redis.confirm.title") };
-        let trap = self.confirm_dialog_focus.get_or_insert_with(|| cx.focus_handle()).clone();
         // 危险确认用 AlertDialog：读屏先读警示；卡片外壳与其它确认框一致。
         let card = kit::modal_surface("redis-confirm-dialog", SharedString::from(self.confirm_prompt.clone()), kit::ModalWidth::CONFIRM, p)
             .test_support()
             .role(gpui_kit::Role::AlertDialog)
-            .focus_trap("redis-confirm-dialog", &trap)
+            .focus_trap("redis-confirm-dialog", trap)
             .p(px(m.card_pad() + Space::XS))
             .gap(px(Space::LG))
             .child(
@@ -3065,7 +3079,7 @@ impl RedisPane {
             .into_any_element()
     }
 
-    fn render_new_key_dialog(&mut self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_new_key_dialog(&mut self, trap: &gpui_kit::FocusHandle, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ttl_hint = self.text("redis.ttl.hint");
         let key = self.redis_input(Field::NewKey, "redis-new-name", "redis.key.name", "user:1", window, cx);
         let ttl = self.redis_input(Field::NewTtl, "redis-new-ttl", "redis.tab.ttlLabel", &ttl_hint, window, cx);
@@ -3125,7 +3139,6 @@ impl RedisPane {
         }
         form = form.child(kit::form_row(value_label.clone(), kit::text_input("redis-new-value", &value, value_label), p)).children(error);
 
-        let trap = self.new_dialog_focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let card = kit::modal_surface(
             "redis-new-dialog",
             SharedString::from(self.text("redis.action.newKey")),
@@ -3133,7 +3146,7 @@ impl RedisPane {
             p,
         )
         .test_support()
-        .focus_trap("redis-new-dialog", &trap)
+        .focus_trap("redis-new-dialog", trap)
         .overflow_hidden()
         .child(
             div()

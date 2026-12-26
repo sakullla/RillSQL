@@ -14,6 +14,7 @@ pub(crate) mod grid_read;
 pub(in crate::adapters) mod literal;
 pub(in crate::adapters) mod object_ddl;
 pub(in crate::adapters) mod object_read;
+mod object_rebuild;
 mod plan;
 pub(in crate::adapters) mod profile;
 mod routine_definition;
@@ -25,6 +26,8 @@ pub(crate) mod table_read;
 mod index_live_tests;
 #[cfg(test)]
 mod object_live_tests;
+#[cfg(test)]
+mod routine_replace_live_tests;
 #[cfg(test)]
 mod table_live_tests;
 pub(in crate::adapters) mod syntax;

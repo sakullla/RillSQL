@@ -1245,6 +1245,7 @@ impl Workbench {
 
     /// 标签管理对话框：每个标签一行（色块预览、使用数、改、删）；新建/编辑就地展开。
     pub(super) fn tag_manager_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let trap = self.tags_focus.track(self.model.tag_manager.is_some(), None, window, cx);
         let Some(manager) = self.model.tag_manager.clone() else {
             self.tag_label_focused = false;
             return None;
@@ -1443,7 +1444,7 @@ impl Workbench {
                 .items_center()
                 .justify_center()
                 .p(px(Space::XL))
-                .child(card)
+                .child(kit::modal_focus_trap(card, "tag-manager", &trap))
                 .into_any_element(),
         )
     }

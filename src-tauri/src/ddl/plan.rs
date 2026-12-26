@@ -204,9 +204,12 @@ fn create_comment_steps(snapshot: &Snapshot, name: &str, columns: &[ColumnDraft]
 
 const NO_COLUMN_CHANGE: &str = "没有字段变更。";
 
+/// 视图和库级对象的定义没有改动。
+const NO_DEFINITION_CHANGE: [&str; 2] = ["定义没有改动，没有发送。", "定义没有改动，没有生成语句。"];
+
 /// 预览拦下的原因只是“草稿和现状一样”：界面据此用说明而不是错误的口吻。
 pub(crate) fn is_no_change(text: &str) -> bool {
-    text == NO_COLUMN_CHANGE
+    text == NO_COLUMN_CHANGE || NO_DEFINITION_CHANGE.contains(&text)
 }
 
 fn plan_alter(snapshot: &Snapshot, table: &str, drafts: &[ColumnDraft]) -> Plan {
@@ -1660,6 +1663,10 @@ fn plan_replace_view(snapshot: &Snapshot, table: &str, definition: &str) -> Plan
     if !blocked.is_empty() {
         return finish(snapshot.engine, false, target, blocked, Vec::new(), Vec::new());
     }
+    if snapshot.table_sql.trim() != definition.trim() && !snapshot.view_obstacles.is_empty() {
+        let text = format!("替换这个视图会丢掉 {}，因此不发送。", snapshot.view_obstacles.join("、"));
+        return finish(snapshot.engine, false, target, vec![text], Vec::new(), Vec::new());
+    }
     if snapshot.table_sql.trim() == definition.trim() {
         return finish(
             snapshot.engine,
@@ -1719,11 +1726,9 @@ fn plan_replace_view(snapshot: &Snapshot, table: &str, definition: &str) -> Plan
     }];
     let in_place = ddl_of(snapshot.engine).is_some_and(|dialect| dialect.replaces_view_in_place());
     let steps = if in_place {
-        let sql = if let Some(sql) = bound {
-            ensure_semicolon(&ensure_or_replace(&sql))
-        } else {
-            format!("CREATE OR REPLACE VIEW {qualified} AS\n{};", statement.trim().trim_end_matches(';').trim())
-        };
+        let verb = ddl_of(snapshot.engine).map_or("CREATE OR REPLACE", |dialect| dialect.replace_view_verb());
+        let sql = bound.unwrap_or_else(|| view_around_query(snapshot, table, statement, &qualified));
+        let sql = ensure_semicolon(&with_view_verb(&sql, verb));
         vec![Step { label: format!("替换视图 {table}"), sql }]
     } else {
         // 不能就地替换的方言先删后建。
@@ -1869,7 +1874,7 @@ fn parse_view_head(engine: Engine, sql: &str) -> Option<ViewHead> {
         }
         if word_is(token, "or") {
             index += 1;
-            if !tokens.get(index).is_some_and(|item| word_is(item, "replace")) {
+            if !tokens.get(index).is_some_and(|item| word_is(item, "replace") || (dialect.replace_view_verb() == "ALTER" && word_is(item, "alter"))) {
                 return None;
             }
             index += 1;
@@ -2077,16 +2082,53 @@ fn ensure_semicolon(sql: &str) -> String {
     }
 }
 
-fn ensure_or_replace(sql: &str) -> String {
+/// 语句开头的 CREATE [OR REPLACE | OR ALTER] 换成方言就地替换的动词。
+fn with_view_verb(sql: &str, verb: &str) -> String {
     let trimmed = sql.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("create or replace") {
+    let tokens = tokenize_sql(trimmed);
+    if !tokens.first().is_some_and(|token| word_is(token, "create")) {
         return trimmed.to_owned();
     }
-    if lower.starts_with("create") {
-        return format!("CREATE OR REPLACE{}", &trimmed[6..]);
+    let replacing = tokens.get(1).is_some_and(|token| word_is(token, "or")) && tokens.get(2).is_some_and(|token| word_is(token, "replace") || word_is(token, "alter"));
+    let head = if replacing { &tokens[2] } else { &tokens[0] };
+    format!("{verb}{}", &trimmed[head.end..])
+}
+
+/// 用户只写了一条查询：套上现有视图的语句头与检查选项，算法、定义者、安全选项和列名都不丢。
+fn view_around_query(snapshot: &Snapshot, table: &str, query: &str, qualified: &str) -> String {
+    let query = query.trim().trim_end_matches(';').trim();
+    let plain = format!("CREATE VIEW {qualified} AS\n{query}");
+    let statements = view_statements(&snapshot.table_sql);
+    let [current] = statements.as_slice() else { return plain };
+    let ViewHead::Plain(view) = classify_view_statement(snapshot.engine, current) else { return plain };
+    if !targets_current_view(snapshot, table, &view) {
+        return plain;
     }
-    trimmed.to_owned()
+    let bound = bind_view_name(current, &view, qualified);
+    let name_end = view.start + qualified.len();
+    let tokens = tokenize_sql(&bound);
+    let mut depth = 0i32;
+    let mut head_end = None;
+    for token in tokens.iter().filter(|token| token.start >= name_end) {
+        if symbol_is(token, '(') {
+            depth += 1;
+        } else if symbol_is(token, ')') {
+            depth -= 1;
+        } else if depth == 0 && word_is(token, "as") {
+            head_end = Some(token.end);
+            break;
+        }
+    }
+    let Some(head_end) = head_end else { return plain };
+    let mut out = format!("{}\n{query}", &bound[..head_end]);
+    let ends_checked = |tokens: &[Tok]| matches!(tokens, [.., check, option] if word_is(check, "check") && word_is(option, "option"));
+    if ends_checked(&tokens) && !ends_checked(&tokenize_sql(query)) {
+        if let Some(with) = tokens.iter().rev().take(4).find(|token| word_is(token, "with")) {
+            out.push('\n');
+            out.push_str(&bound[with.start..]);
+        }
+    }
+    out
 }
 
 fn guard_table(snapshot: &Snapshot, table: &str) -> Option<String> {
@@ -2149,6 +2191,8 @@ pub(crate) fn finish(engine: Engine, rebuild: bool, target: String, blocked: Vec
         rule: rule_text(engine, rebuild && !blocked_now),
         rebuild: rebuild && !blocked_now,
         target,
+        original: String::new(),
+        restore: Vec::new(),
     }
 }
 

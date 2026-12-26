@@ -360,7 +360,7 @@ fn assert_quiet(cx: &mut TestAppContext, view: &gpui_kit::Entity<MongoPane>) {
     assert!(error.is_empty(), "{error} / {note}");
 }
 
-fn pump(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<MongoPane>, mut ready: impl FnMut(&MongoPane) -> bool) -> bool {
+pub(super) fn pump(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<MongoPane>, mut ready: impl FnMut(&MongoPane) -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let done = cx.update(|app| ready(view.read(app)));
@@ -400,7 +400,7 @@ fn status_label(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) -> S
     .unwrap_or_default()
 }
 
-fn open_pane(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<MongoPane>) {
+pub(super) fn open_pane(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<MongoPane>) {
     cx.update(gpui_kit::init);
     cx.update(|cx| {
         let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1400.), px(12000.)) };
@@ -428,7 +428,7 @@ fn open_workbench(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_
     })
 }
 
-async fn open_mongo(services: Arc<AppServices>, id: &str) -> Result<(), String> {
+pub(super) async fn open_mongo(services: Arc<AppServices>, id: &str) -> Result<(), String> {
     let mut draft = ConnectionDraft::blank(Engine::Mongodb);
     draft.id = Some(id.to_owned());
     draft.name = "夹具 MongoDB".into();
@@ -446,7 +446,7 @@ async fn open_mongo(services: Arc<AppServices>, id: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn fixture_unreachable(err: &str) -> bool {
+pub(super) fn fixture_unreachable(err: &str) -> bool {
     let text = err.to_ascii_lowercase();
     err.contains("没有打开会话")
         || err.contains("会话没有建立")
@@ -456,7 +456,7 @@ fn fixture_unreachable(err: &str) -> bool {
         || text.contains("os error 10061")
 }
 
-fn block<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> T {
+pub(super) fn block<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::app::views::grid::runtime_for_views().spawn(async move {
         let _ = tx.send(work.await);

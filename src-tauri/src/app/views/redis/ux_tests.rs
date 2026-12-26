@@ -14,15 +14,15 @@ fn services(name: &str) -> (Arc<AppServices>, std::path::PathBuf) {
     (services, dir)
 }
 
-fn key(name: &str, key_type: &str) -> RedisKeyInfo {
+pub(super) fn key(name: &str, key_type: &str) -> RedisKeyInfo {
     RedisKeyInfo { name: name.into(), key_type: key_type.into(), ttl_ms: Some(-1) }
 }
 
-fn string_detail(text: &str) -> RedisKeyDetail {
+pub(super) fn string_detail(text: &str) -> RedisKeyDetail {
     RedisKeyDetail { key_type: "string".into(), ttl_ms: Some(-1), value: RedisValue::String { text: text.into() }, total: Some(text.len() as u64), next: None, memory: None, encoding: None }
 }
 
-fn hash_detail(pairs: &[(&str, &str)]) -> RedisKeyDetail {
+pub(super) fn hash_detail(pairs: &[(&str, &str)]) -> RedisKeyDetail {
     RedisKeyDetail {
         key_type: "hash".into(),
         ttl_ms: Some(-1),
@@ -34,7 +34,7 @@ fn hash_detail(pairs: &[(&str, &str)]) -> RedisKeyDetail {
     }
 }
 
-fn open(cx: &mut gpui_kit::TestAppContext, width: f32, setup: impl FnOnce(&mut RedisPane) + 'static) -> (gpui_kit::AnyWindowHandle, Entity<RedisPane>, std::path::PathBuf) {
+pub(super) fn open(cx: &mut gpui_kit::TestAppContext, width: f32, setup: impl FnOnce(&mut RedisPane) + 'static) -> (gpui_kit::AnyWindowHandle, Entity<RedisPane>, std::path::PathBuf) {
     let (services, dir) = services("render");
     cx.update(gpui_kit::init);
     let (window, view) = cx.update(|cx| {
@@ -1261,7 +1261,11 @@ fn narrow_top_tabs_scroll_and_new_key_dialog_uses_modal_surface(cx: &mut gpui_ki
         assert!(window.try_find("redis-create").is_some(), "新建键页脚提交按钮可见");
     })
     .unwrap();
-    assert!(cx.update(|cx| view.read(cx).new_dialog_focus.is_some()), "新建键弹窗绑定了 focus_trap 句柄");
+    cx.update_window(window, |_, window, cx| {
+        let inside = view.update(cx, |pane, cx| pane.new_dialog_focus.track(true, None, window, cx));
+        assert!(inside.contains_focused(window, cx), "新建键弹窗打开后键盘在弹窗里");
+    })
+    .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -106,6 +106,11 @@ pub struct Workbench {
     pub(super) modal_focus: FocusHandle,
     /// 通用模态确认/密码层的焦点陷阱容器句柄（一次只开一层）。
     pub(super) dialog_focus: FocusHandle,
+    /// 外壳的确认层开着时记下打开前的焦点；`None` 表示没有开着的层。
+    pub(super) dialog_from: Option<Option<FocusHandle>>,
+    /// 标签管理与导入导出各有自己的容器：它们上面还会再叠确认层。
+    pub(super) tags_focus: crate::ui::kit::DialogFocus,
+    pub(super) exchange_focus: crate::ui::kit::DialogFocus,
     /// 模态里每个可交互控件的焦点句柄，按渲染 id 存取。
     pub(super) modal_controls: std::collections::HashMap<String, FocusHandle>,
     /// 这一帧登记过的控件动作：鼠标点击与回车激活读同一份。
@@ -426,6 +431,9 @@ impl Workbench {
             conn_sidebar_focus: cx.focus_handle().tab_stop(true),
             modal_focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
+            dialog_from: None,
+            tags_focus: crate::ui::kit::DialogFocus::default(),
+            exchange_focus: crate::ui::kit::DialogFocus::default(),
             modal_controls: std::collections::HashMap::new(),
             modal_actions: std::collections::HashMap::new(),
             close_hooked: false,

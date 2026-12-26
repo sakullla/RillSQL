@@ -721,6 +721,8 @@ pub struct GridPane {
     focus_preview: bool,
     /// “展开多行编辑”的大尺寸编辑弹窗：以行内输入的当前文本打开，确认后走与 Enter 同一条暂存路径。
     expand: Option<ExpandEditor>,
+    /// 展开编辑弹窗的焦点容器：Tab 只在里面走。
+    expand_focus: FocusHandle,
     /// 表格自己改了选择（单击别的格子）而正在编辑：绘制前先把编辑写进暂存。
     pending_settle: bool,
     /// 正在编辑的格子在窗口里的位置（上、下边缘）与窗口高度：编辑面板据此下挂或上翻。
@@ -1078,6 +1080,7 @@ impl GridPane {
             verify_refresh: false,
             prod_enter: false,
             preview_focus: cx.focus_handle(),
+            expand_focus: cx.focus_handle(),
             focus_preview: false,
             expand: None,
             pending_settle: false,
@@ -1326,6 +1329,7 @@ impl GridPane {
     }
 
     pub fn clear_sheet(&mut self, cx: &mut Context<Self>) {
+        self.leave_sheet(cx);
         let locale = self.locale;
         let preview_bytes = self.session.preview_bytes();
         let null_copy = self.session.null_copy().to_owned();
@@ -1565,6 +1569,7 @@ impl GridPane {
     /// 查询结果进网格。截断与完整行数由查询页给出：网格据此区分"已到末尾"与
     /// "这个结果不能由网格继续"，不会把被截断的结果说成已读完。
     pub fn show_query_typed(&mut self, target: GridTarget, sheet: QuerySheet, column_types: Vec<String>, cx: &mut Context<Self>) {
+        self.leave_sheet(cx);
         self.current_context_key = None;
         self.counting = None;
         self.count_scope = None;
@@ -1657,6 +1662,7 @@ impl GridPane {
         column_types: Vec<String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.leave_sheet(cx);
         if let Some(previous) = self.current_context_key.clone().filter(|previous| !previous.is_empty()) {
             let snapshot = self.session.snapshot_context();
             self.grid_contexts.insert(previous, snapshot);
@@ -1866,6 +1872,7 @@ impl GridPane {
 
     /// open_table 的同步部分：换目标、换页、复位视图；读取由调用方发起。
     fn prepare_table(&mut self, target: GridTarget, limit: u64, cx: &mut Context<Self>) {
+        self.leave_sheet(cx);
         // 换表前先记下当前表的列布局：拖宽、自适应等只改了列宽的变化可能还没经过 sync_table。
         self.persist_column_layout();
         self.session.mode = GridMode::Table;
@@ -3903,6 +3910,9 @@ impl GridPane {
             FormatViewerEvent::LoadFull => {}
         });
         self.expand = Some(ExpandEditor { target, viewer, _subscription: subscription });
+        // 能直接改的先落在正文里接着输入；JSON 先显示树，没有正文可落，停在弹窗上。
+        let text = self.expand.as_ref().map(|expand| expand.viewer.read(cx)).filter(|viewer| viewer.format() != crate::ui::DataFormat::Json && viewer.format() != crate::ui::DataFormat::Hex).map(|viewer| viewer.editor().read(cx).focus_handle(cx));
+        window.focus(text.as_ref().unwrap_or(&self.expand_focus), cx);
         self.sync_table(cx);
         cx.notify();
     }
@@ -3923,6 +3933,39 @@ impl GridPane {
             window.focus(&handle, cx);
         }
         cx.notify();
+    }
+
+    /// 网格要换成另一份内容（换表、换结果）：正在输入的内容先暂存回它自己的那一格。
+    /// 行 id 只由主键值拼成，两份内容会有同一个 id，编辑框和展开弹窗都不能带过去。
+    /// 查看面板的草稿和记录面板的就地输入同样按行 id 认格子，一并收走。
+    fn leave_sheet(&mut self, cx: &mut Context<Self>) {
+        let viewed = self.format_viewer.take().filter(|viewer| viewer.read(cx).dirty() && viewer.read(cx).edits_enabled());
+        self.format_subscription = None;
+        self.format_stamp = None;
+        if let (Some(viewer), Some((row, column))) = (viewed, self.session.viewer_cell()) {
+            if let Some(row_id) = SharedGrid::row_id(&self.session, row).map(str::to_owned).filter(|_| !self.session.needs_full(row, column)) {
+                let _ = self.session.stage_text_by_id(&row_id, column, Some(viewer.read(cx).draft().to_owned()));
+            }
+        }
+        if let Some((row_id, column)) = self.record_edit.take() {
+            let text = self.record_input.read(cx).value().to_string();
+            if self.session.edit_text_of(&row_id, column).is_some_and(|now| now != text) {
+                let text = self.settle_text(column, text.clone()).unwrap_or(text);
+                let _ = self.session.stage_text_by_id(&row_id, column, Some(text));
+            }
+        }
+        let pending = match self.expand.take() {
+            Some(expand) => Some((expand.target, expand.viewer.read(cx).draft().to_owned())),
+            None => self.edit_target.take().filter(|target| target.cells.is_empty()).map(|target| (target, self.edit_input.read(cx).value().to_string())),
+        };
+        self.edit_target = None;
+        self.edit_error = None;
+        let Some((target, text)) = pending else { return };
+        if self.session.edit_text_of(&target.row_id, target.column).as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let text = self.settle_text(target.column, text.clone()).unwrap_or(text);
+        let _ = self.session.stage_text_by_id(&target.row_id, target.column, Some(text));
     }
 
     /// 展开弹窗取消：回到行内编辑，输入框里仍是展开前的文本。
@@ -3956,41 +3999,36 @@ impl GridPane {
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let cancel_owner = entity.clone();
         let apply_owner = entity.clone();
-        Some(
-            div()
-                .id("grid-expand-backdrop")
-                .debug_selector(|| "grid-expand-backdrop".to_owned())
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(p.scrim)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    kit::modal_surface("grid-expand", SharedString::from(i18n::fill(&i18n::text(locale, "grid.expand.title"), &[("column", "")]).trim().to_owned()), kit::ModalWidth::WIDE, p)
-                        .debug_selector(|| "grid-expand".to_owned())
-                        .test_support()
-                        .h(px(520.))
-                        .p(px(Space::LG))
-                        .gap(px(Space::MD))
-                        .child(div().flex_1().min_h(px(0.)).child(expand.viewer.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::SM))
-                                .child(div().flex_1().min_w_0().child(kit::muted(t("grid.expand.hint"), p)))
-                                .child(kit::secondary_button("grid-expand-cancel", None, t("common.cancel"), move |_, window, cx| {
-                                    cancel_owner.update(cx, |pane, cx| pane.close_expand(window, cx));
-                                }))
-                                .child(kit::primary_button("grid-expand-apply", Some(IconName::Check), t("grid.expand.apply"), move |_, _, cx| {
-                                    apply_owner.update(cx, |pane, cx| pane.confirm_expand(cx));
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let dismiss_owner = entity.clone();
+        let card = kit::modal_surface("grid-expand", SharedString::from(i18n::fill(&i18n::text(locale, "grid.expand.title"), &[("column", "")]).trim().to_owned()), kit::ModalWidth::WIDE, p)
+            .debug_selector(|| "grid-expand".to_owned())
+            .h(px(520.))
+            .p(px(Space::LG))
+            .gap(px(Space::MD))
+            .child(div().flex_1().min_h(px(0.)).child(expand.viewer.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .child(div().flex_1().min_w_0().child(kit::muted(t("grid.expand.hint"), p)))
+                    .child(kit::secondary_button("grid-expand-cancel", None, t("common.cancel"), move |_, window, cx| {
+                        cancel_owner.update(cx, |pane, cx| pane.close_expand(window, cx));
+                    }))
+                    .child(kit::primary_button("grid-expand-apply", Some(IconName::Check), t("grid.expand.apply"), move |_, _, cx| {
+                        apply_owner.update(cx, |pane, cx| pane.confirm_expand(cx));
+                    })),
+            );
+        // 点遮罩不关：里面是还没确定的长文本。Esc 与“取消”一样回到行内编辑。
+        Some(kit::page_dialog_on(
+            "grid-expand-backdrop",
+            "grid-expand",
+            card,
+            &self.expand_focus,
+            false,
+            move |window, cx| dismiss_owner.update(cx, |pane, cx| pane.close_expand(window, cx)),
+            p,
+        ))
     }
 
     fn pick_edit_value(&mut self, value: Option<String>, cx: &mut Context<Self>) {
@@ -7588,102 +7626,93 @@ impl GridPane {
         let unverified = self.session.outcome_unverified();
         let confirm_label = if busy { t("grid.preview.committing") } else { t("grid.preview.confirm") };
         let failure = self.session.commit_error().cloned().map(|failure| self.render_commit_failure(&failure, p, cx));
-        Some(
-            div()
-                .id("grid-preview-backdrop")
-                .debug_selector(|| "grid-preview-backdrop".to_owned())
-                .test_support()
-                .absolute()
-                .inset_0()
-                .bg(p.scrim)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    backdrop_owner.update(cx, |pane, cx| pane.cancel_preview(cx));
-                })
-                .child(
-                    kit::modal_surface("grid-preview", t("grid.preview.title"), kit::ModalWidth::PREVIEW, p)
-                        .debug_selector(|| "grid-preview".to_owned())
-                        .track_focus(&self.preview_focus)
-                        .p(px(Space::XL))
-                        .gap(px(Space::MD))
-                        .child(
-                            div()
-                                .flex_none().flex().flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(Space::MD))
-                                .child(kit::title(t("grid.preview.title"), TypeScale::LG, p))
-                                .child(
-                                    kit::tool_button("grid-preview-copy", Some(IconName::Copy), t("grid.preview.copySql"), move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
-                                        copy_owner.update(cx, |pane, cx| {
-                                            pane.set_notice(i18n::text(pane.locale, "grid.preview.copied"));
-                                            cx.notify();
-                                        });
-                                    })
-                                    .xsmall(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("grid-preview-content")
-                                .test_support()
-                                .min_h(px(Space::ZERO))
-                                .scroll_area_y()
-                                .child(kit::muted(SharedString::from(self.session.display_banner()), p))
-                                .children(failure)
-                                .child(
-                                    div()
-                                        .id("grid-preview-sql")
-                                        .mt(px(Space::MD))
-                                        .p(px(Space::LG))
-                                        .rounded(px(Radius::CONTROL))
-                                        .bg(p.sunken)
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(TypeScale::SM))
-                                        .text_color(p.text)
-                                        .child(SharedString::from(sql)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none().flex().flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("grid-preview-hint")
-                                        .test_support()
-                                        .flex_1()
-                                        // 按钮多时提示自己占一行，不被挤成一字一行。
-                                        .min_w(px(PREVIEW_HINT_MIN_W))
-                                        .child(kit::muted(t(self.preview_hint_key()), p)),
-                                )
-                                // 按钮是一组：放不下时整组换到下一行，不把“确认写入”单独甩下去。
-                                .child(
-                                    div()
-                                        .max_w_full()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(Space::MD))
-                                        .when(unverified, |this| {
-                                            this.when(self.session.mode == GridMode::Table, |this| {
-                                                this.child(kit::secondary_button("grid-outcome-refresh", Some(IconName::RefreshCw), t("grid.commit.refreshCheck"), pane_click(entity, "grid-refresh")))
-                                            })
-                                            .child(kit::secondary_button("grid-outcome-verified", None, t("grid.commit.markVerified"), pane_click(entity, "grid-outcome-verified")))
-                                        })
-                                        .child(grid_button("grid-preview-cancel", false, t("grid.preview.cancel"), busy, false, entity.clone()))
-                                        .child(grid_button("grid-preview-confirm", true, confirm_label, busy, unverified, entity.clone())),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let card = kit::modal_surface("grid-preview", t("grid.preview.title"), kit::ModalWidth::PREVIEW, p)
+            .debug_selector(|| "grid-preview".to_owned())
+            .p(px(Space::XL))
+            .gap(px(Space::MD))
+            .child(
+                div()
+                    .flex_none().flex().flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(Space::MD))
+                    .child(kit::title(t("grid.preview.title"), TypeScale::LG, p))
+                    .child(
+                        kit::tool_button("grid-preview-copy", Some(IconName::Copy), t("grid.preview.copySql"), move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
+                            copy_owner.update(cx, |pane, cx| {
+                                pane.set_notice(i18n::text(pane.locale, "grid.preview.copied"));
+                                cx.notify();
+                            });
+                        })
+                        .xsmall(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("grid-preview-content")
+                    .test_support()
+                    .min_h(px(Space::ZERO))
+                    .scroll_area_y()
+                    .child(kit::muted(SharedString::from(self.session.display_banner()), p))
+                    .children(failure)
+                    .child(
+                        div()
+                            .id("grid-preview-sql")
+                            .mt(px(Space::MD))
+                            .p(px(Space::LG))
+                            .rounded(px(Radius::CONTROL))
+                            .bg(p.sunken)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(TypeScale::SM))
+                            .text_color(p.text)
+                            .child(SharedString::from(sql)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none().flex().flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("grid-preview-hint")
+                            .test_support()
+                            .flex_1()
+                            // 按钮多时提示自己占一行，不被挤成一字一行。
+                            .min_w(px(PREVIEW_HINT_MIN_W))
+                            .child(kit::muted(t(self.preview_hint_key()), p)),
+                    )
+                    // 按钮是一组：放不下时整组换到下一行，不把“确认写入”单独甩下去。
+                    .child(
+                        div()
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(Space::MD))
+                            .when(unverified, |this| {
+                                this.when(self.session.mode == GridMode::Table, |this| {
+                                    this.child(kit::secondary_button("grid-outcome-refresh", Some(IconName::RefreshCw), t("grid.commit.refreshCheck"), pane_click(entity, "grid-refresh")))
+                                })
+                                .child(kit::secondary_button("grid-outcome-verified", None, t("grid.commit.markVerified"), pane_click(entity, "grid-outcome-verified")))
+                            })
+                            .child(grid_button("grid-preview-cancel", false, t("grid.preview.cancel"), busy, false, entity.clone()))
+                            .child(grid_button("grid-preview-confirm", true, confirm_label, busy, unverified, entity.clone())),
+                    ),
+            );
+        // 写入中取消不了：`cancel_preview` 留着弹窗，提示行说明正在写入。
+        Some(kit::page_dialog_on(
+            "grid-preview-backdrop",
+            "grid-preview",
+            card,
+            &self.preview_focus,
+            true,
+            move |_, cx| backdrop_owner.update(cx, |pane, cx| pane.cancel_preview(cx)),
+            p,
+        ))
     }
 
     /// 预览顶部的写入失败说明：来源、原始原因、错误码/补充、失败语句、对应行/列，以及已写入/未写入的范围。
@@ -15265,6 +15294,76 @@ mod edit_flow_tests {
         })
         .unwrap();
         cx.update(|cx| assert_eq!(pane.read(cx).cell(0, 1), "甲长\n二"));
+    }
+
+    /// 记录面板的就地输入、查看面板的草稿同样按行 id 认格子：换表后都不带过去，回来还在原表原格。
+    #[gpui_kit::test]
+    fn panel_drafts_never_follow_into_another_table(cx: &mut TestAppContext) {
+        for panel in ["record", "viewer"] {
+            let (window, pane) = open(cx, 720.);
+            cx.update(|cx| plant(&pane, cx));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                pane.update(cx, |pane, cx| {
+                    pane.session.select(0, 1, false);
+                    if panel == "record" {
+                        pane.record_edit = Some(("1".to_owned(), 1));
+                        pane.record_input.update(cx, |input, cx| input.set_value("没写完", window, cx));
+                    } else {
+                        pane.session.open_value(0, 1);
+                    }
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                if panel == "viewer" {
+                    let viewer = pane.read(cx).format_viewer.clone().expect("查看面板");
+                    viewer.read(cx).editor().clone().update(cx, |editor, cx| editor.set_value("没写完", window, cx));
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let other = GridTarget { table: "other_orders".into(), ..target() };
+            cx.update_window(window, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.prepare_table(other.clone(), 100, cx);
+                    pane.plant_writable(other, vec![("id", "integer"), ("name", "text")], vec![vec![Some("1"), Some("另一张表")]], "id", cx);
+                    pane.session.open_value(0, 1);
+                    pane.finish_record_edit(cx);
+                });
+                window.render_frame(cx);
+                let pane = pane.read(cx);
+                assert!(!pane.session.uncommitted(), "{panel}：新表上没有任何暂存");
+                assert_eq!(pane.format_viewer.as_ref().map(|viewer| viewer.read(cx).draft().to_owned()).as_deref(), Some("另一张表"), "{panel}：查看面板是新表的值");
+            })
+            .unwrap();
+        }
+    }
+
+    /// 展开编辑开着时网格换了表：行 id 只由主键值拼成，两张表会有同一个 id，内容不能落到新表上。
+    #[gpui_kit::test]
+    fn an_open_expand_editor_never_writes_into_another_table(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx, 720.);
+        cx.update(|cx| plant(&pane, cx));
+        edit(window, &pane, 0, 1, "长", cx);
+        cx.update_window(window, |_, window, cx| window.press("shift-enter", cx)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("grid-expand").is_some());
+            let other = GridTarget { table: "other_orders".into(), ..target() };
+            pane.update(cx, |pane, cx| {
+                pane.prepare_table(other.clone(), 100, cx);
+                pane.plant_writable(other, vec![("id", "integer"), ("name", "text")], vec![vec![Some("1"), Some("另一张表")]], "id", cx);
+            });
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.apply_expand("写到了别的表".to_owned(), window, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("grid-expand").is_none());
+        })
+        .unwrap();
+        cx.update(|cx| assert!(!pane.read(cx).session.uncommitted(), "新表上没有任何暂存"));
     }
 
     #[gpui_kit::test]

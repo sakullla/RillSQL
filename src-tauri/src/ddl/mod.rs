@@ -36,3 +36,5 @@ pub fn module_id() -> &'static str {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_replace_live_tests;

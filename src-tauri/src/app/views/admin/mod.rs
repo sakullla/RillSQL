@@ -419,7 +419,8 @@ pub struct AdminPane {
     /// 要打开对象编辑器的目标（事件行上的“编辑”或“新建事件”）；由外壳取走后编辑。
     object_editor_request: Option<crate::app::views::object_editor::EditorRequest>,
     /// 预览弹层关掉后把焦点还给点“预览 SQL”的地方。
-    preview_return: kit::ReturnFocus,
+    /// 预览弹窗的焦点：打开时进去，关掉后回到打开它的按钮。
+    preview_focus: kit::DialogFocus,
 }
 
 impl AdminPane {
@@ -431,7 +432,7 @@ impl AdminPane {
     pub fn new(services: Arc<AppServices>) -> Self {
         Self {
             side_w: None,
-            preview_return: kit::ReturnFocus::default(),
+            preview_focus: kit::DialogFocus::default(),
             session: AdminSession::new(GridTarget::default()),
             services,
             fields: Fields::default(),
@@ -986,7 +987,7 @@ impl Render for AdminPane {
         }
         let p = Palette::of(cx);
         let metrics = kit::Metrics::of(cx).for_viewport(self.side_w.unwrap_or_else(|| f32::from(window.viewport_size().width)));
-        self.preview_return.track(self.session.open, None, window, cx);
+        let preview_focus = self.preview_focus.track(self.session.open, None, window, cx);
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let sections = self.session.sections();
@@ -1305,8 +1306,9 @@ impl Render for AdminPane {
                             .gap(px(metrics.section_gap()))
                             .child(states)
                             .children(page_unknown)
-                            .when(!note.is_empty(), |this| {
-                                this.child(kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(note), None, &p))
+                            // 预览开着时说明写在预览里：盖在后面的看不到。
+                            .when(!note.is_empty() && !self.session.open, |this| {
+                                this.child(kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(note.clone()), None, &p))
                             })
                             .when_some(receipt.as_ref(), |this, receipt| this.child(receipt::panel("admin", receipt, &p, locale)))
                             .child(cards),
@@ -1314,13 +1316,13 @@ impl Render for AdminPane {
             )
             .child(div().hidden().child(admin_button("admin-preview", "structure.action.preview", false, entity.clone(), locale)));
         if self.session.open {
+            let dismiss = entity.clone();
             let dialog = stack_frame(|| {
             let blocked = self.session.blocked();
             // 危险操作醒目化：计划里有 danger 级风险时，提示条与确认按钮都换成危险色；
             // 没有 danger 级风险的管理操作也给一句"确认后立即执行、数据库不提供撤销"。
             let dangerous = self.session.preview_dangerous();
-            div().occlude().absolute().inset_0().bg(p.scrim).flex().items_center().justify_center().child(
-                    kit::modal_surface("admin-preview-dialog", t("structure.preview.title"), kit::ModalWidth::PREVIEW, &p)
+            let card = kit::modal_surface("admin-preview-dialog", t("structure.preview.title"), kit::ModalWidth::PREVIEW, &p)
                         .p(px(metrics.card_pad()))
                         .gap(px(kit::Space::LG))
                         .child(kit::title(t("structure.preview.title"), TypeScale::LG, &p))
@@ -1347,6 +1349,9 @@ impl Render for AdminPane {
                                         .when(!self.session.preview_rule().is_empty(), |this| this.child(kit::muted(SharedString::from(self.session.preview_rule()), &p)))
                                         .when(!blocked.is_empty(), |this| this.child(kit::banner(kit::BannerTone::Danger, IconName::CircleAlert, blocked.join(" "), None, &p)))
                                         .children(dialog_unknown)
+                                        .when(!note.is_empty(), |this| {
+                                            this.child(div().id("admin-preview-note").test_support().child(kit::banner(kit::BannerTone::Info, IconName::Info, SharedString::from(note), None, &p)))
+                                        })
                                         .when(executing, |this| {
                                             this.child(div().id("admin-preview-running").test_support().child(kit::inline_loading(t("writes.executing"), &metrics, &p)))
                                         })
@@ -1389,9 +1394,15 @@ impl Render for AdminPane {
                                 } else {
                                     admin_button("admin-confirm", "structure.action.confirm", true, entity, locale).loading(executing).disabled(unverified).into_any_element()
                                 }),
-                        ),
+                        );
+                // Esc 等同取消；执行中取消不了，`cancel_preview` 会说明原因。
+                kit::page_dialog(
+                    "admin-preview-dialog",
+                    card,
+                    &preview_focus,
+                    move |_, cx| dismiss.update(cx, |pane, cx| pane.cancel_preview(cx)),
+                    &p,
                 )
-                .into_any_element()
             });
             column = column.child(dialog);
         }
@@ -2166,6 +2177,7 @@ mod tests {
                 .collect(),
             target: target.to_owned(),
             rebuild: false,
+            ..Default::default()
         }
     }
 

@@ -387,6 +387,7 @@ impl Workbench {
                 None => self.restore_focus(window, cx),
             }
         }
+        self.hold_dialog_focus(window, cx);
         let p = Palette::of(cx);
         let entity = cx.entity();
         let page = self.model.shell.page;
@@ -479,9 +480,10 @@ impl Workbench {
         // 盖在工作区上的浮层（模态、命令面板、右键菜单……）。编辑器贴着文本的浮层（行尾错误标记、错误弹层、
         // 签名提示）是 deferred 绘制，会画在这些普通层之上；有浮层时让它们这一帧不画。
         let mut covered = false;
+        let exchange_focus = self.exchange_focus.track(self.model.exchange_open, None, window, cx);
         if self.model.exchange_open {
             covered = true;
-            root = root.child(self.exchange_layer(cx));
+            root = root.child(self.exchange_layer(&exchange_focus, cx));
         }
         if palette_open || help_open {
             covered = true;
@@ -8945,7 +8947,7 @@ impl Workbench {
                     .child(kit::danger_button("cmd-close-leave", None, self.t("shell.closeGuard.leave"), leave))
                     .child(kit::primary_button("cmd-close-stay", None, self.t("shell.closeGuard.stay"), act("close-stay", cx))),
             );
-        let dialog = kit::modal_focus_trap(dialog, "close-guard", &self.dialog_focus);
+        let dialog = kit::modal_focus_trap(dialog.test_support(), "close-guard", &self.dialog_focus);
         backdrop("close-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -8974,7 +8976,7 @@ impl Workbench {
                 .child(kit::secondary_button("cmd-conn-delete-cancel", None, self.t("common.cancel"), act("conn-delete-cancel", cx)))
                 .child(kit::danger_button("cmd-conn-delete-confirm", Some(IconName::Trash), self.t("connections.deleteDialog.confirm"), act("conn-delete-confirm", cx))),
         );
-        let dialog = kit::modal_focus_trap(dialog, "delete-connection", &self.dialog_focus);
+        let dialog = kit::modal_focus_trap(dialog.test_support(), "delete-connection", &self.dialog_focus);
         backdrop("delete-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
@@ -9439,7 +9441,7 @@ impl Workbench {
         backdrop("password-backdrop", p.scrim, cx).flex().items_center().justify_center().px(px(Space::XL)).child(dialog).into_any_element()
     }
 
-    fn exchange_layer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn exchange_layer(&mut self, trap: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let m = self.metrics();
         let panel = div()
@@ -9469,6 +9471,7 @@ impl Workbench {
                     .child(kit::icon_button("exchange-close", IconName::X, self.t("common.close"), act("open-exchange", cx))),
             )
             .child(div().id("exchange-scroll").flex_1().min_h_0().scroll_area_y().child(self.exchange.clone()));
+        let panel = kit::modal_focus_trap(panel.test_support().role(gpui_kit::Role::Dialog).aria_label(self.t("export.open")), "exchange-drawer", trap);
         let entity = cx.entity();
         div()
             .id("exchange-backdrop")

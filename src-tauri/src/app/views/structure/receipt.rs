@@ -10,13 +10,15 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::HighlightStyleResolver;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, StyledText,
+    AnyElement, App, ClipboardItem, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, StyledText,
     TestSupportExt as _, Window, div, px,
 };
 
 use crate::ddl::english::localize;
+use crate::ddl::model::Recovery;
 use crate::ddl::{Receipt, StepStatus};
-use crate::i18n::Locale;
+use crate::i18n::{self, Locale};
+use gpui_kit::assets::IconName;
 use crate::ui::kit::{self, Palette, Radius, ScrollAreaExt as _, Space, TypeScale};
 
 /// 回执里有一步不知道结果（执行到一半断线）：可能已经生效。
@@ -120,12 +122,18 @@ pub(crate) fn problems(receipt: &Receipt) -> Vec<String> {
     if receipt.steps.is_empty() {
         return vec!["没有执行任何语句".to_owned()];
     }
-    receipt
-        .steps
-        .iter()
-        .filter(|step| step.status != StepStatus::Ok)
-        .map(|step| if step.message.is_empty() { step.sql.clone() } else { step.message.clone() })
-        .collect()
+    let failed = receipt.steps.iter().filter(|step| step.status != StepStatus::Ok).map(|step| if step.message.is_empty() { step.sql.clone() } else { step.message.clone() });
+    failed.chain(receipt.recovery.as_ref().map(recovery_text)).collect()
+}
+
+/// 替换没有成功之后，原对象现在怎么样。
+pub(crate) fn recovery_text(recovery: &Recovery) -> String {
+    match recovery {
+        Recovery::Kept => "原对象还在，没有变化。".to_owned(),
+        Recovery::Restored => "原对象已被删除，已按原定义重新创建。对它单独授予的权限可能需要重新授予。".to_owned(),
+        Recovery::Failed(reason) => format!("原对象已被删除，按原定义重新创建也失败了，现在不存在。请复制下面的原定义手动创建。服务器的原因：{reason}"),
+        Recovery::Unknown => "连接中断，不知道原对象还在不在。请先核对；如果不在，用下面的原定义重新创建。".to_owned(),
+    }
 }
 
 /// 逐步回执面板：被拦下的原因 + 每一步的 label、SQL、状态与原始 message。
@@ -133,7 +141,42 @@ pub(crate) fn problems(receipt: &Receipt) -> Vec<String> {
 /// id_prefix 决定测试与无障碍用的元素 id（{prefix}-receipt、{prefix}-step-{label}），
 /// 各页面沿用自己原来的前缀，行为不变。
 pub(crate) fn panel(id_prefix: &str, receipt: &Receipt, p: &Palette, locale: Locale) -> AnyElement {
-    panel_rows(id_prefix, &receipt.blocked, &rows(receipt), p, locale)
+    // 全部成功时原定义已经没有用处。
+    let original = if ReceiptOutcome::of(receipt).is_success() { String::new() } else { receipt.original.clone() };
+    ReceiptPanel { id_prefix: id_prefix.to_owned(), blocked: receipt.blocked.clone(), rows: rows(receipt), recovery: receipt.recovery.clone(), original, p: *p, locale }.into_any_element()
+}
+
+/// 被替换对象的原定义：完整显示并可以整段复制。
+pub(crate) fn original_block(id_prefix: &str, original: &str, p: &Palette, locale: Locale, cx: &App) -> AnyElement {
+    let copy = original.to_owned();
+    div()
+        .id(SharedString::from(format!("{id_prefix}-original")))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap(px(Space::XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(kit::muted(SharedString::from(i18n::text(locale, "receipt.original")), p))
+                .child(
+                    kit::tool_button(SharedString::from(format!("{id_prefix}-original-copy")), Some(IconName::Copy), SharedString::from(i18n::text(locale, "receipt.originalCopy")), move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    })
+                    .xsmall(),
+                ),
+        )
+        .child(
+            kit::code_block(p)
+                .id(SharedString::from(format!("{id_prefix}-original-sql")))
+                .max_h(px(Space::XXL * 6.))
+                .scroll_area_y()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(highlighted_sql(original, cx)),
+        )
+        .into_any_element()
 }
 
 /// 已经取好原因与逐步行时的同一套渲染：危险操作层从自己的回执读出这些行再交给它，
@@ -150,6 +193,8 @@ pub(crate) fn panel_rows(
         id_prefix: id_prefix.to_owned(),
         blocked: blocked.to_vec(),
         rows: rows.to_vec(),
+        recovery: None,
+        original: String::new(),
         p: *p,
         locale,
     }
@@ -161,6 +206,8 @@ struct ReceiptPanel {
     id_prefix: String,
     blocked: Vec<String>,
     rows: Vec<ReceiptRow>,
+    recovery: Option<Recovery>,
+    original: String,
     p: Palette,
     locale: Locale,
 }
@@ -239,6 +286,21 @@ impl RenderOnce for ReceiptPanel {
                         )
                     }),
             );
+        }
+        if let Some(recovery) = &self.recovery {
+            let (tone, icon) = match recovery {
+                Recovery::Kept | Recovery::Restored => (kit::BannerTone::Info, IconName::Info),
+                Recovery::Failed(_) | Recovery::Unknown => (kit::BannerTone::Danger, IconName::CircleAlert),
+            };
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-recovery")))
+                    .test_support()
+                    .child(kit::banner(tone, icon, localize(&recovery_text(recovery), locale), None, p)),
+            );
+        }
+        if !self.original.is_empty() {
+            panel = panel.child(original_block(id_prefix, &self.original, p, locale, cx));
         }
         panel
     }

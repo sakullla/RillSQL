@@ -471,6 +471,8 @@ fn mysql_i64(row: &mysql_async::Row, index: usize) -> i64 {
 
 pub(in crate::adapters) async fn run_steps(pool: &mysql_async::Pool, steps: &[Step]) -> Result<Vec<StepReceipt>, String> {
     let mut conn = pool.get_conn().await.map_err(|err| crate::error_text::chain(&err))?;
+    // 沿用对象创建时的会话设置来重建：连接还回去之前恢复原样，不管中途成没成功。
+    let session = if steps.iter().any(|step| step.sql.starts_with(super::object_rebuild::CONTEXT_PREFIX)) { Some(session_settings(&mut conn).await?) } else { None };
     let mut results = Vec::new();
     let mut stop = false;
     for step in steps {
@@ -490,7 +492,29 @@ pub(in crate::adapters) async fn run_steps(pool: &mysql_async::Pool, steps: &[St
             }
         }
     }
+    if let Some(restore) = session {
+        if mysql_async::prelude::Queryable::query_drop(&mut conn, restore).await.is_err() {
+            // 恢复不了就不还给连接池：别的语句不能在这套设置下执行。
+            let _ = conn.disconnect().await;
+        }
+    }
     Ok(results)
+}
+
+/// 现在的会话设置，写成恢复它的那条语句。
+async fn session_settings(conn: &mut mysql_async::Conn) -> Result<String, String> {
+    let row: Option<mysql_async::Row> =
+        mysql_async::prelude::Queryable::query_first(conn, "SELECT @@SESSION.sql_mode, @@character_set_client, @@collation_connection, @@SESSION.time_zone")
+            .await
+            .map_err(|err| crate::error_text::chain(&err))?;
+    let row = row.ok_or_else(|| "没有读到会话设置".to_owned())?;
+    Ok(format!(
+        "SET SESSION sql_mode = '{}', character_set_client = {}, collation_connection = {}, time_zone = '{}'",
+        mysql_string(&row, 0),
+        mysql_string(&row, 1),
+        mysql_string(&row, 2),
+        mysql_string(&row, 3)
+    ))
 }
 
 #[cfg(test)]

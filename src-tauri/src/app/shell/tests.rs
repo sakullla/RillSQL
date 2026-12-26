@@ -22,6 +22,7 @@ use crate::app::Shell;
 use gpui_kit::AppContext as _;
 use gpui_kit::test::TestWindowExt;
 
+mod dialogs;
 mod foreign_jump;
 mod pages;
 mod query_focus;
@@ -8750,7 +8751,7 @@ fn danger_confirm_layer_gates_prod_by_tone_and_keeps_the_tree_on_failure() {
     let _ = model.dispatch("danger-execute");
     let _ = model.dispatch("danger-execute");
     let (_, prompt) = model.take_danger_request().expect("重试执行");
-    let receipt = crate::ddl::Receipt { blocked: Vec::new(), rule: String::new(), steps: Vec::new(), target: String::new(), rebuild: false };
+    let receipt = crate::ddl::Receipt { blocked: Vec::new(), rule: String::new(), steps: Vec::new(), target: String::new(), rebuild: false, ..Default::default() };
     assert!(!model.danger_finished(prompt.epoch, Ok(receipt)));
     assert!(model.nav.node(&orders).is_some());
 
@@ -8801,6 +8802,7 @@ fn danger_layer_keeps_every_step_of_a_partial_receipt() {
         steps: vec![step_of("删除", StepStatus::Ok, ""), step_of("清理", StepStatus::RolledBack, "deadlock found")],
         target: String::new(),
         rebuild: false,
+        ..Default::default()
     };
     assert!(!model.danger_finished(prompt.epoch, Ok(receipt)), "没全部 Ok 不算通过");
     let current = model.danger.as_ref().expect("确认层还开着");
@@ -8846,6 +8848,7 @@ fn danger_layer_renders_each_receipt_step(cx: &mut gpui_kit::TestAppContext) {
         steps: vec![step_of("drop", StepStatus::Ok, ""), step_of("verify", StepStatus::RolledBack, "deadlock found")],
         target: String::new(),
         rebuild: false,
+        ..Default::default()
     };
     assert!(!prompt.apply_receipt(Ok(receipt)), "没全部 Ok 不算通过");
     cx.update(|cx| {

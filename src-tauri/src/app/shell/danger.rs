@@ -417,6 +417,7 @@ mod tests {
             steps: Vec::new(),
             target: String::new(),
             rebuild: false,
+            ..Default::default()
         };
         let mut prompt = DangerPrompt::new(DangerKind::Rename, "n", key(Engine::Sqlite, "orders", ObjectKind::Table), "");
         assert!(!prompt.apply_receipt(Ok(receipt(&["新表名不能为空。", "名字 a、b 已经被其它对象占用，不会覆盖它。"]))));
@@ -487,6 +488,7 @@ mod tests {
             steps: vec![step("a", StepStatus::Ok, "")],
             target: target.clone(),
             rebuild: false,
+            ..Default::default()
         };
         assert!(prompt.apply_receipt(Ok(done)));
         assert_eq!(prompt.receipt().map(|kept| kept.steps.len()), Some(1));
@@ -498,6 +500,7 @@ mod tests {
             steps: vec![step("a", StepStatus::Ok, ""), step("b", StepStatus::RolledBack, "deadlock found")],
             target,
             rebuild: false,
+            ..Default::default()
         };
         assert!(!prompt.apply_receipt(Ok(partial)));
         assert_eq!(prompt.error.as_deref(), Some("deadlock found"), "只有失败的步骤进错误");

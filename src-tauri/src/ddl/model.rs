@@ -221,6 +221,10 @@ pub struct Snapshot {
     pub trigger: Option<TriggerState>,
     /// 对象元数据读取失败的原因。与表结构读取分开，互不阻断。
     pub object_error: Option<String>,
+    /// 修改 MySQL 家族的库级对象时读到的会话与账号事实。
+    pub object_env: Option<ObjectEnv>,
+    /// 视图定义之外、替换时会丢的东西（如索引视图上的索引）：有内容就不替换，并说明是什么。
+    pub view_obstacles: Vec<String>,
 }
 
 impl Snapshot {
@@ -277,6 +281,8 @@ impl Snapshot {
             routine: None,
             trigger: None,
             object_error: None,
+            object_env: None,
+            view_obstacles: Vec::new(),
         }
     }
 
@@ -610,6 +616,40 @@ pub struct EventState {
     pub comment: String,
     pub definer: String,
     pub scheduler_running: Option<bool>,
+    /// 服务器上的状态是“只在副本上停用”：启停没改时不写 DISABLE，免得把它变成普通停用。
+    pub replica_disabled: bool,
+    pub created: CreationContext,
+}
+
+/// 对象创建时的会话环境。服务器把它和对象存在一起，重建时要在同样的环境里执行才不会变。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreationContext {
+    /// 没读到时为 None：空串是合法的 sql_mode。
+    pub sql_mode: Option<String>,
+    pub charset_client: String,
+    pub collation_connection: String,
+    pub database_collation: String,
+    /// 只有事件有自己的时区。
+    pub time_zone: String,
+}
+
+/// 预览时读到的会话与账号事实：决定重建前要不要先切换环境，以及服务器会不会拒绝重建。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectEnv {
+    pub session: CreationContext,
+    /// 开着 binlog 而且不信任函数创建者。
+    pub binlog_guard: bool,
+    pub current_user: String,
+    pub grants: ObjectGrants,
+}
+
+/// SHOW GRANTS 里与重建对象有关的权限。`certain` 为假（有角色、通配库名或没读到）时不据此阻断。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectGrants {
+    pub certain: bool,
+    pub global: std::collections::BTreeSet<String>,
+    /// 当前库以及库里对象上的权限。
+    pub database: std::collections::BTreeSet<String>,
 }
 
 /// 事件草稿。\`original\` 有值表示在改已有事件。
@@ -683,6 +723,16 @@ pub struct RoutineState {
     pub body: String,
     pub definer: String,
     pub comment: String,
+    pub deterministic: bool,
+    /// CONTAINS SQL / NO SQL / READS SQL DATA / MODIFIES SQL DATA。
+    pub data_access: String,
+    /// SQL SECURITY：DEFINER / INVOKER。
+    pub security: String,
+    /// MariaDB 的聚合函数。
+    pub aggregate: bool,
+    /// SHOW CREATE 里括号内的参数原文：参数没改时照抄，不把 int 写成 int(11)。
+    pub params_sql: String,
+    pub created: CreationContext,
     /// SHOW CREATE 原文。读不到时为空，此时不许编辑提交。
     pub create_sql: String,
 }
@@ -757,6 +807,9 @@ pub struct TriggerState {
     pub event: TriggerEvent,
     pub body: String,
     pub definer: String,
+    /// 同一张表、同一时机与事件里紧跟在它后面的触发器：重建时写 PRECEDES，次序才不变。
+    pub precedes: Option<String>,
+    pub created: CreationContext,
     /// SHOW CREATE 原文。读不到时为空，此时不许编辑提交。
     pub create_sql: String,
 }
@@ -931,7 +984,7 @@ pub struct Risk {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub blocked: Vec<String>,
     pub risks: Vec<Risk>,
@@ -939,6 +992,10 @@ pub struct Plan {
     pub rule: String,
     pub rebuild: bool,
     pub target: String,
+    /// 被替换对象现在的定义，可以整段复制执行。只有先删后建（或等价）的替换才有。
+    pub original: String,
+    /// 新定义没建成时按原定义建回来的语句。
+    pub restore: Vec<Step>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -969,6 +1026,19 @@ pub struct StepReceipt {
     pub label: String,
     pub status: StepStatus,
     pub message: String,
+}
+
+/// 替换没有成功之后，原对象怎么样了。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// 原对象一直都在。
+    Kept,
+    /// 原对象已经被删掉，按原定义建回来了。
+    Restored,
+    /// 建回来也失败了：服务器的原因。
+    Failed(String),
+    /// 连接断了，不知道服务器上是什么样。
+    Unknown,
 }
 
 /// 引擎的外键引用动作（由适配器的类型规则给出；没有结构编辑的引擎为空）。

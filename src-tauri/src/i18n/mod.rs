@@ -141,6 +141,8 @@ dict! {
     "objectEditor.schedulerOff" => "事件调度器已关闭：启用这个事件也不会让它运行。", "The event scheduler is off: enabling this event will not make it run.";
     "objectEditor.replaceRisk" => "替换会先删除再创建：中途失败时原对象可能已经不存在。", "Replacing drops and creates again: if the second step fails the original object may already be gone.";
     "objectEditor.partial" => "部分完成：下面的逐步回执里标出了没有成功的语句，表单还是你提交的那份。", "Partly done: the step receipts below mark the statements that did not succeed, and the form still holds what you submitted.";
+    "receipt.original" => "原定义", "Original definition";
+    "receipt.originalCopy" => "复制原定义", "Copy original";
     "structure.enumSetValues" => "候选值", "Values";
     "structure.enumSetOrderHint" => "顺序就是定义顺序，空串、引号、反斜杠、逗号与中文都按原样保留。", "The order is the definition order; empty strings, quotes, backslashes, commas and non-ASCII text are kept as typed.";
     "structure.generatedExpression" => "生成表达式", "Generated expression";
@@ -1310,7 +1312,7 @@ dict! {
     "mongo.docs.replacedNote" => "已整体覆盖保存。", "The document was replaced.";
     "mongo.docs.insertedNote" => "已新增文档，_id = {id}。", "Inserted a document, _id = {id}.";
     "mongo.docs.deletedNote" => "已删除 {n} 篇文档。", "Deleted {n} documents.";
-    "mongo.docs.deletePrompt" => "将删除这篇文档（_id {id}），删除后不可恢复。确认删除？", "Delete the document (_id {id})? This cannot be undone.";
+    "mongo.docs.deletePrompt" => "将从 {target} 删除这篇文档，删除后不可恢复。确认删除？", "Delete this document from {target}? This cannot be undone.";
     "mongo.docJson.invalid" => "这份文档不是合法 JSON：", "This document is not valid JSON:";
     "ui.search.placeholder" => "搜索命令、连接或对象…", "Search commands, connections, or objects…";
     "ui.explorer.filter" => "筛选连接", "Filter connections";
@@ -2048,6 +2050,14 @@ dict! {
     "mongo.nav.noDatabases" => "没有可以读取的数据库", "No readable databases";
     "mongo.nav.noCollections" => "这个库里没有集合", "No collections in this database";
     "mongo.panel.edit" => "编辑文档", "Edit document";
+    "mongo.leave.title" => "文档有未保存的改动", "This document has unsaved changes";
+    "mongo.leave.detail" => "正在编辑 {target}。离开前先保存或放弃改动，也可以留下继续编辑。", "You are editing {target}. Save or discard the changes before leaving, or stay and keep editing.";
+    "mongo.leave.save" => "保存…", "Save…";
+    "mongo.leave.discard" => "放弃改动", "Discard changes";
+    "mongo.leave.stay" => "继续编辑", "Keep editing";
+    "mongo.confirm.target" => "写入目标：{target}", "Target: {target}";
+    "mongo.docs.notListed" => "当前过滤条件下看不到这篇文档。", "The current filter does not list this document.";
+    "mongo.docs.elsewhere" => "写入的是 {target}。", "It was written to {target}.";
     "mongo.panel.wider" => "放宽面板", "Widen the panel";
     "mongo.panel.narrower" => "恢复面板宽度", "Restore the panel width";
     "mongo.nav.collapse" => "折叠导航", "Collapse navigation";
@@ -2419,6 +2429,8 @@ dict! {
     "redis.rename.label" => "新键名", "New name";
     "redis.confirm.title" => "确认写入 Redis", "Confirm Redis write";
     "redis.confirm.dangerTitle" => "确认删除", "Confirm deletion";
+    "redis.leave.title" => "有未保存的改动", "Unsaved changes";
+    "redis.leave.detail" => "正在编辑 {target}。离开前先保存或放弃改动，也可以留下继续编辑。", "You are editing {target}. Save or discard the changes before leaving, or stay and keep editing.";
     "redis.confirm.writeLead" => "将向当前库发送下面这条命令。", "The command below will be sent to the current database.";
     "redis.confirm.irreversible" => "此操作不可撤销。", "This cannot be undone.";
     "redis.new.type" => "类型", "Type";

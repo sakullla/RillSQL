@@ -227,6 +227,8 @@ pub struct ObjectEditorSession {
     pub unread: bool,
     pub plan: Option<crate::ddl::Plan>,
     pub receipt: Option<crate::ddl::Receipt>,
+    /// 正在替换的对象原来的定义。没有收到回执（断线、报错）时也要能复制。
+    pub original: String,
     pub note: String,
 }
 
@@ -261,6 +263,7 @@ impl Default for ObjectEditorSession {
             unread: false,
             plan: None,
             receipt: None,
+            original: String::new(),
             note: String::new(),
         }
     }
@@ -308,6 +311,7 @@ impl ObjectEditorSession {
     pub fn cancel(&mut self) {
         self.plan = None;
         self.receipt = None;
+        self.original.clear();
     }
 
     /// 文本框当前值。键与界面上渲染的文本框一一对应。
@@ -672,7 +676,7 @@ mod receipt_tests {
     }
 
     fn receipt(steps: Vec<StepReceipt>) -> Receipt {
-        Receipt { blocked: Vec::new(), rule: String::new(), steps, target: "app.e".to_owned(), rebuild: false }
+        Receipt { blocked: Vec::new(), rule: String::new(), steps, target: "app.e".to_owned(), rebuild: false, ..Default::default() }
     }
 
     /// 只有全部 Ok 才算完成：DROP + CREATE 的两步里第二步失败时不能显示“已执行”。
@@ -773,6 +777,7 @@ mod receipt_tests {
             comment: "服务器上的注释".to_owned(),
             definer: String::new(),
             scheduler_running: None,
+            ..Default::default()
         };
         session.apply_detail(ObjectDetail::Event(state));
         assert_eq!(session.body, "DELETE FROM sessions", "表单是用户刚提交的那份");
@@ -850,6 +855,7 @@ mod receipt_tests {
             comment: String::new(),
             definer: String::new(),
             scheduler_running: Some(false),
+            ..Default::default()
         };
         assert_eq!(ObjectDetail::Event(event).scheduler_running(), Some(false));
         let routine = RoutineState {
@@ -1018,6 +1024,47 @@ mod receipt_tests {
         let params = cx.update(|cx| pane.read(cx).session.params.clone());
         assert!(params.contains("UNSIGNED"), "{params:?}");
         assert_eq!(params.lines().count(), 2, "{params:?}");
+
+        // 替换没有成功：说清原对象怎么样了，原定义始终能复制；全部成功时不再给。
+        use crate::ddl::model::Recovery;
+        const ORIGINAL: &str = "CREATE PROCEDURE app.close_order()\nBEGIN END";
+        let failed = |recovery| crate::ddl::Receipt { original: ORIGINAL.into(), recovery, ..receipt(vec![step(StepStatus::Ok), step(StepStatus::Failed)]) };
+        for (recovery, said) in [
+            (Recovery::Kept, "原对象还在"),
+            (Recovery::Restored, "已按原定义重新创建"),
+            (Recovery::Failed("ERROR 1418".into()), "ERROR 1418"),
+            (Recovery::Unknown, "不知道原对象还在不在"),
+        ] {
+            let shown_receipt = failed(Some(recovery));
+            assert!(crate::app::views::structure::receipt::problems(&shown_receipt).join(" ").contains(said), "{said}");
+            cx.update(|cx| pane.update(cx, |pane, cx| {
+                pane.session.receipt = Some(shown_receipt);
+                cx.notify();
+            }));
+            assert!(shown(cx, "object-editor-recovery"), "{said}");
+            cx.update_window(window, |_, window, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+                window.click("object-editor-original-copy", cx);
+                assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(ORIGINAL));
+            })
+            .unwrap();
+        }
+        let gone = |cx: &mut gpui_kit::TestAppContext| cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("object-editor-original").is_none()
+        }).unwrap();
+        cx.update(|cx| pane.update(cx, |pane, cx| {
+            pane.session.receipt = Some(crate::ddl::Receipt { original: ORIGINAL.into(), ..receipt(vec![step(StepStatus::Ok)]) });
+            cx.notify();
+        }));
+        assert!(gone(cx), "成功之后不再给原定义");
+        // 断线没有回执。
+        cx.update(|cx| pane.update(cx, |pane, cx| {
+            pane.session.receipt = None;
+            pane.session.original = ORIGINAL.into();
+            cx.notify();
+        }));
+        assert!(!gone(cx), "没有回执时也给原定义");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1222,7 +1269,7 @@ mod receipt_tests {
                     pane.open_request(EditorRequest::blank("conn-1", "app", "", "mysql", ObjectKind::Event), cx);
                     pane.session.name = "purge".into();
                     pane.session.verb = EditorVerb::Drop;
-                    pane.session.plan = Some(crate::ddl::Plan { blocked: Vec::new(), risks: Vec::new(), steps: Vec::new(), rule: String::new(), rebuild: false, target: String::new() });
+                    pane.session.plan = Some(crate::ddl::Plan { blocked: Vec::new(), risks: Vec::new(), steps: Vec::new(), rule: String::new(), rebuild: false, target: String::new(), ..Default::default() });
                     let gate = pane.runs().hold();
                     pane.confirm(window, cx);
                     assert!(pane.runs().running());
@@ -1244,7 +1291,7 @@ mod receipt_tests {
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |pane, cx| {
                 assert_eq!(pane.runs().block(), Some("writes.unverified"));
-                pane.session.plan = Some(crate::ddl::Plan { blocked: Vec::new(), risks: Vec::new(), steps: Vec::new(), rule: String::new(), rebuild: false, target: String::new() });
+                pane.session.plan = Some(crate::ddl::Plan { blocked: Vec::new(), risks: Vec::new(), steps: Vec::new(), rule: String::new(), rebuild: false, target: String::new(), ..Default::default() });
                 pane.confirm(window, cx);
                 assert!(!pane.runs().running(), "核对之前不再发送");
                 assert!(pane.take_closed_report().is_none(), "编辑器还开着，在里面说明");
@@ -1387,6 +1434,7 @@ mod receipt_tests {
                         label: "create".into(),
                         sql: "CREATE EVENT purge ON SCHEDULE EVERY 1 DAY DO DELETE FROM sessions;".into(),
                     }],
+                    ..Default::default()
                 });
                 cx.notify();
             });

@@ -3000,6 +3000,85 @@ impl ReturnFocus {
     }
 }
 
+/// 页面自己的预览或确认弹窗：打开那一刻键盘进弹窗，关掉后还给打开它的地方。
+/// 每帧在画弹窗之前调用一次 [`DialogFocus::track`]，弹窗用 [`page_dialog`] 画。
+#[derive(Default)]
+pub struct DialogFocus {
+    trap: Option<FocusHandle>,
+    back: ReturnFocus,
+}
+
+impl DialogFocus {
+    /// 返回弹窗的焦点容器。`fallback` 见 [`ReturnFocus::track`]。
+    pub fn track(&mut self, open: bool, fallback: Option<&FocusHandle>, window: &mut Window, cx: &mut App) -> FocusHandle {
+        let trap = self.trap.get_or_insert_with(|| cx.focus_handle()).clone();
+        let fresh = open && !self.back.open;
+        self.back.track(open, fallback, window, cx);
+        if fresh {
+            window.focus(&trap, cx);
+        }
+        trap
+    }
+}
+
+/// 盖住所在页面的弹窗：遮罩、居中、Tab 只在卡片里循环，Esc 交给 `dismiss`。
+/// 点遮罩不关闭，也不让键盘落到后面：预览与确认要明确选一个。
+pub fn page_dialog(
+    id: impl Into<SharedString>,
+    card: gpui_kit::Stateful<gpui_kit::Div>,
+    focus: &FocusHandle,
+    dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    p: &Palette,
+) -> AnyElement {
+    let id: SharedString = id.into();
+    let layer = SharedString::from(format!("{id}-layer"));
+    page_dialog_on(layer, id, card, focus, false, dismiss, p)
+}
+
+/// [`page_dialog`] 的完整写法：遮罩自己的 id，以及点遮罩算不算取消（只是预览、还没有内容会丢的弹窗才用）。
+pub fn page_dialog_on(
+    layer: impl Into<SharedString>,
+    id: impl Into<SharedString>,
+    card: gpui_kit::Stateful<gpui_kit::Div>,
+    focus: &FocusHandle,
+    scrim_dismisses: bool,
+    dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    p: &Palette,
+) -> AnyElement {
+    let id: SharedString = id.into();
+    let dismiss = std::rc::Rc::new(dismiss);
+    let hold = |_: &gpui_kit::MouseDownEvent, window: &mut Window, cx: &mut App| {
+        window.prevent_default();
+        cx.stop_propagation();
+    };
+    let on_scrim = std::rc::Rc::clone(&dismiss);
+    let card = card.test_support().on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+        if event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            dismiss(window, cx);
+        }
+    });
+    div()
+        .id(layer.into())
+        .test_support()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(p.scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
+            hold(event, window, cx);
+            if scrim_dismisses {
+                on_scrim(window, cx);
+            }
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, hold)
+        .child(modal_focus_trap(card, id, focus))
+        .into_any_element()
+}
+
 // ---------------------------------------------------------------- 页面构件
 
 /// 列表行尾的操作：当前行一直显示，其余行悬停时才出现。

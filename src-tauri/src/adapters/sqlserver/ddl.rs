@@ -22,6 +22,15 @@ impl DdlDialect for SqlserverDdl {
         Ok(crate::adapters::qualified(Engine::Sqlserver, &[schema, table]))
     }
 
+    /// ALTER VIEW 一条语句换掉定义：权限和扩展属性都留着，新定义被拒绝时原视图不动。
+    fn replaces_view_in_place(&self) -> bool {
+        true
+    }
+
+    fn replace_view_verb(&self) -> &'static str {
+        "ALTER"
+    }
+
     fn target_scope(&self, database: &str, schema: &str, table: &str) -> String {
         format!("{database} / {schema}.{table}")
     }

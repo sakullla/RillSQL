@@ -12,13 +12,14 @@
 use crate::adapters::quote_ident;
 use crate::connections::model::Engine;
 use crate::ddl::model::{
-    Action, EventCompletion, EventDraft, EventSchedule, ParamMode, Plan, Risk, RoutineDraft, RoutineKind, Snapshot, Step, TriggerDraft,
-    TriggerEvent, TriggerTiming,
+    Action, CreationContext, EventCompletion, EventDraft, EventSchedule, EventState, ParamMode, Plan, Risk, RoutineDraft, RoutineKind, RoutineState, Snapshot, Step,
+    TriggerDraft, TriggerEvent, TriggerState, TriggerTiming,
 };
 use crate::ddl::plan::{finish, target_label};
 use crate::ddl::sql::{qualified_table, valid_name};
 
 use super::literal;
+use super::object_rebuild::{self, Rebuild};
 use super::profile::MysqlProfile;
 
 /// 对象动作 → 计划。不是对象生命周期动作时返回 None，由调用方继续按表结构动作处理。
@@ -75,7 +76,11 @@ fn plan_alter_event(snapshot: &Snapshot, event: &EventDraft, supported: bool) ->
     blocked.extend(object_capability(snapshot, Feature::Events, "事件"));
     match &snapshot.event {
         None => blocked.push(format!("没有读到事件 {name}，没有生成语句。")),
-        Some(_) => blocked.extend(event_problems(snapshot, event)),
+        Some(state) if event_unchanged(state, event) => blocked.push(object_rebuild::UNCHANGED.to_owned()),
+        Some(state) => {
+            blocked.extend(event_problems(snapshot, event));
+            blocked.extend(object_rebuild::refusals(snapshot, &name, &state.definer, Rebuild::Event));
+        }
     }
     // ALTER EVENT 不改服务器级调度器状态；调度器关闭时启用的事件仍然不会运行。
     let risks = event_scheduler_risks(snapshot, event.enabled, true);
@@ -89,7 +94,7 @@ fn plan_alter_event(snapshot: &Snapshot, event: &EventDraft, supported: bool) ->
             target,
             Vec::new(),
             risks,
-            vec![Step { label: format!("修改事件 {}", name.trim()), sql }],
+            event_steps(snapshot, Step { label: format!("修改事件 {}", name.trim()), sql }),
         ),
         Err(message) => finish(snapshot.engine, false, target, vec![message], risks, Vec::new()),
     }
@@ -139,7 +144,7 @@ fn plan_create_routine(snapshot: &Snapshot, routine: &RoutineDraft, supported: b
     if !blocked.is_empty() {
         return finish(snapshot.engine, false, target, blocked, risks, Vec::new());
     }
-    match routine_statement(snapshot, routine, None) {
+    match routine_statement(snapshot, routine, None, false) {
         Ok(sql) => finish(
             snapshot.engine,
             false,
@@ -152,7 +157,23 @@ fn plan_create_routine(snapshot: &Snapshot, routine: &RoutineDraft, supported: b
     }
 }
 
-/// 例程：替换（DROP + CREATE）。读回的类型与草稿不一致时阻断，不把函数换成存储过程。
+/// 修改事件会重记 sql_mode 与时区：先切到它创建时的环境。
+pub(super) fn event_steps(snapshot: &Snapshot, step: Step) -> Vec<Step> {
+    let context = snapshot.event.as_ref().and_then(|state| object_rebuild::context_step(snapshot, &state.created, &step.sql));
+    context.into_iter().chain([step]).collect()
+}
+
+fn event_unchanged(state: &EventState, draft: &EventDraft) -> bool {
+    state.name == draft.name.trim()
+        && state.schedule == draft.schedule
+        && state.body.trim() == draft.body.trim()
+        && state.enabled == draft.enabled
+        && state.on_completion == draft.on_completion
+        && state.comment == draft.comment
+}
+
+/// 例程：替换。MariaDB 用 CREATE OR REPLACE 一条语句，MySQL 没有这个写法，只能先删后建。
+/// 读回的类型与草稿不一致时阻断，不把函数换成存储过程。
 fn plan_replace_routine(snapshot: &Snapshot, routine: &RoutineDraft, supported: bool) -> Plan {
     let name = routine.original.clone().unwrap_or_else(|| routine.name.clone());
     let target = target_label(snapshot.engine, &snapshot.database, &snapshot.schema, &name);
@@ -161,7 +182,8 @@ fn plan_replace_routine(snapshot: &Snapshot, routine: &RoutineDraft, supported: 
     }
     let mut blocked = Vec::new();
     blocked.extend(object_capability(snapshot, Feature::Routines, "函数与存储过程"));
-    let mut risks = vec![replace_risk(kind_label(routine.kind))];
+    let in_place = snapshot.engine == Engine::Mariadb && routine.name.trim() == name;
+    let mut risks = vec![if in_place { in_place_risk(kind_label(routine.kind)) } else { replace_risk(kind_label(routine.kind)) }];
     risks.extend(routine_risks());
     match &snapshot.routine {
         None => blocked.push(format!("没有读到{} {name}，没有生成语句。", kind_label(routine.kind))),
@@ -172,8 +194,11 @@ fn plan_replace_routine(snapshot: &Snapshot, routine: &RoutineDraft, supported: 
                     kind_label(state.kind),
                     kind_label(routine.kind)
                 ));
+            } else if object_rebuild::routine_unchanged(state, routine) {
+                blocked.push(object_rebuild::UNCHANGED.to_owned());
             } else {
                 blocked.extend(routine_problems(snapshot, routine));
+                blocked.extend(object_rebuild::refusals(snapshot, &name, &state.definer, Rebuild::Routine(state)));
                 if state.definer.trim().is_empty() {
                     blocked.push(format!("没有读到 {name} 的 DEFINER，不能在不丢失它的前提下替换。"));
                 }
@@ -183,11 +208,16 @@ fn plan_replace_routine(snapshot: &Snapshot, routine: &RoutineDraft, supported: 
     if !blocked.is_empty() {
         return finish(snapshot.engine, false, target, blocked, risks, Vec::new());
     }
-    let definer = snapshot.routine.as_ref().map(|state| state.definer.clone()).unwrap_or_default();
-    match routine_statement(snapshot, routine, Some(&definer)) {
-        Ok(create) => {
-            let steps = replace_steps(snapshot, routine_keyword(routine.kind), kind_label(routine.kind), &name, &create);
-            finish(snapshot.engine, false, target, Vec::new(), risks, steps)
+    let Some(state) = &snapshot.routine else { return finish(snapshot.engine, false, target, blocked, risks, Vec::new()) };
+    let statements = routine_statement(snapshot, routine, Some(state), in_place)
+        .and_then(|create| Ok((create, routine_statement(snapshot, &object_rebuild::routine_as_draft(state), Some(state), false)?)));
+    match statements {
+        Ok((create, original)) => {
+            risks.extend(gap_risks(snapshot, &state.created, &create));
+            let keyword = routine_keyword(routine.kind);
+            let steps = replace_steps(snapshot, &state.created, keyword, kind_label(routine.kind), &name, &create, in_place);
+            let plan = finish(snapshot.engine, false, target, Vec::new(), risks, steps);
+            object_rebuild::with_original(plan, snapshot, &state.created, original)
         }
         Err(message) => finish(snapshot.engine, false, target, vec![message], risks, Vec::new()),
     }
@@ -244,7 +274,7 @@ fn plan_create_trigger(snapshot: &Snapshot, trigger: &TriggerDraft, supported: b
     if !blocked.is_empty() {
         return finish(snapshot.engine, false, target, blocked, risks, Vec::new());
     }
-    match trigger_statement(snapshot, trigger, None) {
+    match trigger_statement(snapshot, trigger, None, false) {
         Ok(sql) => finish(
             snapshot.engine,
             false,
@@ -257,7 +287,7 @@ fn plan_create_trigger(snapshot: &Snapshot, trigger: &TriggerDraft, supported: b
     }
 }
 
-/// 触发器：替换（DROP + CREATE）。目标是明确的库 + 触发器名。
+/// 触发器：替换。目标是明确的库 + 触发器名；MariaDB 换在原位，MySQL 先删后建。
 fn plan_replace_trigger(snapshot: &Snapshot, trigger: &TriggerDraft, supported: bool) -> Plan {
     let name = trigger.original.clone().unwrap_or_else(|| trigger.name.clone());
     let target = target_label(snapshot.engine, &snapshot.database, &snapshot.schema, &name);
@@ -266,12 +296,17 @@ fn plan_replace_trigger(snapshot: &Snapshot, trigger: &TriggerDraft, supported: 
     }
     let mut blocked = Vec::new();
     blocked.extend(object_capability(snapshot, Feature::Triggers, "触发器"));
-    let mut risks = vec![replace_risk("触发器")];
+    let in_place = snapshot.engine == Engine::Mariadb
+        && trigger.name.trim() == name
+        && snapshot.trigger.as_ref().is_some_and(|state| state.table == trigger.table.trim());
+    let mut risks = vec![if in_place { in_place_risk("触发器") } else { replace_risk("触发器") }];
     risks.extend(trigger_risks());
     match &snapshot.trigger {
         None => blocked.push(format!("没有读到触发器 {name}，没有生成语句。")),
+        Some(state) if object_rebuild::trigger_unchanged(state, trigger) => blocked.push(object_rebuild::UNCHANGED.to_owned()),
         Some(state) => {
             blocked.extend(trigger_problems(snapshot, trigger));
+            blocked.extend(object_rebuild::refusals(snapshot, &name, &state.definer, Rebuild::Trigger));
             if state.definer.trim().is_empty() {
                 blocked.push(format!("没有读到 {name} 的 DEFINER，不能在不丢失它的前提下替换。"));
             }
@@ -280,11 +315,15 @@ fn plan_replace_trigger(snapshot: &Snapshot, trigger: &TriggerDraft, supported: 
     if !blocked.is_empty() {
         return finish(snapshot.engine, false, target, blocked, risks, Vec::new());
     }
-    let definer = snapshot.trigger.as_ref().map(|state| state.definer.clone()).unwrap_or_default();
-    match trigger_statement(snapshot, trigger, Some(&definer)) {
-        Ok(create) => {
-            let steps = replace_steps(snapshot, "TRIGGER", "触发器", &name, &create);
-            finish(snapshot.engine, false, target, Vec::new(), risks, steps)
+    let Some(state) = &snapshot.trigger else { return finish(snapshot.engine, false, target, blocked, risks, Vec::new()) };
+    let statements = trigger_statement(snapshot, trigger, Some(state), in_place)
+        .and_then(|create| Ok((create, trigger_statement(snapshot, &object_rebuild::trigger_as_draft(state), Some(state), false)?)));
+    match statements {
+        Ok((create, original)) => {
+            risks.extend(gap_risks(snapshot, &state.created, &create));
+            let steps = replace_steps(snapshot, &state.created, "TRIGGER", "触发器", &name, &create, in_place);
+            let plan = finish(snapshot.engine, false, target, Vec::new(), risks, steps);
+            object_rebuild::with_original(plan, snapshot, &state.created, original)
         }
         Err(message) => finish(snapshot.engine, false, target, vec![message], risks, Vec::new()),
     }
@@ -521,31 +560,52 @@ fn event_statement(snapshot: &Snapshot, event: &EventDraft, alter: bool) -> Resu
     if alter && event.name.trim() != name.trim() {
         clauses.push(format!("RENAME TO {}", quote_ident(snapshot.engine, event.name.trim())));
     }
-    clauses.push(if event.enabled { "ENABLE".to_owned() } else { "DISABLE".to_owned() });
-    let comment = event.comment.trim();
-    if !comment.is_empty() {
-        clauses.push(format!("COMMENT {}", literal::text(comment, snapshot.literal_quoting())));
+    let state = snapshot.event.as_ref().filter(|_| alter);
+    // 只在副本上停用的事件，没改启停就不碰这一项。
+    if event.enabled || !state.is_some_and(|state| state.replica_disabled) {
+        clauses.push(if event.enabled { "ENABLE".to_owned() } else { "DISABLE".to_owned() });
     }
-    let keyword = if alter { "ALTER" } else { "CREATE" };
+    // 清空注释也要写出来，不写服务器会留着旧的。
+    if !event.comment.trim().is_empty() || state.is_some_and(|state| !state.comment.is_empty()) {
+        let quoting = state.map(|state| object_rebuild::quoting(snapshot, &state.created)).unwrap_or_else(|| snapshot.literal_quoting());
+        clauses.push(format!("COMMENT {}", literal::text(event.comment.trim(), quoting)));
+    }
+    let mut keyword = if alter { "ALTER".to_owned() } else { "CREATE".to_owned() };
+    // ALTER EVENT 不写 DEFINER 时，执行的人会变成新的定义者。
+    if let Some(definer) = state.and_then(|state| object_rebuild::definer_to_keep(snapshot, &state.definer)) {
+        keyword.push(' ');
+        keyword.push_str(&definer_clause(snapshot.engine, definer)?);
+    }
     Ok(format!("{keyword} EVENT {qualified}\n{}\nDO {}", clauses.join("\n"), body_text(&event.body)?))
 }
 
-/// 例程的创建语句。definer 为 Some 时保留读到的 DEFINER（替换路径），为 None 时不写（服务器用当前用户）。
-fn routine_statement(snapshot: &Snapshot, routine: &RoutineDraft, definer: Option<&str>) -> Result<String, String> {
+/// 例程的创建语句。`kept` 是被替换的例程：它的 DEFINER 与各项特性原样写回；新建时为 None，由服务器取默认。
+fn routine_statement(snapshot: &Snapshot, routine: &RoutineDraft, kept: Option<&RoutineState>, or_replace: bool) -> Result<String, String> {
     let qualified = qualified_table(snapshot.engine, &snapshot.database, "", routine.name.trim())?;
-    let params = params_sql(routine);
-    let mut header = String::from("CREATE ");
-    if let Some(definer) = definer {
-        header.push_str(&definer_clause(snapshot.engine, definer)?);
+    let params = match kept {
+        Some(state) if !state.params_sql.is_empty() && object_rebuild::same_params(state, routine) => state.params_sql.clone(),
+        _ => params_sql(routine),
+    };
+    let mut header = String::from(if or_replace { "CREATE OR REPLACE " } else { "CREATE " });
+    if let Some(state) = kept {
+        header.push_str(&definer_clause(snapshot.engine, &state.definer)?);
         header.push(' ');
+        if state.aggregate {
+            header.push_str("AGGREGATE ");
+        }
     }
     header.push_str(&format!("{} {qualified}({params})", routine_keyword(routine.kind)));
     if routine.kind == RoutineKind::Function {
         header.push_str(&format!(" RETURNS {}", routine.returns.trim()));
     }
-    let comment = routine.comment.trim();
-    if !comment.is_empty() {
-        header.push_str(&format!(" COMMENT {}", literal::text(comment, snapshot.literal_quoting())));
+    for item in kept.map(object_rebuild::characteristics).unwrap_or_default() {
+        header.push_str("\n    ");
+        header.push_str(&item);
+    }
+    if !routine.comment.trim().is_empty() {
+        let quoting = kept.map(|state| object_rebuild::quoting(snapshot, &state.created)).unwrap_or_else(|| snapshot.literal_quoting());
+        let separator = if kept.is_some() { "\n    " } else { " " };
+        header.push_str(&format!("{separator}COMMENT {}", literal::text(&routine.comment, quoting)));
     }
     Ok(format!("{header}\n{}", body_text(&routine.body)?))
 }
@@ -567,8 +627,8 @@ fn params_sql(routine: &RoutineDraft) -> String {
     rendered.join(", ")
 }
 
-/// 触发器的创建语句。
-fn trigger_statement(snapshot: &Snapshot, trigger: &TriggerDraft, definer: Option<&str>) -> Result<String, String> {
+/// 触发器的创建语句。`kept` 是被替换的触发器：DEFINER 写回，时机和事件没变时次序也保住。
+fn trigger_statement(snapshot: &Snapshot, trigger: &TriggerDraft, kept: Option<&TriggerState>, or_replace: bool) -> Result<String, String> {
     let qualified = qualified_table(snapshot.engine, &snapshot.database, "", trigger.name.trim())?;
     let table = qualified_table(snapshot.engine, &snapshot.database, "", trigger.table.trim())?;
     let timing = match trigger.timing {
@@ -580,26 +640,39 @@ fn trigger_statement(snapshot: &Snapshot, trigger: &TriggerDraft, definer: Optio
         TriggerEvent::Update => "UPDATE",
         TriggerEvent::Delete => "DELETE",
     };
-    let mut header = String::from("CREATE ");
-    if let Some(definer) = definer {
-        header.push_str(&definer_clause(snapshot.engine, definer)?);
+    let mut header = String::from(if or_replace { "CREATE OR REPLACE " } else { "CREATE " });
+    if let Some(state) = kept {
+        header.push_str(&definer_clause(snapshot.engine, &state.definer)?);
         header.push(' ');
     }
     header.push_str(&format!("TRIGGER {qualified} {timing} {event} ON {table} FOR EACH ROW"));
+    let same_place = |state: &&TriggerState| state.table == trigger.table.trim() && state.timing == trigger.timing && state.event == trigger.event;
+    if let Some(next) = kept.filter(same_place).and_then(|state| state.precedes.as_deref()) {
+        header.push_str(&format!(" PRECEDES {}", quote_ident(snapshot.engine, next)));
+    }
     Ok(format!("{header}\n{}", body_text(&trigger.body)?))
 }
 
-/// DROP + CREATE 两步：先删后建，中途失败时对象可能已经不存在（风险在计划里已经说明）。
-fn replace_steps(snapshot: &Snapshot, drop_keyword: &str, label: &str, name: &str, create: &str) -> Vec<Step> {
+/// 换掉一个对象：需要时先切到它创建时的环境。`in_place` 是一条 CREATE OR REPLACE；
+/// 否则 DROP + CREATE 两步，中途失败时由执行层按原定义建回来（风险在计划里已经说明）。
+fn replace_steps(snapshot: &Snapshot, created: &CreationContext, drop_keyword: &str, label: &str, name: &str, create: &str, in_place: bool) -> Vec<Step> {
+    let mut steps: Vec<Step> = object_rebuild::context_step(snapshot, created, create).into_iter().collect();
+    if in_place {
+        steps.push(Step { label: format!("替换{label} {}", name.trim()), sql: create.to_owned() });
+        return steps;
+    }
     let drop_sql = match qualified_table(snapshot.engine, &snapshot.database, "", name.trim()) {
         Ok(qualified) => format!("DROP {drop_keyword} {qualified};"),
         // 限定名都写不出来时计划本身已经被阻断，这里不留一句会被误当成可执行的语句。
         Err(_) => String::new(),
     };
-    vec![
-        Step { label: format!("删除旧{label} {}", name.trim()), sql: drop_sql },
-        Step { label: format!("创建新{label}"), sql: create.to_owned() },
-    ]
+    steps.push(Step { label: format!("删除旧{label} {}", name.trim()), sql: drop_sql });
+    steps.push(Step { label: format!("创建新{label}"), sql: create.to_owned() });
+    steps
+}
+
+fn gap_risks(snapshot: &Snapshot, created: &CreationContext, create: &str) -> Vec<Risk> {
+    object_rebuild::context_gaps(snapshot, created, create).into_iter().map(|text| Risk { level: "warn".to_owned(), text }).collect()
 }
 
 /// 主体原文：去掉首尾空白，空主体不生成语句。多语句主体原样保留：执行链把整段作为一条语句发送。
@@ -612,7 +685,7 @@ fn body_text(body: &str) -> Result<String, String> {
 }
 
 /// DEFINER 子句：information_schema 给的是 user@host，按标识符引号写回。
-fn definer_clause(engine: Engine, raw: &str) -> Result<String, String> {
+pub(super) fn definer_clause(engine: Engine, raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("没有读到 DEFINER，不能在不丢失它的前提下修改这个对象。".to_owned());
@@ -684,7 +757,7 @@ pub(super) fn event_scheduler_risks(snapshot: &Snapshot, enabled: bool, alter: b
 fn routine_risks() -> Vec<Risk> {
     vec![Risk {
         level: "info".to_owned(),
-        text: "DEFINER、COMMENT 等已读到的属性按读回值保留；执行权限仍由服务器判定。".to_owned(),
+        text: "DEFINER、特性、创建时的 sql_mode 与字符集按读回值保留；执行权限仍由服务器判定。".to_owned(),
     }]
 }
 
@@ -704,13 +777,18 @@ fn drop_risk(label: &str) -> Risk {
 fn replace_risk(label: &str) -> Risk {
     Risk {
         level: "danger".to_owned(),
-        text: format!("替换{label}会先删除再创建：两步之间失败时原{label}已经不存在，不能声称整体回滚。"),
+        text: format!("替换{label}会先删除再创建：两步之间失败时原{label}已经不存在，不能声称整体回滚。新定义被拒绝时会自动按原定义重新创建一次。"),
     }
+}
+
+/// MariaDB 的 CREATE OR REPLACE：没有单独的删除步骤。
+fn in_place_risk(label: &str) -> Risk {
+    Risk { level: "warn".to_owned(), text: format!("用一条 CREATE OR REPLACE 替换{label}；新定义被拒绝时会核对原{label}还在不在，不在就按原定义重新创建一次。") }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ddl::model::{EventState, RoutineParamDraft, RoutineParamState, RoutineState, TriggerState};
+    use crate::ddl::model::{RoutineParamDraft, RoutineParamState};
 
     /// 一个读到版本的 MySQL 库级快照：对象动作不读表结构，只用到库名、版本与 sql_mode。
     fn snapshot() -> Snapshot {
@@ -826,6 +904,7 @@ mod tests {
             comment: String::new(),
             definer: "root@localhost".to_owned(),
             scheduler_running: Some(false),
+            ..Default::default()
         });
         let mut event = event_draft();
         event.original = Some("purge".to_owned());
@@ -904,6 +983,7 @@ mod tests {
             definer: "app_owner@%".to_owned(),
             comment: "旧注释".to_owned(),
             create_sql: String::new(),
+            ..Default::default()
         });
         let mut routine = routine_draft(RoutineKind::Function);
         routine.original = Some("total".to_owned());
@@ -933,6 +1013,7 @@ mod tests {
             definer: "root@localhost".to_owned(),
             comment: String::new(),
             create_sql: String::new(),
+            ..Default::default()
         });
         let mut routine = routine_draft(RoutineKind::Function);
         routine.original = Some("total".to_owned());
@@ -954,6 +1035,7 @@ mod tests {
             definer: String::new(),
             comment: String::new(),
             create_sql: String::new(),
+            ..Default::default()
         });
         let mut routine = routine_draft(RoutineKind::Function);
         routine.original = Some("total".to_owned());
@@ -994,6 +1076,7 @@ mod tests {
             body: "SET @old = 1".to_owned(),
             definer: "root@localhost".to_owned(),
             create_sql: String::new(),
+            ..Default::default()
         });
         let mut trigger = trigger_draft();
         trigger.original = Some("audit".to_owned());
@@ -1021,6 +1104,7 @@ mod tests {
             comment: String::new(),
             definer: "root@localhost".to_owned(),
             scheduler_running: Some(true),
+            ..Default::default()
         });
         let planned = plan(&state_snapshot, &Action::DropEvent { event: "purge".to_owned() }, true).expect("dispatched");
         assert_eq!(planned.steps[0].sql, "DROP EVENT app.`purge`;");
@@ -1034,6 +1118,7 @@ mod tests {
             definer: "root@localhost".to_owned(),
             comment: String::new(),
             create_sql: String::new(),
+            ..Default::default()
         });
         let planned = plan(&state_snapshot, &Action::DropRoutine { routine_kind: RoutineKind::Procedure, name: "total".to_owned() }, true)
             .expect("dispatched");

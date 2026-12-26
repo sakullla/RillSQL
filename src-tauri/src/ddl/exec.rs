@@ -9,16 +9,20 @@ use crate::connections::CatalogSession;
 use crate::transaction::TransactionState;
 
 use super::introspect::{attach_reference, enrich, is_object_action, load, maintenance_note, missing_snapshot, object_snapshot, session_snapshot, table_of};
-use super::model::{Action, Plan, Request, Snapshot, Step, StepReceipt, StepStatus};
+use super::model::{Action, Plan, Recovery, Request, Snapshot, Step, StepReceipt, StepStatus};
 use super::plan;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Receipt {
     pub blocked: Vec<String>,
     pub rule: String,
     pub steps: Vec<StepReceipt>,
     pub target: String,
     pub rebuild: bool,
+    /// 被替换对象原来的定义；不是替换时为空。
+    pub original: String,
+    /// 替换没有成功时，原对象怎么样了。
+    pub recovery: Option<Recovery>,
 }
 
 pub async fn preview(session: &CatalogSession, request: &Request) -> Result<Plan, String> {
@@ -46,6 +50,8 @@ pub async fn execute_in(session: &CatalogSession, request: &Request, confirmed_s
             steps: Vec::new(),
             target: plan.target,
             rebuild: false,
+            original: plan.original,
+            recovery: None,
         });
     }
     let planned: Vec<String> = plan.steps.iter().map(|step| step.sql.clone()).collect();
@@ -58,6 +64,7 @@ pub async fn execute_in(session: &CatalogSession, request: &Request, confirmed_s
         _ => snapshot.live_foreign_keys,
     };
     let mut steps = run_steps(session, &plan.steps, restore).await?;
+    let recovery = recover(session, request, &plan, &mut steps).await;
     // 维护动作（VACUUM/REINDEX）没有返回值，完成后补一句读到的结果，别让界面只看到“成功”。
     if !steps.is_empty() && steps.iter().all(|step| step.status == StepStatus::Ok) {
         if let Some(note) = maintenance_note(session, request.engine, &request.action).await {
@@ -66,7 +73,32 @@ pub async fn execute_in(session: &CatalogSession, request: &Request, confirmed_s
             }
         }
     }
-    Ok(Receipt { blocked: Vec::new(), rule: plan.rule, steps, target: plan.target, rebuild: plan.rebuild })
+    Ok(Receipt { blocked: Vec::new(), rule: plan.rule, steps, target: plan.target, rebuild: plan.rebuild, original: plan.original, recovery })
+}
+
+/// 替换没有全部成功：核对原对象还在不在，不在就按原定义建回来一次。恢复的每一步也写进回执。
+async fn recover(session: &CatalogSession, request: &Request, plan: &Plan, steps: &mut Vec<StepReceipt>) -> Option<Recovery> {
+    if plan.restore.is_empty() || steps.iter().all(|step| step.status == StepStatus::Ok) {
+        return None;
+    }
+    // 断线之后不知道服务器停在哪一步：不再盲目执行，由用户核对。
+    if steps.iter().any(|step| step.status == StepStatus::Unknown) {
+        return Some(Recovery::Unknown);
+    }
+    let dropped = steps.iter().any(|step| step.status == StepStatus::Ok && step.sql.starts_with("DROP "));
+    match object_snapshot(session, request).await {
+        Ok(_) => return Some(Recovery::Kept),
+        Err(message) if dropped || message.starts_with("找不到") => {}
+        Err(_) => return Some(Recovery::Unknown),
+    }
+    match run_steps(session, &plan.restore, None).await {
+        Ok(restored) => {
+            let failed = restored.iter().find(|step| step.status != StepStatus::Ok).map(|step| step.message.clone());
+            steps.extend(restored.into_iter().filter(|step| step.status != StepStatus::Skipped));
+            Some(failed.map_or(Recovery::Restored, Recovery::Failed))
+        }
+        Err(message) => Some(Recovery::Failed(message)),
+    }
 }
 
 /// 把计划调整成当前事务状态下能执行的形态：中止/未知事务里不发送结构语句。

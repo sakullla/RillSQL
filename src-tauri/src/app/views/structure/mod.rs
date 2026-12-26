@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -13,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle, Window, div, px, relative,
 };
 
@@ -948,7 +947,9 @@ pub struct StructurePane {
     show_all_columns: bool,
     columns_scroll: UniformListScrollHandle,
     /// DDL 预览弹窗的焦点句柄与焦点陷阱载体。
-    preview_focus: Option<FocusHandle>,
+    preview_focus: kit::DialogFocus,
+    /// 字段模板弹窗的焦点。
+    templates_focus: kit::DialogFocus,
     /// 预览弹窗打开后是否已执行过首次自动聚焦（避免每帧抢夺输入框焦点）。
     preview_focused: bool,
     /// 下一帧将焦点还给 StructurePane 根节点（如退出编辑或关闭弹窗后）。
@@ -1015,7 +1016,8 @@ impl StructurePane {
             scroll_to_column: None,
             show_all_columns: false,
             columns_scroll: UniformListScrollHandle::new(),
-            preview_focus: None,
+            preview_focus: kit::DialogFocus::default(),
+            templates_focus: kit::DialogFocus::default(),
             preview_focused: false,
             pending_focus_pane: false,
             shell_overlay_host: false,
@@ -1029,11 +1031,6 @@ impl StructurePane {
     /// 结构页根焦点句柄，供外壳在关闭浮层后把键盘焦点还原回表结构视图。
     pub fn focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
         self.focus.get_or_insert_with(|| cx.focus_handle()).clone()
-    }
-
-    /// 预览弹窗焦点句柄（焦点陷阱与非生产回车确认载体）。
-    pub fn preview_focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
-        self.preview_focus.get_or_insert_with(|| cx.focus_handle()).clone()
     }
 
     /// 声明外壳将负责渲染全窗口遮罩层（覆盖顶栏/侧栏/标签栏并同步 `ShellOverlayOpen`）。
@@ -5792,11 +5789,12 @@ impl StructurePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let pane_focus = self.focus_handle(cx);
+        let preview_focus = self.preview_focus.track(self.session.preview_open(), Some(&pane_focus), window, cx);
         if !self.session.preview_open() {
             self.preview_focused = false;
             return None;
         }
-        let preview_focus = self.preview_focus_handle(cx);
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let dangerous = self.session.preview_dangerous();
@@ -5842,8 +5840,6 @@ impl StructurePane {
             self.preview_focused = true;
             if prod_danger_input && self.draft_fields.contains(6) {
                 self.draft_fields.focus(6, window, cx);
-            } else {
-                window.focus(&preview_focus, cx);
             }
         }
         let confirm = {
@@ -5856,7 +5852,6 @@ impl StructurePane {
                 entity.update(cx, |pane, cx| {
                     if !pane.runs.running() {
                         pane.session.cancel();
-                        pane.pending_focus_pane = true;
                         cx.notify();
                     }
                 })
@@ -5868,13 +5863,12 @@ impl StructurePane {
                 entity.update(cx, |pane, cx| {
                     if !pane.runs.running() {
                         pane.session.cancel();
-                        pane.pending_focus_pane = true;
                         cx.notify();
                     }
                 })
             }
         };
-        let scrim_entity = entity.clone();
+        let dismiss_entity = entity.clone();
         let key_entity = entity.clone();
         let copy_entity = entity.clone();
         let copy_sql_text = sql_raw.clone();
@@ -5884,264 +5878,244 @@ impl StructurePane {
             &[("count", &steps.len().to_string())],
         ));
 
-        let dialog = div()
-            .id("structure-preview-scrim")
-            .occlude()
-            .test_support()
-            .absolute()
-            .inset_0()
-            .bg(p.scrim)
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                scrim_entity.update(cx, |pane, cx| {
+        let key_focus = preview_focus.clone();
+        let card = kit::modal_surface("structure-preview-dialog", preview_title.clone(), kit::ModalWidth::PREVIEW, p)
+            .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+                // 键盘停在“取消”等按钮上时，回车归那个按钮，不能变成确认执行。
+                if !key_focus.is_focused(window) {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if key == "enter"
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.shift
+                {
+                    let handled = key_entity.update(cx, |pane, cx| {
+                        let ok = pane.preview_enter(cx);
+                        if ok {
+                            cx.notify();
+                        }
+                        ok
+                    });
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(kit::Space::MD))
+                    .px(px(metrics.card_pad()))
+                    .pt(px(metrics.card_pad()))
+                    .pb(px(kit::Space::MD))
+                    .border_b_1()
+                    .border_color(p.line_soft)
+                    .when(dangerous, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::CONTROL, p.danger)))
+                    .when(!dangerous, |this| this.child(kit::icon(IconName::Code, kit::IconSize::CONTROL, p.accent)))
+                    .child(kit::title(preview_title, TypeScale::LG, p))
+                    .child(div().flex_1().min_w_0())
+                    .child(
+                        div()
+                            .id("structure-preview-object")
+                            .test_support()
+                            .min_w_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(TypeScale::SM))
+                            .text_color(p.text_muted)
+                            .truncate()
+                            .child(object),
+                    )
+                    .child(kit::icon_button("structure-preview-close", IconName::X, t("common.close"), close_header).xsmall().disabled(executing)),
+            )
+            .child(
+                div()
+                    .id("structure-preview-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .scroll_area_y()
+                    .px(px(metrics.card_pad()))
+                    .py(px(kit::Space::MD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(kit::Space::MD))
+                    .child(kit::muted(banner, p))
+                    .when(!nothing_to_run, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(kit::Space::SM))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(div().flex_1().child(kit::eyebrow(steps_heading, p)))
+                                        .child(
+                                            kit::tool_button(
+                                                "structure-preview-copy",
+                                                Some(if copied { IconName::Check } else { IconName::Copy }),
+                                                if copied { t("ui.copied") } else { t("structure.preview.copySql") },
+                                                move |_, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_sql_text.clone()));
+                                                    let reset = copy_entity.downgrade();
+                                                    copy_entity.update(cx, |pane, cx| {
+                                                        pane.preview_copied = true;
+                                                        cx.notify();
+                                                        cx.spawn(async move |_, cx| {
+                                                            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                                                            cx.update(|cx| {
+                                                                if let Some(pane) = reset.upgrade() {
+                                                                    pane.update(cx, |pane, cx| {
+                                                                        pane.preview_copied = false;
+                                                                        cx.notify();
+                                                                    });
+                                                                }
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    });
+                                                },
+                                            )
+                                            .xsmall(),
+                                        ),
+                                )
+                                .child(
+                                    kit::sunken(p)
+                                        .id("structure-preview-sql")
+                                        .test_support()
+                                        .max_h(px(240.))
+                                        .scroll_area_y()
+                                        .p(px(kit::Space::LG))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(TypeScale::SM))
+                                        .text_color(p.text)
+                                        .child(receipt::highlighted_sql(&sql_display, cx)),
+                                ),
+                        )
+                    })
+                    .child(kit::muted(target, p))
+                    .when(!risks.is_empty(), |this| {
+                        let mut list = div().flex().flex_col().gap(px(kit::Space::XS));
+                        for (level, text) in risks {
+                            let (fg, bg, ic) = if level == "danger" {
+                                (p.danger, p.danger_soft, IconName::TriangleAlert)
+                            } else if level == "warn" {
+                                (p.warn, p.warn_soft, IconName::CircleAlert)
+                            } else {
+                                (p.text_muted, p.sunken, IconName::Info)
+                            };
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(kit::Space::MD))
+                                    .px(px(kit::Space::MD))
+                                    .py(px(kit::Space::SM))
+                                    .rounded(px(Radius::PANEL))
+                                    .bg(bg)
+                                    .text_color(fg)
+                                    .text_size(px(TypeScale::SM))
+                                    .child(div().pt(px(kit::Space::XXS)).flex_none().child(kit::icon(ic, kit::IconSize::INLINE, fg)))
+                                    .child(div().flex_1().min_w_0().child(SharedString::from(text))),
+                            );
+                        }
+                        this.child(list)
+                    })
+                    .when(!rule.is_empty() && !nothing_to_run, |this| this.child(kit::muted(SharedString::from(rule), p)))
+                    .when(!blocked_text.is_empty(), |this| {
+                        let (fg, bg) = if only_unchanged { (p.text_muted, p.sunken) } else { (p.danger, p.danger_soft) };
+                        this.child(
+                            div()
+                                .id("structure-preview-blocked")
+                                .px(px(kit::Space::LG))
+                                .py(px(kit::Space::MD))
+                                .rounded(px(Radius::PANEL))
+                                .bg(bg)
+                                .text_color(fg)
+                                .text_size(px(TypeScale::SM))
+                                .child(SharedString::from(blocked_text.clone())),
+                        )
+                    })
+                    .when(!note_text.is_empty(), |this| {
+                        if armed {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(kit::Space::MD))
+                                    .px(px(kit::Space::MD))
+                                    .py(px(kit::Space::MD))
+                                    .rounded(px(Radius::PANEL))
+                                    .bg(p.danger_soft)
+                                    .text_color(p.danger)
+                                    .text_size(px(TypeScale::SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.danger))
+                                    .child(div().flex_1().min_w_0().child(SharedString::from(note_text))),
+                            )
+                        } else {
+                            this.child(kit::muted(SharedString::from(note_text), p))
+                        }
+                    })
+                    .when(executing, |this| {
+                        this.child(div().id("structure-preview-running").test_support().child(kit::inline_loading(t("writes.executing"), &metrics, p)))
+                    })
+                    .children(self.unverified_notice("structure", entity, p))
+                    // 部分成功时预览不收起：逐步回执就显示在这张卡片里，一眼看清哪一步没过。
+                    .when_some(self.session.receipt(), |this, receipt| {
+                        this.child(receipt::panel("structure-dialog", receipt, p, locale))
+                    })
+                    .when_some(danger_field, |this, field| this.child(field))
+                    .when_some(typed_hint, |this, hint| this.child(div().text_size(px(TypeScale::XS)).text_color(p.warn).child(hint))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(kit::Space::MD))
+                    .px(px(metrics.card_pad()))
+                    .py(px(kit::Space::MD))
+                    .border_t_1()
+                    .border_color(p.line_soft)
+                    .child(kit::secondary_button("structure-cancel", None, cancel_label, cancel).disabled(executing))
+                    .child(if dangerous || armed {
+                        kit::danger_button("structure-confirm", Some(IconName::Check), confirm_label, confirm)
+                            .disabled(confirm_blocked || nothing_to_run || self.outcome_unverified())
+                            .loading(executing)
+                            .into_any_element()
+                    } else {
+                        kit::primary_button("structure-confirm", Some(IconName::Check), confirm_label, confirm)
+                            .disabled(nothing_to_run || self.outcome_unverified())
+                            .loading(executing)
+                            .into_any_element()
+                    }),
+            );
+        Some(kit::page_dialog_on(
+            "structure-preview-scrim",
+            "structure-preview-dialog",
+            card,
+            &preview_focus,
+            true,
+            // 执行中取消不了：弹窗留着，按钮上显示执行中。
+            move |_, cx| {
+                dismiss_entity.update(cx, |pane, cx| {
                     if !pane.runs.running() {
                         pane.session.cancel();
-                        pane.pending_focus_pane = true;
                         cx.notify();
                     }
                 });
-            })
-            .child(
-                kit::modal_surface("structure-preview-dialog", preview_title.clone(), kit::ModalWidth::PREVIEW, p)
-                    .test_support()
-                    .track_focus(&preview_focus)
-                    .focus_trap("structure-preview-dialog", &preview_focus)
-                    .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
-                        let key = event.keystroke.key.as_str();
-                        if key == "escape" {
-                            let closed = key_entity.update(cx, |pane, cx| {
-                                if pane.handle_escape() {
-                                    let handle = pane.focus_handle(cx);
-                                    window.focus(&handle, cx);
-                                    cx.notify();
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if closed {
-                                cx.stop_propagation();
-                            }
-                            return;
-                        }
-                        if key == "enter"
-                            && !event.keystroke.modifiers.control
-                            && !event.keystroke.modifiers.platform
-                            && !event.keystroke.modifiers.alt
-                            && !event.keystroke.modifiers.shift
-                        {
-                            let handled = key_entity.update(cx, |pane, cx| {
-                                let ok = pane.preview_enter(cx);
-                                if ok {
-                                    cx.notify();
-                                }
-                                ok
-                            });
-                            if handled {
-                                cx.stop_propagation();
-                            }
-                        }
-                    })
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(kit::Space::MD))
-                            .px(px(metrics.card_pad()))
-                            .pt(px(metrics.card_pad()))
-                            .pb(px(kit::Space::MD))
-                            .border_b_1()
-                            .border_color(p.line_soft)
-                            .when(dangerous, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::CONTROL, p.danger)))
-                            .when(!dangerous, |this| this.child(kit::icon(IconName::Code, kit::IconSize::CONTROL, p.accent)))
-                            .child(kit::title(preview_title, TypeScale::LG, p))
-                            .child(div().flex_1().min_w_0())
-                            .child(
-                                div()
-                                    .id("structure-preview-object")
-                                    .test_support()
-                                    .min_w_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(TypeScale::SM))
-                                    .text_color(p.text_muted)
-                                    .truncate()
-                                    .child(object),
-                            )
-                            .child(kit::icon_button("structure-preview-close", IconName::X, t("common.close"), close_header).xsmall().disabled(executing)),
-                    )
-                    .child(
-                        div()
-                            .id("structure-preview-body")
-                            .test_support()
-                            .flex_1()
-                            .min_h_0()
-                            .scroll_area_y()
-                            .px(px(metrics.card_pad()))
-                            .py(px(kit::Space::MD))
-                            .flex()
-                            .flex_col()
-                            .gap(px(kit::Space::MD))
-                            .child(kit::muted(banner, p))
-                            .when(!nothing_to_run, |this| {
-                                this.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(kit::Space::SM))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .child(div().flex_1().child(kit::eyebrow(steps_heading, p)))
-                                                .child(
-                                                    kit::tool_button(
-                                                        "structure-preview-copy",
-                                                        Some(if copied { IconName::Check } else { IconName::Copy }),
-                                                        if copied { t("ui.copied") } else { t("structure.preview.copySql") },
-                                                        move |_, _, cx| {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(copy_sql_text.clone()));
-                                                            let reset = copy_entity.downgrade();
-                                                            copy_entity.update(cx, |pane, cx| {
-                                                                pane.preview_copied = true;
-                                                                cx.notify();
-                                                                cx.spawn(async move |_, cx| {
-                                                                    cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-                                                                    cx.update(|cx| {
-                                                                        if let Some(pane) = reset.upgrade() {
-                                                                            pane.update(cx, |pane, cx| {
-                                                                                pane.preview_copied = false;
-                                                                                cx.notify();
-                                                                            });
-                                                                        }
-                                                                    });
-                                                                })
-                                                                .detach();
-                                                            });
-                                                        },
-                                                    )
-                                                    .xsmall(),
-                                                ),
-                                        )
-                                        .child(
-                                            kit::sunken(p)
-                                                .id("structure-preview-sql")
-                                                .test_support()
-                                                .max_h(px(240.))
-                                                .scroll_area_y()
-                                                .p(px(kit::Space::LG))
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_size(px(TypeScale::SM))
-                                                .text_color(p.text)
-                                                .child(receipt::highlighted_sql(&sql_display, cx)),
-                                        ),
-                                )
-                            })
-                            .child(kit::muted(target, p))
-                            .when(!risks.is_empty(), |this| {
-                                let mut list = div().flex().flex_col().gap(px(kit::Space::XS));
-                                for (level, text) in risks {
-                                    let (fg, bg, ic) = if level == "danger" {
-                                        (p.danger, p.danger_soft, IconName::TriangleAlert)
-                                    } else if level == "warn" {
-                                        (p.warn, p.warn_soft, IconName::CircleAlert)
-                                    } else {
-                                        (p.text_muted, p.sunken, IconName::Info)
-                                    };
-                                    list = list.child(
-                                        div()
-                                            .flex()
-                                            .items_start()
-                                            .gap(px(kit::Space::MD))
-                                            .px(px(kit::Space::MD))
-                                            .py(px(kit::Space::SM))
-                                            .rounded(px(Radius::PANEL))
-                                            .bg(bg)
-                                            .text_color(fg)
-                                            .text_size(px(TypeScale::SM))
-                                            .child(div().pt(px(kit::Space::XXS)).flex_none().child(kit::icon(ic, kit::IconSize::INLINE, fg)))
-                                            .child(div().flex_1().min_w_0().child(SharedString::from(text))),
-                                    );
-                                }
-                                this.child(list)
-                            })
-                            .when(!rule.is_empty() && !nothing_to_run, |this| this.child(kit::muted(SharedString::from(rule), p)))
-                            .when(!blocked_text.is_empty(), |this| {
-                                let (fg, bg) = if only_unchanged { (p.text_muted, p.sunken) } else { (p.danger, p.danger_soft) };
-                                this.child(
-                                    div()
-                                        .id("structure-preview-blocked")
-                                        .px(px(kit::Space::LG))
-                                        .py(px(kit::Space::MD))
-                                        .rounded(px(Radius::PANEL))
-                                        .bg(bg)
-                                        .text_color(fg)
-                                        .text_size(px(TypeScale::SM))
-                                        .child(SharedString::from(blocked_text.clone())),
-                                )
-                            })
-                            .when(!note_text.is_empty(), |this| {
-                                if armed {
-                                    this.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(kit::Space::MD))
-                                            .px(px(kit::Space::MD))
-                                            .py(px(kit::Space::MD))
-                                            .rounded(px(Radius::PANEL))
-                                            .bg(p.danger_soft)
-                                            .text_color(p.danger)
-                                            .text_size(px(TypeScale::SM))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.danger))
-                                            .child(div().flex_1().min_w_0().child(SharedString::from(note_text))),
-                                    )
-                                } else {
-                                    this.child(kit::muted(SharedString::from(note_text), p))
-                                }
-                            })
-                            .when(executing, |this| {
-                                this.child(div().id("structure-preview-running").test_support().child(kit::inline_loading(t("writes.executing"), &metrics, p)))
-                            })
-                            .children(self.unverified_notice("structure", entity, p))
-                            // 部分成功时预览不收起：逐步回执就显示在这张卡片里，一眼看清哪一步没过。
-                            .when_some(self.session.receipt(), |this, receipt| {
-                                this.child(receipt::panel("structure-dialog", receipt, p, locale))
-                            })
-                            .when_some(danger_field, |this, field| this.child(field))
-                            .when_some(typed_hint, |this, hint| this.child(div().text_size(px(TypeScale::XS)).text_color(p.warn).child(hint))),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(kit::Space::MD))
-                            .px(px(metrics.card_pad()))
-                            .py(px(kit::Space::MD))
-                            .border_t_1()
-                            .border_color(p.line_soft)
-                            .child(kit::secondary_button("structure-cancel", None, cancel_label, cancel).disabled(executing))
-                            .child(if dangerous || armed {
-                                kit::danger_button("structure-confirm", Some(IconName::Check), confirm_label, confirm)
-                                    .disabled(confirm_blocked || nothing_to_run || self.outcome_unverified())
-                                    .loading(executing)
-                                    .into_any_element()
-                            } else {
-                                kit::primary_button("structure-confirm", Some(IconName::Check), confirm_label, confirm)
-                                    .disabled(nothing_to_run || self.outcome_unverified())
-                                    .loading(executing)
-                                    .into_any_element()
-                            }),
-                    ),
-            )
-            .into_any_element();
-        Some(dialog)
+            },
+            p,
+        ))
     }
 }
 
@@ -6168,6 +6142,7 @@ mod transaction_note_tests {
                 steps: Vec::new(),
                 target: String::new(),
                 rebuild: false,
+                ..Default::default()
             },
             effect: crate::transaction::TransactionEffect::StillActive,
             transaction: None,

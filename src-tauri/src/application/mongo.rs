@@ -133,6 +133,17 @@ pub async fn find_documents(
     .await
 }
 
+/// 这篇文档在当前过滤条件下、按列表的 _id 顺序排第几（从 0 起）；不在条件之内时为空。
+pub async fn document_rank(service: &Service, connection_id: &str, database: &str, collection: &str, filter_json: Option<String>, id_json: &str) -> Result<Option<u64>, String> {
+    let (database, collection) = require_target(database, collection)?;
+    let id = docs::parse_id(id_json)?;
+    let filter = match filter_json.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => docs::parse_document("过滤", text)?,
+        None => Document::new(),
+    };
+    with_mongo(service, connection_id, move |client, _| async move { docs::document_rank(&client, &database, &collection, filter, id).await }).await
+}
+
 pub async fn read_document(service: &Service, connection_id: &str, database: &str, collection: &str, id_json: &str) -> Result<ReadOutcome, String> {
     let (database, collection) = require_target(database, collection)?;
     let id = docs::parse_id(id_json)?;

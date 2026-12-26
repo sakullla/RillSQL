@@ -2292,6 +2292,7 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("object-editor-event", &["object-editor-header"]),
     ("object-editor-trigger", &["object-editor-header", "object-editor-body"]),
     ("object-editor-load-failed", &["object-editor-header", "object-editor-detail-error"]),
+    ("object-editor-recovery", &["object-editor-header", "object-editor-recovery", "object-editor-original-copy"]),
     ("diagram", &["diagram-board"]),
     ("compare-pick", &["compare-back", "compare-sources"]),
     ("compare-structure", &["compare-back", "compare-structure"]),
@@ -2300,6 +2301,7 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("history-saved", &["history-runs", "history-saved"]),
     ("admin-sqlite", &["admin-refresh", "admin-vacuum"]),
     ("admin-postgres", &["admin-refresh", "admin-sequence"]),
+    ("admin-preview", &["admin-preview-dialog", "admin-confirm"]),
     ("redis-keys", &["redis-pane", "wide:redis-keys", "redis-value"]),
     ("redis-console", &["redis-pane", "redis-console"]),
     ("redis-confirm", &["redis-pane", "redis-confirm-target"]),
@@ -2314,6 +2316,7 @@ pub(super) const SCENES: &[(&str, &[&str])] = &[
     ("redis-pubsub", &["redis-pane", "redis-pubsub-messages"]),
     ("mongo-documents", &["mongo-pane", "mongo-doc-table"]),
     ("mongo-insert", &["mongo-pane"]),
+    ("mongo-leave", &["mongo-pane", "mongo-leave"]),
     ("palette-all", &["palette", "palette-list"]),
     ("palette-objects", &["palette", "palette-list"]),
     ("palette-blocked", &["palette", "palette-list"]),
@@ -3199,7 +3202,7 @@ async fn scene(
                 })
             });
         }
-        "object-editor-procedure" => {
+        "object-editor-procedure" | "object-editor-recovery" => {
             use crate::ddl::model::{ParamMode, RoutineKind, RoutineParamState, RoutineState};
             let param = |position, mode, name: &str, type_name: &str| RoutineParamState { position, mode, name: name.into(), type_name: type_name.into() };
             let state = RoutineState {
@@ -3213,6 +3216,25 @@ async fn scene(
                 ..RoutineState::default()
             };
             stage.object_editor(cx, ObjectKind::Procedure, "close_order", Some(ObjectDetail::Routine(state))).await?;
+            if name == "object-editor-recovery" {
+                use crate::ddl::model::{Recovery, StepReceipt};
+                use crate::ddl::{Receipt, StepStatus};
+                let step = |label: &str, sql: &str, status, message: &str| StepReceipt { label: label.into(), sql: sql.into(), status, message: message.into() };
+                let original = "CREATE DEFINER=demo_user@`%` PROCEDURE shop.close_order(IN p_order_id bigint, OUT p_total decimal(10,2))\n    MODIFIES SQL DATA\nUPDATE orders SET status = 'closed' WHERE id = p_order_id";
+                let receipt = Receipt {
+                    steps: vec![
+                        step("删除旧存储过程 close_order", "DROP PROCEDURE shop.close_order;", StepStatus::Ok, ""),
+                        step("创建新存储过程", "CREATE PROCEDURE shop.close_order(IN p_order_id bigint)\nUPDTE orders", StepStatus::Failed, "ERROR 1064 (42000): You have an error in your SQL syntax near 'UPDTE orders'"),
+                        step("按原定义重新创建", original, StepStatus::Ok, ""),
+                    ],
+                    target: "mysql / shop.close_order".into(),
+                    original: original.into(),
+                    recovery: Some(Recovery::Restored),
+                    ..Default::default()
+                };
+                stage.edit(cx, |view, cx| view.object_editor.update(cx, |pane, _| pane.session.receipt = Some(receipt)));
+                stage.scroll_to(cx, "object-editor-field-name", "object-editor-original-copy").await?;
+            }
         }
         "object-editor-event" => {
             use crate::ddl::model::{EventSchedule, EventState};
@@ -3237,6 +3259,7 @@ async fn scene(
                 body: "BEGIN\n  INSERT INTO order_events (order_id, status) VALUES (NEW.id, NEW.status);\nEND".into(),
                 definer: "demo_user@%".into(),
                 create_sql: "CREATE TRIGGER trg_orders_paid".into(),
+                ..Default::default()
             };
             stage.object_editor(cx, ObjectKind::Trigger, "trg_orders_paid", Some(ObjectDetail::Trigger(state))).await?;
         }
@@ -3261,9 +3284,14 @@ async fn scene(
             stage.act(cx, &[if name == "history-runs" { "history" } else { "saved-queries" }]);
             stage.until(cx, "历史清单", |view, _| view.model.history.runs.len() == 7 && view.model.history.saved.len() == 3).await?;
         }
-        "admin-sqlite" => {
+        "admin-sqlite" | "admin-preview" => {
             stage.edit(cx, |view, _| view.model.open_item(WorkItemKind::Admin, SHOP_SCOPE.into()));
             stage.until(cx, "管理清单", |view, cx| view.admin().read(cx).session.inventory.connected).await?;
+            if name == "admin-preview" {
+                stage.until_visible(cx, "admin-vacuum").await?;
+                window.update(cx, |_, window, cx| window.click("admin-vacuum", cx)).map_err(|error| error.to_string())?;
+                stage.until_visible(cx, "admin-preview-dialog").await?;
+            }
         }
         "admin-postgres" => {
             stage.edit(cx, |view, _| view.model.open_item(WorkItemKind::Admin, "pg-demo|pg-demo|shop|public|shop|postgres|prod".into()));
@@ -3375,15 +3403,21 @@ async fn scene(
             // 复制按钮悬停才显示，认消息行上的频道按钮。
             stage.until_visible(cx, "redis-pubsub-fill-channel:3").await?;
         }
-        "mongo-documents" | "mongo-insert" => {
+        "mongo-documents" | "mongo-insert" | "mongo-leave" => {
             stage.act(cx, &["open-mongo:docs|docs|shop|customers"]);
             stage.until(cx, "集合清单", |view, cx| view.mongo().read(cx).collections().len() == 3 && !view.mongo().read(cx).running()).await?;
             if cx.update(|cx| view.read(cx).mongo().read(cx).documents().is_empty()) {
                 stage.act(cx, &["mongo-refresh"]);
             }
             stage.until(cx, "文档", |view, cx| view.mongo().read(cx).documents().len() == 20).await?;
-            if name == "mongo-insert" {
+            if name != "mongo-documents" {
                 stage.act(cx, &["mongo-insert"]);
+            }
+            if name == "mongo-leave" {
+                ux_render(stage.window, cx, 2).await?;
+                window.update(cx, |_, window, cx| window.input("{ \"name\": \"Demo\" }", cx)).map_err(|error| error.to_string())?;
+                ux_render(stage.window, cx, 2).await?;
+                stage.act(cx, &["mongo-collection:1"]);
             }
         }
         "palette-all" => {

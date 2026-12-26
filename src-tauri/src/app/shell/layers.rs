@@ -1,7 +1,7 @@
 //! 分屏时，确认层开着就不能换侧、搬动标签或改变导出来源：要先处理完。
 //! 单栏里换标签不受影响，确认留在原来的标签上。
 
-use gpui_kit::{App, Context};
+use gpui_kit::{App, Context, Window};
 
 use super::model::WorkItemKind;
 use super::split::PaneSide;
@@ -28,6 +28,32 @@ impl Workbench {
             || self.object_editor_open(cx)
     }
 
+    /// 只有按钮、自己不取焦点的确认层：打开那一刻键盘进去，否则回车还落在后面的编辑器或表格上。
+    /// 关掉时键盘若还在层里，回到打开前的地方；命令已经把它放到别处就不动。
+    pub(super) fn hold_dialog_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = &self.model;
+        let open = model.close_prompt.is_some()
+            || model.transaction_guard.is_some()
+            || model.connections.confirm_delete
+            || model.group_delete.is_some()
+            || !model.open_choices.is_empty()
+            || model.history.confirm_open()
+            || model.ddl_view.as_ref().is_some_and(|view| !view.copy_only);
+        if open && self.dialog_from.is_none() {
+            self.dialog_from = Some(window.focused(cx));
+            window.focus(&self.dialog_focus, cx);
+        } else if !open {
+            if let Some(from) = self.dialog_from.take() {
+                if self.dialog_focus.contains_focused(window, cx) {
+                    match from {
+                        Some(from) => window.focus(&from, cx),
+                        None => self.restore_focus(window, cx),
+                    }
+                }
+            }
+        }
+    }
+
     /// 某一侧正在显示的页面里，有没有等用户拿主意的确认：风险确认、提交预览、结构变更预览、键与文档的写入确认。
     /// 已经确认、正在写入的不算，那时换侧由各页面自己的规则决定。
     fn side_layer_open(&self, side: PaneSide, cx: &App) -> bool {
@@ -42,7 +68,7 @@ impl Workbench {
             WorkItemKind::Structure => host.structure.read(cx).has_modal_overlay(),
             WorkItemKind::Admin => host.admin.read(cx).awaiting_confirmation(),
             WorkItemKind::Redis => host.redis.read(cx).confirm_open(),
-            WorkItemKind::Mongo => host.mongo.read(cx).confirm_open(),
+            WorkItemKind::Mongo => host.mongo.read(cx).awaiting_choice(),
             WorkItemKind::Overview => false,
         }
     }

@@ -14,7 +14,7 @@ use crate::ddl::plan::{
 };
 use crate::ddl::sql::{qualified_table, valid_name};
 
-use super::{ddl_read, object_ddl, object_read, profile::MysqlProfile, table_ddl};
+use super::{ddl_read, object_ddl, object_read, object_rebuild, profile::MysqlProfile, table_ddl};
 
 pub(in crate::adapters) struct MysqlDdl {
     pub engine: Engine,
@@ -268,6 +268,12 @@ impl DdlDialect for MysqlDdl {
         let CatalogSession::Mysql(pool) = session else {
             return Err(SESSION_MISMATCH.to_owned());
         };
+        if let Ok(mut conn) = pool.get_conn().await {
+            snapshot.object_env = object_read::load_env(&mut conn, &request.database).await;
+        }
+        if let Some(mode) = snapshot.object_env.as_ref().and_then(|env| env.session.sql_mode.clone()) {
+            snapshot.sql_mode = mode;
+        }
         match &request.action {
             Action::SetEventEnabled { event, .. } => {
                 snapshot.event_enabled = ddl_read::mysql_event_enabled(pool, &request.database, event).await?;
@@ -388,7 +394,10 @@ fn plan_set_event_enabled(snapshot: &Snapshot, event: &str, enabled: bool, suppo
         Some(current) if current == enabled => {
             blocked.push(format!("事件 {event} 已经是 {}。", if enabled { "enabled" } else { "disabled" }));
         }
-        Some(_) => {}
+        Some(_) => {
+            let definer = snapshot.event.as_ref().map(|state| state.definer.as_str()).unwrap_or("");
+            blocked.extend(object_rebuild::refusals(snapshot, event, definer, object_rebuild::Rebuild::Event));
+        }
     }
     if !blocked.is_empty() {
         return finish(snapshot.engine, false, target, blocked, risks, Vec::new());
@@ -398,14 +407,21 @@ fn plan_set_event_enabled(snapshot: &Snapshot, event: &str, enabled: bool, suppo
     match qualified_table(snapshot.engine, &snapshot.database, "", event) {
         Ok(name) => {
             let keyword = if enabled { "ENABLE" } else { "DISABLE" };
-            let sql = format!("ALTER EVENT {name} {keyword};");
+            let state = snapshot.event.as_ref();
+            // 不写 DEFINER 时，执行启停的人会变成新的定义者。
+            let definer = match state.and_then(|state| object_rebuild::definer_to_keep(snapshot, &state.definer)).map(|definer| object_ddl::definer_clause(snapshot.engine, definer)) {
+                Some(Ok(clause)) => format!("{clause} "),
+                Some(Err(message)) => return finish(snapshot.engine, false, target, vec![message], risks, Vec::new()),
+                None => String::new(),
+            };
+            let sql = format!("ALTER {definer}EVENT {name} {keyword};");
             finish(
                 snapshot.engine,
                 false,
                 target,
                 Vec::new(),
                 risks,
-                vec![Step { label: if enabled { format!("启用事件 {event}") } else { format!("停用事件 {event}") }, sql }],
+                object_ddl::event_steps(snapshot, Step { label: if enabled { format!("启用事件 {event}") } else { format!("停用事件 {event}") }, sql }),
             )
         }
         Err(message) => finish(snapshot.engine, false, target, vec![message], risks, Vec::new()),

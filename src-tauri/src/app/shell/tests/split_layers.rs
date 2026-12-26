@@ -156,11 +156,17 @@ impl Staged {
             }
             Layer::Exchange => two.perform(cx, "open-exchange"),
         }
+        // 有的弹层要等后台分析完语句或算完计划才出现：等它真的开了，不按时间猜。
+        two.wait(cx, "弹层没有打开", |view, cx| self.shown(view, cx));
     }
 
     fn open(&self, cx: &mut Cx) -> bool {
-        let (layer, side) = (self.layer, self.side);
-        self.two.act(cx, |view, cx| match layer {
+        self.two.act(cx, |view, cx| self.shown(view, cx))
+    }
+
+    fn shown(&self, view: &super::super::view::Workbench, cx: &gpui_kit::App) -> bool {
+        let side = self.side;
+        match self.layer {
             Layer::Close => view.model.close_prompt.is_some(),
             Layer::Guard => view.model.transaction_guard.as_ref().is_some_and(|guard| guard.cause == GuardCause::Quit),
             Layer::Risk => view.host_at(side).query.read(cx).awaiting_risk_confirmation(),
@@ -168,7 +174,7 @@ impl Staged {
             Layer::ResultPreview => view.host_at(side).query.read(cx).awaiting_commit_confirmation(cx),
             Layer::StructurePreview => view.host_at(side).structure.read(cx).preview_open(),
             Layer::Exchange => view.model.exchange_open,
-        })
+        }
     }
 
     fn dismiss(&self, cx: &mut Cx) {

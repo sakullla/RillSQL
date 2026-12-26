@@ -471,12 +471,19 @@ async fn postgres_view_definition(
     if body.trim().is_empty() {
         return Err("没有读到视图定义".to_owned());
     }
+    // pg_get_viewdef 不含视图选项；替换时不写出来，服务器会把它们清空。
+    let options: Option<String> = client
+        .query_one("SELECT array_to_string(reloptions, ', ') FROM pg_class WHERE oid = $1", &[&oid])
+        .await
+        .map_err(|err| crate::error_text::chain(&err))?
+        .get(0);
+    let options = options.filter(|text| !text.is_empty()).map(|text| format!(" WITH ({text})")).unwrap_or_default();
     let qualified = qualified_table(Engine::Postgres, database, schema, table)?;
     let body = body.trim().trim_end_matches(';').trim();
     if materialized {
         Ok(format!("CREATE MATERIALIZED VIEW {qualified} AS\n{body};"))
     } else {
-        Ok(format!("CREATE OR REPLACE VIEW {qualified} AS\n{body};"))
+        Ok(format!("CREATE OR REPLACE VIEW {qualified}{options} AS\n{body};"))
     }
 }
 

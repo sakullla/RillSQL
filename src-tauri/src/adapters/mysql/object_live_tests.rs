@@ -19,7 +19,7 @@ use crate::connections::model::{ConnectionDraft, Engine, Secret, SecretInput, Tl
 use crate::connections::CatalogSession;
 use crate::connections::Service;
 use crate::ddl::model::{
-    Action, EventCompletion, EventDraft, EventSchedule, ParamMode, Plan, RoutineDraft, RoutineKind, RoutineParamDraft, StepStatus, TriggerDraft,
+    Action, EventCompletion, EventDraft, EventSchedule, ParamMode, Plan, Recovery, RoutineDraft, RoutineKind, RoutineParamDraft, StepStatus, TriggerDraft,
     TriggerEvent, TriggerTiming,
 };
 
@@ -357,11 +357,9 @@ async fn routine_round_trip(live: &Live, suffix: &str) {
         ..draft.clone()
     };
     let (plan, receipt) = live.run(Action::ReplaceRoutine { routine: replaced.clone() }).await;
-    assert_eq!(plan.steps.len(), 2, "替换是 DROP + CREATE 两步");
-    assert!(plan.steps[0].sql.starts_with("DROP FUNCTION"), "{}", plan.steps[0].sql);
-    assert!(plan.steps[1].sql.contains("DEFINER="), "替换要保留读到的 DEFINER：{}", plan.steps[1].sql);
+    replaced_in(live, &plan, "FUNCTION");
     assert!(receipt.steps.iter().all(|step| step.status == StepStatus::Ok), "{:?}", receipt.steps);
-    println!("object-live: {} 替换函数 -> {} | {}", live.engine_name(), plan.steps[0].sql, plan.steps[1].sql.replace('\n', " "));
+    println!("object-live: {} 替换函数 -> {} | {}", live.engine_name(), plan.steps[0].sql.replace('\n', " "), plan.steps.last().unwrap().sql.replace('\n', " "));
 
     let state = live.routine_state(RoutineKind::Function, &function).await.expect("替换后读回");
     assert_eq!(state.params.len(), 3, "{:?}", state.params);
@@ -460,7 +458,7 @@ async fn routine_failure_paths(live: &Live, suffix: &str) {
     );
     println!("object-live: {} 函数/存储过程互换被拒绝：{message}", live.engine_name());
 
-    // 替换中途失败：DROP 成功、CREATE 失败，原对象已经不存在，不能声称整体回滚。
+    // 新定义被拒绝：原函数必须还在，不能声称整体回滚。
     let name = format!("t3_function_gap_{suffix}");
     let draft = RoutineDraft {
         kind: RoutineKind::Function,
@@ -477,19 +475,33 @@ async fn routine_failure_paths(live: &Live, suffix: &str) {
         body: "BEGIN RETURN ; END".to_owned(),
         ..draft
     };
+    let before = live.routine_state(RoutineKind::Function, &name).await.expect("替换前读回");
     let receipt = live.run_allowing_failure(Action::ReplaceRoutine { routine: broken }).await;
-    assert_eq!(receipt.steps.len(), 2, "替换是两步");
-    assert_eq!(receipt.steps[0].status, StepStatus::Ok, "第一步 DROP 已经执行");
-    assert_eq!(receipt.steps[1].status, StepStatus::Failed, "第二步 CREATE 被服务器拒绝");
-    let gone = live.routine_state(RoutineKind::Function, &name).await;
-    assert!(gone.is_err(), "两步之间失败时原对象可能已经不存在");
-    println!(
-        "object-live: {} 替换中途失败：DROP={:?} CREATE={:?}，读回 {:?}",
-        live.engine_name(),
-        receipt.steps[0].status,
-        receipt.steps[1].status,
-        gone.err().unwrap_or_default()
-    );
+    let statuses: Vec<StepStatus> = receipt.steps.iter().map(|step| step.status).collect();
+    if live.engine == Engine::Mariadb {
+        assert_eq!(statuses, [StepStatus::Failed], "一条 CREATE OR REPLACE 被服务器拒绝");
+        assert_eq!(receipt.recovery, Some(Recovery::Kept));
+    } else {
+        assert_eq!(statuses, [StepStatus::Ok, StepStatus::Failed, StepStatus::Ok], "DROP 成功、CREATE 被拒绝、按原定义建回来");
+        assert_eq!(receipt.recovery, Some(Recovery::Restored));
+    }
+    assert!(receipt.original.contains(&name), "原定义随回执给出");
+    let after = live.routine_state(RoutineKind::Function, &name).await.expect("失败之后原函数还在");
+    assert_eq!((after.body, after.params, after.definer), (before.body, before.params, before.definer), "与替换前相同");
+    println!("object-live: {} 替换被拒绝：{statuses:?}，{:?}", live.engine_name(), receipt.recovery);
+}
+
+/// 替换用的语句：MariaDB 一条 CREATE OR REPLACE，MySQL 先删后建；都要写回读到的 DEFINER。
+fn replaced_in(live: &Live, plan: &Plan, what: &str) {
+    let create = &plan.steps.last().expect("有语句").sql;
+    if live.engine == Engine::Mariadb {
+        assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+        assert!(create.starts_with("CREATE OR REPLACE "), "{create}");
+    } else {
+        assert_eq!(plan.steps.len(), 2, "替换是 DROP + CREATE 两步");
+        assert!(plan.steps[0].sql.starts_with(&format!("DROP {what}")), "{}", plan.steps[0].sql);
+    }
+    assert!(create.contains("DEFINER="), "替换要保留读到的 DEFINER：{create}");
 }
 
 /// R7：触发器的建/改/删，并用一次真实 DML 证明绑定到目标表与事件。
@@ -533,9 +545,9 @@ async fn trigger_round_trip(live: &Live, suffix: &str) {
         ..draft.clone()
     };
     let (plan, receipt) = live.run(Action::ReplaceTrigger { trigger: altered.clone() }).await;
-    assert_eq!(plan.steps.len(), 2, "替换触发器是 DROP + CREATE 两步");
+    replaced_in(live, &plan, "TRIGGER");
     assert!(receipt.steps.iter().all(|step| step.status == StepStatus::Ok), "{:?}", receipt.steps);
-    println!("object-live: {} 替换触发器 -> {} | {}", live.engine_name(), plan.steps[0].sql, plan.steps[1].sql.replace('\n', " "));
+    println!("object-live: {} 替换触发器 -> {} | {}", live.engine_name(), plan.steps[0].sql.replace('\n', " "), plan.steps.last().unwrap().sql.replace('\n', " "));
     let state = live.trigger_state(&name).await.expect("替换后读回");
     assert_eq!(state.timing, TriggerTiming::After);
     assert_eq!(state.event, TriggerEvent::Update);

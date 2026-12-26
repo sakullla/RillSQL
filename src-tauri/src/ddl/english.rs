@@ -251,6 +251,22 @@ const PATTERNS: &[(&str, &str)] = &[
     ("无法在不丢弃物化数据的情况下替换这个物化视图，因此不发送。", "This materialized view can't be replaced without discarding its materialized data, so nothing is sent."),
     ("视图被 {l} 依赖，无法在不丢弃这些依赖的情况下替换，因此不发送。", "The view is used by {0} and can't be replaced without discarding them, so nothing is sent."),
     ("定义没有改动，没有发送。", "The definition hasn't changed, so nothing was sent."),
+    ("定义没有改动，没有生成语句。", "The definition hasn't changed, so no statement was generated."),
+    ("替换这个视图会丢掉 {l}，因此不发送。", "Replacing this view would lose {0}, so nothing is sent."),
+    // 替换没有成功之后原对象的情况
+    ("原对象还在，没有变化。", "The original object is still there, unchanged."),
+    (
+        "原对象已被删除，已按原定义重新创建。对它单独授予的权限可能需要重新授予。",
+        "The original object was dropped and has been created again from its original definition. Privileges granted on it individually may need to be granted again.",
+    ),
+    (
+        "原对象已被删除，按原定义重新创建也失败了，现在不存在。请复制下面的原定义手动创建。服务器的原因：{}",
+        "The original object was dropped and creating it again from its original definition also failed, so it no longer exists. Copy the original definition below and create it manually. Server reason: {0}",
+    ),
+    (
+        "连接中断，不知道原对象还在不在。请先核对；如果不在，用下面的原定义重新创建。",
+        "The connection was lost, so it is unknown whether the original object still exists. Check first; if it is gone, create it again from the original definition below.",
+    ),
     ("定义包含多条语句，无法安全替换，没有发送。", "The definition has more than one statement and can't be replaced safely, so nothing was sent."),
     ("这条语句创建的不是当前视图，没有发送。", "This statement doesn't create the current view, so nothing was sent."),
     ("这段定义不能安全地替换当前视图，没有发送。", "This definition can't safely replace the current view, so nothing was sent."),
@@ -724,6 +740,7 @@ mod tests {
 
     /// 不是给人看的整句：只用来匹配/拼接的片段，或写进生成 SQL 注释里的文字。每条写明原因。
     const NOT_MESSAGES: &[(&str, &str)] = &[
+        ("找不到", "exec.rs 用 starts_with 识别读取层“找不到……”错误的前缀，本身不显示"),
         ("找不到表或视图", "exec.rs 用 starts_with 识别读取层“找不到表或视图 {}”错误的前缀，本身不显示"),
         ("需要", "plan.rs 用 contains 识别适配器限定名返回的错误，本身不显示"),
         ("没有另开", "plan.rs 用 contains 识别适配器限定名返回的错误，本身不显示"),
@@ -823,6 +840,7 @@ mod tests {
             ("adapters/ddl.rs", include_str!("../adapters/ddl.rs")),
             ("adapters/mysql/ddl.rs", include_str!("../adapters/mysql/ddl.rs")),
             ("adapters/mysql/ddl_read.rs", include_str!("../adapters/mysql/ddl_read.rs")),
+            ("adapters/mysql/object_rebuild.rs", include_str!("../adapters/mysql/object_rebuild.rs")),
             ("adapters/postgres/ddl.rs", include_str!("../adapters/postgres/ddl.rs")),
             ("adapters/postgres/ddl_read.rs", include_str!("../adapters/postgres/ddl_read.rs")),
             ("adapters/sqlite/ddl.rs", include_str!("../adapters/sqlite/ddl.rs")),

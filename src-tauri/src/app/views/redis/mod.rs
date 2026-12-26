@@ -326,6 +326,8 @@ enum KeyRow {
     },
 }
 
+use leave::LeaveTo;
+
 /// 结构化查看器里可以直接写回的条目：Hash 字段值、List 指定下标的元素。其余条目只读。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum EntryTarget {
@@ -474,6 +476,8 @@ pub struct RedisPane {
     entry_focus: Option<usize>,
     entry_viewer: Option<Entity<FormatViewer>>,
     entry_viewer_tag: String,
+    /// 条目查看器里的内容属于哪个键。
+    entry_viewer_key: String,
     context_menu: Option<ContextMenuState>,
     /// 集合条目的添加 / 编辑表单。平时收起，不占值区高度。
     entry_form_open: bool,
@@ -487,12 +491,16 @@ pub struct RedisPane {
     tab_scroll: gpui_kit::ScrollHandle,
     /// 上次已滚入视野的顶栏页签，切页时把当前页签滚进视口。
     last_scrolled_page: Page,
-    /// 新建键模态框的焦点陷阱句柄。
-    new_dialog_focus: Option<gpui_kit::FocusHandle>,
-    /// 新建键、确认框关掉后把焦点还给打开前的位置。
-    dialog_return: kit::ReturnFocus,
-    /// 写删确认模态框的焦点陷阱句柄。
-    confirm_dialog_focus: Option<gpui_kit::FocusHandle>,
+    /// 新建键弹窗的焦点：打开时进去，关掉后还给打开前的位置。
+    new_dialog_focus: kit::DialogFocus,
+    /// 写删确认与离开确认共用的焦点。
+    confirm_dialog_focus: kit::DialogFocus,
+    /// 有没保存的改动时要去的地方：等用户选保存、放弃还是留下。
+    leaving: Option<LeaveTo>,
+    /// 选了保存：写入成功之后再去。
+    after_save: Option<LeaveTo>,
+    /// 条目表单打开时的内容；和它一样就不算改过。
+    entry_baseline: [String; 8],
     /// 键列表的焦点（回车在新标签中打开选中的键）。
     key_focus: Option<gpui_kit::FocusHandle>,
     /// 正在读取选中的键（与写入的 busy 分开：读取中仍可切换到别的键）。
@@ -651,6 +659,7 @@ impl RedisPane {
             entry_focus: None,
             entry_viewer: None,
             entry_viewer_tag: String::new(),
+            entry_viewer_key: String::new(),
             context_menu: None,
             entry_form_open: false,
             entry_target: None,
@@ -659,9 +668,11 @@ impl RedisPane {
             key_scroll: gpui_kit::UniformListScrollHandle::new(),
             tab_scroll: gpui_kit::ScrollHandle::new(),
             last_scrolled_page: Page::Keys,
-            new_dialog_focus: None,
-            dialog_return: kit::ReturnFocus::default(),
-            confirm_dialog_focus: None,
+            new_dialog_focus: kit::DialogFocus::default(),
+            confirm_dialog_focus: kit::DialogFocus::default(),
+            leaving: None,
+            after_save: None,
+            entry_baseline: Default::default(),
             key_focus: None,
             reading: false,
             read_generation: 0,
@@ -874,7 +885,7 @@ impl RedisPane {
     }
 
     pub fn confirm_open(&self) -> bool {
-        self.confirm.is_some()
+        self.confirm.is_some() || self.leaving.is_some()
     }
 
     pub fn confirm_prompt(&self) -> &str {
@@ -934,6 +945,8 @@ impl RedisPane {
         self.note.clear();
         self.error.clear();
         self.confirm = None;
+        self.leaving = None;
+        self.after_save = None;
         self.confirm_prompt.clear();
         self.pending_ttl = None;
         self.ttl_was_persist = false;
@@ -1000,6 +1013,7 @@ impl RedisPane {
         self.stream_id.clear();
         self.stream_field.clear();
         self.stream_value.clear();
+        self.entry_baseline = Default::default();
     }
 
     /// 标签显示到这个页面上。同一个标签、同一个目标原样留着：待确认的写入、草稿、所在的库都在。
@@ -1092,7 +1106,19 @@ impl RedisPane {
         self.template_memory.clear();
         self.placement = None;
         self.entry_focus = None;
+        // 两个库会有同名的键：查看器里的草稿和条目表单都属于原来的库。
+        self.string_viewer = None;
+        self.string_sub = None;
+        self.viewer_key.clear();
+        self.entry_viewer = None;
+        self.entry_viewer_sub = None;
         self.entry_viewer_tag.clear();
+        self.entry_target = None;
+        self.entry_form_open = false;
+        self.clear_entry_drafts();
+        self.ttl_open = false;
+        self.rename_open = false;
+        self.rename_to.clear();
     }
 
     pub fn open_spec(&mut self, spec: &str, cx: &mut Context<Self>) {
@@ -1119,6 +1145,9 @@ impl RedisPane {
     /// （`take_open_requests`，格式 `连接|连接名|库|键`）。外壳观察到通知后取走请求，新建固定的 Redis 标签并直接读这个键。
     fn request_open_tab(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.connection_id.is_empty() || name.is_empty() || self.confirm.is_some() {
+            return;
+        }
+        if self.leave_first(LeaveTo::Tab(name.to_owned()), cx) {
             return;
         }
         self.select_key(name.to_owned(), cx);
@@ -1363,6 +1392,10 @@ impl RedisPane {
             self.show_error_from(ErrorSource::Scan, self.text("redis.batch.switchBlocked"));
             return;
         }
+        if db != self.current_db() && self.leave_first(LeaveTo::Db(db), cx) {
+            cx.notify();
+            return;
+        }
         // 事务留在原来的库：先问用户放不放弃，放弃之后外壳再来切。
         if self.transaction().is_some_and(|tx| !tx.lost && tx.db != db) {
             self.leave = Some(db);
@@ -1443,6 +1476,14 @@ impl RedisPane {
 
     pub fn command(&mut self, id: &str, cx: &mut Context<Self>) {
         self.context_menu = None;
+        if self.leave_command(id, cx) {
+            cx.notify();
+            return;
+        }
+        self.run_command(id, cx);
+    }
+
+    fn run_command(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.command_extra(id, cx) {
             cx.notify();
             return;
@@ -1555,7 +1596,9 @@ impl RedisPane {
                 if let Ok(index) = index.parse::<usize>() {
                     if let Some(key) = self.keys.get(index) {
                         let name = key.name.clone();
-                        self.select_key(name, cx);
+                        if name == self.selected || !self.leave_first(LeaveTo::Key(name.clone()), cx) {
+                            self.select_key(name, cx);
+                        }
                     }
                 }
             }
@@ -1607,8 +1650,8 @@ impl RedisPane {
         } else if let Some(index) = id.strip_prefix("redis-key-delete:") {
             if let Ok(index) = index.parse::<usize>() {
                 if let Some(key) = self.keys.get(index) {
+                    // 只删这一行；正在看的键和它的内容不动。
                     let name = key.name.clone();
-                    self.selected = name.clone();
                     self.confirm_prompt = i18n::fill(&self.text("redis.tab.deletePrompt"), &[("key", &name)]);
                     self.ask(Confirm::Delete { key: name });
                 }
@@ -1663,6 +1706,7 @@ impl RedisPane {
             self.run_confirm(cx);
         } else if id == "redis-cancel" {
             self.confirm = None;
+            self.after_save = None;
             self.confirm_prompt.clear();
             self.confirm_typed.clear();
             self.confirm_typed_error = false;
@@ -1819,7 +1863,7 @@ impl RedisPane {
             self.ask_string(cx);
         } else if let Some(idx_str) = id.strip_prefix("redis-entry-inspect:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
-                self.entry_focus = Some(idx);
+                self.focus_entry(idx, cx);
             }
         } else if id == "redis-hash-add" {
             self.ask_hash_set();
@@ -2168,7 +2212,17 @@ impl RedisPane {
                     self.error.clear();
                 }
             }
-            Err(message) => self.show_error_from(ErrorSource::Detail, message),
+            Err(message) => {
+                // 上一个键的内容不能留在这个键名下：错误条一关，它就会被当成这个键的值来改。
+                if self.detail_key != name {
+                    self.detail = None;
+                    self.detail_key.clear();
+                    self.entry_focus = None;
+                    self.entry_target = None;
+                    self.ttl_input.clear();
+                }
+                self.show_error_from(ErrorSource::Detail, message);
+            }
         }
     }
 
@@ -2347,6 +2401,9 @@ impl RedisPane {
                 self.entry_form_open = false;
                 self.clear_entry_drafts();
                 self.after_write(cx);
+                if let Some(to) = self.after_save.take() {
+                    self.go(to, cx);
+                }
             }
             Err(message) => self.show_error(message),
         }
@@ -2868,7 +2925,7 @@ impl RedisPane {
         let result = viewer.update(cx, |viewer, cx| viewer.commit(cx));
         match result {
             CommitResult::Applied(value) => {
-                self.stage_mutation(RedisMutation::SetString { key: self.selected.clone(), value });
+                self.stage_if_key(RedisMutation::SetString { key: self.selected.clone(), value });
             }
             CommitResult::Blocked { block, .. } => {
                 let message = match block {
@@ -2955,8 +3012,8 @@ impl RedisPane {
             self.show_error(self.text("redis.tab.needKey"));
             return;
         }
-        // 正在换键：界面上还是上一个键的内容，条目写入不能落到新键上。
-        if self.reading && self.detail_key != self.selected {
+        // 界面上还是上一个键的内容：条目写入不能落到新键上。
+        if self.detail.is_some() && self.detail_key != self.selected {
             self.show_error(self.text("redis.value.reading"));
             return;
         }
@@ -3068,6 +3125,8 @@ impl RedisPane {
     }
 
     fn show_error_from(&mut self, source: ErrorSource, message: String) {
+        // 没写成（或没能写）：留在原处，不再接着离开。
+        self.after_save = None;
         self.error = message;
         self.error_source = source;
         self.note.clear();
@@ -3532,6 +3591,7 @@ pub(crate) fn one_line(text: &str) -> String {
 }
 
 mod actions;
+mod leave;
 mod pages;
 mod tables;
 mod tx;
@@ -3801,3 +3861,6 @@ mod workbench_tests;
 
 #[cfg(test)]
 mod ux_tests;
+
+#[cfg(test)]
+mod target_tests;

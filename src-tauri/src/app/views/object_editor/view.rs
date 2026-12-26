@@ -502,6 +502,8 @@ impl ObjectEditorPane {
         let name = self.session.name.trim().to_owned();
         let database = self.session.database.clone();
         self.executing = true;
+        self.session.original = self.session.plan.as_ref().map(|plan| plan.original.clone()).unwrap_or_default();
+        let original = self.session.original.clone();
         self.written = Some(self.current_object());
         let (id, gate) = self.runs.begin("", format!("{connection} / {database}.{name}"), sql.clone());
         cx.notify();
@@ -522,6 +524,11 @@ impl ObjectEditorPane {
                 if this.epoch != epoch {
                     // 编辑器已经关掉或换了对象：不动现在的表单，结果用通知说明，对象树照样刷新。
                     this.closed_report = this.runs.take_report();
+                    // 原对象可能已经不在：表单没了，原定义跟着通知走。
+                    let kept = matches!(&result, Some(Ok(receipt)) if receipt.recovery == Some(crate::ddl::model::Recovery::Kept));
+                    if let Some(report) = this.closed_report.as_mut().filter(|_| end != End::Done && !kept && !original.is_empty()) {
+                        report.run.target.push_str(&format!("\n{}\n{original}", i18n::text(this.session.locale, "receipt.original")));
+                    }
                     if end == End::Done {
                         this.changed = Some((changed_connection, database, kind, name));
                     }
@@ -1077,6 +1084,9 @@ impl ObjectEditorPane {
                         .child(crate::app::views::structure::receipt::highlighted_sql(&step.sql, cx)),
                 );
             }
+            if !plan.original.is_empty() {
+                panel = panel.child(crate::app::views::structure::receipt::original_block("object-editor-preview", &plan.original, p, locale, cx));
+            }
         }
         panel.into_any_element()
     }
@@ -1172,6 +1182,9 @@ impl ObjectEditorPane {
         }
         if let Some(receipt) = self.receipt_panel(&p, locale) {
             body = body.child(receipt);
+        } else if !self.executing && self.session.plan.is_none() && !self.session.original.is_empty() {
+            // 没有回执（断线或直接报错）：原定义仍然给出来。
+            body = body.child(structure::receipt::original_block("object-editor", &self.session.original, &p, locale, cx));
         }
         let scrim_owner = entity.clone();
         let key_owner = entity.clone();

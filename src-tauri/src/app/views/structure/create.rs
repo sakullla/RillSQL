@@ -6,7 +6,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px, relative,
 };
 
@@ -721,6 +721,8 @@ impl StructurePane {
     /// 常用字段管理面板：左侧模板列表（内置可隐藏，用户模板可排序/删除），右侧编辑所选用户模板。
     #[inline(never)]
     pub(super) fn render_template_manager(&mut self, entity: &Entity<Self>, p: &Palette, metrics: kit::Metrics, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane_focus = self.focus_handle(cx);
+        let focus = self.templates_focus.track(self.template_manager.is_some(), Some(&pane_focus), window, cx);
         let manager = self.template_manager.clone()?;
         let locale = self.session.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
@@ -876,108 +878,100 @@ impl StructurePane {
         let close_owner = entity.clone();
         let scrim_owner = entity.clone();
         let done_owner = entity.clone();
-        Some(
-            div()
-                .id("structure-templates-scrim")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(p.scrim)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    scrim_owner.update(cx, |pane, cx| {
-                        pane.close_template_manager();
-                        cx.notify();
+        let card = div()
+            .id("structure-templates-dialog")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label(t("structure.templates.title"))
+            .occlude()
+            .w(px(920.))
+            .max_w(relative(0.94))
+            .h(px(560.))
+            .max_h(relative(0.92))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(p.raised)
+            .border_1()
+            .border_color(if p.dark { p.line_soft } else { p.line })
+            .rounded(px(Radius::PANEL))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(metrics.card_pad()))
+                    .pt(px(metrics.card_pad()))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(p.line_soft)
+                    .child(kit::icon(IconName::Sparkles, 16., p.accent))
+                    .child(kit::title(t("structure.templates.title"), TypeScale::LG, p))
+                    .child(div().flex_1())
+                    .child(kit::icon_button("structure-templates-close", IconName::X, t("common.close"), move |_, _, cx| {
+                        close_owner.update(cx, |pane, cx| {
+                            pane.close_template_manager();
+                            cx.notify();
+                        })
                     })
+                    .xsmall()),
+            )
+            .child(
+                div()
+                    .id("structure-templates-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .when(stacked, |this| this.flex_col().gap(px(kit::Space::LG)))
+                    .when(!stacked, |this| this.gap(px(kit::Space::XL)))
+                    .px(px(metrics.card_pad()))
+                    .py(px(10.))
+                    .child(list)
+                    .child(
+                        div()
+                            .flex_none()
+                            .bg(p.line_soft)
+                            .when(stacked, |this| this.h(px(1.)).w_full())
+                            .when(!stacked, |this| this.w(px(1.))),
+                    )
+                    .child(editor),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(metrics.card_pad()))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(p.line_soft)
+                    .child(kit::muted(t("structure.templates.persistHint"), p))
+                    .child(div().flex_1())
+                    .child(kit::secondary_button("structure-templates-done", None, t("common.close"), move |_, _, cx| {
+                        done_owner.update(cx, |pane, cx| {
+                            pane.close_template_manager();
+                            cx.notify();
+                        })
+                    })),
+            );
+        Some(kit::page_dialog_on(
+            "structure-templates-scrim",
+            "structure-templates-dialog",
+            card,
+            &focus,
+            true,
+            move |_, cx| {
+                scrim_owner.update(cx, |pane, cx| {
+                    pane.close_template_manager();
+                    cx.notify();
                 })
-                .child(
-                    div()
-                        .id("structure-templates-dialog")
-                        .test_support()
-                        .role(gpui_kit::Role::Dialog)
-                        .aria_label(t("structure.templates.title"))
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .w(px(920.))
-                        .max_w(relative(0.94))
-                        .h(px(560.))
-                        .max_h(relative(0.92))
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(if p.dark { p.line_soft } else { p.line })
-                        .rounded(px(Radius::PANEL))
-                        .shadow_lg()
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .px(px(metrics.card_pad()))
-                                .pt(px(metrics.card_pad()))
-                                .pb(px(10.))
-                                .border_b_1()
-                                .border_color(p.line_soft)
-                                .child(kit::icon(IconName::Sparkles, 16., p.accent))
-                                .child(kit::title(t("structure.templates.title"), TypeScale::LG, p))
-                                .child(div().flex_1())
-                                .child(kit::icon_button("structure-templates-close", IconName::X, t("common.close"), move |_, _, cx| {
-                                    close_owner.update(cx, |pane, cx| {
-                                        pane.close_template_manager();
-                                        cx.notify();
-                                    })
-                                })
-                                .xsmall()),
-                        )
-                        .child(
-                            div()
-                                .id("structure-templates-body")
-                                .test_support()
-                                .flex_1()
-                                .min_h_0()
-                                .flex()
-                                .when(stacked, |this| this.flex_col().gap(px(kit::Space::LG)))
-                                .when(!stacked, |this| this.gap(px(kit::Space::XL)))
-                                .px(px(metrics.card_pad()))
-                                .py(px(10.))
-                                .child(list)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .bg(p.line_soft)
-                                        .when(stacked, |this| this.h(px(1.)).w_full())
-                                        .when(!stacked, |this| this.w(px(1.))),
-                                )
-                                .child(editor),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.))
-                                .px(px(metrics.card_pad()))
-                                .py(px(10.))
-                                .border_t_1()
-                                .border_color(p.line_soft)
-                                .child(kit::muted(t("structure.templates.persistHint"), p))
-                                .child(div().flex_1())
-                                .child(kit::secondary_button("structure-templates-done", None, t("common.close"), move |_, _, cx| {
-                                    done_owner.update(cx, |pane, cx| {
-                                        pane.close_template_manager();
-                                        cx.notify();
-                                    })
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        )
+            },
+            p,
+        ))
     }
 
     #[inline(never)]

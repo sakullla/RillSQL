@@ -67,11 +67,61 @@ enum AfterFind {
     ApplyFilter,
 }
 
-/// 文档写入也先进入待确认；确认条展示目标库、集合和要写入的 JSON。
+/// 文档在哪：打开面板或请求删除的那一刻记下来，之后的查看、保存、确认与写入都只认它，
+/// 不再取左栏此刻选中的集合。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DocTarget {
+    connection_id: String,
+    database: String,
+    collection: String,
+    /// 新增时还没有，为空。
+    id_json: String,
+}
+
+impl DocTarget {
+    fn same_collection(&self, other: &Self) -> bool {
+        (&self.connection_id, &self.database, &self.collection) == (&other.connection_id, &other.database, &other.collection)
+    }
+
+    /// 给人看的写法：`库.集合 (_id=…)`。
+    fn label(&self) -> String {
+        if self.id_json.is_empty() {
+            format!("{}.{}", self.database, self.collection)
+        } else {
+            format!("{}.{} (_id={})", self.database, self.collection, self.id_json)
+        }
+    }
+}
+
+/// 等用户确认的写入。确认框里的目标与内容、实际发出的写入都取自这一份。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingWrite {
-    Insert { json: String },
-    Replace { id_json: String, json: String },
+    Insert { target: DocTarget, json: String },
+    Replace { target: DocTarget, json: String },
+    Delete { target: DocTarget },
+}
+
+impl PendingWrite {
+    fn target(&self) -> &DocTarget {
+        match self {
+            PendingWrite::Insert { target, .. } | PendingWrite::Replace { target, .. } | PendingWrite::Delete { target } => target,
+        }
+    }
+
+    fn json(&self) -> Option<&str> {
+        match self {
+            PendingWrite::Insert { json, .. } | PendingWrite::Replace { json, .. } => Some(json),
+            PendingWrite::Delete { .. } => None,
+        }
+    }
+}
+
+/// 离开正在编辑的文档要做的事：等用户选保存、放弃或留下。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Leaving {
+    command: String,
+    /// 命令指着某一行时，那一行文档的 _id：保存后列表会重读，行号可能变。
+    row_id: Option<String>,
 }
 
 /// 左栏里一份清单（库或集合）读到哪一步：空、读取中与失败各有各的说明，不混成一片空白。
@@ -93,8 +143,8 @@ pub struct MongoPane {
     runs: Runs,
     /// 用户为核对未知结果发起的重新读取。
     verifying: bool,
-    /// 最近一次写入的连接、库和集合：结果未知时回到那里核对。
-    written: Option<(String, String, String)>,
+    /// 最近一次写入的目标：结果未知时回到那里核对。
+    written: Option<DocTarget>,
     locale: Locale,
     connection_id: String,
     connection_name: String,
@@ -117,11 +167,26 @@ pub struct MongoPane {
     editor_open: bool,
     editor_mode: EditorMode,
     editor_text: String,
-    editor_id: String,
     editor_error: String,
-    confirm_id: Option<String>,
-    confirm_write: Option<PendingWrite>,
-    confirm_prompt: String,
+    /// 正在编辑（或新增）的文档在哪。
+    panel: Option<DocTarget>,
+    /// 正在查看的文档在哪；编辑时查看留在下面，关掉编辑还看得到。
+    viewed: Option<DocTarget>,
+    /// 打开编辑时的内容：与它不同就是有未保存的改动。
+    baseline: String,
+    /// `editor_text` 是页面刚写的，下一帧放进编辑器；否则以编辑器里的为准。
+    push_draft: bool,
+    confirm: Option<PendingWrite>,
+    leaving: Option<Leaving>,
+    /// 用户选了“保存”再离开：写入成功后接着做。
+    after_save: Option<Leaving>,
+    /// 保存后要接着做的事指着某一行：等列表重读完再做。
+    after_load: Option<Leaving>,
+    /// 写入成功后要在列表里找到并停在上面的文档。
+    locate: Option<String>,
+    /// 光标格要滚进视野。
+    reveal: bool,
+    dialog: kit::DialogFocus,
     note: String,
     error: String,
     /// 数据区错误态的标题键：跟着失败来源走，读文档以外的失败不再套"读取文档失败"。
@@ -196,11 +261,18 @@ impl MongoPane {
             editor_open: false,
             editor_mode: EditorMode::Insert,
             editor_text: String::new(),
-            editor_id: String::new(),
             editor_error: String::new(),
-            confirm_id: None,
-            confirm_write: None,
-            confirm_prompt: String::new(),
+            panel: None,
+            viewed: None,
+            baseline: String::new(),
+            push_draft: false,
+            confirm: None,
+            leaving: None,
+            after_save: None,
+            after_load: None,
+            locate: None,
+            reveal: false,
+            dialog: kit::DialogFocus::default(),
             note: String::new(),
             error: String::new(),
             error_title: "mongo.tab.loadFailed",
@@ -258,7 +330,11 @@ impl MongoPane {
 
     pub fn set_editor(&mut self, value: &str) {
         self.editor_text = value.to_owned();
+        self.push_draft = true;
         self.editor_open = true;
+        if self.panel.is_none() {
+            self.panel = Some(self.here());
+        }
     }
 
     pub fn filter_input(&self) -> &str {
@@ -359,27 +435,131 @@ impl MongoPane {
     }
 
     pub fn confirm_open(&self) -> bool {
-        self.confirm_id.is_some() || self.confirm_write.is_some()
+        self.confirm.is_some()
     }
 
-    pub fn confirm_prompt(&self) -> &str {
-        &self.confirm_prompt
+    /// 有问题等用户回答：写入确认，或者离开未保存的文档。
+    pub fn awaiting_choice(&self) -> bool {
+        self.confirm.is_some() || self.leaving.is_some()
     }
 
-    fn confirm_is_delete(&self) -> bool {
-        self.confirm_id.is_some()
+    #[cfg(test)]
+    pub fn leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// 待确认的写入说成一句话：动作、目标与内容。
+    pub fn confirm_prompt(&self) -> String {
+        let Some(write) = &self.confirm else { return String::new() };
+        let target = write.target().label();
+        match write.json() {
+            Some(json) => format!("{} · {target} · {}", self.confirm_action_text(), json.replace('\n', " ")),
+            None => i18n::fill(&self.text("mongo.docs.deletePrompt"), &[("target", &target)]),
+        }
     }
 
     fn confirm_action_text(&self) -> String {
-        if self.confirm_is_delete() {
-            self.text("mongo.tab.confirmDelete")
-        } else {
-            match self.confirm_write {
-                Some(PendingWrite::Insert { .. }) => self.text("mongo.tab.saveInsert"),
-                Some(PendingWrite::Replace { .. }) => self.text("mongo.tab.saveReplace"),
-                None => self.text("common.save"),
+        self.text(match self.confirm {
+            Some(PendingWrite::Delete { .. }) => "mongo.tab.confirmDelete",
+            Some(PendingWrite::Insert { .. }) => "mongo.tab.saveInsert",
+            Some(PendingWrite::Replace { .. }) => "mongo.tab.saveReplace",
+            None => "common.save",
+        })
+    }
+
+    /// 左栏此刻选中的集合。
+    fn here(&self) -> DocTarget {
+        DocTarget { connection_id: self.connection_id.clone(), database: self.database.clone(), collection: self.collection.clone(), id_json: String::new() }
+    }
+
+    /// 列表里某篇文档的位置。
+    fn target_of(&self, doc: &MongoDoc) -> DocTarget {
+        DocTarget { id_json: doc.id_json.clone(), ..self.here() }
+    }
+
+    /// 编辑器里打的字收进草稿；页面刚写进草稿、还没送到编辑器的不动。
+    fn sync_draft(&mut self, cx: &gpui_kit::App) {
+        if self.editor_open && self.viewer_editable && !self.push_draft {
+            if let Some(viewer) = &self.viewer {
+                self.editor_text = viewer.read(cx).draft().to_owned();
             }
         }
+    }
+
+    /// 编辑面板里有没有保存的改动。
+    pub fn unsaved(&self) -> bool {
+        self.editor_open && self.editor_text != self.baseline
+    }
+
+    fn open_editor(&mut self, mode: EditorMode, target: DocTarget, text: String) {
+        self.editor_mode = mode;
+        self.panel = Some(target);
+        self.baseline = text.clone();
+        self.editor_text = text;
+        self.push_draft = true;
+        self.editor_error.clear();
+        self.editor_open = true;
+        self.focus_editor = true;
+        // 每次编辑用新的编辑器：上一篇的草稿与撤销记录不带过来。
+        self.viewer = None;
+        self.viewer_sub = None;
+        self.error.clear();
+    }
+
+    /// 收起文档面板，内容与目标一起放掉。
+    fn close_panel(&mut self) {
+        self.view_open = false;
+        self.view_json.clear();
+        self.viewed = None;
+        self.close_editor();
+    }
+
+    fn close_editor(&mut self) {
+        self.editor_open = false;
+        self.panel = None;
+        self.editor_text.clear();
+        self.baseline.clear();
+        self.push_draft = false;
+        self.editor_error.clear();
+        self.viewer = None;
+        self.viewer_sub = None;
+    }
+
+    /// 命令会离开正在编辑的文档，或者拿别的内容顶掉它。
+    fn leaves_document(&self, id: &str) -> bool {
+        const ROWS: [&str; 5] = ["mongo-database:", "mongo-collection:", "mongo-view:", "mongo-cell:", "mongo-edit:"];
+        match id {
+            "mongo-insert" | "mongo-filter" | "mongo-clear-filter" | "mongo-editor-close" => true,
+            "mongo-prev" => self.skip > 0,
+            "mongo-next" => self.can_next(),
+            "mongo-view-table" => self.doc_tree,
+            "mongo-view-tree" => !self.doc_tree,
+            "mongo-outcome-refresh" => match (&self.written, &self.panel) {
+                (Some(written), Some(panel)) => !written.same_collection(panel),
+                _ => false,
+            },
+            _ => ROWS.iter().any(|prefix| id.starts_with(prefix)),
+        }
+    }
+
+    fn leaving_for(&self, id: &str) -> Leaving {
+        let row = ["mongo-view:", "mongo-cell:", "mongo-edit:"].iter().find_map(|prefix| id.strip_prefix(prefix)).and_then(|rest| rest.split(':').next());
+        Leaving { command: id.to_owned(), row_id: row.and_then(|index| self.doc_at(index)).map(|doc| doc.id_json) }
+    }
+
+    /// 离开前选了“保存”：照常校验、确认，写入成功后再走。校验没过就留在原处。
+    fn save_then_leave(&mut self) {
+        let Some(leaving) = self.leaving.take() else { return };
+        self.ask_save();
+        if self.confirm.is_some() {
+            self.after_save = Some(leaving);
+        }
+    }
+
+    fn discard_and_leave(&mut self, cx: &mut Context<Self>) {
+        let Some(leaving) = self.leaving.take() else { return };
+        self.close_editor();
+        self.run_command(&leaving.command, cx);
     }
 
     #[cfg(test)]
@@ -394,9 +574,10 @@ impl MongoPane {
     }
 
     fn clear_confirm(&mut self) {
-        self.confirm_id = None;
-        self.confirm_write = None;
-        self.confirm_prompt.clear();
+        self.confirm = None;
+        self.leaving = None;
+        self.after_save = None;
+        self.after_load = None;
     }
 
     fn reset_target_state(&mut self) {
@@ -418,16 +599,10 @@ impl MongoPane {
         self.documents.clear();
         self.total = 0;
         self.columns.clear();
-        self.view_open = false;
-        self.view_json.clear();
-        self.editor_open = false;
+        self.close_panel();
         self.editor_mode = EditorMode::Insert;
-        self.editor_text.clear();
-        self.editor_id.clear();
-        self.editor_error.clear();
-        self.confirm_id = None;
-        self.confirm_write = None;
-        self.confirm_prompt.clear();
+        self.clear_confirm();
+        self.locate = None;
         self.note.clear();
         self.error.clear();
         self.error_title = "mongo.tab.loadFailed";
@@ -436,8 +611,6 @@ impl MongoPane {
         self.fields = Fields::default();
         self.nav_choice = None;
         self.doc_tree = false;
-        self.viewer = None;
-        self.viewer_sub = None;
         self.viewer_editable = false;
         self.focused_cell = None;
         self.doc_selection = None;
@@ -480,7 +653,7 @@ impl MongoPane {
 
     /// 文档表格的键盘等价操作：方向键移动光标格，Home/End 到首末列，Enter/空格打开当前格，
     /// Esc 只收起只读查看（编辑中的草稿不能因为一次 Esc 丢掉）。返回是否吃掉了这次按键。
-    fn cell_key(&mut self, key: &str, _cx: &mut Context<Self>) -> bool {
+    fn cell_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if self.documents.is_empty() {
             return false;
         }
@@ -498,13 +671,14 @@ impl MongoPane {
             "end" => self.focused_cell = Some((row, columns - 1)),
             "enter" | "space" => {
                 let Some(column) = self.shown_columns().get(column).cloned() else { return false };
-                self.open_cell(&row.to_string(), &column);
+                self.focused_cell = Some((row, self.focused_cell.map_or(0, |(_, column)| column)));
+                self.command(&format!("mongo-cell:{row}:{column}"), cx);
             }
             "escape" => {
                 if !self.view_open && !self.editor_open {
                     self.focused_cell = None;
                 } else if self.view_open && !self.editor_open {
-                    self.view_open = false;
+                    self.close_panel();
                     self.refocus_docs = true;
                 } else {
                     return false;
@@ -586,7 +760,7 @@ impl MongoPane {
     /// 回到结果未知的那次写入所在的集合再读；读到之后才解除限制。
     pub(crate) fn reload_to_verify(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.runs.unverified().map(|run| run.target.clone()) else { return };
-        let Some((_, database, collection)) = self.written.clone().filter(|(connection, ..)| *connection == self.connection_id) else {
+        let Some(DocTarget { database, collection, .. }) = self.written.clone().filter(|written| written.connection_id == self.connection_id) else {
             self.show_error(i18n::fill(&self.text("writes.elsewhere"), &[("target", &target)]));
             return;
         };
@@ -595,6 +769,9 @@ impl MongoPane {
         self.filter_input.clear();
         self.applied_filter.clear();
         self.skip = 0;
+        if (&self.database, &self.collection) != (&database, &collection) {
+            self.leave_collection();
+        }
         self.collection = collection;
         if self.database == database {
             self.load_page(AfterFind::Stay, cx);
@@ -623,12 +800,25 @@ impl MongoPane {
     }
 
     pub fn command(&mut self, id: &str, cx: &mut Context<Self>) {
-        let local = matches!(id, "mongo-cancel" | "mongo-nav-toggle" | "mongo-view-table" | "mongo-view-tree" | "mongo-view-close" | "mongo-editor-close" | "mongo-panel-size");
+        let local = matches!(
+            id,
+            "mongo-cancel" | "mongo-leave-stay" | "mongo-nav-toggle" | "mongo-view-table" | "mongo-view-tree" | "mongo-view-close" | "mongo-editor-close" | "mongo-panel-size"
+        );
         if self.busy && !local {
             self.show_error(self.text("mongo.tab.loading"));
             cx.notify();
             return;
         }
+        self.sync_draft(cx);
+        if self.leaves_document(id) && self.unsaved() {
+            self.leaving = Some(self.leaving_for(id));
+            cx.notify();
+            return;
+        }
+        self.run_command(id, cx);
+    }
+
+    fn run_command(&mut self, id: &str, cx: &mut Context<Self>) {
         if id == "mongo-refresh-db" {
             self.refresh_databases(cx);
         } else if let Some(index) = id.strip_prefix("mongo-database:") {
@@ -659,31 +849,26 @@ impl MongoPane {
         } else if let Some(index) = id.strip_prefix("mongo-view:") {
             self.open_view(index);
         } else if id == "mongo-view-close" {
-            self.view_open = false;
+            self.close_panel();
             self.refocus_docs = true;
         } else if id == "mongo-editor-close" {
-            self.editor_open = false;
+            self.close_editor();
             self.refocus_docs = true;
         } else if let Some(index) = id.strip_prefix("mongo-copy:") {
             self.copy_doc(index, cx);
         } else if let Some(index) = id.strip_prefix("mongo-edit:") {
             self.open_edit(index);
         } else if id == "mongo-insert" {
-            self.editor_mode = EditorMode::Insert;
-            self.editor_id.clear();
-            self.editor_text = "{\n  \"status\": \"active\"\n}".to_owned();
-            self.editor_error.clear();
-            self.editor_open = true;
-            self.focus_editor = true;
+            self.open_editor(EditorMode::Insert, self.here(), "{\n  \"status\": \"active\"\n}".to_owned());
             self.note.clear();
-            self.error.clear();
         } else if id == "mongo-save" {
-            if self.viewer_editable {
-                if let Some(viewer) = &self.viewer {
-                    self.editor_text = viewer.read(cx).draft().to_owned();
-                }
-            }
             self.ask_save();
+        } else if id == "mongo-leave-save" {
+            self.save_then_leave();
+        } else if id == "mongo-leave-discard" {
+            self.discard_and_leave(cx);
+        } else if id == "mongo-leave-stay" {
+            self.leaving = None;
         } else if let Some(index) = id.strip_prefix("mongo-delete:") {
             self.ask_delete(index);
         } else if id == "mongo-outcome-refresh" {
@@ -693,9 +878,7 @@ impl MongoPane {
         } else if id == "mongo-confirm" {
             self.run_confirm(cx);
         } else if id == "mongo-cancel" {
-            self.confirm_id = None;
-            self.confirm_write = None;
-            self.confirm_prompt.clear();
+            self.clear_confirm();
             self.refocus_docs = !self.editor_open;
             self.focus_editor = self.editor_open && self.editor_mode == EditorMode::Insert;
         } else if id == "mongo-nav-toggle" {
@@ -722,11 +905,21 @@ impl MongoPane {
         self.collection.clear();
         // 旧库的集合不留在新库名下面。
         self.collections.clear();
+        self.leave_collection();
+        self.load_collections(cx);
+    }
+
+    /// 换库或换集合：面板、确认与旧集合的行都不带过去。
+    fn leave_collection(&mut self) {
+        self.close_panel();
         self.clear_confirm();
+        self.locate = None;
         self.documents.clear();
         self.columns.clear();
         self.total = 0;
-        self.load_collections(cx);
+        self.focused_cell = None;
+        self.doc_selection = None;
+        self.docs_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
     }
 
     fn pick_collection(&mut self, index: &str, cx: &mut Context<Self>) {
@@ -737,8 +930,7 @@ impl MongoPane {
         if self.viewport_w < kit::NARROW_PAGE_WIDTH {
             self.nav_choice = None;
         }
-        self.docs_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
-        self.clear_confirm();
+        self.leave_collection();
         self.skip = 0;
         self.applied_filter.clear();
         self.filter_input.clear();
@@ -839,10 +1031,11 @@ impl MongoPane {
         );
     }
 
-    fn finish_find(&mut self, result: Result<DocumentsPage, String>, _: &mut Context<Self>) {
+    fn finish_find(&mut self, result: Result<DocumentsPage, String>, cx: &mut Context<Self>) {
         // 读的正是那次写入所在的集合，才算核对过。
         let verifying = std::mem::take(&mut self.verifying)
-            && self.written.as_ref().is_some_and(|(connection, database, collection)| (connection, database, collection) == (&self.connection_id, &self.database, &self.collection));
+            && self.written.as_ref().is_some_and(|written| written.same_collection(&self.here()));
+        let (locate, after_load) = (self.locate.take(), self.after_load.take());
         match result {
             Ok(page) => {
                 if verifying {
@@ -855,7 +1048,14 @@ impl MongoPane {
                 self.total = page.total;
                 self.columns = columns_of(&self.documents);
                 self.doc_selection = None;
+                self.focused_cell = self.focused_cell.filter(|(row, _)| *row < self.documents.len());
                 self.error.clear();
+                if let Some(id) = locate {
+                    self.stop_at(&id);
+                }
+                if let Some(leaving) = after_load {
+                    self.resume(leaving, cx);
+                }
             }
             Err(message) => {
                 // 只留一处呈现：数据区的错误态（带重试）。同一句错误不再同时写进筛选条旁边的红条，
@@ -868,6 +1068,12 @@ impl MongoPane {
     fn open_cell(&mut self, index: &str, column: &str) {
         let Some(doc) = self.doc_at(index) else { return };
         let Some(text) = cell_fragment(&doc.json, column) else { return };
+        self.show_document(&doc, text);
+    }
+
+    fn show_document(&mut self, doc: &MongoDoc, text: String) {
+        self.close_editor();
+        self.viewed = Some(self.target_of(doc));
         self.view_json = text;
         self.view_open = true;
         self.error.clear();
@@ -875,9 +1081,7 @@ impl MongoPane {
 
     fn open_view(&mut self, index: &str) {
         let Some(doc) = self.doc_at(index) else { return };
-        self.view_json = pretty_json(&doc.json);
-        self.view_open = true;
-        self.error.clear();
+        self.show_document(&doc, pretty_json(&doc.json));
     }
 
     fn copy_doc(&mut self, index: &str, cx: &mut Context<Self>) {
@@ -891,18 +1095,12 @@ impl MongoPane {
 
     fn open_edit(&mut self, index: &str) {
         let Some(doc) = self.doc_at(index) else { return };
-        self.editor_mode = EditorMode::Replace;
-        self.editor_id = doc.id_json.clone();
-        self.editor_text = pretty_json(&doc.json);
-        self.editor_error.clear();
-        self.editor_open = true;
-        self.focus_editor = true;
-        self.view_json = self.editor_text.clone();
-        self.view_open = true;
-        self.error.clear();
+        let text = pretty_json(&doc.json);
+        self.show_document(&doc, text.clone());
+        self.open_editor(EditorMode::Replace, self.target_of(&doc), text);
     }
 
-    /// 保存按钮只生成待确认写入，不直接落库。确认条上带目标库、集合和 JSON。
+    /// 保存按钮只生成待确认写入，不直接落库。目标是打开面板时记下的那一个。
     fn ask_save(&mut self) {
         if let Some(message) = quick_validate(&self.editor_text, self.locale) {
             self.editor_error = message.clone();
@@ -910,69 +1108,146 @@ impl MongoPane {
             return;
         }
         self.editor_error.clear();
-        if self.connection_id.is_empty() || self.database.is_empty() || self.collection.is_empty() {
+        let Some(target) = self.panel.clone().filter(|target| !target.connection_id.is_empty() && !target.database.is_empty() && !target.collection.is_empty()) else {
             self.show_error(self.text("mongo.tab.needCollection"));
             return;
-        }
-        let target = format!("{}.{}", self.database, self.collection);
+        };
         let json = self.editor_text.clone();
-        let preview = json.replace('\n', " ");
-        self.confirm_id = None;
-        match self.editor_mode {
-            EditorMode::Insert => {
-                self.confirm_prompt = format!("{} · {target} · {preview}", self.text("mongo.tab.saveInsert"));
-                self.confirm_write = Some(PendingWrite::Insert { json });
+        self.confirm = Some(match self.editor_mode {
+            EditorMode::Insert => PendingWrite::Insert { target, json },
+            EditorMode::Replace if target.id_json.is_empty() => {
+                self.show_error_as("mongo.docs.saveFailed", self.text("mongo.docs.notMatched"));
+                return;
             }
-            EditorMode::Replace => {
-                let id_json = self.editor_id.clone();
-                if id_json.is_empty() {
-                    self.show_error_as("mongo.docs.saveFailed", self.text("mongo.docs.notMatched"));
-                    return;
-                }
-                self.confirm_prompt = format!("{} · {target} (_id={id_json}) · {preview}", self.text("mongo.tab.saveReplace"));
-                self.confirm_write = Some(PendingWrite::Replace { id_json, json });
-            }
-        }
+            EditorMode::Replace => PendingWrite::Replace { target, json },
+        });
         self.note.clear();
         self.error.clear();
     }
 
     fn run_confirm(&mut self, cx: &mut Context<Self>) {
-        // 确认条随后收起：焦点还给文档表，不留在已经不在的按钮上。
-        self.refocus_docs = !self.editor_open;
-        // 上一次写入还没有回执，或者结果未知：待确认的内容留着，不发送。
-        if self.confirm_open() {
-            if let Some(key) = self.runs.block() {
-                self.show_error_as("mongo.docs.saveFailed", self.text(key));
-                return;
-            }
+        if self.confirm.is_none() {
+            return;
         }
-        if self.confirm_id.is_some() {
-            self.run_delete(cx);
-        } else if let Some(write) = self.confirm_write.take() {
-            self.confirm_prompt.clear();
+        // 上一次写入还没有回执，或者结果未知：待确认的内容留着，不发送。
+        if let Some(key) = self.runs.block() {
+            self.show_error_as("mongo.docs.saveFailed", self.text(key));
+            return;
+        }
+        // 确认框随后收起：焦点还给文档表，不留在已经不在的按钮上。
+        self.refocus_docs = !self.editor_open;
+        if let Some(write) = self.confirm.take() {
             self.run_write(write, cx);
         }
     }
 
     fn run_write(&mut self, write: PendingWrite, cx: &mut Context<Self>) {
         let connections = Arc::clone(&self.services.connections);
-        let connection_id = self.connection_id.clone();
-        let database = self.database.clone();
-        let collection = self.collection.clone();
+        let target = write.target().clone();
+        let DocTarget { connection_id, database, collection, id_json } = target.clone();
         match write {
-            PendingWrite::Insert { json } => self.spawn_write(
+            PendingWrite::Insert { json, .. } => self.spawn_write(
+                target,
                 format!("insertOne {json}"),
                 cx,
                 async move { crate::application::mongo::insert_document(connections.as_ref(), &connection_id, &database, &collection, &json).await },
                 Self::finish_insert,
             ),
-            PendingWrite::Replace { id_json, json } => self.spawn_write(
+            PendingWrite::Replace { json, .. } => self.spawn_write(
+                target,
                 format!("replaceOne {{_id: {id_json}}} {json}"),
                 cx,
                 async move { crate::application::mongo::replace_document(connections.as_ref(), &connection_id, &database, &collection, &id_json, &json).await },
                 Self::finish_replace,
             ),
+            PendingWrite::Delete { .. } => self.spawn_write(
+                target,
+                format!("deleteOne {{_id: {id_json}}}"),
+                cx,
+                async move { crate::application::mongo::delete_document(connections.as_ref(), &connection_id, &database, &collection, &id_json, true).await },
+                Self::finish_delete,
+            ),
+        }
+    }
+
+    /// 写入成功：收起面板，接着做离开前要做的事；没有的话回到文档表，停在那篇文档上。
+    fn settle_saved(&mut self, id_json: String, cx: &mut Context<Self>) {
+        self.close_panel();
+        self.refocus_docs = true;
+        match self.after_save.take().filter(|leaving| leaving.command != "mongo-editor-close") {
+            Some(leaving) if self.navigates(&leaving.command) => self.run_command(&leaving.command, cx),
+            Some(leaving) => {
+                self.after_load = Some(leaving);
+                self.load_page(AfterFind::Stay, cx);
+            }
+            None => self.locate_document(id_json, cx),
+        }
+    }
+
+    /// 自己会重新读列表的命令。
+    fn navigates(&self, id: &str) -> bool {
+        matches!(id, "mongo-filter" | "mongo-clear-filter" | "mongo-prev" | "mongo-next" | "mongo-outcome-refresh") || id.starts_with("mongo-database:") || id.starts_with("mongo-collection:")
+    }
+
+    /// 列表已经重读：按 _id 找回那一行再执行。
+    fn resume(&mut self, leaving: Leaving, cx: &mut Context<Self>) {
+        let Some(id) = &leaving.row_id else {
+            self.run_command(&leaving.command, cx);
+            return;
+        };
+        let Some(row) = self.documents.iter().position(|doc| doc.id_json == *id) else {
+            self.note = format!("{} {}", self.note, self.text("mongo.docs.notListed")).trim().to_owned();
+            return;
+        };
+        let mut parts = leaving.command.splitn(3, ':');
+        let (name, _, rest) = (parts.next().unwrap_or(""), parts.next(), parts.next());
+        let command = match rest {
+            Some(rest) => format!("{name}:{row}:{rest}"),
+            None => format!("{name}:{row}"),
+        };
+        self.run_command(&command, cx);
+    }
+
+    /// 找到这篇文档在当前过滤条件下排第几，翻到那一页。
+    fn locate_document(&mut self, id_json: String, cx: &mut Context<Self>) {
+        // 写入时面板之外的位置可能已经不同：列表不跟着跳，说明写到了哪里。
+        if let Some(written) = self.written.clone().filter(|written| !written.same_collection(&self.here())) {
+            let place = i18n::fill(&self.text("mongo.docs.elsewhere"), &[("target", &written.label())]);
+            self.note = format!("{} {place}", self.note);
+            return;
+        }
+        let connections = Arc::clone(&self.services.connections);
+        let DocTarget { connection_id, database, collection, .. } = self.here();
+        let filter = Some(self.applied_filter.clone()).filter(|text| !text.trim().is_empty());
+        self.locate = Some(id_json.clone());
+        self.spawn(
+            cx,
+            false,
+            async move { crate::application::mongo::document_rank(connections.as_ref(), &connection_id, &database, &collection, filter, &id_json).await },
+            Self::finish_locate,
+        );
+    }
+
+    fn finish_locate(&mut self, result: Result<Option<u64>, String>, cx: &mut Context<Self>) {
+        // 算不出位置只是少翻一次页，写入已经成功；列表照常重读。
+        if let Ok(Some(rank)) = result {
+            self.skip = rank / PAGE_LIMIT * PAGE_LIMIT;
+        }
+        self.load_page(AfterFind::Stay, cx);
+    }
+
+    /// 光标停在这篇文档上；这一页没有时照实说明。
+    fn stop_at(&mut self, id_json: &str) {
+        match self.documents.iter().position(|doc| doc.id_json == id_json) {
+            Some(row) => {
+                self.focused_cell = Some((row, 0));
+                self.select_doc_cell(row, 0, false);
+                self.reveal = true;
+            }
+            None => {
+                self.focused_cell = None;
+                self.note = format!("{} {}", self.note, self.text("mongo.docs.notListed")).trim().to_owned();
+            }
         }
     }
 
@@ -981,10 +1256,7 @@ impl MongoPane {
             Ok(outcome) => {
                 self.note = i18n::fill(&self.text("mongo.docs.insertedNote"), &[("id", &outcome.inserted_id_json)]);
                 self.error.clear();
-                self.editor_error.clear();
-                self.editor_open = false;
-                self.skip = 0;
-                self.load_page(AfterFind::Stay, cx);
+                self.settle_saved(outcome.inserted_id_json, cx);
             }
             Err(message) => {
                 self.editor_error = message.clone();
@@ -1003,9 +1275,8 @@ impl MongoPane {
             Ok(_) => {
                 self.note = self.text("mongo.docs.replacedNote");
                 self.error.clear();
-                self.editor_error.clear();
-                self.editor_open = false;
-                self.load_page(AfterFind::Stay, cx);
+                let id = self.written.as_ref().map(|written| written.id_json.clone()).unwrap_or_default();
+                self.settle_saved(id, cx);
             }
             Err(message) => {
                 self.editor_error = message.clone();
@@ -1016,29 +1287,9 @@ impl MongoPane {
 
     fn ask_delete(&mut self, index: &str) {
         let Some(doc) = self.doc_at(index) else { return };
-        let id_json = doc.id_json.clone();
-        self.confirm_prompt = i18n::fill(&self.text("mongo.docs.deletePrompt"), &[("id", &id_json)]);
-        self.confirm_id = Some(id_json);
-        self.confirm_write = None;
+        self.confirm = Some(PendingWrite::Delete { target: self.target_of(&doc) });
         self.note.clear();
         self.error.clear();
-    }
-
-    fn run_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(id_json) = self.confirm_id.clone() else { return };
-        self.confirm_id = None;
-        self.confirm_write = None;
-        self.confirm_prompt.clear();
-        let connections = Arc::clone(&self.services.connections);
-        let connection_id = self.connection_id.clone();
-        let database = self.database.clone();
-        let collection = self.collection.clone();
-        self.spawn_write(
-            format!("deleteOne {{_id: {id_json}}}"),
-            cx,
-            async move { crate::application::mongo::delete_document(connections.as_ref(), &connection_id, &database, &collection, &id_json, true).await },
-            Self::finish_delete,
-        );
     }
 
     fn finish_delete(&mut self, result: Result<DeleteOutcome, String>, cx: &mut Context<Self>) {
@@ -1046,6 +1297,14 @@ impl MongoPane {
             Ok(outcome) => {
                 self.note = i18n::fill(&self.text("mongo.docs.deletedNote"), &[("n", &outcome.deleted.to_string())]);
                 self.error.clear();
+                // 删掉的正是面板里那一篇：没有改动就收起，有草稿则留给用户处理。
+                if self.viewed == self.written {
+                    self.view_open = false;
+                    self.viewed = None;
+                }
+                if self.panel == self.written && !self.unsaved() {
+                    self.close_editor();
+                }
                 if self.skip > 0 && self.documents.len() <= 1 {
                     self.skip = next_skip(self.skip, PAGE_LIMIT, -1);
                 }
@@ -1112,6 +1371,7 @@ impl MongoPane {
     /// 已经确认的写入。回执按编号落到发起它的那一次；没有回执时结果未知，核对之前不能再确认。
     fn spawn_write<T: Send + 'static>(
         &mut self,
+        written: DocTarget,
         statement: String,
         cx: &mut Context<Self>,
         work: impl std::future::Future<Output = Result<T, WriteError>> + Send + 'static,
@@ -1119,8 +1379,8 @@ impl MongoPane {
     ) {
         let generation = self.begin(false);
         let name = if self.connection_name.trim().is_empty() { &self.connection_id } else { &self.connection_name };
-        let target = format!("{name} / {}.{}", self.database, self.collection);
-        self.written = Some((self.connection_id.clone(), self.database.clone(), self.collection.clone()));
+        let target = format!("{name} / {}.{}", written.database, written.collection);
+        self.written = Some(written);
         self.verifying = false;
         let (id, gate) = self.runs.begin(&self.item, target, vec![statement]);
         let view = cx.entity().downgrade();
@@ -1136,6 +1396,8 @@ impl MongoPane {
                     let result = match result {
                         None | Some(Err(WriteError::Unknown(_))) => {
                             pane.runs.interrupt(id);
+                            // 不知道写没写进去：留在原处，不接着离开。
+                            pane.after_save = None;
                             cx.notify();
                             return;
                         }
@@ -1144,6 +1406,8 @@ impl MongoPane {
                     let Some(run) = pane.runs.settle(id) else { return };
                     if here {
                         finish(pane, result, cx);
+                        // 没写成时留在原处；写成了的已经取走。
+                        pane.after_save = None;
                         // `matched == 0` 之类由各自的收尾判定：没写成时错误留在页面上。
                         let end = if pane.error.is_empty() { End::Done } else { End::Failed(pane.error.clone()) };
                         pane.runs.conclude(run, end);
@@ -1193,7 +1457,7 @@ impl MongoPane {
             error = self.error,
             error_title = self.error_title,
             editor = self.editor_text.replace('\n', " "),
-            confirm = self.confirm_prompt,
+            confirm = self.confirm_prompt(),
             copied = self.copied.replace('\n', " "),
             view = self.view_json.replace('\n', " "),
         )
@@ -1477,8 +1741,12 @@ impl Render for MongoPane {
         // ---- 文档数据区：状态分派在这里，页面本身不参与横向滚动。
         let state = self.docs_state();
         let cell_focus = self.cell_focus.get_or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        let dialog_focus = self.dialog.track(self.awaiting_choice(), Some(&cell_focus), window, cx);
         if std::mem::take(&mut self.refocus_docs) {
             window.focus(&cell_focus, cx);
+        }
+        if std::mem::take(&mut self.reveal) {
+            self.reveal_cell(&m);
         }
         let docs_focused = cell_focus.is_focused(window);
         let documents = self.docs_body(state, docs_focused, &mono, &p, &m, &entity, cx);
@@ -1498,37 +1766,6 @@ impl Render for MongoPane {
                 self.locale,
                 &p,
             )));
-        }
-        if self.confirm_open() {
-            let delete = self.confirm_is_delete();
-            let tone = if delete { p.danger } else { p.warn };
-            let bar = stack_frame(|| {
-                div()
-                    .flex_none()
-                    .mx(px(Space::MD))
-                    .mb(px(Space::MD))
-                    .px(px(Space::LG))
-                    .py(px(Space::MD))
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::MD))
-                    .rounded(px(Radius::PANEL))
-                    .bg(if delete { p.danger_soft } else { p.warn_soft })
-                    .border_1()
-                    .border_color(tone.opacity(0.28))
-                    .text_color(tone)
-                    .child(kit::icon(IconName::TriangleAlert, kit::IconSize::CONTROL, tone))
-                    .child(div().flex_1().min_w_0().text_size(px(TypeScale::SM)).child(SharedString::from(self.confirm_prompt.clone())))
-                    .child(mongo_button("mongo-cancel", None, &self.text("mongo.action.cancelConfirm"), Kind::Secondary, &entity))
-                    .child(mongo_button(
-                        "mongo-confirm",
-                        Some(if delete { IconName::Trash } else { IconName::Check }),
-                        &self.confirm_action_text(),
-                        if delete { Kind::Danger } else { Kind::Primary },
-                        &entity,
-                    ))
-            });
-            content = content.child(bar);
         }
         // 状态条：错误优先，其次是操作回执，读取中显示进度文案；读取进度在数据区还有局部/骨架两档。
         content = stack_frame(|| {
@@ -1588,7 +1825,62 @@ impl Render for MongoPane {
         } else {
             root = root.child(nav_column).child(right);
         }
-        root
+        root.children(stack_frame(|| self.choice_dialog(&dialog_focus, &p, &m, &entity, cx)))
+    }
+}
+
+impl MongoPane {
+    /// 等用户回答的弹窗：离开未保存的文档，或者确认一次写入。
+    fn choice_dialog(&self, focus: &FocusHandle, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dismiss = |command: &'static str| {
+            let entity = entity.clone();
+            move |_: &mut Window, cx: &mut gpui_kit::App| entity.update(cx, |pane, cx| pane.command(command, cx))
+        };
+        if self.leaving.is_some() {
+            let target = self.panel.as_ref().map(DocTarget::label).unwrap_or_default();
+            let body = i18n::fill(&self.text("mongo.leave.detail"), &[("target", &target)]);
+            let card = kit::modal_card("mongo-leave", IconName::TriangleAlert, p.warn, self.text("mongo.leave.title").into(), body.into(), p).child(
+                kit::modal_actions()
+                    .child(mongo_button("mongo-leave-stay", None, &self.text("mongo.leave.stay"), Kind::Secondary, entity))
+                    .child(mongo_button("mongo-leave-discard", None, &self.text("mongo.leave.discard"), Kind::Secondary, entity))
+                    .child(mongo_button("mongo-leave-save", Some(IconName::Check), &self.text("mongo.leave.save"), Kind::Primary, entity)),
+            );
+            return Some(kit::page_dialog("mongo-leave", card, focus, dismiss("mongo-leave-stay"), p));
+        }
+        let write = self.confirm.as_ref()?;
+        let delete = matches!(write, PendingWrite::Delete { .. });
+        let target = write.target().label();
+        let body = match write {
+            PendingWrite::Delete { .. } => i18n::fill(&self.text("mongo.docs.deletePrompt"), &[("target", &target)]),
+            _ => i18n::fill(&self.text("mongo.confirm.target"), &[("target", &target)]),
+        };
+        // 上一次写入还没核对：说明原因，不给确认。
+        let block = self.runs.block();
+        let card = kit::modal_card("mongo-confirm-dialog", IconName::TriangleAlert, if delete { p.danger } else { p.warn }, self.confirm_action_text().into(), body.into(), p)
+            .when_some(write.json(), |this, json| {
+                this.child(
+                    div()
+                        .id("mongo-confirm-json")
+                        .test_support()
+                        .max_h(px(m.grid_row_h() * 8.))
+                        .scroll_area_y()
+                        .child(kit::code_block(p).font_family(cx.theme().mono_font_family.clone()).child(SharedString::from(json.to_owned()))),
+                )
+            })
+            .when_some(block, |this, key| this.child(kit::banner(kit::BannerTone::Warn, IconName::TriangleAlert, self.text(key), None, p)))
+            .child(
+                kit::modal_actions().child(mongo_button("mongo-cancel", None, &self.text("mongo.action.cancelConfirm"), Kind::Secondary, entity)).child(
+                    mongo_button(
+                        "mongo-confirm",
+                        Some(if delete { IconName::Trash } else { IconName::Check }),
+                        &self.confirm_action_text(),
+                        if delete { Kind::Danger } else { Kind::Primary },
+                        entity,
+                    )
+                    .disabled(block.is_some()),
+                ),
+            );
+        Some(kit::page_dialog("mongo-confirm-dialog", card, focus, dismiss("mongo-cancel"), p))
     }
 }
 
@@ -1900,6 +2192,7 @@ impl MongoPane {
         };
         let overlay = room < PANEL_SPLIT_MIN_W;
         let width = (room * if self.panel_wide { 0.65 } else { 0.42 }).clamp(PANEL_MIN_W, (room - PANEL_MIN_W).max(PANEL_MIN_W));
+        let target = if editable { &self.panel } else { &self.viewed }.as_ref().map(DocTarget::label).unwrap_or_default();
         let size_label = self.text(if self.panel_wide { "mongo.panel.narrower" } else { "mongo.panel.wider" });
         let escape = entity.clone();
         let mut panel = div()
@@ -1933,7 +2226,21 @@ impl MongoPane {
                     .flex()
                     .items_center()
                     .gap(px(Space::XS))
-                    .child(div().flex_1().min_w_0().truncate().child(kit::title(SharedString::from(self.text(title)), TypeScale::MD, p)))
+                    .child(div().flex_none().child(kit::title(SharedString::from(self.text(title)), TypeScale::MD, p)))
+                    // 面板里的内容来自哪篇文档：左栏换到别处也看得出来。
+                    .child(
+                        div()
+                            .id("mongo-panel-target")
+                            .test_support()
+                            .aria_label(SharedString::from(target.clone()))
+                            .flex_1()
+                            .min_w_0()
+                            .pl(px(Space::SM))
+                            .truncate()
+                            .text_size(px(TypeScale::SM))
+                            .text_color(p.text_muted)
+                            .child(SharedString::from(target)),
+                    )
                     .when(!overlay, |this| {
                         this.child(mongo_icon("mongo-panel-size", if self.panel_wide { IconName::Minimize2 } else { IconName::Maximize2 }, &size_label, entity).selected(self.panel_wide))
                     })
@@ -2065,11 +2372,10 @@ impl MongoPane {
             self.viewer_editable = editable;
         }
         let viewer = self.viewer.clone().expect("document viewer");
-        let source = viewer.read(cx).source().to_owned();
-        let draft = viewer.read(cx).draft().to_owned();
-        if editable && text == source && draft != text {
-            self.editor_text = draft;
-        } else         if text != source && text != draft {
+        // 编辑中以编辑器里的字为准，只有页面刚写过草稿时才放进去：反过来会把刚打的字退回上一帧。
+        if editable && !std::mem::take(&mut self.push_draft) {
+            self.editor_text = viewer.read(cx).draft().to_owned();
+        } else if text != viewer.read(cx).draft() {
             viewer.update(cx, |viewer, cx| viewer.replace_full(text.to_owned(), None, window, cx));
         }
         viewer
@@ -2704,9 +3010,7 @@ mod tests {
             pane.filter_input.clear();
             pane.view_open = false;
             pane.editor_open = false;
-            pane.confirm_id = None;
-            pane.confirm_write = None;
-            pane.confirm_prompt.clear();
+            pane.clear_confirm();
             pane.focused_cell = None;
             pane.connection_id = "docs".into();
             pane.connection_name = "文档".into();
@@ -3026,3 +3330,5 @@ mod tests {
 
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod target_tests;
