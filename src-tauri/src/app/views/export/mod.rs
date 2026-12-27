@@ -2354,6 +2354,11 @@ impl Render for ExchangePane {
         let count = self.log.tasks.len();
         for (index, task) in self.log.tasks.iter().rev().enumerate() {
             let row = stack_frame(|| {
+            let detail = if task.detail.is_empty() {
+                task.path.as_deref().map(crate::export::display_path).unwrap_or_default()
+            } else {
+                task.detail.clone()
+            };
             let (fg, bg) = match task.phase {
                 Phase::Running => (p.accent_text, p.accent_soft),
                 Phase::Done => (p.ok, p.ok_soft),
@@ -2380,7 +2385,7 @@ impl Render for ExchangePane {
                                 "dump" => i18n::text(locale, "export.dump.start"),
                                 kind => kind.to_owned(),
                             })))
-                            .child(div().min_w_0().text_size(px(TypeScale::SM)).text_color(if matches!(task.phase, Phase::Failed | Phase::Blocked | Phase::Partial) { fg } else { p.text_muted }).child(SharedString::from(if task.detail.is_empty() { task.path.clone().unwrap_or_default() } else { task.detail.clone() })))
+                            .child(div().min_w_0().text_size(px(TypeScale::SM)).text_color(if matches!(task.phase, Phase::Failed | Phase::Blocked | Phase::Partial) { fg } else { p.text_muted }).child(SharedString::from(detail)))
                             // 任务详情：实际发送的语句（用户原文，不含自动追加的读取上限）。
                             .when(task.sent_sql.is_some(), |this| {
                                 this.child(

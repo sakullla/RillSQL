@@ -705,7 +705,7 @@ impl CsvFile {
         let final_path = output_path(path, partial);
         if let Some(parent) = final_path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                return Err(failed_message(fill(&text(interface_locale(), "export.live.parentMissing"), &[("path", &parent.display().to_string())])));
+                return Err(failed_message(fill(&text(interface_locale(), "export.live.parentMissing"), &[("path", &crate::export::display_path(parent))])));
             }
         }
         let partial_path = PathBuf::from(format!("{}.partial", final_path.display()));
@@ -895,13 +895,7 @@ impl CsvFile {
             return residual(self.written, &self.partial_path, &crate::error_text::chain(&err));
         }
         let path = self.final_path.display().to_string();
-        let locale = interface_locale();
-        let written = self.written.to_string();
-        let message = if self.marked_partial {
-            fill(&text(locale, "export.live.donePartial"), &[("n", &written), ("path", &path)])
-        } else {
-            fill(&text(locale, "export.live.done"), &[("n", &written)])
-        };
+        let message = crate::export::export_summary(self.written, &self.final_path, self.marked_partial);
         ExportOutcome {
             status: "done",
             success: true,
@@ -1073,7 +1067,7 @@ fn residual(written: u64, path: &Path, message: &str) -> ExportOutcome {
         residual_path: Some(path.display().to_string()),
         message: fill(
             &text(interface_locale(), "export.live.residual"),
-            &[("message", message), ("n", &written.to_string()), ("path", &path.display().to_string())],
+            &[("message", message), ("n", &written.to_string()), ("path", &crate::export::display_path(path))],
         ),
         partial: false,
         sent_sql: None,

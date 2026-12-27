@@ -3504,6 +3504,13 @@ fn t9_query_tab(view: &gpui_kit::Entity<super::view::Workbench>, cx: &mut gpui_k
     });
 }
 
+// 离屏窗口可能直到截图才画第一帧。先启动抽屉入场动画，再等待它结束。
+async fn t9_settle_exchange(window: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncApp) -> Result<(), String> {
+    window.update(cx, |_, window, cx| window.render_frame(cx)).map_err(|error| error.to_string())?;
+    t9_wait(cx, crate::ui::kit::Motion::FAST.as_millis() as u64 + 40).await;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn t9_scenario(
     name: &str,
@@ -3684,9 +3691,7 @@ async fn t9_scenario(
                     view.perform("open-exchange", cx);
                 })
             });
-            // 离屏窗口可能直到截图才画第一帧。先启动抽屉入场动画，再等待它结束。
-            window.update(cx, |_, window, cx| window.render_frame(cx)).map_err(|error| error.to_string())?;
-            t9_wait(cx, crate::ui::kit::Motion::FAST.as_millis() as u64 + 40).await;
+            t9_settle_exchange(window, cx).await?;
             cx.update(|cx| view.update(cx, |view, cx| view.perform("exchange-export-full", cx)));
             t9_wait(cx, 400).await;
             t9_shot(window, cx, out, stem).await?;
@@ -3714,10 +3719,12 @@ async fn t9_scenario(
                     view.perform("open-exchange", cx);
                 })
             });
-            t9_wait(cx, 500).await;
+            t9_settle_exchange(window, cx).await?;
             // 上一格的导出文件还在的话，这次导出会被拒：先删掉，保证每格都真的重新执行一遍。
             let _ = std::fs::remove_file(&fixture.export_path);
-            let path = fixture.export_path.display().to_string();
+            // 和真实保存对话框一样先规范化父目录，校验面板中的路径仍可直接使用。
+            let target = crate::app::accept_save_path(&fixture.export_path)?;
+            let path = target.display().to_string();
             cx.update(|cx| {
                 view.update(cx, |view, cx| {
                     let request = crate::grid::commands::ExportRequest {
@@ -3769,6 +3776,10 @@ async fn t9_scenario(
             if !finished {
                 println!("T9 export panel text={}", detail.3);
                 return Err(format!("全量导出 60 秒内没有产出带实际发送语句的任务：{}", detail.3));
+            }
+            let shown = crate::export::display_path(&target);
+            if !target.is_file() || detail.3.contains(r"\\?\") || !detail.3.lines().any(|line| line == shown) {
+                return Err("完成提示应单独一行显示导出路径，不带 Windows 内部路径前缀".into());
             }
             if detail.0.first().map(String::as_str) != Some(sql) {
                 return Err(format!("任务详情里的实际发送语句与用户语句不一致：{:?}", detail.0));

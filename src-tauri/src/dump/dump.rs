@@ -794,7 +794,7 @@ fn cancelled_dto(objects: usize, rows: u64) -> DumpDto {
 
 fn failed_dto(message: String, residual: Option<String>, objects: usize, rows: u64) -> DumpDto {
     let residual_text = match &residual {
-        Some(path) => format!("不完整的文件保留为 {path}，不会冒充完整结果。"),
+        Some(path) => format!("不完整的文件保留为 {}，不会冒充完整结果。", crate::export::display_path(path)),
         None => "没有生成完整结果。".to_owned(),
     };
     DumpDto {
@@ -815,7 +815,7 @@ fn done_dto(path: String, objects: usize, rows: u64, include_data: bool) -> Dump
         success: true,
         path: Some(path.clone()),
         residual_path: None,
-        message: format!("已导出 {objects} 个对象到 {path}。{data_note}"),
+        message: format!("已导出 {objects} 个对象到 {}。{data_note}", crate::export::display_path(&path)),
         objects,
         rows,
     }
@@ -866,7 +866,7 @@ async fn dump_body(session: &CatalogSession, request: &DumpRequest, flag: &Atomi
     }
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            return failed_dto(format!("路径不可写：目录不存在 {}", parent.display()), None, 0, 0);
+            return failed_dto(format!("路径不可写：目录不存在 {}", crate::export::display_path(parent)), None, 0, 0);
         }
     }
     let staging = staging_path(target);

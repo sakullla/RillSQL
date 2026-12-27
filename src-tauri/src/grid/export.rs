@@ -152,7 +152,7 @@ pub fn start_export(
     let mut result = write_csv(path, columns, source, control);
     result.read_called = read_called;
     if result.success && plan.partial {
-        result.message = format!("已导出 {} 行到 {}（仅已读取的行，不是完整结果）", result.written_rows, result.path.as_ref().map(|item| item.display().to_string()).unwrap_or_default());
+        result.message = crate::export::export_summary(result.written_rows as u64, path, true);
     }
     result
 }
@@ -199,7 +199,7 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<Option<String>>], cont
                 written_rows: 0,
                 path: None,
                 residual_path: Some(partial.clone()),
-                message: format!("{error}。已写入 0 行，不完整的文件保留为 {}，不会冒充完整结果。", partial.display()),
+                message: format!("{error}。已写入 0 行，不完整的文件保留为 {}，不会冒充完整结果。", crate::export::display_path(&partial)),
                 read_called: false,
             }
         }
@@ -226,7 +226,7 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<Option<String>>], cont
                 written_rows: index,
                 path: None,
                 residual_path: Some(partial.clone()),
-                message: format!("{message}。已写入 {index} 行，不完整的文件保留为 {}，不会冒充完整结果。", partial.display()),
+                message: format!("{message}。已写入 {index} 行，不完整的文件保留为 {}，不会冒充完整结果。", crate::export::display_path(&partial)),
                 read_called: false,
             };
         }
@@ -239,8 +239,8 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<Option<String>>], cont
                 success: false,
                 written_rows: index,
                 path: None,
+                message: format!("写入失败。已写入 {index} 行，不完整的文件保留为 {}，不会冒充完整结果。", crate::export::display_path(&partial)),
                 residual_path: Some(partial),
-                message: format!("写入失败。已写入 {index} 行，不完整的文件保留为 {}，不会冒充完整结果。", path.display()),
                 read_called: false,
             };
         }
@@ -253,7 +253,7 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<Option<String>>], cont
             written_rows: rows.len(),
             path: None,
             residual_path: Some(partial.clone()),
-            message: format!("无法替换目标文件。已写入 {} 行，不完整的文件保留为 {}，不会冒充完整结果。", rows.len(), partial.display()),
+            message: format!("无法替换目标文件。已写入 {} 行，不完整的文件保留为 {}，不会冒充完整结果。", rows.len(), crate::export::display_path(&partial)),
             read_called: false,
         };
     }
@@ -264,7 +264,7 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<Option<String>>], cont
             written_rows: rows.len(),
             path: None,
             residual_path: Some(partial.clone()),
-            message: format!("{error}。已写入 {} 行，不完整的文件保留为 {}，不会冒充完整结果。", rows.len(), partial.display()),
+            message: format!("{error}。已写入 {} 行，不完整的文件保留为 {}，不会冒充完整结果。", rows.len(), crate::export::display_path(&partial)),
             read_called: false,
         };
     }

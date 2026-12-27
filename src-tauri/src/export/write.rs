@@ -97,7 +97,7 @@ impl LoadedExport {
             let residual = if staging.exists() && fs::remove_file(&staging).is_err() { Some(staging.display().to_string()) } else { None };
             let done_text = done.to_string();
             let detail = match &residual {
-                Some(path) => fill(&text(locale, "export.loaded.cancelledResidual"), &[("n", &done_text), ("path", path)]),
+                Some(path) => fill(&text(locale, "export.loaded.cancelledResidual"), &[("n", &done_text), ("path", &super::display_path(path))]),
                 None => fill(&text(locale, "export.loaded.cancelledDeleted"), &[("n", &done_text)]),
             };
             return TaskView::finish(self.id.clone(), "export", Phase::Cancelled, done, detail, residual);
@@ -119,7 +119,7 @@ impl LoadedExport {
                 "export",
                 Phase::Failed,
                 done,
-                fill(&text(locale, "export.loaded.writeFailedResidual"), &[("n", &done.to_string()), ("path", &staging.display().to_string())]),
+                fill(&text(locale, "export.loaded.writeFailedResidual"), &[("n", &done.to_string()), ("path", &super::display_path(&staging))]),
                 Some(staging.display().to_string()),
             );
         }
@@ -129,18 +129,17 @@ impl LoadedExport {
                 "export",
                 Phase::Failed,
                 done,
-                fill(&text(locale, "export.loaded.saveFailed"), &[("error", &error.to_string()), ("path", &staging.display().to_string())]),
+                fill(&text(locale, "export.loaded.saveFailed"), &[("error", &error.to_string()), ("path", &super::display_path(&staging))]),
                 Some(staging.display().to_string()),
             );
         }
         let phase = if self.truncated { Phase::Partial } else { Phase::Done };
-        let note = if self.truncated { text(locale, "export.loaded.notePartial") } else { text(locale, "export.loaded.noteAll") };
         TaskView::finish(
             self.id.clone(),
             "export",
             phase,
             done,
-            fill(&text(locale, "export.loaded.done"), &[("n", &done.to_string()), ("path", &target.display().to_string()), ("note", &note)]),
+            super::export_summary(done, &target, self.truncated),
             Some(target.display().to_string()),
         )
     }

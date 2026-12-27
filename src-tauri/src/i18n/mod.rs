@@ -1687,8 +1687,8 @@ dict! {
     "export.gate.unacknowledged" => "执行前需说明会重新执行这条语句。", "The statement has to be acknowledged as re-run before it is executed.";
     "export.gate.empty" => "没有可导出的语句", "There is no statement to export";
     // 全量导出（流式通道）的任务详情与面板通知：中英文成对。
-    "export.live.done" => "已导出 {n} 行。", "Exported {n} rows.";
-    "export.live.donePartial" => "已导出 {n} 行到 {path}（仅已读取的行，不是完整结果）", "Exported {n} rows to {path} (loaded rows only, not the complete result)";
+    "export.file.done" => "已导出 {n} 行\n{path}", "Rows exported · {n}\n{path}";
+    "export.file.partial" => "已导出 {n} 行（仅已读取部分，不是完整结果）\n{path}", "Rows exported · {n} (loaded rows only, not the complete result)\n{path}";
     "export.live.cancelled" => "已取消导出：写入 {n} 行后停止，未完成的文件已删除。", "Export cancelled: stopped after writing {n} rows; the unfinished file was deleted.";
     "export.live.noCompleteResult" => "。没有生成完整结果。", ". No complete result was produced.";
     "export.live.residual" => "{message}。已写入 {n} 行，不完整的文件保留为 {path}，不会冒充完整结果。", "{message}. {n} rows were written; the incomplete file is kept as {path} and will not be presented as a complete result.";
@@ -1732,9 +1732,6 @@ dict! {
     "export.loaded.writeFailed" => "写入失败：{error}。已处理 {n} 行，目标文件未被替换。", "Writing failed: {error}. {n} rows were processed; the target file was not replaced.";
     "export.loaded.writeFailedResidual" => "写入失败。已处理 {n} 行，不完整的文件保留为 {path}，不会冒充完整结果。", "Writing failed. {n} rows were processed; the incomplete file is kept as {path} and will not be presented as a complete result.";
     "export.loaded.saveFailed" => "无法保存文件：{error}。目标文件未被替换，部分文件保留为 {path}。", "The file could not be saved: {error}. The target file was not replaced; the partial file is kept as {path}.";
-    "export.loaded.done" => "已导出 {n} 行到 {path}。{note}", "Exported {n} rows to {path}. {note}";
-    "export.loaded.notePartial" => "仅已读取的行，不是完整结果。", "Loaded rows only, not the complete result.";
-    "export.loaded.noteAll" => "已导出全部给出的行。", "All given rows were exported.";
     "query.export.queryRunning" => "这个连接已有正在执行的查询，等它结束后再全量导出。", "A query is already running on this connection; start the full export after it finishes.";
     "ui.exchange.dumpQueryOnly" => "当前来源是查询结果，不能全库导出；先切换到当前表数据。", "The source is a query result, so the database can't be dumped; switch to the current table data first.";
     "ui.exchange.sourceRunning" => "来源正在执行，结果尚未就绪，不能导出。", "The source is still running and its result isn't ready, so it can't be exported.";

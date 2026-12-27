@@ -215,8 +215,29 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     let query = crate::query::QueryState::new(dir.join("query-history.sqlite"));
     let columns = vec!["id".into(), "note".into()];
     let loaded_rows = vec![vec![Some("1".into()), None]];
+    // 保存对话框会先规范化父目录。界面直接显示可复制的路径，实际文件路径保持原样。
+    let save_dir = dir.canonicalize().unwrap();
+    let saved = save_dir.join("查询 结果 {note}.csv");
+    let exported = super::export_loaded(&stage_loaded("loaded-csv", "csv", &saved, columns.clone(), loaded_rows.clone(), false, "items"));
+    assert!(exported.success && saved.is_file(), "{}", exported.detail);
+    assert_eq!(exported.path.as_deref(), saved.to_str());
+    assert!(!exported.detail.contains(r"\?"), "完成提示不应显示 Windows 内部路径前缀");
+    let shown = exported.detail.lines().nth(1).expect("路径独占一行");
+    assert!(shown.ends_with("查询 结果 {note}.csv"), "文件名应完整，末尾不能混入句号或提示");
+    assert_eq!(Path::new(shown).canonicalize().unwrap(), saved);
+    #[cfg(windows)]
+    {
+        assert_eq!(super::display_path(r"\\?\C:\Downloads\结果.csv"), r"C:\Downloads\结果.csv");
+        assert_eq!(super::display_path(r"\\?\UNC\server\share\结果.csv"), r"\\server\share\结果.csv");
+        for path in [r"D:\Folder Name\rows.csv", r"\\server\share\rows.csv", r"\\?\Volume{test}\rows.csv", r"\\.\pipe\test"] {
+            assert_eq!(super::display_path(path), path);
+        }
+        let long = format!(r"D:\{}rows.csv", r"folder\".repeat(48));
+        assert_eq!(super::display_path(format!(r"\\?\{long}")), long);
+    }
+
     for format in ["csv", "json", "xlsx", "markdown", "insert"] {
-        let path = dir.join(format!("loaded.{format}"));
+        let path = save_dir.join(format!("loaded.{format}"));
         let mut spec = stage_loaded("loaded", format, &path, columns.clone(), loaded_rows.clone(), true, "items");
         if format == "csv" {
             spec.bom = false;
@@ -224,7 +245,10 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
         let task = super::export_loaded(&spec);
         assert_eq!(task.phase, Phase::Partial, "{format} {}", task.detail);
         assert!(!task.success, "{format}");
+        assert!(!task.detail.contains(r"\\?\"));
+        assert!(task.detail.contains("不是完整结果") || task.detail.contains("not the complete result"));
         let written = PathBuf::from(task.path.unwrap());
+        assert_eq!(task.detail.lines().nth(1), Some(super::display_path(&written).as_str()));
         assert!(written.is_absolute(), "{format}");
         assert!(written.display().to_string().contains("（部分）"), "{format} {}", written.display());
         assert!(written.is_file(), "{format}");
@@ -237,13 +261,15 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     }
 
     for format in ["csv", "json", "xlsx", "markdown", "insert"] {
-        let path = dir.join(format!("full.{format}"));
+        let path = save_dir.join(format!("full.{format}"));
         let task = export_full(&service, &tasks, &query, &export_request("full", "table-full", &path, format, 0, false, "", true), false).await.unwrap();
         assert_eq!(task.phase, Phase::Done, "{format} {}", task.detail);
         assert!(task.success, "{format} {}", task.detail);
         assert_eq!(task.done_rows, 3, "{format}");
         let written = PathBuf::from(task.path.unwrap());
         assert_eq!(written, path);
+        assert!(!task.detail.contains(r"\\?\"));
+        assert_eq!(task.detail.lines().nth(1), Some(super::display_path(&written).as_str()));
         assert!(written.is_absolute());
         assert!(!written.display().to_string().contains("（部分）"));
         if format == "csv" {
@@ -316,13 +342,16 @@ async fn loaded_and_full_exports_write_real_files_and_keep_partial_rename() {
     assert!(!dir.join("cancel.csv").exists());
     assert!(fs::read_dir(&dir).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains("cancel.csv")));
 
-    let mut failed = stage_loaded("fail", "json", &dir.join("fail.json"), columns, loaded_rows, false, "items");
+    let mut failed = stage_loaded("fail", "json", &save_dir.join("fail.json"), columns, loaded_rows, false, "items");
     failed.fail_after_rows = Some(1);
     let failure = super::export_loaded(&failed);
     assert_eq!(failure.phase, Phase::Failed, "{}", failure.detail);
     assert!(!failure.success);
     assert!(!dir.join("fail.json").exists());
-    assert!(failure.path.as_deref().unwrap_or("").contains(".partial"), "{failure:?}");
+    let residual = failure.path.as_deref().expect("保留部分文件路径");
+    assert!(residual.ends_with(".partial") && Path::new(residual).is_file());
+    assert!(failure.detail.contains(&super::display_path(residual)));
+    assert!(!failure.detail.contains(r"\\?\"));
 
     let late_path = dir.join("late.csv");
     let late = export_full(&service, &tasks, &query, &export_request("late", "table-full", &late_path, "csv", 0, false, "", true), true).await.unwrap();
