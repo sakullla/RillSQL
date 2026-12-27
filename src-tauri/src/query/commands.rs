@@ -185,13 +185,13 @@ struct RunSlot {
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BatchDecision {
+pub enum BatchDecision {
     Continue,
     ContinueAll,
     Stop,
 }
 
-pub(crate) type BatchAnswer = (usize, BatchDecision);
+pub type BatchAnswer = (usize, BatchDecision);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -335,7 +335,7 @@ impl QueryState {
         Ok(guard.as_ref().expect("历史刚刚打开").clone())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn retained_run_count(&self) -> usize {
         self.runs.lock().expect("runs").len()
     }
@@ -345,7 +345,7 @@ impl QueryState {
         connection_busy(self, connection_id)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn lock_history_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<HistoryStore>> {
         self.history.lock().await
     }
@@ -369,7 +369,7 @@ impl Drop for Reservation {
 /// 只读预检用哪一份只读状态。两种方式最终都以配置库为准：守卫每次判定都同步回读一次配置库，
 /// 应用服务的同步快照只用来画只读标识，不参与放行判定。
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Guarded {
+pub enum Guarded {
     /// 这里直接向守卫要状态（`guard::state_sync`）。
     Check,
     /// 调用方已经向守卫要过状态（查询视图在发起执行任务之前取，避免执行链路里再等一次）。
@@ -380,7 +380,7 @@ pub async fn start_run(service: &Arc<Service>, state: &QueryState, request: Star
     start_workbench_run(service, state, request, None, Guarded::Check).await
 }
 
-pub(crate) async fn start_workbench_run(
+pub async fn start_workbench_run(
     service: &Arc<Service>,
     state: &QueryState,
     request: StartRequest,
@@ -968,140 +968,6 @@ fn history_status(status: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod result_set_tests {
-    use super::*;
-    use crate::query::exec::{ResultExtras, StatementValue};
-
-    fn report(columns: &[&str], affected: Option<u64>, extras: ResultExtras) -> StatementReport {
-        StatementReport {
-            sql: "CALL p()".to_owned(),
-            sent_sql: "CALL p()".to_owned(),
-            rewrite: None,
-            status: "ok",
-            message: String::new(),
-            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
-            column_types: Vec::new(),
-            rows: Vec::new(),
-            truncated: false,
-            affected,
-            elapsed_ms: Some(2),
-            error_at: None,
-            error_code: None,
-            error: None,
-            transaction: None,
-            extras,
-        }
-    }
-
-    /// R14：CALL 的每个结果集一页（结果 1/2…），最后一页的消息带影响行数和警告；没有结果集时给出提示。
-    #[test]
-    fn procedure_result_sets_become_pages_with_warnings_on_the_last() {
-        let set = StatementValue { columns: vec!["id".to_owned()], column_types: Vec::new(), rows: vec![vec![Some("1".to_owned())]], truncated: false, affected: None };
-        let extras = ResultExtras { more: vec![set], affected: Some(0), warnings: vec!["Warning 1642: demo".to_owned()], notes: Vec::new(), no_result_set: false, partial: None };
-        let pages = statement_dtos(report(&["order_id"], None, extras));
-        assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0].result_set, Some((0, 2)));
-        assert_eq!(pages[1].result_set, Some((1, 2)));
-        assert_eq!(pages[1].columns, vec!["id".to_owned()]);
-        assert!(pages[0].message.is_empty());
-        assert!(pages[1].message.contains("警告（1 条）") && pages[1].message.contains("demo"), "{}", pages[1].message);
-
-        let none = statement_dtos(report(&[], Some(0), ResultExtras { no_result_set: true, ..Default::default() }));
-        assert_eq!(none.len(), 1);
-        assert_eq!(none[0].result_set, None);
-        assert!(none[0].message.contains("未返回结果集"), "{}", none[0].message);
-
-        let plain = statement_dtos(report(&["v"], None, ResultExtras::default()));
-        assert_eq!(plain.len(), 1);
-        assert!(plain[0].message.is_empty());
-    }
-
-    /// 修订 6：CALL 提示文字走 i18n，中英文都有；英文界面不残留中文模板，服务器原文保留。
-    #[test]
-    fn procedure_notes_follow_the_interface_language() {
-        use crate::i18n::Locale;
-        let set = StatementValue { columns: vec!["id".to_owned()], column_types: Vec::new(), rows: Vec::new(), truncated: false, affected: None };
-        let extras = ResultExtras {
-            more: vec![set],
-            affected: Some(3),
-            warnings: vec!["Warning 1642: demo".to_owned(), "Note 1051: other".to_owned()],
-            notes: Vec::new(),
-            no_result_set: false,
-            partial: None,
-        };
-        let pages = statement_dtos(report(&["order_id"], None, extras));
-        let zh = localize_call_notes(&pages[1].message, Locale::ZhCn);
-        assert!(zh.contains("影响 3 行。") && zh.contains("警告（2 条）："), "{zh}");
-        let en = localize_call_notes(&pages[1].message, Locale::En);
-        assert!(en.contains("3 rows affected.") && en.contains("Warnings (2): Warning 1642: demo; Note 1051: other"), "{en}");
-        assert!(!crate::ddl::english::has_cjk(&en), "{en}");
-
-        let none = statement_dtos(report(&[], Some(0), ResultExtras { no_result_set: true, ..Default::default() }));
-        assert_eq!(localize_call_notes(&none[0].message, Locale::En), "The procedure ran and returned no result set.");
-        for key in ["query.call.noResultSet", "query.call.affected", "query.call.warnings", "query.call.warningSep"] {
-            assert_ne!(crate::i18n::text(Locale::ZhCn, key), crate::i18n::text(Locale::En, key), "{key}");
-        }
-        // 不是模板的文字原样保留。
-        assert_eq!(localize_call_notes("影响 x 行。", Locale::En), "影响 x 行。");
-    }
-
-    /// 失败语句的结构化诊断透传到 DTO：第一页带完整 ErrorInfo（含 detail/hint），
-    /// 同一语句的后续结果集页不重复堆同一段错误。
-    #[test]
-    fn failed_statement_error_info_reaches_the_first_page_only() {
-        use crate::error_info::{ErrorAt, ErrorCategory, ErrorInfo, FailureSource, StatementEffect, WriteOutcome};
-        let set = StatementValue { columns: vec!["id".to_owned()], column_types: Vec::new(), rows: vec![vec![Some("2".to_owned())]], truncated: false, affected: None };
-        let mut failed = report(&["order_id"], None, ResultExtras { more: vec![set], ..Default::default() });
-        failed.status = "error";
-        failed.message = "relation \"missing\" does not exist".to_owned();
-        failed.error_code = Some("42P01".to_owned());
-        failed.error_at = Some(ErrorAt::Char(9));
-        failed.error = Some(ErrorInfo {
-            source: FailureSource::Server,
-            category: ErrorCategory::MissingObject,
-            raw_message: "relation \"missing\" does not exist".to_owned(),
-            code: Some("42P01".to_owned()),
-            detail: Some("missing is not in schema public".to_owned()),
-            hint: Some("verify the relation".to_owned()),
-            position: Some(ErrorAt::Char(9)),
-            write_outcome: WriteOutcome::Rejected,
-            effect: StatementEffect::ProvenReadOnly,
-            statement: None,
-            result_set: None,
-            sent_sql: None,
-            inferred: false,
-        });
-        let pages = statement_dtos(failed);
-        assert_eq!(pages.len(), 2);
-        let first = pages[0].error.as_ref().expect("第一页保留结构化诊断");
-        assert_eq!(first.category, ErrorCategory::MissingObject);
-        assert_eq!(first.detail.as_deref(), Some("missing is not in schema public"));
-        assert_eq!(first.hint.as_deref(), Some("verify the relation"));
-        assert_eq!(first.result_set, Some((0, 2)), "诊断里的结果集序号随页填写");
-        assert!(pages[1].error.is_none(), "后续结果集页不重复错误诊断");
-    }
-
-    /// R14：过程中途失败时，已经读到的结果集仍是一页一个，但每页都按失败显示；
-    /// 错误原文与错误码在第一页（错误标记与“跳到错误”按第一页定位）。
-    #[test]
-    fn a_failed_procedure_keeps_its_pages_marked_as_failed() {
-        let set = StatementValue { columns: vec!["id".to_owned()], column_types: Vec::new(), rows: vec![vec![Some("2".to_owned())]], truncated: false, affected: None };
-        let mut failed = report(&["order_id"], None, ResultExtras { more: vec![set], ..Default::default() });
-        failed.status = "error";
-        failed.message = "order check failed".to_owned();
-        failed.error_code = Some("1644".to_owned());
-        failed.rows = vec![vec![Some("1".to_owned())]];
-        let pages = statement_dtos(failed);
-        assert_eq!(pages.len(), 2);
-        assert!(pages.iter().all(|page| page.status == "error"), "每一页都按失败显示");
-        assert_eq!(pages[0].message, "order check failed");
-        assert_eq!(pages[0].error_code.as_deref(), Some("1644"));
-        assert_eq!(pages[0].rows, vec![vec![Some("1".to_owned())]], "已读到的第一个结果集保留");
-        assert_eq!(pages[1].rows, vec![vec![Some("2".to_owned())]], "已读到的第二个结果集保留");
-    }
-}
-
-#[cfg(test)]
 fn connection_busy(state: &QueryState, connection_id: &str) -> bool {
     state.runs.lock().expect("runs").values().any(|slot| slot_busy(slot, connection_id))
 }
@@ -1175,7 +1041,7 @@ pub async fn poll_run(state: &QueryState, run_id: &str, continue_read: bool) -> 
 
 /// The workbench remembers the last generation it received. A failure can arrive
 /// before its first poll and then remain paused indefinitely.
-pub(crate) async fn poll_snapshot(
+pub async fn poll_snapshot(
     state: &QueryState, run_id: &str, continue_read: bool, seen: Option<u64>,
 ) -> Result<(u64, RunDto), String> {
     let slot = state
@@ -1411,154 +1277,31 @@ mod resource_tests {
         }
     }
 
-    #[tokio::test]
-    async fn cumulative_publication_keeps_the_existing_row_allocations() {
-        let state = QueryState::new(PathBuf::new());
-        let mut run = snapshot("stream", "running");
-        run.statements[0].rows.clear();
-        let reservation = reserve_run(&state, run, Arc::new(AtomicBool::new(false))).unwrap();
-        let sink = SlotSink { slot: Arc::clone(&reservation.slot) };
-        let mut value = StatementValue { columns: vec!["value".into()], column_types: vec!["text".into()], rows: vec![vec![Some("payload".repeat(1000))]], truncated: false, affected: None };
-        sink.publish(0, &value).await;
-        let before = reservation.slot.snapshot.lock().unwrap().statements[0].rows[0][0].as_ref().unwrap().as_ptr();
-        value.rows.push(vec![Some("next".into())]);
-        sink.publish(0, &value).await;
+    #[test]
+    fn running_and_exported_results_hold_their_slots() {
         {
-            let snap = reservation.slot.snapshot.lock().unwrap();
-            assert_eq!(snap.statements[0].rows, value.rows);
-            assert_eq!(before, snap.statements[0].rows[0][0].as_ref().unwrap().as_ptr(), "已发布的正文不应再次复制");
+            for status in ["running", "cancel-requested"] {
+                let state = QueryState::new(PathBuf::new());
+                let reservation = reserve_run(&state, snapshot("active", status), Arc::new(AtomicBool::new(false))).unwrap();
+                assert!(!release_run(&state, "active"));
+                assert!(state.is_connection_busy("db"));
+                assert_eq!(reservation.slot.snapshot.lock().unwrap().statements[0].rows.len(), 1000);
+            }
         }
-        value.columns = vec!["changed".into()];
-        value.rows = vec![vec![Some("replacement".into())]];
-        sink.publish(0, &value).await;
-        assert_eq!(reservation.slot.snapshot.lock().unwrap().statements[0].rows, value.rows);
-    }
-
-    #[test]
-    fn received_results_release_their_backend_allocation() {
-        let state = QueryState::new(PathBuf::new());
-        for index in 0..20 {
-            let id = index.to_string();
-            let mut reservation = reserve_run(&state, snapshot(&id, "done"), Arc::new(AtomicBool::new(false))).unwrap();
-            reservation.active = false;
-            let weak = Arc::downgrade(&reservation.slot);
-            drop(reservation);
-            assert!(release_run(&state, &id));
-            assert!(weak.upgrade().is_none(), "结果集仍被后端持有");
-            assert!(state.runs.lock().unwrap().is_empty());
-            assert!(!release_run(&state, &id));
-        }
-    }
-
-    #[test]
-    fn release_cannot_discard_running_or_cancelling_queries() {
-        for status in ["running", "cancel-requested"] {
+        {
             let state = QueryState::new(PathBuf::new());
-            let reservation = reserve_run(&state, snapshot("active", status), Arc::new(AtomicBool::new(false))).unwrap();
-            assert!(!release_run(&state, "active"));
-            assert!(state.is_connection_busy("db"));
-            assert_eq!(reservation.slot.snapshot.lock().unwrap().statements[0].rows.len(), 1000);
+            let hold = reserve_connection(&state, "db").expect("占位");
+            assert!(export_holds(&state, "db"));
+            assert_eq!(state.retained_run_count(), 0, "只占位，不建运行记录");
+            let refused = reserve_run(&state, snapshot("next", "running"), Arc::new(AtomicBool::new(false))).err().expect("导出期间不能发起查询");
+            assert!(refused.contains("全量导出"), "{refused}");
+            assert!(reserve_connection(&state, "db").is_err(), "同一条连接不重复占位");
+            assert!(reserve_connection(&state, "other").is_ok(), "别的连接不受影响");
+
+            drop(hold);
+            assert!(!export_holds(&state, "db"));
+            assert!(reserve_run(&state, snapshot("next", "running"), Arc::new(AtomicBool::new(false))).is_ok());
         }
     }
 
-    /// 全量导出只占位、不建运行记录：导出期间这条连接上的查询立即被拒绝并说明原因，
-    /// 导出结束或取消后占位随 `ConnectionHold` 释放。
-    #[test]
-    fn export_hold_rejects_new_runs_and_releases_on_drop() {
-        let state = QueryState::new(PathBuf::new());
-        let hold = reserve_connection(&state, "db").expect("占位");
-        assert!(export_holds(&state, "db"));
-        assert_eq!(state.retained_run_count(), 0, "只占位，不建运行记录");
-        let refused = reserve_run(&state, snapshot("next", "running"), Arc::new(AtomicBool::new(false))).err().expect("导出期间不能发起查询");
-        assert!(refused.contains("全量导出"), "{refused}");
-        assert!(reserve_connection(&state, "db").is_err(), "同一条连接不重复占位");
-        assert!(reserve_connection(&state, "other").is_ok(), "别的连接不受影响");
-
-        drop(hold);
-        assert!(!export_holds(&state, "db"));
-        assert!(reserve_run(&state, snapshot("next", "running"), Arc::new(AtomicBool::new(false))).is_ok());
-    }
-
-    /// 这条连接上有执行中的查询时不排队等租约：直接拒绝全量导出。
-    #[test]
-    fn export_hold_refuses_while_a_query_is_running() {
-        let state = QueryState::new(PathBuf::new());
-        let _reservation = reserve_run(&state, snapshot("active", "running"), Arc::new(AtomicBool::new(false))).unwrap();
-        let refused = reserve_connection(&state, "db").err().expect("执行中的查询期间不能开始全量导出");
-        assert!(refused.contains("正在执行的查询"), "{refused}");
-        assert!(!export_holds(&state, "db"));
-    }
-
-    struct GatedDriver {
-        started: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl exec::StatementDriver for GatedDriver {
-        async fn run(&self, sql: &str, _limit: usize, _cancel: &Arc<AtomicBool>) -> exec::DriverReport {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if call == 0 {
-                self.started.notify_one();
-                self.release.notified().await;
-            }
-            let value = StatementValue { columns: vec!["n".into()], column_types: vec!["integer".into()], rows: vec![vec![Some(call.to_string())]], truncated: false, affected: None };
-            exec::DriverReport::unchanged(sql, Ok(value))
-        }
-    }
-
-    /// 每条语句实际开始时发布 running，后续语句保持 pending；已完成语句记录终态。
-    #[tokio::test]
-    async fn statement_start_publishes_running_and_keeps_later_statements_pending() {
-        let state = QueryState::new(PathBuf::new());
-        let mut run = snapshot("progress", "running");
-        let mut second = run.statements[0].clone();
-        run.statements[0].status = StatementState::Pending.as_str().to_owned();
-        run.statements[0].rows.clear();
-        second.sql = "SELECT 2".to_owned();
-        second.status = StatementState::Pending.as_str().to_owned();
-        second.rows.clear();
-        run.statements.push(second);
-        let reservation = reserve_run(&state, run, Arc::new(AtomicBool::new(false))).unwrap();
-        let slot = Arc::clone(&reservation.slot);
-        let driver = GatedDriver { started: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(), calls: std::sync::atomic::AtomicUsize::new(0) };
-        let parts = split_sql("sqlite", "SELECT 1; SELECT 2;").pieces;
-        let flag = Arc::new(AtomicBool::new(false));
-        let status_driver = StatusDriver { inner: &driver, slot: &slot };
-        let mut observer = ProgressObserver { slot: &slot };
-        let batch = exec::run_batch_observed(&parts, 10, &flag, false, &status_driver, None, Some(&mut observer));
-        let inspect = async {
-            driver.started.notified().await;
-            {
-                let snap = slot.snapshot.lock().unwrap();
-                assert_eq!(snap.statements[0].state(), StatementState::Running);
-                assert_eq!(snap.statements[1].state(), StatementState::Pending, "后续语句必须保持 pending 等待");
-            }
-            driver.release.notify_one();
-        };
-        let (report, _) = tokio::join!(batch, inspect);
-        assert_eq!(report.status, "done");
-        let snap = slot.snapshot.lock().unwrap();
-        assert_eq!(snap.statements[0].state(), StatementState::Ok);
-        assert_eq!(snap.statements[1].state(), StatementState::Ok);
-        assert!(snap.statements.iter().all(|statement| statement.state().is_terminal()));
-    }
-
-    #[test]
-    fn unknown_wire_states_never_map_to_success() {
-        for wire in ["", "weird", "unknown"] {
-            let state = StatementState::from_wire(wire);
-            assert!(!state.is_success(), "{wire}");
-            assert!(state.is_unknown() || state == StatementState::Unrecognized, "{wire}");
-        }
-        assert!(!StatementState::from_wire("failed").is_success());
-        for wire in ["", "weird", "unknown"] {
-            let state = BatchState::from_wire(wire);
-            assert!(!state.is_success(), "{wire}");
-        }
-        assert!(BatchState::from_wire("ok").is_success());
-        assert!(BatchState::from_wire("done").is_success());
-        assert!(!BatchState::from_wire("failed").is_success());
-    }
 }

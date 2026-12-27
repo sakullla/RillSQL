@@ -288,80 +288,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_seven_engine_url_shapes() {
-        let pg = parse_connection_url("postgres://app_user:secret@db.example.internal:5432/appdb").unwrap();
-        assert_eq!(pg.engine, Engine::Postgres);
-        assert_eq!(pg.host, "db.example.internal");
-        assert_eq!(pg.port, "5432");
-        assert_eq!(pg.database, "appdb");
-        assert_eq!(pg.username, "app_user");
-        assert_eq!(pg.password, "secret");
-        assert_eq!(pg.tls_mode, None);
+    fn connection_urls_validate_engine_and_fields() {
+        {
+            let pg = parse_connection_url("postgres://app_user:secret@db.example.internal:5432/appdb").unwrap();
+            assert_eq!(pg.engine, Engine::Postgres);
+            assert_eq!(pg.host, "db.example.internal");
+            assert_eq!(pg.port, "5432");
+            assert_eq!(pg.database, "appdb");
+            assert_eq!(pg.username, "app_user");
+            assert_eq!(pg.password, "secret");
+            assert_eq!(pg.tls_mode, None);
 
-        let mysql = parse_connection_url("MYSQL://root@127.0.0.1:3307/inventory").unwrap();
-        assert_eq!(mysql.engine, Engine::Mysql);
-        assert_eq!(mysql.port, "3307");
-        assert_eq!(parse_connection_url("mariadb://u@h/db").unwrap().port, "3306");
-        assert_eq!(parse_connection_url("postgres://u@h/db").unwrap().port, "5432");
-        assert_eq!(parse_connection_url("postgres://u@[::1]/db").unwrap().host, "::1");
+            let mysql = parse_connection_url("MYSQL://root@127.0.0.1:3307/inventory").unwrap();
+            assert_eq!(mysql.engine, Engine::Mysql);
+            assert_eq!(mysql.port, "3307");
+            assert_eq!(parse_connection_url("mariadb://u@h/db").unwrap().port, "3306");
+            assert_eq!(parse_connection_url("postgres://u@h/db").unwrap().port, "5432");
+            assert_eq!(parse_connection_url("postgres://u@[::1]/db").unwrap().host, "::1");
 
-        let decoded = parse_connection_url("postgres://u:p%40ss%21@h/db").unwrap();
-        assert_eq!(decoded.password, "p@ss!");
-        assert_eq!(parse_connection_url("postgres://u:pa%zz@h/db").unwrap().password, "pa%zz");
+            let decoded = parse_connection_url("postgres://u:p%40ss%21@h/db").unwrap();
+            assert_eq!(decoded.password, "p@ss!");
+            assert_eq!(parse_connection_url("postgres://u:pa%zz@h/db").unwrap().password, "pa%zz");
 
-        assert_eq!(parse_connection_url("postgres://u@h/db?sslmode=disable").unwrap().tls_mode, Some(TlsMode::Off));
-        assert_eq!(parse_connection_url("postgres://u@h/db?sslmode=prefer").unwrap().tls_mode, Some(TlsMode::Require));
-        assert_eq!(parse_connection_url("postgres://u@h/db?sslmode=verify-full").unwrap().tls_mode, Some(TlsMode::Verify));
-        assert_eq!(parse_connection_url("mysql://u@h/db?ssl-mode=REQUIRED").unwrap().tls_mode, Some(TlsMode::Require));
-        assert_eq!(parse_connection_url("mysql://u@h/db?sslMode=VERIFY_IDENTITY").unwrap().tls_mode, Some(TlsMode::Verify));
-        assert_eq!(parse_connection_url("mariadb://u@h/db?useSSL=false").unwrap().tls_mode, Some(TlsMode::Off));
+            assert_eq!(parse_connection_url("postgres://u@h/db?sslmode=disable").unwrap().tls_mode, Some(TlsMode::Off));
+            assert_eq!(parse_connection_url("postgres://u@h/db?sslmode=prefer").unwrap().tls_mode, Some(TlsMode::Require));
+            assert_eq!(parse_connection_url("postgres://u@h/db?sslmode=verify-full").unwrap().tls_mode, Some(TlsMode::Verify));
+            assert_eq!(parse_connection_url("mysql://u@h/db?ssl-mode=REQUIRED").unwrap().tls_mode, Some(TlsMode::Require));
+            assert_eq!(parse_connection_url("mysql://u@h/db?sslMode=VERIFY_IDENTITY").unwrap().tls_mode, Some(TlsMode::Verify));
+            assert_eq!(parse_connection_url("mariadb://u@h/db?useSSL=false").unwrap().tls_mode, Some(TlsMode::Off));
 
-        let jdbc = parse_connection_url("jdbc:postgresql://u:p@db.internal:5432/app?sslmode=verify-full").unwrap();
-        assert_eq!(jdbc.engine, Engine::Postgres);
-        assert_eq!(jdbc.tls_mode, Some(TlsMode::Verify));
-        let mssql = parse_connection_url("jdbc:sqlserver://sql.internal:1433;databaseName=rillsql;user=sa;password=secret;encrypt=true;trustServerCertificate=true").unwrap();
-        assert_eq!(mssql.engine, Engine::Sqlserver);
-        assert_eq!(mssql.host, "sql.internal");
-        assert_eq!(mssql.database, "rillsql");
-        assert_eq!(mssql.username, "sa");
-        assert_eq!(mssql.password, "secret");
-        assert_eq!(mssql.tls_mode, Some(TlsMode::Require));
-        assert_eq!(parse_connection_url("sqlserver://sql.internal;databaseName=rillsql;user=sa;encrypt=true").unwrap().tls_mode, Some(TlsMode::Verify));
-        assert_eq!(parse_connection_url("mssql://sa@db.example.test/reports").unwrap().port, "1433");
+            let jdbc = parse_connection_url("jdbc:postgresql://u:p@db.internal:5432/app?sslmode=verify-full").unwrap();
+            assert_eq!(jdbc.engine, Engine::Postgres);
+            assert_eq!(jdbc.tls_mode, Some(TlsMode::Verify));
+            let mssql = parse_connection_url("jdbc:sqlserver://sql.internal:1433;databaseName=rillsql;user=sa;password=secret;encrypt=true;trustServerCertificate=true").unwrap();
+            assert_eq!(mssql.engine, Engine::Sqlserver);
+            assert_eq!(mssql.host, "sql.internal");
+            assert_eq!(mssql.database, "rillsql");
+            assert_eq!(mssql.username, "sa");
+            assert_eq!(mssql.password, "secret");
+            assert_eq!(mssql.tls_mode, Some(TlsMode::Require));
+            assert_eq!(parse_connection_url("sqlserver://sql.internal;databaseName=rillsql;user=sa;encrypt=true").unwrap().tls_mode, Some(TlsMode::Verify));
+            assert_eq!(parse_connection_url("mssql://sa@db.example.test/reports").unwrap().port, "1433");
 
-        let file = parse_connection_url("sqlite:///C:/data/notes.db").unwrap();
-        assert_eq!(file.file_path.as_deref(), Some("C:/data/notes.db"));
-        assert_eq!(parse_connection_url("jdbc:sqlite:C:/data/notes.db").unwrap().file_path.as_deref(), Some("C:/data/notes.db"));
-        assert_eq!(parse_connection_url("sqlite:data/app.db").unwrap().file_path.as_deref(), Some("data/app.db"));
+            let file = parse_connection_url("sqlite:///C:/data/notes.db").unwrap();
+            assert_eq!(file.file_path.as_deref(), Some("C:/data/notes.db"));
+            assert_eq!(parse_connection_url("jdbc:sqlite:C:/data/notes.db").unwrap().file_path.as_deref(), Some("C:/data/notes.db"));
+            assert_eq!(parse_connection_url("sqlite:data/app.db").unwrap().file_path.as_deref(), Some("data/app.db"));
 
-        let redis = parse_connection_url("redis://cache.example.test:6380/2").unwrap();
-        assert_eq!(redis.engine, Engine::Redis);
-        assert_eq!(redis.database, "2");
-        assert_eq!(redis.port, "6380");
-        assert_eq!(parse_connection_url("redis://127.0.0.1").unwrap().port, "6379");
-        assert_eq!(parse_connection_url("rediss://:secret@cache.example.test/0").unwrap().tls_mode, Some(TlsMode::Require));
-        assert_eq!(parse_connection_url("redis://h:6379?ssl=false").unwrap().tls_mode, Some(TlsMode::Off));
+            let redis = parse_connection_url("redis://cache.example.test:6380/2").unwrap();
+            assert_eq!(redis.engine, Engine::Redis);
+            assert_eq!(redis.database, "2");
+            assert_eq!(redis.port, "6380");
+            assert_eq!(parse_connection_url("redis://127.0.0.1").unwrap().port, "6379");
+            assert_eq!(parse_connection_url("rediss://:secret@cache.example.test/0").unwrap().tls_mode, Some(TlsMode::Require));
+            assert_eq!(parse_connection_url("redis://h:6379?ssl=false").unwrap().tls_mode, Some(TlsMode::Off));
 
-        let mongo = parse_connection_url("mongodb://root:secret@mongo.example.test:27018/shop?replicaSet=rs0").unwrap();
-        assert_eq!(mongo.engine, Engine::Mongodb);
-        assert_eq!(mongo.host, "mongodb://root:secret@mongo.example.test:27018/shop?replicaSet=rs0");
-        assert_eq!(mongo.original_host.as_deref(), Some("mongo.example.test"));
-        assert_eq!(mongo.database, "shop");
-        assert_eq!(mongo.tls_mode, None);
-        let srv = parse_connection_url("mongodb+srv://cluster.example.test/shop").unwrap();
-        assert_eq!(srv.port, "");
-        assert_eq!(srv.tls_mode, Some(TlsMode::Require));
-        assert_eq!(parse_connection_url("mongodb://u:p@h:27017/app?tls=true").unwrap().tls_mode, Some(TlsMode::Require));
+            let mongo = parse_connection_url("mongodb://root:secret@mongo.example.test:27018/shop?replicaSet=rs0").unwrap();
+            assert_eq!(mongo.engine, Engine::Mongodb);
+            assert_eq!(mongo.host, "mongodb://root:secret@mongo.example.test:27018/shop?replicaSet=rs0");
+            assert_eq!(mongo.original_host.as_deref(), Some("mongo.example.test"));
+            assert_eq!(mongo.database, "shop");
+            assert_eq!(mongo.tls_mode, None);
+            let srv = parse_connection_url("mongodb+srv://cluster.example.test/shop").unwrap();
+            assert_eq!(srv.port, "");
+            assert_eq!(srv.tls_mode, Some(TlsMode::Require));
+            assert_eq!(parse_connection_url("mongodb://u:p@h:27017/app?tls=true").unwrap().tls_mode, Some(TlsMode::Require));
+        }
+        {
+            assert_eq!(parse_connection_url("oracle://u@h/db").unwrap_err(), "connections.url.unsupported");
+            assert_eq!(parse_connection_url("http://example.com").unwrap_err(), "connections.url.unsupported");
+            assert_eq!(parse_connection_url("   ").unwrap_err(), "connections.url.unsupported");
+            assert_eq!(parse_connection_url("postgres://").unwrap_err(), "connections.url.noHost");
+            assert_eq!(parse_connection_url("sqlite://").unwrap_err(), "connections.url.noHost");
+            assert_eq!(parse_connection_url("postgres://h:notaport/db").unwrap_err(), "connections.url.parseFailed");
+            assert_eq!(parse_connection_url("postgres:h").unwrap_err(), "connections.url.parseFailed");
+        }
     }
 
-    #[test]
-    fn rejects_unknown_and_broken_urls_with_dictionary_keys() {
-        assert_eq!(parse_connection_url("oracle://u@h/db").unwrap_err(), "connections.url.unsupported");
-        assert_eq!(parse_connection_url("http://example.com").unwrap_err(), "connections.url.unsupported");
-        assert_eq!(parse_connection_url("   ").unwrap_err(), "connections.url.unsupported");
-        assert_eq!(parse_connection_url("postgres://").unwrap_err(), "connections.url.noHost");
-        assert_eq!(parse_connection_url("sqlite://").unwrap_err(), "connections.url.noHost");
-        assert_eq!(parse_connection_url("postgres://h:notaport/db").unwrap_err(), "connections.url.parseFailed");
-        assert_eq!(parse_connection_url("postgres:h").unwrap_err(), "connections.url.parseFailed");
-    }
 }

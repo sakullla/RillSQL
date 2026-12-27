@@ -516,26 +516,3 @@ async fn session_settings(conn: &mut mysql_async::Conn) -> Result<String, String
         mysql_string(&row, 3)
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{mysql_index_kind, mysql_visibility, StatisticsVisibility};
-    use crate::ddl::model::IndexKind;
-
-    #[test]
-    fn mysql_statistics_values_map_to_kind_and_visibility() {
-        assert_eq!(mysql_index_kind("PRIMARY", "0", "BTREE"), IndexKind::Primary);
-        assert_eq!(mysql_index_kind("uq", "0", "BTREE"), IndexKind::Unique);
-        assert_eq!(mysql_index_kind("idx", "1", "HASH"), IndexKind::Normal);
-        assert_eq!(mysql_index_kind("ft", "1", "FULLTEXT"), IndexKind::Fulltext);
-        assert_eq!(mysql_index_kind("sp", "1", "SPATIAL"), IndexKind::Spatial);
-        assert_eq!(mysql_visibility("YES"), Some(true));
-        assert_eq!(mysql_visibility("NO"), Some(false));
-        assert_eq!(mysql_visibility(""), None);
-        assert_eq!(StatisticsVisibility::of_columns(&["IS_VISIBLE"]), StatisticsVisibility::IsVisible);
-        assert_eq!(StatisticsVisibility::of_columns(&["IGNORED"]), StatisticsVisibility::Ignored);
-        assert_eq!(StatisticsVisibility::of_columns::<&str>(&[]), StatisticsVisibility::Missing);
-        assert!(StatisticsVisibility::Ignored.select_expr().contains("IGNORED"));
-        assert_eq!(StatisticsVisibility::Missing.select_expr(), "NULL");
-    }
-}

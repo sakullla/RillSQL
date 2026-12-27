@@ -378,7 +378,7 @@ impl Workbench {
             }
             ListState::Empty | ListState::Rows => {}
         }
-        // 只占几行，不用整块空态：连接页同时开着时，那里已经有一份完整说明。
+        // 底栏始终有新建连接，这里只补充本地文件入口。
         div()
             .id("explorer-empty")
             .test_support()
@@ -388,11 +388,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .items_start()
-            .gap(px(Space::SM))
-            .child(div().text_size(px(TypeScale::SM)).text_color(p.text).child(self.t("ui.explorer.empty")))
-            .child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(self.t("ui.explorer.emptyHint")))
-            .child(kit::secondary_button("explorer-new", Some(IconName::Plus), self.t("common.newConnection"), act("conn-new-sidebar", cx)))
-            .child(kit::secondary_button("explorer-open-file", Some(IconName::FolderOpen), self.t("shell.command.openFile"), act("open-file", cx)))
+            .gap(px(Space::XS))
+            .child(kit::muted(self.t("ui.explorer.empty"), p))
+            .child(kit::tool_button("explorer-open-file", Some(IconName::FolderOpen), self.t("shell.command.openFile"), act("open-file", cx)))
             .into_any_element()
     }
 

@@ -257,227 +257,112 @@ mod tests {
     };
 
     #[test]
-    fn control_sql_uses_transact_syntax() {
-        let dialect = SqlserverTransaction;
-        assert_eq!(dialect.begin_sql(None), "BEGIN TRANSACTION");
-        assert_eq!(dialect.commit_sql(false), "COMMIT TRANSACTION");
-        assert_eq!(dialect.rollback_sql(false), "ROLLBACK TRANSACTION");
-        let name = SavepointName::parse("sp").unwrap();
-        assert_eq!(dialect.savepoint_sql(&name), "SAVE TRANSACTION [sp]");
-        assert_eq!(
-            dialect.rollback_to_savepoint_sql(&name),
-            "ROLLBACK TRANSACTION [sp]"
-        );
-        assert_eq!(
-            dialect.release_savepoint_sql(&name),
-            ControlSql::Unsupported,
-            "T-SQL 没有释放保存点"
-        );
-        assert_eq!(
-            dialect.isolation_sql(Some(SNAPSHOT)),
-            ControlSql::Statement("SET TRANSACTION ISOLATION LEVEL SNAPSHOT".to_owned())
-        );
-        assert_eq!(dialect.mode_sql(Some("read_only")), ControlSql::Unsupported);
-    }
-
-    #[test]
-    fn begin_without_transaction_is_a_block_not_a_transaction() {
-        let dialect = SqlserverTransaction;
-        assert_eq!(
-            classify_control("BEGIN", dialect.syntax()),
-            ControlMatch::Ordinary
-        );
-        assert_eq!(
-            classify_control("BEGIN TRAN", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Begin { mode: None })
-        );
-        assert_eq!(
-            classify_control("BEGIN TRANSACTION", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Begin { mode: None })
-        );
-        assert_eq!(
-            classify_control("ROLLBACK TRANSACTION sp", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::RollbackToSavepoint(
-                SavepointName::parse("sp").unwrap()
-            ))
-        );
-        assert_eq!(
-            classify_control("COMMIT AND CHAIN", dialect.syntax()),
-            ControlMatch::Ambiguous
-        );
-    }
-
-    /// T-SQL 的保存点是 `SAVE TRAN[SACTION] <name>`；`ROLLBACK TRAN` 没有名字才是整体回滚。
-    #[test]
-    fn native_save_transaction_is_recognized_as_a_savepoint() {
-        let dialect = SqlserverTransaction;
-        for sql in [
-            "SAVE TRAN sp",
-            "SAVE TRANSACTION sp",
-            "SAVE TRANSACTION [sp]",
-        ] {
+    fn sqlserver_control_and_procedure_boundaries() {
+        {
+            let dialect = SqlserverTransaction;
             assert_eq!(
-                classify_control(sql, dialect.syntax()),
-                ControlMatch::Control(ControlStatement::Savepoint(
+                classify_control("BEGIN", dialect.syntax()),
+                ControlMatch::Ordinary
+            );
+            assert_eq!(
+                classify_control("BEGIN TRAN", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::Begin { mode: None })
+            );
+            assert_eq!(
+                classify_control("BEGIN TRANSACTION", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::Begin { mode: None })
+            );
+            assert_eq!(
+                classify_control("ROLLBACK TRANSACTION sp", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::RollbackToSavepoint(
                     SavepointName::parse("sp").unwrap()
-                )),
-                "{sql}"
+                ))
             );
-        }
-        assert_eq!(
-            classify_control("COMMIT TRAN", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Commit { chain: false })
-        );
-        assert_eq!(
-            classify_control("COMMIT TRANSACTION", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Commit { chain: false })
-        );
-        assert_eq!(
-            classify_control("ROLLBACK TRAN sp", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::RollbackToSavepoint(
-                SavepointName::parse("sp").unwrap()
-            ))
-        );
-        assert_eq!(
-            classify_control("ROLLBACK TRANSACTION", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Rollback { chain: false }),
-            "没有名字的 ROLLBACK TRANSACTION 是整体回滚"
-        );
-        // @name 变量与多余词：实际效果无法确认，既不能登记保存点也不能当成整体回滚。
-        for sql in [
-            "SAVE TRAN @sp",
-            "ROLLBACK TRAN @sp",
-            "ROLLBACK TRANSACTION sp extra",
-            "SAVE TRAN",
-        ] {
             assert_eq!(
-                classify_control(sql, dialect.syntax()),
-                ControlMatch::Ambiguous,
-                "{sql}"
+                classify_control("COMMIT AND CHAIN", dialect.syntax()),
+                ControlMatch::Ambiguous
             );
         }
-        // 按钮与手写使用同一套 T-SQL 写法。
-        assert_eq!(
-            dialect.savepoint_sql(&SavepointName::parse("sp").unwrap()),
-            "SAVE TRANSACTION [sp]"
-        );
-        assert_eq!(
-            dialect.rollback_to_savepoint_sql(&SavepointName::parse("sp").unwrap()),
-            "ROLLBACK TRANSACTION [sp]"
-        );
-    }
-
-    #[test]
-    fn procedure_calls_and_blocks_may_change_the_transaction() {
-        let dialect = SqlserverTransaction;
-        for sql in [
-            "EXEC dbo.rotate_notes",
-            "execute rotate_notes @days = 3",
-            "-- 说明\nEXEC('COMMIT')",
-            "/* 批处理 */ EXEC sp_executesql N'BEGIN TRAN'",
-            "BEGIN\n  COMMIT\nEND",
-            "BEGIN TRY\n  SELECT 1\nEND TRY",
-        ] {
-            assert!(dialect.statement_may_change_transaction(sql), "{sql}");
+        {
+            let dialect = SqlserverTransaction;
+            for sql in [
+                "SAVE TRAN sp",
+                "SAVE TRANSACTION sp",
+                "SAVE TRANSACTION [sp]",
+            ] {
+                assert_eq!(
+                    classify_control(sql, dialect.syntax()),
+                    ControlMatch::Control(ControlStatement::Savepoint(
+                        SavepointName::parse("sp").unwrap()
+                    )),
+                    "{sql}"
+                );
+            }
+            assert_eq!(
+                classify_control("COMMIT TRAN", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::Commit { chain: false })
+            );
+            assert_eq!(
+                classify_control("COMMIT TRANSACTION", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::Commit { chain: false })
+            );
+            assert_eq!(
+                classify_control("ROLLBACK TRAN sp", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::RollbackToSavepoint(
+                    SavepointName::parse("sp").unwrap()
+                ))
+            );
+            assert_eq!(
+                classify_control("ROLLBACK TRANSACTION", dialect.syntax()),
+                ControlMatch::Control(ControlStatement::Rollback { chain: false }),
+                "没有名字的 ROLLBACK TRANSACTION 是整体回滚"
+            );
+            // @name 变量与多余词：实际效果无法确认，既不能登记保存点也不能当成整体回滚。
+            for sql in [
+                "SAVE TRAN @sp",
+                "ROLLBACK TRAN @sp",
+                "ROLLBACK TRANSACTION sp extra",
+                "SAVE TRAN",
+            ] {
+                assert_eq!(
+                    classify_control(sql, dialect.syntax()),
+                    ControlMatch::Ambiguous,
+                    "{sql}"
+                );
+            }
+            // 按钮与手写使用同一套 T-SQL 写法。
+            assert_eq!(
+                dialect.savepoint_sql(&SavepointName::parse("sp").unwrap()),
+                "SAVE TRANSACTION [sp]"
+            );
+            assert_eq!(
+                dialect.rollback_to_savepoint_sql(&SavepointName::parse("sp").unwrap()),
+                "ROLLBACK TRANSACTION [sp]"
+            );
         }
-        for sql in [
-            "SELECT 1",
-            "UPDATE t SET n = 1",
-            "'EXEC x'",
-            "BEGIN TRAN",
-            "BEGIN TRANSACTION",
-            "WAITFOR DELAY '00:00:01'",
-        ] {
-            assert!(!dialect.statement_may_change_transaction(sql), "{sql}");
+        {
+            let dialect = SqlserverTransaction;
+            for sql in [
+                "EXEC dbo.rotate_notes",
+                "execute rotate_notes @days = 3",
+                "-- 说明\nEXEC('COMMIT')",
+                "/* 批处理 */ EXEC sp_executesql N'BEGIN TRAN'",
+                "BEGIN\n  COMMIT\nEND",
+                "BEGIN TRY\n  SELECT 1\nEND TRY",
+            ] {
+                assert!(dialect.statement_may_change_transaction(sql), "{sql}");
+            }
+            for sql in [
+                "SELECT 1",
+                "UPDATE t SET n = 1",
+                "'EXEC x'",
+                "BEGIN TRAN",
+                "BEGIN TRANSACTION",
+                "WAITFOR DELAY '00:00:01'",
+            ] {
+                assert!(!dialect.statement_may_change_transaction(sql), "{sql}");
+            }
         }
     }
 
-    #[test]
-    fn transaction_state_probe_reads_trancount_and_xact_state() {
-        let dialect = SqlserverTransaction;
-        let columns = vec!["trancount".to_owned(), "state".to_owned()];
-        let row =
-            |trancount: &str, state: &str| vec![Some(trancount.to_owned()), Some(state.to_owned())];
-        assert_eq!(
-            dialect.read_probe(&columns, &[row("0", "0")]),
-            Some(TransactionProbe::Idle)
-        );
-        assert_eq!(
-            dialect.read_probe(&columns, &[row("2", "1")]),
-            Some(TransactionProbe::Active { depth: 2 })
-        );
-        assert_eq!(
-            dialect.read_probe(&columns, &[row("1", "-1")]),
-            Some(TransactionProbe::Aborted)
-        );
-        assert_eq!(
-            dialect.read_probe(&columns, &[row("0", "1")]),
-            None,
-            "自相矛盾的观测按未知处理"
-        );
-        assert_eq!(dialect.read_probe(&columns, &[]), None);
-        assert_eq!(dialect.read_probe(&["other".to_owned()], &[]), None);
-        assert!(dialect
-            .probe_sql()
-            .is_some_and(|sql| sql.contains("XACT_STATE")));
-    }
-
-    #[test]
-    fn uncommittable_and_deadlock_errors_are_not_reported_as_usable() {
-        let dialect = SqlserverTransaction;
-        assert_eq!(
-            dialect.statement_failure(Some("3998"), "cannot be committed"),
-            StatementFailure::TransactionAborted
-        );
-        assert_eq!(
-            dialect.statement_failure(
-                Some("3930"),
-                "cannot support operations that write to the log"
-            ),
-            StatementFailure::TransactionAborted
-        );
-        assert_eq!(
-            dialect.statement_failure(Some("3931"), "cannot be rolled back to a savepoint"),
-            StatementFailure::TransactionAborted
-        );
-        assert_eq!(
-            dialect.statement_failure(Some("10054"), "connection reset"),
-            StatementFailure::ConnectionLost
-        );
-        assert_eq!(
-            dialect.statement_failure(Some("2627"), "violation of primary key"),
-            StatementFailure::TransactionUsable
-        );
-        assert!(dialect.error_may_have_ended_transaction(Some("1205"), "deadlock victim"));
-        assert_eq!(
-            dialect.capabilities().aborted,
-            AbortedRecovery::RollbackOnly
-        );
-        assert_eq!(
-            dialect.capabilities().duplicate_begin,
-            DuplicateBegin::Nests
-        );
-        assert!(!dialect.capabilities().release_savepoint);
-    }
-
-    /// 6401 是回滚到不存在的保存点/名字：事务仍可用，不能迫使整体回滚。
-    #[test]
-    fn a_missing_savepoint_rollback_keeps_the_transaction_usable() {
-        let dialect = SqlserverTransaction;
-        assert_eq!(
-            dialect.statement_failure(
-                Some("6401"),
-                "Cannot roll back sp. No transaction or savepoint of that name was found."
-            ),
-            StatementFailure::TransactionUsable
-        );
-        // 3931 是 XACT_STATE()=-1 时回滚到保存点被拒：只能整体回滚，后续语句不得继续。
-        assert_eq!(
-            dialect.statement_failure(
-                Some("3931"),
-                "The current transaction cannot be rolled back to a savepoint."
-            ),
-            StatementFailure::TransactionAborted
-        );
-    }
 }

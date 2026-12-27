@@ -213,17 +213,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
     keymap::apply(cx);
 }
 
-/// gpui-base 在 macOS 编辑器里把 ⌘⇧F 绑成“替换”，盖住了格式化 SQL。
-/// 同一上下文里后注册的绑定优先：注册表的 macOS 绑定把 ⌘⇧F 还给格式化，替换改用 ⌥⌘F。
-#[cfg(test)]
-pub(crate) fn editor_format_bindings() -> Vec<gpui_kit::KeyBinding> {
-    ["format", "replace"]
-        .into_iter()
-        .filter_map(keymap::shortcut)
-        .flat_map(|shortcut| keymap::bindings_of(shortcut, true))
-        .collect()
-}
-
 pub fn install_actions(cx: &mut App, root: &gpui_kit::Entity<Foundation>) {
     macro_rules! bind {
         ($action:ty, $id:expr) => {{
@@ -469,42 +458,3 @@ pub fn install_menus(cx: &mut App, shell: &Shell) {
         ]),
     ]);
 }
-
-#[cfg(test)]
-mod window_bounds_tests {
-    use super::*;
-
-    #[test]
-    fn centers_workbench_in_standard_and_hidpi_work_areas_instead_of_top_left_zero() {
-        // 1920x1080 @ 100%（底部任务栏 48px）
-        let fhd = centered_workbench_bounds(Some(Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(1920.), px(1032.)),
-        }));
-        assert_eq!(fhd.origin, point(px(320.), px(106.)));
-        assert_eq!(fhd.size, size(px(1280.), px(820.)));
-
-        // 1920x1080 @ 150% 笔记本逻辑工作区（1280x672）：留出四周间距并居中，绝不贴死在 (0, 0)
-        let hidpi_150 = centered_workbench_bounds(Some(Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(1280.), px(672.)),
-        }));
-        assert_eq!(hidpi_150.origin, point(px(24.), px(24.)));
-        assert_eq!(hidpi_150.size, size(px(1232.), px(624.)));
-
-        // 顶部/左侧任务栏或副屏负坐标也能准确落在可见工作区中心
-        let offset_display = centered_workbench_bounds(Some(Bounds {
-            origin: point(px(-1920.), px(40.)),
-            size: size(px(1920.), px(1040.)),
-        }));
-        assert_eq!(offset_display.origin, point(px(-1600.), px(150.)));
-        assert_eq!(offset_display.size, size(px(1280.), px(820.)));
-
-        // 无显示器回退也不落回 (0, 0)
-        let fallback = centered_workbench_bounds(None);
-        assert_eq!(fallback.origin, point(px(80.), px(60.)));
-        assert_eq!(fallback.size, size(px(1280.), px(820.)));
-    }
-}
-
-

@@ -227,11 +227,6 @@ impl FieldWidths {
         }
     }
 
-    #[cfg(test)]
-    fn compact() -> Self {
-        Self::compact_for(true)
-    }
-
     fn min_total(&self, create: bool) -> f32 {
         let mut total = self.name_min + self.kind + self.nullable + self.default + self.drop;
         let mut columns = 4;
@@ -1113,34 +1108,6 @@ impl StructurePane {
         }
         self.content_width = width;
         true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn content_width(&self) -> f32 {
-        self.content_width
-    }
-
-    #[cfg(test)]
-    pub(crate) fn install_snapshot_for_test(&mut self, columns: usize) {
-        let mut snapshot = crate::ddl::Snapshot::bare(crate::ddl::DdlEngine::Postgres, "app", "public", "orders");
-        snapshot.kind = "table".into();
-        for index in 0..columns {
-            snapshot.columns.push(crate::ddl::Column {
-                name: format!("col_{index}"),
-                type_name: if index == 0 { "bigint" } else { "integer" }.into(),
-                nullable: index != 0,
-                default_sql: None,
-                primary: index == 0,
-                auto: false,
-                generated: false,
-                default_constraint: None,
-            });
-        }
-        self.session.object_kind = snapshot.kind.clone();
-        self.session.kept_columns = column_drafts(&snapshot);
-        self.session.index_columns.clear();
-        self.drafts_ready = true;
-        self.snapshot = Some(snapshot);
     }
 
     pub fn take_created(&mut self) -> Option<GridTarget> {
@@ -3146,14 +3113,12 @@ fn fk_rules_cell(on_delete: &str, on_update: &str, p: &Palette) -> AnyElement {
     let upd = if on_update.trim().is_empty() { "NO ACTION" } else { on_update.trim() };
     let badge = |prefix: &str, rule: &str| -> AnyElement {
         let upper = rule.to_ascii_uppercase();
-        let (fg, bg) = if upper == "CASCADE" {
-            (p.warn, p.warn_soft)
-        } else if upper.starts_with("SET ") {
-            (p.accent_text, p.accent_soft)
+        let label = SharedString::from(format!("{prefix}: {upper}"));
+        if upper == "CASCADE" {
+            kit::pill(label, p.warn, p.warn_soft)
         } else {
-            (p.text_muted, p.hover)
-        };
-        kit::pill(SharedString::from(format!("{prefix}: {upper}")), fg, bg)
+            kit::inline_label(label, if upper.starts_with("SET ") { p.accent_text } else { p.text_muted })
+        }
     };
     div()
         .flex()
@@ -3376,7 +3341,7 @@ fn index_kind_key(kind: IndexKind) -> &'static str {
     }
 }
 
-/// 一个索引列在字段 chips 里的文字：列名、前缀长度与降序标记。
+/// 一个索引列的显示文字：列名、前缀长度与降序标记。
 fn index_column_label(column: &crate::ddl::IndexColumn) -> String {
     let mut label = column.name.clone();
     if let Some(length) = column.prefix {
@@ -3420,11 +3385,11 @@ fn index_name_cell(index: usize, row: &crate::ddl::Index, reason: &str, p: &Pale
 fn index_kind_cell(index: usize, row: &crate::ddl::Index, locale: Locale, p: &Palette) -> AnyElement {
     let text = |key: &str| i18n::text(locale, key);
     let kind = display_kind(row);
-    let (fg, bg) = match kind {
-        IndexKind::Primary => (p.warn, p.warn_soft),
-        IndexKind::Unique => (p.accent_text, p.accent_soft),
-        IndexKind::Fulltext | IndexKind::Spatial => (p.info, p.accent_soft),
-        IndexKind::Normal => (p.text_muted, p.hover),
+    let fg = match kind {
+        IndexKind::Primary => p.warn,
+        IndexKind::Unique => p.accent_text,
+        IndexKind::Fulltext | IndexKind::Spatial => p.info,
+        IndexKind::Normal => p.text_muted,
     };
     let mut badges = div()
         .id(SharedString::from(format!("structure-index-type-{index}")))
@@ -3434,11 +3399,11 @@ fn index_kind_cell(index: usize, row: &crate::ddl::Index, locale: Locale, p: &Pa
         .gap(px(kit::Space::XS))
         .min_w_0()
         .overflow_hidden()
-        .child(kit::pill(text(index_kind_key(kind)), fg, bg));
+        .child(kit::inline_label(text(index_kind_key(kind)), fg));
     if row.partial {
-        badges = badges.child(kit::pill(text("structure.index.partialBadge"), p.info, p.accent_soft));
+        badges = badges.child(kit::inline_label(text("structure.index.partialBadge"), p.info));
     } else if row.expression {
-        badges = badges.child(kit::pill(text("structure.index.exprBadge"), p.info, p.accent_soft));
+        badges = badges.child(kit::inline_label(text("structure.index.exprBadge"), p.info));
     }
     match row.method.clone().filter(|method| !method.trim().is_empty()) {
         Some(method) => badges.tooltip_text(SharedString::from(method)).into_any_element(),
@@ -3450,30 +3415,16 @@ fn index_columns_cell(row: &crate::ddl::Index, mono: &SharedString, p: &Palette)
     if row.columns.is_empty() {
         return cell_mono(extract_index_target_expr(row.sql.as_deref()), mono, p);
     }
-    let full = row.columns.iter().map(index_column_label).collect::<Vec<_>>().join(", ");
-    let mut chips = div().flex().items_center().gap(px(kit::Space::XS)).min_w_0().overflow_hidden();
-    for (position, column) in row.columns.iter().enumerate() {
-        chips = chips.child(
-            div()
-                .flex()
-                .flex_shrink(1.)
-                .min_w_0()
-                .items_center()
-                .gap(px(kit::Space::XXS))
-                .px(px(kit::Space::XS))
-                .rounded(px(Radius::TAG))
-                .bg(p.hover)
-                .text_size(px(TypeScale::XS))
-                .child(div().flex_none().text_color(p.text_faint).child(SharedString::from(format!("{}", position + 1))))
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_color(p.text_muted).child(SharedString::from(index_column_label(column)))),
-        );
-    }
+    let columns = SharedString::from(row.columns.iter().map(index_column_label).collect::<Vec<_>>().join(", "));
     div()
         .id(SharedString::from(format!("structure-index-cols-{}", row.name)))
         .min_w_0()
-        .overflow_hidden()
-        .tooltip_text(SharedString::from(full))
-        .child(chips)
+        .truncate()
+        .font_family(mono.clone())
+        .text_size(px(TypeScale::SM))
+        .text_color(p.text)
+        .tooltip_text(columns.clone())
+        .child(columns)
         .into_any_element()
 }
 
@@ -3852,19 +3803,16 @@ impl StructurePane {
                 let clear_entity = entity.clone();
                 let changed_entity = entity.clone();
                 let add_top_entity = entity.clone();
-                let visible_count = self
-                    .session
-                    .kept_columns
-                    .iter()
-                    .filter(|col| self.column_matches_filter(col, self.column_change(col)))
-                    .count();
                 let count_label = if !filter_val.trim().is_empty() || self.only_changed_columns {
-                    i18n::fill(
+                    let visible_count = self.session.kept_columns.iter().filter(|col| self.column_matches_filter(col, self.column_change(col))).count();
+                    Some(i18n::fill(
                         &i18n::text(locale, "structure.columns.filteredCount"),
                         &[("shown", &visible_count.to_string()), ("total", &total_cols.to_string())],
-                    )
+                    ))
+                } else if pending > 0 {
+                    Some(i18n::fill(&i18n::text(locale, "structure.columns.count"), &[("count", &total_cols.to_string())]))
                 } else {
-                    i18n::fill(&i18n::text(locale, "structure.columns.count"), &[("count", &total_cols.to_string())])
+                    None
                 };
                 let presets_btn = self.templates_button(&entity);
                 editor = editor.child(
@@ -3918,7 +3866,7 @@ impl StructurePane {
                                 .selected(self.only_changed_columns),
                             )
                         })
-                        .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(count_label)))
+                        .when_some(count_label, |this, count| this.child(kit::inline_label(count, p.text_muted)))
                         .when(hides_columns, |this| {
                             let owner = entity.clone();
                             this.child(
@@ -4468,7 +4416,7 @@ impl StructurePane {
                     .when_some(pk_badge, |this, position| this.child(kit::pill(SharedString::from(format!("PK{position}")), p.warn, p.warn_soft)))
                     .when(show_inline_badge, |this| {
                         let key = if orig_generated { "structure.field.badgeGen" } else { "structure.field.badgeAuto" };
-                        this.child(kit::pill(t(key), p.text_muted, p.hover))
+                        this.child(kit::inline_label(t(key), p.text_muted))
                     }),
             )
             .child(
@@ -5163,7 +5111,7 @@ impl StructurePane {
                         ));
                         let mut view_chips = div().flex().flex_wrap().gap(px(kit::Space::SM));
                         for dep in &snap.views {
-                            view_chips = view_chips.child(kit::pill(SharedString::from(dep.name.clone()), p.text, p.hover));
+                            view_chips = view_chips.child(kit::inline_label(dep.name.clone(), p.text));
                         }
                         form = form.child(div().flex().flex_col().gap(px(kit::Space::SM)).child(kit::title(heading, TypeScale::MD, &p)).child(view_chips));
                     }
@@ -5375,15 +5323,6 @@ impl StructurePane {
                     .when_some(count, |this, count| {
                         this.child(
                             div()
-                                .px(px(kit::Space::XS))
-                                .rounded(px(Radius::TAG))
-                                .bg(if dirty_dot {
-                                    p.warn_soft
-                                } else if selected {
-                                    p.accent_soft
-                                } else {
-                                    p.hover
-                                })
                                 .text_size(px(TypeScale::XS))
                                 .text_color(if dirty_dot {
                                     p.warn
@@ -5532,19 +5471,19 @@ impl StructurePane {
             if let Some(snap) = &self.snapshot {
                 if snap.kind == "view" {
                     let key = if snap.materialized { "structure.meta.materializedView" } else { "structure.meta.view" };
-                    pills.push(kit::pill(t(key), p.accent_text, p.accent_soft));
+                    pills.push(kit::inline_label(t(key), p.accent_text));
                 } else {
                     if let Some(storage) = snap.storage.as_deref().filter(|s| !s.is_empty()) {
-                        pills.push(kit::pill(SharedString::from(storage.to_owned()), p.text_muted, p.hover));
+                        pills.push(kit::inline_label(SharedString::from(storage.to_owned()), p.text_muted));
                     }
                     if let Some(dialect) = crate::adapters::ddl::ddl_of(snap.engine) {
                         for label in dialect.table_option_labels(snap) {
-                            pills.push(kit::pill(label, p.text_muted, p.hover));
+                            pills.push(kit::inline_label(label, p.text_muted));
                         }
                     }
                     if let Some(rows) = snap.row_count {
                         let label = i18n::fill(&i18n::text(locale, "structure.meta.rows"), &[("count", &group_digits(rows))]);
-                        pills.push(kit::pill(SharedString::from(label), p.text_muted, p.hover));
+                        pills.push(kit::inline_label(SharedString::from(label), p.text_muted));
                     }
                 }
             }
@@ -6127,37 +6066,3 @@ mod special;
 
 #[cfg(test)]
 mod tests;
-
-// ---------------------------------------------------------------- 结构事务回执（ADR-5）
-
-#[cfg(test)]
-mod transaction_note_tests {
-    use super::*;
-
-    fn executed(applied_not_committed: bool, committed: bool, implicit_commit: bool) -> crate::application::ddl::Executed {
-        crate::application::ddl::Executed {
-            receipt: crate::ddl::exec::Receipt {
-                blocked: Vec::new(),
-                rule: String::new(),
-                steps: Vec::new(),
-                target: String::new(),
-                rebuild: false,
-                ..Default::default()
-            },
-            effect: crate::transaction::TransactionEffect::StillActive,
-            transaction: None,
-            implicit_commit,
-            applied_not_committed,
-            committed,
-            transaction_note: None,
-        }
-    }
-
-    #[test]
-    fn the_structure_receipt_states_apply_commit_and_implicit_commit() {
-        assert_eq!(execution_note(&executed(true, false, false)), Note::Key("structure.execute.appliedNotCommitted"));
-        assert_eq!(execution_note(&executed(false, true, false)), Note::Key("structure.execute.committed"));
-        assert_eq!(execution_note(&executed(false, false, true)), Note::Key("structure.execute.implicitCommit"));
-        assert_eq!(execution_note(&executed(false, false, false)), Note::Key("structure.preview.done"));
-    }
-}

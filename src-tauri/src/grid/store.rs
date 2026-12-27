@@ -244,27 +244,6 @@ pub fn customers_fixture(count: usize) -> TableStore {
     TableStore { schema, rows, read_error: None }
 }
 
-#[cfg(test)]
-pub fn nokey_fixture() -> TableStore {
-    let schema = TableSchema {
-        engine: Engine::Sqlite,
-        schema: String::new(),
-        name: "notes".to_owned(),
-        kind: "table",
-        key: Vec::new(),
-        columns: vec![column("label", "text", true, false, false, false), column("note", "text", true, false, false, false)],
-    };
-    let mut rows = Vec::new();
-    for (id, label, note) in [("a", "重复", Cell::Null), ("b", "重复", text_cell("")), ("c", "唯一", text_cell("中文"))] {
-        let mut cells = BTreeMap::new();
-        cells.insert("label".to_owned(), text_cell(label));
-        cells.insert("note".to_owned(), note);
-        rows.push(Row { id: id.to_owned(), cells, locator: None, located: false });
-    }
-    refresh_located(&schema, &mut rows);
-    TableStore { schema, rows, read_error: None }
-}
-
 fn locator_from(schema: &TableSchema, cells: &BTreeMap<String, Cell>) -> Option<Locator> {
     if schema.kind != "table" || schema.key.is_empty() {
         return None;

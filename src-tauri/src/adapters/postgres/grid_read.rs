@@ -547,24 +547,6 @@ pub(crate) fn column_traits(identity: &str, raw_default: Option<&str>, generated
 }
 
 #[cfg(test)]
-mod column_trait_tests {
-    use super::column_traits;
-
-    #[test]
-    fn describe_keeps_defaults_and_marks_identity_and_generated_columns() {
-        assert_eq!(column_traits("", Some("CURRENT_TIMESTAMP"), false), (false, Some("CURRENT_TIMESTAMP".to_owned())));
-        assert_eq!(column_traits("", Some("'active'::character varying"), false), (false, Some("'active'::character varying".to_owned())));
-        assert_eq!(column_traits("", Some("nextval('orders_id_seq'::regclass)"), false), (true, None));
-        assert_eq!(column_traits("a", None, false), (true, None));
-        assert_eq!(column_traits("d", None, false), (true, None));
-        assert_eq!(column_traits("", Some("NULL::text"), false), (false, None));
-        assert_eq!(column_traits("", None, false), (false, None));
-        // 生成列：pg_attrdef 里存的是生成表达式，不是默认值。
-        assert_eq!(column_traits("", Some("(price * qty)"), true), (false, None));
-    }
-}
-
-#[cfg(test)]
 mod pg_text_tests {
     use super::*;
 
@@ -604,59 +586,6 @@ mod pg_text_tests {
         ("00000000f0000020", "-Infinity"),
     ];
 
-    const FLOAT8_CASES: &[(&str, &str)] = &[
-        ("0000000000000000", "0"),
-        ("8000000000000000", "-0"),
-        ("3ff0000000000000", "1"),
-        ("3ff8000000000000", "1.5"),
-        ("4002000000000000", "2.25"),
-        ("4008000000000000", "3"),
-        ("3fb999999999999a", "0.1"),
-        ("3fe0000000000000", "0.5"),
-        ("3f847ae147ae147b", "0.01"),
-        ("3f50624dd2f1a9fc", "0.001"),
-        ("3f1f75104d551d69", "0.00012"),
-        ("3f1a36e2eb1c432d", "0.0001"),
-        ("3ee4f8b588e368f1", "1e-05"),
-        ("3eb0c6f7a0b5ed8d", "1e-06"),
-        ("3ddb7cdfd9d7bdbb", "1e-10"),
-        ("01a56e1fc2f8f359", "1e-300"),
-        ("4059000000000000", "100"),
-        ("42a2309ce5400000", "10000000000000"),
-        ("42d6bcc41e900000", "100000000000000"),
-        ("42dc12218377de40", "123456789012345"),
-        ("430c6bf526340000", "1e+15"),
-        ("4341c37937e08000", "1e+16"),
-        ("4376345785d8a000", "1e+17"),
-        ("437b69b4ba630f35", "1.2345678901234568e+17"),
-        ("444b1ae4d6e2ef50", "1e+21"),
-        ("4480f0cf064dd592", "1e+22"),
-        ("7e37e43c8800759c", "1e+300"),
-        ("fe37e43c8800759c", "-1e+300"),
-        ("7ff0000000000000", "Infinity"),
-        ("fff0000000000000", "-Infinity"),
-        ("7ff8000000000000", "NaN"),
-    ];
-
-    const FLOAT4_CASES: &[(&str, &str)] = &[
-        ("00000000", "0"),
-        ("80000000", "-0"),
-        ("3fc00000", "1.5"),
-        ("3f000000", "0.5"),
-        ("3dcccccd", "0.1"),
-        ("38d1b717", "0.0001"),
-        ("3727c5ac", "1e-05"),
-        ("358637bd", "1e-06"),
-        ("47c34f80", "99999"),
-        ("47c35000", "100000"),
-        ("49742400", "1e+06"),
-        ("4b189680", "1e+07"),
-        ("4b800000", "1.6777216e+07"),
-        ("7e967699", "1e+38"),
-        ("7f800000", "Infinity"),
-        ("7fc00000", "NaN"),
-    ];
-
     #[test]
     fn numeric_matches_the_server_text_for_every_boundary() {
         for (hex, text) in NUMERIC_CASES {
@@ -668,97 +597,4 @@ mod pg_text_tests {
         assert_eq!(text_of(&Type::NUMERIC, &negative_zero), "-0");
     }
 
-    #[test]
-    fn float8_matches_the_server_text() {
-        for (hex, text) in FLOAT8_CASES {
-            assert_eq!(text_of(&Type::FLOAT8, &from_hex(hex)), *text, "float8send {hex}");
-        }
-    }
-
-    #[test]
-    fn float4_matches_the_server_text() {
-        for (hex, text) in FLOAT4_CASES {
-            assert_eq!(text_of(&Type::FLOAT4, &from_hex(hex)), *text, "float4send {hex}");
-        }
-    }
-
-    #[test]
-    fn scalars_render_like_the_text_protocol() {
-        assert_eq!(text_of(&Type::BOOL, &[1]), "t");
-        assert_eq!(text_of(&Type::BOOL, &[0]), "f");
-        assert_eq!(text_of(&Type::INT2, &7i16.to_be_bytes()), "7");
-        assert_eq!(text_of(&Type::INT4, &(-3i32).to_be_bytes()), "-3");
-        assert_eq!(text_of(&Type::INT8, &9_000_000_000i64.to_be_bytes()), "9000000000");
-        assert_eq!(text_of(&Type::TEXT, "demo".as_bytes()), "demo");
-        assert_eq!(text_of(&Type::BYTEA, &[0x41, 0x42]), "\\x4142");
-    }
-
-    #[test]
-    fn json_and_jsonb_keep_the_server_text() {
-        assert_eq!(text_of(&Type::JSON, b"{\"a\": 1}"), "{\"a\": 1}");
-        let mut jsonb = vec![1u8];
-        jsonb.extend_from_slice(b"{\"b\": 2}");
-        assert_eq!(text_of(&Type::JSONB, &jsonb), "{\"b\": 2}");
-    }
-
-    #[test]
-    fn uuid_date_time_and_timestamptz_render_like_the_server() {
-        let bytes = [0x11u8; 16];
-        assert_eq!(text_of(&Type::UUID, &bytes), uuid::Uuid::from_bytes(bytes).to_string());
-        let micros = (chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap() - chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()).num_microseconds().unwrap();
-        assert_eq!(text_of(&Type::TIMESTAMP, &micros.to_be_bytes()), "2026-01-02 03:04:05");
-        assert_eq!(text_of(&Type::TIMESTAMPTZ, &micros.to_be_bytes()), "2026-01-02 03:04:05+00");
-    }
-
-    #[test]
-    fn inet_and_cidr_render_like_the_server() {
-        let mut ipv4 = vec![2u8, 32, 0, 4];
-        ipv4.extend_from_slice(&[192, 168, 0, 1]);
-        assert_eq!(text_of(&Type::INET, &ipv4), "192.168.0.1");
-        let mut cidr = vec![2u8, 8, 1, 4];
-        cidr.extend_from_slice(&[10, 0, 0, 0]);
-        assert_eq!(text_of(&Type::CIDR, &cidr), "10.0.0.0/8");
-    }
-
-    #[test]
-    fn arrays_quote_elements_and_write_non_one_lower_bounds() {
-        // 服务器实测：'[2:3]={a,b}'::text[] 的 array_send。
-        assert_eq!(text_of(&Type::TEXT_ARRAY, &from_hex("000000010000000000000019000000020000000200000001610000000162")), "[2:3]={a,b}");
-        // 下界为 1 时不写前缀：'{1,2}'::int[] 的 array_send。
-        assert_eq!(text_of(&Type::INT4_ARRAY, &from_hex("000000010000000000000017000000020000000100000004000000010000000400000002")), "{1,2}");
-        assert_eq!(text_of(&Type::INT4_ARRAY, &from_hex("000000000000000000000017")), "{}");
-        // 引号规则：空串、NULL、空白与引号都加引号。
-        assert_eq!(text_of(&Type::TEXT_ARRAY, &from_hex("000000010000000000000019000000030000000100000003612062000000044e554c4c00000003782279")), "{\"a b\",\"NULL\",\"x\\\"y\"}");
-        assert_eq!(quote_array_element(""), "\"\"");
-        assert_eq!(quote_array_element("NULL"), "\"NULL\"");
-    }
-
-    #[test]
-    fn unsupported_types_name_the_postgres_type() {
-        let interval = Type::new("interval".to_owned(), 1186, Kind::Simple, "pg_catalog".to_owned());
-        assert!(matches!(pg_text(&interval, &[0; 16]), Err(PgTextError::Unsupported(_))));
-        let message = unsupported_type_message(3, &interval);
-        assert!(message.contains("interval"), "{message}");
-        assert!(message.contains('3'), "{message}");
-        // 多维数组报数组类型（integer[]），不是元素类型。
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&2i32.to_be_bytes());
-        raw.extend_from_slice(&0i32.to_be_bytes());
-        raw.extend_from_slice(&23i32.to_be_bytes());
-        for _ in 0..2 {
-            raw.extend_from_slice(&2i32.to_be_bytes());
-            raw.extend_from_slice(&1i32.to_be_bytes());
-        }
-        for value in [1i32, 2, 3, 4] {
-            raw.extend_from_slice(&4i32.to_be_bytes());
-            raw.extend_from_slice(&value.to_be_bytes());
-        }
-        let Err(PgTextError::Unsupported(ty)) = pg_text(&Type::INT4_ARRAY, &raw) else {
-            panic!("多维数组应该报不支持");
-        };
-        let message = unsupported_type_message(0, &ty);
-        assert!(message.contains("integer[]"), "{message}");
-        assert_eq!(pg_type_label(&Type::INT4), "integer");
-        assert_eq!(pg_type_label(&Type::TIMESTAMPTZ), "timestamp with time zone");
-    }
 }

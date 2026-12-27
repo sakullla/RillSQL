@@ -117,38 +117,3 @@ pub fn localize(text: &str, locale: crate::i18n::Locale) -> String {
     let parts: Vec<String> = text.split('；').map(|part| crate::ddl::english::localize(part, locale)).collect();
     if parts.iter().any(|part| crate::ddl::english::has_cjk(part)) { text.to_owned() } else { parts.join("; ") }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::i18n::Locale;
-
-    #[test]
-    fn report_text_reads_in_the_interface_language() {
-        for (zh, en) in [
-            ("表", "Table"),
-            ("外键", "Foreign key"),
-            ("仅基准拥有", "Only in the baseline"),
-            ("仅对照拥有，属于表 orders", "Only in the target, on table orders"),
-            ("类型 int → bigint；可为空 → 不可为空；默认值 无 → 0", "Type int → bigint; Nullable → not null; Default none → 0"),
-            ("表 customers 的列集合不同：只在基准有 tier。不为这些列生成赋值。", "Table customers has different columns: only the baseline has tier. No assignments are generated for them."),
-            ("基准连接还没有打开 不生成脚本。", "The baseline connection is not open (no script was generated)"),
-        ] {
-            assert_eq!(localize(zh, Locale::En), en);
-            assert_eq!(localize(zh, Locale::ZhCn), zh);
-        }
-        assert_eq!(localize("relation \"orders\" does not exist", Locale::En), "relation \"orders\" does not exist", "数据库原文不动");
-    }
-
-    /// 占位数目两边一致，英文里不残留中文。
-    #[test]
-    fn every_pattern_has_a_complete_english_form() {
-        for (zh, en) in MESSAGES_EN {
-            assert!(!crate::ddl::english::has_cjk(en), "{en}");
-            let slots = zh.matches("{}").count() + zh.matches("{l}").count() + zh.matches("{p}").count();
-            for slot in 0..slots {
-                assert!(en.contains(&format!("{{{slot}}}")), "{zh} -> {en}");
-            }
-        }
-    }
-}

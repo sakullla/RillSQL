@@ -51,7 +51,7 @@ struct Entry {
 }
 
 /// 事务里要用的连接，和这次事务的编号：迟到的结果不会改到下一次事务上。
-pub(crate) struct Held {
+pub struct Held {
     pub id: u64,
     pub conn: RedisConn,
     pub view: TxView,
@@ -104,7 +104,7 @@ impl Transactions {
         found
     }
 
-    pub(crate) fn held(&self, connection: &str, owner: &str) -> Option<Held> {
+    pub fn held(&self, connection: &str, owner: &str) -> Option<Held> {
         self.with(|(_, entries)| {
             let entry = entries.get(&key(connection, owner))?;
             Some(Held { id: entry.id, conn: RedisConn::Single(entry.conn.clone()?), view: entry.view.clone(), dropped: Arc::clone(&entry.dropped) })
@@ -141,7 +141,7 @@ impl Transactions {
         })
     }
 
-    pub(crate) fn update(&self, id: u64, change: impl FnOnce(&mut TxView)) {
+    pub fn update(&self, id: u64, change: impl FnOnce(&mut TxView)) {
         self.with(|(_, entries)| {
             if let Some(entry) = entries.values_mut().find(|entry| entry.id == id) {
                 change(&mut entry.view);
@@ -166,7 +166,7 @@ impl Transactions {
 
     /// 会话断开、换掉或配置改了：这条连接上的事务全部失效。
     /// EXEC 已经发出的除外：它可能已经执行，以最终回执为准。
-    pub(crate) fn lose_all(&self, connection: &str) {
+    pub fn lose_all(&self, connection: &str) {
         self.opening(|opening| opening.waiting.retain(|_, (id, _)| id != connection));
         self.with(|(_, entries)| {
             for (_, entry) in entries.iter_mut().filter(|((id, _), _)| id == connection) {
@@ -181,7 +181,7 @@ impl Transactions {
     }
 
     /// 取出并忘掉一个标签的事务。连接一放手，服务器就丢弃没有 EXEC 的队列。
-    pub(crate) fn take(&self, connection: &str, owner: &str) -> Option<(TxView, Option<RedisConn>)> {
+    pub fn take(&self, connection: &str, owner: &str) -> Option<(TxView, Option<RedisConn>)> {
         self.with(|(_, entries)| entries.remove(&key(connection, owner)).map(|entry| (entry.view, entry.conn.map(RedisConn::Single))))
     }
 

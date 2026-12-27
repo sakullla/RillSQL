@@ -8,19 +8,16 @@ pub enum Locale {
 }
 
 pub fn text(locale: Locale, key: &str) -> String {
-    let value = match locale {
-        Locale::ZhCn => zh(key),
-        Locale::En => en(key),
-    };
-    value.unwrap_or(key).to_owned()
+    static_text(locale, key).unwrap_or(key).to_owned()
 }
 
 /// 字典里的原文（静态字符串）；没有这个键时为 None。
 pub fn static_text(locale: Locale, key: &str) -> Option<&'static str> {
-    match locale {
-        Locale::ZhCn => zh(key),
-        Locale::En => en(key),
-    }
+    let &(zh, en) = CATALOG.get(key)?;
+    Some(match locale {
+        Locale::ZhCn => zh,
+        Locale::En => en,
+    })
 }
 
 pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
@@ -38,7 +35,7 @@ pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
 /// 只是给提示选语言，不影响任何视图自己的文案。
 pub fn interface_locale() -> Locale {
     // 测试构建里当前线程接管了界面语言就先读线程内的值（见 `ThreadInterfaceLocaleGuard`）。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let ThreadInterfaceLocale::Active(locale) = THREAD_INTERFACE_LOCALE.with(|slot| slot.get()) {
         return locale;
     }
@@ -50,7 +47,7 @@ pub fn interface_locale() -> Locale {
 
 pub fn set_interface_locale(locale: Locale) {
     // 测试构建里当前线程接管了界面语言就只写线程内的值：这一帧渲染英文界面不会让别的线程读到英文。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     match THREAD_INTERFACE_LOCALE.with(|slot| slot.get()) {
         ThreadInterfaceLocale::Active(_) => {
             THREAD_INTERFACE_LOCALE.with(|slot| slot.set(ThreadInterfaceLocale::Active(locale)));
@@ -71,7 +68,7 @@ pub fn set_interface_locale(locale: Locale) {
 static INTERFACE_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 // 测试用：当前线程对界面语言的接管状态。只在测试构建里存在。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy)]
 enum ThreadInterfaceLocale {
     /// 没有接管：读写都走进程级值。
@@ -82,7 +79,7 @@ enum ThreadInterfaceLocale {
     Released,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static THREAD_INTERFACE_LOCALE: std::cell::Cell<ThreadInterfaceLocale> = const { std::cell::Cell::new(ThreadInterfaceLocale::Idle) };
 }
@@ -93,38 +90,35 @@ thread_local! {
 /// 别的线程继续看到进程级默认值，并行跑的用例不会因为这里渲染英文界面而读到英文的后端文案。
 /// 交还之后线程上的写入直接丢弃：测试体返回后还会有延迟渲染，那一帧不能再把语言带出去。
 /// 产品构建里没有它，外壳发布界面语言的行为不变。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct ThreadInterfaceLocaleGuard(());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ThreadInterfaceLocaleGuard {
-    pub fn new() -> Self {
+    pub fn acquire() -> Self {
         THREAD_INTERFACE_LOCALE.with(|slot| slot.set(ThreadInterfaceLocale::Active(Locale::ZhCn)));
         Self(())
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for ThreadInterfaceLocaleGuard {
     fn drop(&mut self) {
         THREAD_INTERFACE_LOCALE.with(|slot| slot.set(ThreadInterfaceLocale::Released));
     }
 }
 
+type Catalog = std::collections::HashMap<&'static str, (&'static str, &'static str)>;
+
+// 两种语言共用一个索引。只借用静态字符串，避免在开发构建里逐个匹配数千个键。
+static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
+    ENTRIES.iter().copied().collect()
+});
+
 macro_rules! dict {
     ($($key:literal => $zh:literal, $en:literal;)*) => {
-        fn zh(key: &str) -> Option<&'static str> {
-            Some(match key {
-                $($key => $zh,)*
-                _ => return None,
-            })
-        }
-        fn en(key: &str) -> Option<&'static str> {
-            Some(match key {
-                $($key => $en,)*
-                _ => return None,
-            })
-        }
+        const ENTRIES: &[(&str, (&str, &str))] = &[$(($key, ($zh, $en))),*];
+
         #[allow(dead_code)]
         pub fn catalog_keys() -> &'static [&'static str] {
             &[$($key),*]
@@ -1162,7 +1156,7 @@ dict! {
     "compare.table.namePlaceholder" => "表名", "Table name";
     "compare.table.needBoth" => "需要填写基准表和对照表，不生成脚本。", "Enter both the baseline and the target table; no script is generated.";
     "compare.table.structureFirst" => "先对比结构；确认两张表有主键或唯一键后再对比数据。", "Compare the structure first; data can be compared once both tables have a primary or unique key.";
-    "compare.dialog.subtitle" => "基准是期望的一侧。脚本只描述如何让对照变成基准，生成时不执行。", "The baseline is the expected side. The script only describes how to turn the target into the baseline; it is never executed when generated.";
+    "compare.dialog.subtitle" => "生成的脚本将对照侧调整为基准侧，不会自动执行。", "The script brings the target in line with the baseline. It never runs automatically.";
     "compare.dialog.baseline" => "基准", "Baseline";
     "compare.dialog.target" => "对照", "Target";
     "compare.dialog.connection" => "连接", "Connection";
@@ -1177,7 +1171,6 @@ dict! {
     "compare.dialog.structureScript" => "结构脚本", "Structure script";
     "compare.dialog.structureDisclosure" => "结构脚本，可放入新查询", "Structure script, place into a new query";
     "compare.dialog.placeToQuery" => "放入新查询", "Place into a new query";
-    "compare.dialog.diffSummary" => "仅基准 {baseline}，仅对照 {target}，列差异 {changed}", "Only baseline {baseline}, only target {target}, column diffs {changed}";
     "compare.dialog.noTables" => "没有可对比的表。", "No tables to compare.";
     "compare.dialog.onlyBaseline" => "仅基准拥有 {kind} {name}", "Only the baseline has {kind} {name}";
     "compare.dialog.onlyTarget" => "仅对照拥有 {kind} {name}", "Only the target has {kind} {name}";
@@ -1385,7 +1378,7 @@ dict! {
     "ui.conn.user" => "用户名", "User";
     "ui.conn.password" => "密码", "Password";
     "ui.conn.passwordKeep" => "留空则沿用已保存的密码", "Leave blank to keep the saved one";
-    "ui.conn.passwordAskLater" => "未保存密码；留空则连接时询问", "Not saved; leave blank to be asked when connecting";
+    "ui.conn.passwordAskLater" => "留空则连接时询问", "Leave blank to ask on connect";
     "ui.conn.database" => "数据库", "Database";
     "ui.conn.optional" => "可选", "Optional";
     "ui.conn.redisDb" => "库索引，默认 0", "DB index, default 0";
@@ -1523,15 +1516,15 @@ dict! {
     "ui.exchange.export" => "导出", "Export";
     "ui.exchange.import" => "导入到当前表", "Import into this table";
     "ui.exchange.loadedHint" => "只导出表格里已读取的行", "Only the rows already loaded";
-    "ui.exchange.fullHint" => "重新查询并导出完整结果", "Re-run and export the full result";
-    "ui.exchange.dumpHint" => "把整个库导出为 SQL 文件", "Dump the whole database to SQL";
-    "ui.exchange.migrateHint" => "把这张表复制到另一个库", "Copy this table into another database";
+    "ui.exchange.fullHint" => "将重新查询", "Runs the query again";
+    "ui.exchange.dumpHint" => "SQL 文件", "SQL file";
+    "ui.exchange.migrateHint" => "复制表到其他库", "Copy table to another database";
     "ui.exchange.importNeedsTable" => "导入需要当前表数据", "Import needs current table data";
     "ui.exchange.importNeedsTableHint" => "切换到“当前表数据”并打开一张表后，才能选择文件并确认写入。", "Switch to “Current table data” and open a table before choosing a file and confirming the write.";
     "ui.exchange.noTableData" => "当前没有表数据；先在对象树里打开一张表。", "No table data yet; open a table in the object tree first.";
     "ui.exchange.queryResult" => "查询结果", "Query result";
     "ui.exchange.exportResult" => "导出结果", "Export result";
-    "ui.exchange.resultCount" => "查询结果已全部读取，导出全部 {count} 行", "The whole result is loaded; exports all {count} rows";
+    "ui.exchange.resultCount" => "全部 {count} 行", "All {count} rows";
     "ui.exchange.noResult" => "当前查询还没有结果；先执行一次查询。", "The current query has no result yet; run it first.";
     "ui.exchange.tableLoading" => "表数据正在读取，当前行数尚未完整。", "Table data is still loading; the row count is not final yet.";
     "ui.exchange.loadedOnly" => "查询结果只有已读取的行；全量导出不可用。", "A query result only has its loaded rows; full export is unavailable.";
@@ -1682,6 +1675,7 @@ dict! {
     "ui.exchange.fullQueryGate" => "当前查询结果不是单条只读语句，不能重新执行并全量导出；只能导出已读取的行。", "The current query result is not a single read-only statement, so it can't be re-run for a full export; only the loaded rows can be exported.";
     "ui.exchange.fullNote.noStatement" => "全量导出不可用：当前结果不是单条语句、单个结果集的可重新执行结果（多语句、多结果集、固定结果或没有执行目标）。", "Full export unavailable: the current result isn't a single statement with a single result set that can be re-run (multiple statements, multiple result sets, a pinned result, or no execution target).";
     "ui.exchange.fullNote.notReadOnly" => "全量导出不可用：这条语句会写入或无法判定为只读，不能重新执行。", "Full export unavailable: this statement writes or cannot be judged read-only, so it can't be re-run.";
+    "ui.exchange.sourceChanged" => "导出来源已变更，请重新选择导出。", "The source changed. Start the export again.";
     "ui.exchange.fullConfirm" => "将重新执行这条语句并导出全部行。", "This statement will be run again and every row will be exported.";
     "ui.exchange.fullConfirmYes" => "确认并选择保存位置", "Confirm and choose where to save";
     "ui.exchange.fullConfirmNo" => "取消", "Cancel";
@@ -1762,7 +1756,7 @@ dict! {
     "ui.exchange.line.connection" => "连接 {context}", "Connection {context}";
     "ui.exchange.line.noTarget" => "目标 未选择表", "Target: no table selected";
     "ui.exchange.line.queryTarget" => "目标 查询结果", "Target: query result";
-    "ui.exchange.loadedRows" => "已读取 {count} 行{partial}", "{count} rows loaded{partial}";
+    "ui.exchange.loadedRows" => "已读取 {count} 行{partial}", "Rows loaded · {count}{partial}";
     "ui.exchange.line.partial" => "仅已读取部分", "Only partly loaded";
     "ui.exchange.line.format" => "格式 {format}", "Format {format}";
     "ui.exchange.line.rangeFirst" => "范围 前 {limit} 行", "Range: first {limit} rows";
@@ -1773,7 +1767,9 @@ dict! {
     "ui.exchange.range.first100" => "前 100 行", "First 100 rows";
     "ui.exchange.range.first1000" => "前 1000 行", "First 1000 rows";
     "ui.exchange.range" => "导出范围", "Export range";
-    "ui.exchange.loadedOnlyCount" => "只导出当前来源已读取的 {count} 行", "Exports only the {count} rows loaded from this source";
+    "ui.exchange.loadedOnlyOne" => "仅 1 行", "Only 1 row";
+    "ui.exchange.resultOne" => "全部 1 行", "1 row";
+    "ui.exchange.loadedOnlyCount" => "仅 {count} 行", "Only {count} rows";
     "ui.exchange.fullUnsupported" => "当前来源不支持全量导出；请切换到当前表数据。", "This source doesn't support a full export; switch to the current table data.";
     "ui.exchange.dumpUnsupported" => "查询结果不能全库导出。", "A query result can't be dumped as a database.";
     "ui.exchange.migrateUnsupported" => "查询结果不能跨库迁移。", "A query result can't be migrated to another database.";
@@ -1784,7 +1780,7 @@ dict! {
     "ui.exchange.state.noResultTitle" => "没有可用的结果", "No usable result";
     "ui.exchange.state.refresh" => "重新读取来源", "Reload source";
     "ui.exchange.state.tasksTitle" => "还没有后台任务", "No background tasks yet";
-    "ui.exchange.state.tasksDetail" => "导入、导出、全库导出和跨库迁移开始后，进度与结果都会出现在这里。", "Progress and results for imports, exports, dumps, and migrations appear here once they start.";
+    "ui.exchange.state.tasksDetail" => "任务开始后可在这里查看进度。", "Track progress here once a task starts.";
     "ui.exchange.noTableColumns" => "这张表还没有列信息；重新读取来源后再试。", "This table has no column information yet; reload the source and try again.";
     "ui.exchange.unavailable" => "暂不可用", "Not available yet";
     "ui.exchange.blocked.query" => "这些操作需要一张表，查询结果不能直接整库导出或迁移。", "These need a table; a query result can't be dumped or migrated.";
@@ -1973,12 +1969,11 @@ dict! {
     "compare.filter.search" => "筛选差异", "Filter differences";
     "compare.action.selectAll" => "全选", "Select all";
     "compare.action.clear" => "清除选择", "Clear selection";
-    "compare.empty.guide" => "选择基准和对照后开始对比。", "Choose a baseline and a target to compare.";
+    "compare.empty.guide" => "确认两侧，选择对比结构或数据", "Check both sides and compare structure or data";
     "compare.script.copy" => "复制脚本", "Copy script";
     "compare.summary.added" => "仅基准（将新建）", "Baseline only (to create)";
     "compare.summary.removed" => "仅对照（将删除）", "Target only (to drop)";
     "compare.summary.changed" => "有变更", "Changed";
-    "compare.summary.same" => "相同", "Identical";
     "compare.summary.noDiff" => "两侧结构一致，没有差异。", "Both sides have the same structure. No differences.";
     "compare.filter.onlyDiffs" => "仅差异", "Differences only";
     "compare.tree.empty" => "没有符合筛选的对象。", "No objects match the filter.";
@@ -2148,7 +2143,7 @@ dict! {
     "admin.probe.loading" => "正在读取清单…", "Reading inventory…";
     "admin.probe.refreshing" => "正在重新读取清单…", "Reloading inventory…";
     "admin.offline.heading" => "这个目标还没有连接", "This target is not connected";
-    "admin.offline.detail" => "下方的操作仍可预览生成的 SQL，但确认也不会执行；连接后这里会列出引擎设置项、附加库、序列等清单。", "The actions below still preview their SQL but nothing runs, not even after confirming; once connected, engine settings, attached databases, sequences, and the rest appear here.";
+    "admin.offline.detail" => "连接后可查看数据库清单并执行操作。离线时只能预览 SQL。", "Connect to view inventory and run actions. Only SQL previews are available offline.";
     "admin.section.extras" => "扩展与分区", "Extensions and partitions";
     "admin.section.noneHint" => "切换到 SQLite、PostgreSQL 或 MySQL 目标后，这里会列出对应的数据库级操作。", "Switch to a SQLite, PostgreSQL, or MySQL target to see its database-level actions.";
     "admin.empty.attached" => "还没有附加数据库", "No attached databases yet";
@@ -2270,9 +2265,9 @@ dict! {
     "ui.settings.localHint" => "设置与历史只存在这台机器上。", "Settings and history stay on this machine.";
     "ui.settings.security" => "安全", "Security";
     "ui.settings.keychainTitle" => "钥匙串授权", "Keychain access";
-    "ui.settings.keychainHint" => "保存的密码加密存放在本机的保险库文件里，系统钥匙串只保存一把主密钥。macOS 第一次询问时请选择“始终允许”，之后启动和连接都不会再弹授权；选“允许”只对本次运行有效。", "Saved passwords are encrypted in a local vault file; the system keychain holds a single master key. When macOS asks the first time, choose \"Always Allow\" so later launches and connections do not prompt again; \"Allow\" lasts only for this run.";
+    "ui.settings.keychainHint" => "密码加密保存在本机，系统凭据库只存放主密钥。", "Passwords are encrypted on this device. The system credential store holds the master key.";
+    "ui.settings.keychainMac" => "“允许”仅在本次运行期间有效。“始终允许”可用于后续连接。", "“Allow” applies to this session. “Always Allow” also covers future connections.";
     "ui.settings.vaultStatus" => "本地保险库", "Local vault";
-    "ui.settings.vaultOk" => "没有待处理的问题。", "No pending issues.";
     "ui.vault.migrationFailed" => "{n} 条已保存的密码没能迁入本地保险库，旧条目仍在系统钥匙串里。", "{n} saved passwords could not move into the local vault; the old entries remain in the system keychain.";
     "ui.vault.keyUnavailable" => "保险库密钥暂不可用：{reason}。在钥匙串授权提示中选择“始终允许”后重试。", "The vault key is unavailable: {reason}. Choose \"Always Allow\" in the keychain prompt, then retry.";
     "ui.vault.keyInvalid" => "钥匙串里的保险库主密钥无效，已换成新的主密钥，原保险库已保留为 {path}。请重新输入密码并保存。", "The vault master key in the keychain was invalid and has been replaced; the old vault was kept as {path}. Re-enter and save the passwords.";
@@ -2312,7 +2307,7 @@ dict! {
     "ui.query.targetHintSelect" => "选择 / 连接", "Select / connect";
     "ui.welcome.subtitle" => "轻量、现代的多引擎数据库工作台", "Modern, lightweight multi-engine database workbench";
     "ui.welcome.quickStart" => "快速开始", "Quick start";
-    "ui.welcome.newConnDesc" => "连接 PostgreSQL、MySQL、SQL Server、Redis 等", "Connect PostgreSQL, MySQL, SQL Server, Redis, MongoDB, and more";
+    "ui.welcome.newConnDesc" => "连接数据库，或打开本地 SQLite 文件和 SQL 脚本。", "Connect to a database or open a local SQLite file or SQL script.";
     "ui.welcome.openSqliteDesc" => "直接打开本机 .sqlite / .db 文件浏览与编辑", "Open a local .sqlite / .db file to browse and edit";
     "ui.welcome.openFileDesc" => "打开或拖入 .sql 脚本或 SQLite 数据库文件", "Open or drop a .sql script or a SQLite database file";
     "ui.welcome.newQueryDesc" => "新建空白 SQL 编辑器，立即编写并执行查询", "Open a blank SQL editor to write and run queries";
@@ -2335,9 +2330,9 @@ dict! {
     "ui.conn.block.securityHint" => "TLS 加密与 SSH 跳板机", "TLS encryption and SSH bastion";
     "ui.conn.copyName" => "{name} 副本", "{name} copy";
     "ui.conn.savePassword" => "保存密码", "Save password";
-    "ui.conn.savePasswordOn" => "加密保存在本机保险库，以后直接连接", "Kept encrypted in the local vault; connects without asking";
-    "ui.conn.savePasswordOff" => "不保存；每次启动后第一次连接时询问", "Not kept; asked on the first connection of each run";
-    "ui.conn.savePasswordDrop" => "不保存；保存后会删除本机保险库里已存的密码", "Not kept; saving removes the password stored in the local vault";
+    "ui.conn.savePasswordOn" => "加密保存在本机保险库", "Store encrypted in the local vault";
+    "ui.conn.savePasswordOff" => "每次启动后首次连接时询问", "Ask on the first connection each session";
+    "ui.conn.savePasswordDrop" => "保存后将从本机保险库删除原密码", "Saving removes the password from the local vault";
     "ui.conn.discard.title" => "有未保存的修改，要放弃吗？", "Discard unsaved changes?";
     "ui.conn.discard.keep" => "继续编辑", "Keep editing";
     "ui.conn.discard.confirm" => "放弃修改", "Discard";
@@ -3060,7 +3055,7 @@ dict! {
     "guard.readOnly.redisCommand" => "连接为只读：{command} 不在只读命令清单里，没有发送。", "This connection is read-only: {command} is not in the read-only command list, so it was not sent.";
     "ui.readonly.tag" => "只读", "Read-only";
     "connections.editor.readOnly" => "只读连接", "Read-only connection";
-    "connections.editor.readOnlyHint" => "开启后，这条连接上所有会改变服务器数据或对象的操作都会在发出前被拦截；查询、导出与结构对比照常可用。", "When on, every operation on this connection that changes server data or objects is blocked before it is sent; queries, exports and structure comparison keep working.";
+    "connections.editor.readOnlyHint" => "发送前拦截数据和结构变更。仍可查询、导出和对比结构。", "Blocks changes to data and schema before sending. Queries, exports and schema comparisons remain available.";
     "connections.importReport.notesTitle" => "导入说明", "Import notes";
     "connections.importReport.skippedAndNotesTitle" => "已跳过（另有导入说明）", "Skipped (with import notes)";
     "connections.importReport.panelTitle" => "导入结果", "Import result";
@@ -3299,13 +3294,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_locales_translate_every_catalog_key() {
-        for key in catalog_keys() {
+    fn catalog_covers_both_languages_and_preserves_fallback() {
+        {
+            assert_eq!(CATALOG.len(), ENTRIES.len(), "duplicate catalog key");
+            for &(key, (zh, en)) in ENTRIES {
+                assert_eq!(static_text(Locale::ZhCn, key), Some(zh));
+                assert_eq!(static_text(Locale::En, key), Some(en));
+            }
             for locale in [Locale::ZhCn, Locale::En] {
-                let value = text(locale, key);
-                assert_ne!(value, *key, "{key:?} {locale:?}");
-                assert!(!value.is_empty(), "{key}");
+                assert_eq!(static_text(locale, "missing.unknown"), None);
+                assert_eq!(text(locale, "missing.unknown"), "missing.unknown");
+            }
+        }
+        {
+            for key in catalog_keys() {
+                for locale in [Locale::ZhCn, Locale::En] {
+                    let value = text(locale, key);
+                    assert_ne!(value, *key, "{key:?} {locale:?}");
+                    assert!(!value.is_empty(), "{key}");
+                }
             }
         }
     }
+
 }

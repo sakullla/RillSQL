@@ -50,7 +50,7 @@ const SERVER_ROLLBACK_NOTE: &str =
     "数据库可能已自行回滚整个事务，最终结果无法确认；请用独立查询核对。";
 
 /// 发送前为一条语句定下的执行方式。
-pub(crate) enum StatementPlan {
+pub enum StatementPlan {
     /// 普通语句（或连接没有事务面）：按用户文本发送，按方言登记事务效果。
     Ordinary,
     /// 明确的事务控制语句：发送方言映射后的 SQL，执行后登记控制结果。
@@ -65,7 +65,7 @@ pub(crate) enum StatementPlan {
 }
 
 /// 一次语句尝试：驱动给出的结果与登记后的事务效果。
-pub(crate) struct StatementTrial {
+pub struct StatementTrial {
     pub status: &'static str,
     pub message: String,
     pub sent_sql: String,
@@ -109,7 +109,7 @@ pub(crate) fn plan(transactions: Option<&TransactionCoordinator>, body: &str) ->
 }
 
 /// 执行一条语句并把结果登记到连接级事务。`user_sql` 是用户写的那条语句（错误位置映射回它）。
-pub(crate) async fn attempt(
+pub async fn attempt(
     transactions: Option<&TransactionCoordinator>,
     plan: StatementPlan,
     driver: &dyn StatementDriver,

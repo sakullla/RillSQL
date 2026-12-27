@@ -202,68 +202,7 @@ fn isolation_keyword(level: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transaction::{classify_control, ControlMatch, TransactionDialect};
-
-    #[test]
-    fn control_sql_uses_standard_postgres_vocabulary() {
-        let dialect = PostgresTransaction;
-        assert_eq!(dialect.begin_sql(None), "BEGIN");
-        assert_eq!(dialect.commit_sql(false), "COMMIT");
-        assert_eq!(dialect.rollback_sql(true), "ROLLBACK AND CHAIN");
-        let name = SavepointName::parse("before edit").unwrap();
-        assert_eq!(dialect.savepoint_sql(&name), "SAVEPOINT \"before edit\"");
-        assert_eq!(
-            dialect.rollback_to_savepoint_sql(&name),
-            "ROLLBACK TO SAVEPOINT \"before edit\""
-        );
-        assert_eq!(
-            dialect.isolation_sql(Some(REPEATABLE_READ)),
-            ControlSql::Statement(
-                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-                    .to_owned()
-            )
-        );
-        assert_eq!(
-            dialect.isolation_sql(Some("read_uncommitted")),
-            ControlSql::Unsupported,
-            "PG 不能展示会被当成其他级别的选项"
-        );
-        assert_eq!(
-            dialect.mode_sql(None),
-            ControlSql::Statement("RESET default_transaction_read_only".to_owned())
-        );
-    }
-
-    #[test]
-    fn handwritten_control_matches_postgres_aliases() {
-        let dialect = PostgresTransaction;
-        assert_eq!(
-            classify_control("END", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Commit { chain: false })
-        );
-        assert_eq!(
-            classify_control("ABORT", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Rollback { chain: false })
-        );
-        assert_eq!(
-            classify_control("ROLLBACK TO SAVEPOINT sp1", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::RollbackToSavepoint(
-                SavepointName::parse("sp1").unwrap()
-            ))
-        );
-        assert!(matches!(
-            classify_control(
-                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-                dialect.syntax()
-            ),
-            ControlMatch::Control(_)
-        ));
-        assert_eq!(
-            classify_control("SELECT 1", dialect.syntax()),
-            ControlMatch::Ordinary,
-            "普通语句不是控制语句"
-        );
-    }
+    use crate::transaction::TransactionDialect;
 
     #[test]
     fn aborted_transactions_only_allow_recovery() {

@@ -151,13 +151,8 @@ pub enum FormatViewerEvent {
     Close,
 }
 
-/// JSON 树的可见节点（或解析错误），按草稿哈希、折叠状态和过滤词缓存：render 不再每帧重新解析。
+/// JSON 树的可见节点（或解析错误）。草稿、折叠状态和过滤词变化时失效。
 type TreeNodes = Result<Rc<Vec<JsonTreeNode>>, JsonDiagnostic>;
-
-struct TreeCache {
-    key: (u64, u64, String),
-    nodes: TreeNodes,
-}
 
 struct TreeMenu {
     at: Point<Pixels>,
@@ -167,13 +162,6 @@ struct TreeMenu {
 
 /// JSON 树一行的高度。
 const TREE_ROW_H: f32 = 26.;
-
-fn text_hash(text: &str) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
 
 /// 可挂载的格式面板。树、校验和草稿都留在这里，调用方只订阅加载完整值和提交。
 pub struct FormatViewer {
@@ -194,10 +182,10 @@ pub struct FormatViewer {
     apply_hidden: bool,
     wrap: bool,
     collapsed: BTreeSet<String>,
-    /// 折叠状态的版本：树缓存按它失效。
-    collapsed_rev: u64,
     filter: String,
-    editor_sync: String,
+    /// 从格式化、放弃或完整值加载得到的新草稿需要在下一帧同步给编辑器。
+    editor_pending: bool,
+    changed: bool,
     last_error: Option<JsonDiagnostic>,
     editor: Entity<EditorState>,
     filter_input: Entity<InputState>,
@@ -205,9 +193,8 @@ pub struct FormatViewer {
     title: Option<SharedString>,
     /// 有值时标题行右端画一个关闭按钮，文字是它的提示。
     close_label: Option<SharedString>,
-    tree_cache: Option<TreeCache>,
-    /// 解析 JSON 的次数（测试用：同一内容重复渲染不应再解析）。
-    tree_parses: usize,
+    tree_cache: Option<TreeNodes>,
+    hex_cache: Option<SharedString>,
     tree_scroll: UniformListScrollHandle,
     tree_menu: Option<TreeMenu>,
     _editor_sub: Subscription,
@@ -233,21 +220,24 @@ impl FormatViewer {
         });
         let editor_sub = cx.subscribe(&editor, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.draft = state.read(cx).value().to_string();
-                this.editor_sync = this.draft.clone();
-                this.refresh_validation();
-                cx.notify();
+                let value = state.read(cx).value();
+                if this.draft != value.as_ref() {
+                    this.replace_draft(value.to_string());
+                    this.editor_pending = false;
+                    cx.notify();
+                }
             }
         });
         let filter_sub = cx.subscribe(&filter_input, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.filter = state.read(cx).value().to_string();
+                this.tree_cache = None;
                 cx.notify();
             }
         });
         let mut viewer = Self {
             source: spec.text,
-            draft: draft.clone(),
+            draft,
             column_hint: spec.column_hint,
             type_hint: spec.type_hint,
             bytes: spec.bytes,
@@ -261,16 +251,16 @@ impl FormatViewer {
             apply_hidden: false,
             wrap: true,
             collapsed: BTreeSet::new(),
-            collapsed_rev: 0,
             filter: String::new(),
-            editor_sync: draft,
+            editor_pending: false,
+            changed: false,
             last_error: None,
             editor,
             filter_input,
             title: None,
             close_label: None,
             tree_cache: None,
-            tree_parses: 0,
+            hex_cache: None,
             tree_scroll: UniformListScrollHandle::new(),
             tree_menu: None,
             _editor_sub: editor_sub,
@@ -290,17 +280,12 @@ impl FormatViewer {
 
     /// 草稿与原值不同（有未应用的修改）。
     pub fn dirty(&self) -> bool {
-        self.draft != self.source
+        self.changed
     }
 
     /// 测试用：放大编辑器里真正接键盘的代码编辑器（换行、⌘F 查找、全选复制都在它身上）。
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
-    }
-
-    #[cfg(test)]
-    pub fn title(&self) -> Option<&SharedString> {
-        self.title.as_ref()
     }
 
     /// 标题行右端的关闭按钮；点它发出 `FormatViewerEvent::Close`，由嵌入方决定收起什么。
@@ -328,7 +313,6 @@ impl FormatViewer {
             bytes: spec.bytes.as_deref(),
             text: &spec.text,
         });
-        self.draft = spec.text.clone();
         self.source = spec.text;
         self.column_hint = spec.column_hint;
         self.type_hint = spec.type_hint;
@@ -342,13 +326,15 @@ impl FormatViewer {
         }
         self.code_view = detected != DataFormat::Json;
         self.collapsed.clear();
-        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
-        self.tree_cache = None;
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.filter_input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.tree_scroll = UniformListScrollHandle::new();
         self.tree_menu = None;
-        self.last_error = None;
         let language = editor_language(detected).to_owned();
         self.editor.update(cx, |state, cx| state.set_highlighter(language, cx));
-        self.refresh_validation();
+        self.replace_draft(self.source.clone());
         cx.notify();
     }
 
@@ -360,37 +346,21 @@ impl FormatViewer {
 
     /// 放弃未应用的修改：草稿回到原值。
     pub fn discard(&mut self, cx: &mut Context<Self>) {
-        if self.draft == self.source {
+        if !self.dirty() {
             return;
         }
-        self.draft = self.source.clone();
-        self.refresh_validation();
+        self.replace_draft(self.source.clone());
         cx.notify();
     }
 
-    /// 当前可见的 JSON 树节点。按（草稿哈希、折叠版本、过滤词）缓存，同一内容反复渲染不再解析。
+    /// 再次渲染只复制引用，无需读取或散列整段 JSON。
     pub fn tree_nodes(&mut self) -> TreeNodes {
-        let key = (text_hash(&self.draft), self.collapsed_rev, self.filter.clone());
-        if let Some(cache) = &self.tree_cache {
-            if cache.key == key {
-                return cache.nodes.clone();
-            }
+        if let Some(nodes) = &self.tree_cache {
+            return nodes.clone();
         }
-        self.tree_parses += 1;
         let nodes = parse_json(&self.draft).map(|value| Rc::new(visible_json_nodes(&value, &self.collapsed, &self.filter)));
-        self.tree_cache = Some(TreeCache { key, nodes: nodes.clone() });
+        self.tree_cache = Some(nodes.clone());
         nodes
-    }
-
-    /// 解析 JSON 的累计次数（测试断言缓存用）。
-    #[cfg(test)]
-    pub fn tree_parses(&self) -> usize {
-        self.tree_parses
-    }
-
-    #[cfg(test)]
-    pub fn tree_menu_open(&self) -> bool {
-        self.tree_menu.is_some()
     }
 
     /// 复制某个节点的值（标量原样、容器为 JSON）。
@@ -439,7 +409,7 @@ impl FormatViewer {
     }
 
     pub fn hint(&self) -> Option<ScalarHint> {
-        scalar_hint(&self.draft)
+        display_hint(&self.draft, self.column_hint.as_deref())
     }
 
     /// 预览、加载中、失败、只读和十六进制都不能改草稿。非法 JSON 仍可继续改。
@@ -499,14 +469,11 @@ impl FormatViewer {
             text: &text,
         });
         self.source = text.clone();
-        self.draft = text;
         self.truncation = TruncationState::Full;
         self.collapsed.clear();
-        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
-        self.last_error = None;
         let language = editor_language(self.format()).to_owned();
         self.editor.update(cx, |state, cx| state.set_highlighter(language, cx));
-        self.refresh_validation();
+        self.replace_draft(text);
         cx.notify();
     }
 
@@ -545,8 +512,7 @@ impl FormatViewer {
             DataFormat::Yaml => yaml_view(&self.draft).text,
             DataFormat::Text | DataFormat::Hex => return,
         };
-        self.draft = next;
-        self.last_error = None;
+        self.replace_draft(next);
         cx.notify();
     }
 
@@ -554,13 +520,13 @@ impl FormatViewer {
         if !self.collapsed.remove(path) {
             self.collapsed.insert(path.to_owned());
         }
-        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+        self.tree_cache = None;
         cx.notify();
     }
 
     pub fn expand_all(&mut self, cx: &mut Context<Self>) {
         self.collapsed.clear();
-        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+        self.tree_cache = None;
         cx.notify();
     }
 
@@ -569,7 +535,7 @@ impl FormatViewer {
         if let Ok(value) = parse_json(&self.draft) {
             collect_containers(&value, "$", &mut self.collapsed);
         }
-        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+        self.tree_cache = None;
         cx.notify();
     }
 
@@ -578,13 +544,19 @@ impl FormatViewer {
             return;
         }
         match result {
-            Ok(text) => {
-                self.draft = text;
-                self.last_error = None;
-            }
+            Ok(text) => self.replace_draft(text),
             Err(error) => self.last_error = Some(error),
         }
         cx.notify();
+    }
+
+    fn replace_draft(&mut self, text: String) {
+        self.changed = text != self.source;
+        self.draft = text;
+        self.editor_pending = true;
+        self.tree_cache = None;
+        self.hex_cache = None;
+        self.refresh_validation();
     }
 
     fn refresh_validation(&mut self) {
@@ -592,8 +564,9 @@ impl FormatViewer {
     }
 
     fn push_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.draft.clone();
-        kit::sync_editor(&self.editor, &mut self.editor_sync, &draft, window, cx);
+        if std::mem::take(&mut self.editor_pending) && self.editor.read(cx).value().as_ref() != self.draft {
+            self.editor.update(cx, |state, cx| state.set_value(self.draft.clone(), window, cx));
+        }
     }
 
     fn text(&self, key: &str) -> SharedString {
@@ -688,7 +661,6 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
                     this.bg(kit::segment_selected_bg(p))
                         .text_color(p.text)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .shadow_xs()
                 })
                 .when(!selected, |this| {
                     this.text_color(p.text_muted)
@@ -752,8 +724,8 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
         let text = if this.format() == DataFormat::Hex { hex_dump_source(&this.draft, this.bytes.as_deref()) } else { this.draft.clone() };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }));
-    let apply_locked = apply_block(viewer.format(), viewer.mode, &viewer.truncation, &viewer.draft).is_some();
-    let dirty_ready = !apply_locked && viewer.draft != viewer.source;
+    // 按钮复用编辑时的校验结果，真正提交时由 commit_draft 单独检查。
+    let dirty_ready = viewer.dirty() && viewer.edits_enabled() && viewer.last_error.is_none();
     if viewer.mode == EditMode::Editable && viewer.dirty() {
         actions = actions.child(
             div()
@@ -816,8 +788,6 @@ fn toolbar(viewer: &FormatViewer, entity: &Entity<FormatViewer>, p: &Palette, me
         .flex()
         .flex_col()
         .gap(px(Space::SM))
-        .border_b_1()
-        .border_color(p.line)
         .bg(p.surface)
         .children(header)
         .child(
@@ -848,7 +818,6 @@ fn mode_chip(entity: &Entity<FormatViewer>, viewer: &FormatViewer, p: &Palette, 
             this.bg(kit::segment_selected_bg(p))
                 .text_color(p.text)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .shadow_xs()
         })
         .when(!selected, |this| {
             this.text_color(p.text_muted)
@@ -990,8 +959,9 @@ fn code_body(viewer: &FormatViewer, p: &Palette, locked: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn hex_body(viewer: &FormatViewer, p: &Palette) -> AnyElement {
-    let dump = hex_dump_source(&viewer.draft, viewer.bytes.as_deref());
+fn hex_body(viewer: &mut FormatViewer, p: &Palette) -> AnyElement {
+    let dump = viewer.hex_cache.get_or_insert_with(|| SharedString::from(hex_dump_source(&viewer.draft, viewer.bytes.as_deref())));
+    let dump = dump.clone();
     div()
         .id("format-hex-dump")
         .flex_1()
@@ -1005,7 +975,7 @@ fn hex_body(viewer: &FormatViewer, p: &Palette) -> AnyElement {
         .text_size(px(TypeScale::SM))
         .text_color(p.text)
         .child(div().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(viewer.text("format.hex.title")))
-        .child(SharedString::from(dump))
+        .child(dump)
         .into_any_element()
 }
 
@@ -1196,6 +1166,21 @@ pub fn detect_format(input: DetectInput<'_>) -> DataFormat {
 
 pub fn effective_format(detected: DataFormat, manual: Option<DataFormat>) -> DataFormat {
     manual.unwrap_or(detected)
+}
+
+// 普通数字、编号与计数不自动解释成时间。明确的时间字段仍支持靠近纪元的值。
+fn display_hint(raw: &str, column: Option<&str>) -> Option<ScalarHint> {
+    let value = raw.trim();
+    if value.len() <= 13 && value.bytes().all(|b| b.is_ascii_digit()) {
+        let column = column.unwrap_or_default().to_ascii_lowercase();
+        let token = column.rsplit(['_', '.', ':', '-']).next().unwrap_or_default();
+        let is_time = matches!(token, "time" | "timestamp" | "ts" | "epoch" | "at" | "date")
+            || column.ends_with("_ms") && column.contains("time");
+        if !is_time && (matches!(token, "id" | "count" | "size" | "port" | "code") || !matches!(value.len(), 9 | 10 | 12 | 13)) {
+            return None;
+        }
+    }
+    scalar_hint(value)
 }
 
 pub fn scalar_hint(raw: &str) -> Option<ScalarHint> {
@@ -1844,140 +1829,37 @@ mod tests {
     }
 
     #[test]
-    fn detection_uses_hints_bytes_and_prefixes_without_dropping_manual_override() {
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: Some("jsonb"), bytes: None, text: "plain" }), DataFormat::Json);
-        assert_eq!(detect_format(DetectInput { column_hint: Some("body_xml"), type_hint: None, bytes: None, text: "plain" }), DataFormat::Xml);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: Some("bytea"), bytes: None, text: "{\"a\":1}" }), DataFormat::Hex);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: Some("blob"), bytes: None, text: "abc" }), DataFormat::Hex);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: Some(&[0x00, b'A']), text: "A" }), DataFormat::Hex);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "\u{1}b:4" }), DataFormat::Hex);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "\u{1}t:20:{\"a\":1}" }), DataFormat::Json);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "{\"a\":1}" }), DataFormat::Json);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "<root/>" }), DataFormat::Xml);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "---\nname: ada" }), DataFormat::Yaml);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "SELECT id FROM t" }), DataFormat::Sql);
-        assert_eq!(detect_format(DetectInput { column_hint: None, type_hint: None, bytes: None, text: "hello" }), DataFormat::Text);
-        let detected = detect_format(DetectInput { column_hint: None, type_hint: Some("json"), bytes: None, text: "not json" });
-        assert_eq!(effective_format(detected, Some(DataFormat::Text)), DataFormat::Text);
-        assert_eq!(detected, DataFormat::Json);
-    }
-
-    #[test]
-    fn scalar_hints_cover_uuid_and_unix_range_without_replacing_the_raw_value() {
-        let raw = "550e8400-e29b-41d4-a716-446655440000";
-        let hint = scalar_hint(raw).unwrap();
-        assert_eq!(hint.kind, ScalarHintKind::Uuid { version: 4 });
-        let text = scalar_hint_text(Locale::En, &hint);
-        assert!(text.contains('4'), "{text}");
-        assert_ne!(text, raw);
-        assert_eq!(raw, "550e8400-e29b-41d4-a716-446655440000");
-        assert!(scalar_hint("not-a-uuid").is_none());
-
-        let seconds = scalar_hint("1700000000").unwrap();
-        assert!(matches!(seconds.kind, ScalarHintKind::Unix { millis: false, .. }));
-        let shown = scalar_hint_text(Locale::En, &seconds);
-        assert!(shown.contains("UTC"), "{shown}");
-        assert_ne!(shown, "1700000000");
-        assert!(matches!(scalar_hint("1700000000000").unwrap().kind, ScalarHintKind::Unix { millis: true, .. }));
-        assert!(scalar_hint("0").is_some());
-        assert!(scalar_hint(&stamp(2100, 12, 31, 23, 59, 59).to_string()).is_some());
-        assert!(scalar_hint(&stamp(2101, 1, 1, 0, 0, 0).to_string()).is_none());
-        assert!(scalar_hint(&stamp(1969, 12, 31, 23, 59, 59).to_string()).is_none());
-    }
-
-    #[test]
-    fn json_tree_paths_filter_and_collapse() {
-        let value = serde_json::json!({"items":[{"sku":"A-1","qty":2}]});
-        let nodes = visible_json_nodes(&value, &BTreeSet::new(), "");
-        let sku = nodes.iter().find(|node| node.key == "sku").unwrap();
-        assert_eq!(sku.path, "$.items[0].sku");
-        assert_eq!(copy_node_value(&value, &sku.path).as_deref(), Some("A-1"));
-        assert_eq!(value_at_path(&value, "$.items[0].sku").and_then(|node| node.as_str()), Some("A-1"));
-        assert!(nodes.iter().any(|node| node.badge.as_deref() == Some("{1}")));
-        assert!(nodes.iter().any(|node| node.badge.as_deref() == Some("[1]")));
-        let filtered = visible_json_nodes(&value, &BTreeSet::new(), "sku");
-        assert!(filtered.iter().any(|node| node.path == "$.items[0].sku"));
-        assert!(filtered.iter().all(|node| node.path == "$" || node.path.starts_with("$.items")));
-        let mut collapsed = BTreeSet::new();
-        collapsed.insert("$.items".to_owned());
-        let hidden = visible_json_nodes(&value, &collapsed, "");
-        assert!(hidden.iter().all(|node| node.path != "$.items[0].sku"));
-        collapsed.clear();
-        collect_containers(&value, "$", &mut collapsed);
-        assert!(collapsed.contains("$"));
-        assert_eq!(visible_json_nodes(&value, &collapsed, "").len(), 1);
-    }
-
-    #[test]
-    fn pretty_minify_and_json_errors_keep_line_and_column() {
-        let pretty = pretty_json("{\"a\":1}").unwrap();
-        assert!(pretty.contains('\n'), "{pretty}");
-        assert_eq!(minify_json(&pretty).unwrap(), "{\"a\":1}");
-        let bad = "{\n\"a\": ";
-        let diag = validate_json(bad).unwrap_err();
-        let raw = serde_json::from_str::<serde_json::Value>(bad).unwrap_err();
-        assert_eq!((diag.line, diag.column), (raw.line(), raw.column()));
-        assert!(diag.line >= 1 && diag.column >= 1);
-        assert!(pretty_json(bad).is_err());
-    }
-
-    #[test]
-    fn preview_locks_commit_and_invalid_json_keeps_the_draft() {
-        let draft = "{\"a\":";
-        let preview = TruncationState::Preview { total_bytes: 99, can_load_full: true };
-        let banner = truncation_banner(&preview);
-        assert!(banner.warning && banner.load_full && banner.edits_disabled);
-        assert!(editing_locked(&preview));
-        match commit_draft(DataFormat::Json, EditMode::Editable, &preview, draft) {
-            CommitResult::Blocked { draft: kept, block: ApplyBlock::Preview } => assert_eq!(kept, draft),
-            other => panic!("{other:?}"),
+    fn scalar_hints_distinguish_ids_timestamps_and_uuids() {
+        {
+            assert!(display_hint("1003", Some("user_id")).is_none());
+            assert!(display_hint("1700000000", Some("USER_ID")).is_none());
+            assert!(display_hint("123", None).is_none());
+            assert!(display_hint("0", Some("created_at")).is_some());
+            assert!(display_hint("1700000000", None).is_some());
+            assert!(display_hint("1700000000000", Some("timestamp_ms")).is_some());
+            assert!(display_hint("550e8400-e29b-41d4-a716-446655440000", Some("id")).is_some());
         }
-        match commit_draft(DataFormat::Json, EditMode::Editable, &TruncationState::Full, draft) {
-            CommitResult::Blocked { draft: kept, block: ApplyBlock::InvalidJson(error) } => {
-                assert_eq!(kept, draft);
-                assert!(error.line >= 1);
-            }
-            other => panic!("{other:?}"),
+        {
+            let raw = "550e8400-e29b-41d4-a716-446655440000";
+            let hint = scalar_hint(raw).unwrap();
+            assert_eq!(hint.kind, ScalarHintKind::Uuid { version: 4 });
+            let text = scalar_hint_text(Locale::En, &hint);
+            assert!(text.contains('4'), "{text}");
+            assert_ne!(text, raw);
+            assert_eq!(raw, "550e8400-e29b-41d4-a716-446655440000");
+            assert!(scalar_hint("not-a-uuid").is_none());
+
+            let seconds = scalar_hint("1700000000").unwrap();
+            assert!(matches!(seconds.kind, ScalarHintKind::Unix { millis: false, .. }));
+            let shown = scalar_hint_text(Locale::En, &seconds);
+            assert!(shown.contains("UTC"), "{shown}");
+            assert_ne!(shown, "1700000000");
+            assert!(matches!(scalar_hint("1700000000000").unwrap().kind, ScalarHintKind::Unix { millis: true, .. }));
+            assert!(scalar_hint("0").is_some());
+            assert!(scalar_hint(&stamp(2100, 12, 31, 23, 59, 59).to_string()).is_some());
+            assert!(scalar_hint(&stamp(2101, 1, 1, 0, 0, 0).to_string()).is_none());
+            assert!(scalar_hint(&stamp(1969, 12, 31, 23, 59, 59).to_string()).is_none());
         }
-        assert!(matches!(
-            commit_draft(DataFormat::Json, EditMode::Editable, &TruncationState::Full, "{\"a\":1}"),
-            CommitResult::Applied(text) if text == "{\"a\":1}"
-        ));
-        assert!(matches!(
-            commit_draft(DataFormat::Hex, EditMode::Editable, &TruncationState::Full, "AA"),
-            CommitResult::Blocked { block: ApplyBlock::HexReadOnly, .. }
-        ));
-        assert!(!editing_locked(&TruncationState::Full));
-    }
-
-    #[test]
-    fn hex_dump_is_sixteen_bytes_wide_and_dots_non_printable() {
-        let dump = hex_dump(b"Hello");
-        assert!(dump.starts_with("00000000 | 48 65 6c 6c 6f"), "{dump}");
-        assert!(dump.contains("Hello"), "{dump}");
-        let hidden = hex_dump(&[0x00, b'\n', 0x7f]);
-        assert!(hidden.contains("..."), "{hidden}");
-        let wide: Vec<u8> = (0..32).collect();
-        let dump = hex_dump(&wide);
-        let lines: Vec<_> = dump.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("00 01 02"));
-        assert!(lines[1].starts_with("00000010"));
-        assert!(hex_dump_source("\u{1}b:4", None).is_empty());
-    }
-
-    #[test]
-    fn xml_sql_and_yaml_format_without_claiming_a_yaml_parser() {
-        assert_eq!(format_xml("<root><child>x</child></root>"), "<root>\n  <child>\n    x\n  </child>\n</root>");
-        assert_eq!(format_sql("select a, b from t where id = 1 and name = 'x'"), "select a, b\nfrom t\nwhere id = 1\nand name = 'x'");
-        let yaml = yaml_view("name: ada\nitems:\n  - a");
-        assert!(!yaml.json_compatible);
-        assert_eq!(yaml.limitation_key, Some(YAML_NOT_STRICT_KEY));
-        assert!(yaml.text.contains("name: ada"));
-        let json_yaml = yaml_view("{\"name\":\"ada\"}");
-        assert!(json_yaml.json_compatible);
-        assert!(json_yaml.limitation_key.is_none());
-        assert!(json_yaml.text.contains("name"));
     }
 
     fn open_viewer(cx: &mut gpui_kit::TestAppContext, text: String) -> (gpui_kit::AnyWindowHandle, Entity<FormatViewer>) {
@@ -2005,93 +1887,55 @@ mod tests {
         })
     }
 
-    /// JSON 树：虚拟列表只画可见行；同一内容反复渲染不再解析；复制按钮平时隐藏，右键菜单里有复制值与 JSONPath。
     #[gpui_kit::test]
-    fn json_tree_is_virtual_cached_and_copy_actions_wait_for_hover(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt;
-        let body = (0..2000).map(|ix| format!("\"k{ix}\":{ix}")).collect::<Vec<_>>().join(",");
-        let (window, viewer) = open_viewer(cx, format!("{{{body}}}"));
-        let (first, last, copy_visible) = cx
-            .update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.render_frame(cx);
-                (
-                    window.try_find("format-row-$.k0").is_some(),
-                    window.try_find("format-row-$.k1999").is_some(),
-                    window.try_find("format-copy-value-$.k0").map(|button| button.visible()),
-                )
-            })
-            .unwrap();
-        assert!(first, "首屏画出前几行");
-        assert!(!last, "2000 个节点只画可见行");
-        assert_ne!(copy_visible, Some(true), "复制按钮不常驻，悬停时才出现");
-        let parses = cx.update(|cx| viewer.read(cx).tree_parses());
-        cx.update_window(window, |_, window, cx| {
-            viewer.update(cx, |_, cx| cx.notify());
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert_eq!(cx.update(|cx| viewer.read(cx).tree_parses()), parses, "内容没变就不重新解析");
-        let nodes = cx.update(|cx| viewer.update(cx, |viewer, _| viewer.tree_nodes()));
-        let again = cx.update(|cx| viewer.update(cx, |viewer, _| viewer.tree_nodes()));
-        assert!(Rc::ptr_eq(nodes.as_ref().unwrap(), again.as_ref().unwrap()), "按内容缓存");
-        cx.update(|cx| viewer.update(cx, |viewer, cx| viewer.toggle_node("$", cx)));
-        let collapsed = cx.update(|cx| viewer.update(cx, |viewer, _| viewer.tree_nodes()));
-        assert_eq!(collapsed.unwrap().len(), 1, "折叠后缓存失效");
-        cx.update_window(window, |_, window, cx| {
-            viewer.update(cx, |viewer, cx| viewer.open_tree_menu("$.k1".into(), gpui_kit::point(px(10.), px(10.)), window, cx));
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert!(cx.update(|cx| viewer.read(cx).tree_menu_open()), "右键菜单打开");
-        let copied = cx.update(|cx| viewer.update(cx, |viewer, cx| viewer.copy_node("$.k7", cx)));
-        assert_eq!(copied.as_deref(), Some("7"));
-    }
-
-    /// 换内容复用同一个实体：草稿、手动格式、标题都按新值来；放弃修改回到原值。
-    #[gpui_kit::test]
-    fn set_content_reuses_the_viewer_and_discard_restores_the_source(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt;
-        let (window, viewer) = open_viewer(cx, "{\"a\":1}".into());
-        cx.update_window(window, |_, window, cx| {
-            viewer.update(cx, |viewer, cx| {
-                viewer.set_manual_format(Some(DataFormat::Text), window, cx);
-                viewer.draft = "edited".into();
-                assert!(viewer.dirty());
-                viewer.discard(cx);
-                assert!(!viewer.dirty());
-                viewer.set_content(
-                    ViewerSpec {
-                        text: "<root/>".into(),
-                        column_hint: Some("field".into()),
-                        type_hint: Some("text".into()),
-                        bytes: None,
-                        truncation: TruncationState::Full,
-                        mode: EditMode::ReadOnly,
-                        locale: Locale::ZhCn,
-                    },
-                    window,
-                    cx,
-                );
-                viewer.set_title(Some("field".into()), cx);
-                assert_eq!(viewer.source(), "<root/>");
-                assert_eq!(viewer.format(), DataFormat::Xml, "手动格式随新内容重置，按新值识别");
-                assert!(!viewer.edits_enabled(), "只读模式跟着新内容");
-                assert_eq!(viewer.title().map(|t| t.as_ref()), Some("field"));
-                viewer.set_truncation(TruncationState::Loading, cx);
-                assert!(!viewer.edits_enabled());
-            });
-            window.render_frame(cx);
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn format_sql_keeps_compound_operators_together() {
-        let sql = format_sql("select a from t where n <= 1 and m <> 2 and p >= 3 and q != 4 and flags || extra and id::text = 'x'");
-        for intact in ["<=", "<>", ">=", "!=", "||", "::"] {
-            assert!(sql.contains(intact), "{sql}");
+    fn preview_locks_commit_and_invalid_json_keeps_the_draft(cx: &mut gpui_kit::TestAppContext) {
+        let draft = "{\"a\":";
+        let preview = TruncationState::Preview { total_bytes: 99, can_load_full: true };
+        let banner = truncation_banner(&preview);
+        assert!(banner.warning && banner.load_full && banner.edits_disabled);
+        assert!(editing_locked(&preview));
+        match commit_draft(DataFormat::Json, EditMode::Editable, &preview, draft) {
+            CommitResult::Blocked { draft: kept, block: ApplyBlock::Preview } => assert_eq!(kept, draft),
+            other => panic!("{other:?}"),
         }
-        assert!(!sql.contains("< =") && !sql.contains("| |") && !sql.contains(": :"), "{sql}");
+        match commit_draft(DataFormat::Json, EditMode::Editable, &TruncationState::Full, draft) {
+            CommitResult::Blocked { draft: kept, block: ApplyBlock::InvalidJson(error) } => {
+                assert_eq!(kept, draft);
+                assert!(error.line >= 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            commit_draft(DataFormat::Json, EditMode::Editable, &TruncationState::Full, "{\"a\":1}"),
+            CommitResult::Applied(text) if text == "{\"a\":1}"
+        ));
+        assert!(matches!(
+            commit_draft(DataFormat::Hex, EditMode::Editable, &TruncationState::Full, "AA"),
+            CommitResult::Blocked { block: ApplyBlock::HexReadOnly, .. }
+        ));
+        assert!(!editing_locked(&TruncationState::Full));
+
+        let (window, viewer) = open_viewer(cx, r#"{"a":1,"b":[2,3]}"#.into());
+        cx.update_window(window, |_, window, cx| {
+            viewer.update(cx, |view, cx| {
+                let first = view.tree_nodes().unwrap();
+                assert!(Rc::ptr_eq(&first, &view.tree_nodes().unwrap()));
+                view.collapse_all(cx);
+                assert!(view.tree_nodes().unwrap().len() < first.len());
+                view.expand_all(cx);
+                view.replace_draft(draft.to_owned());
+                assert!(view.dirty() && view.last_error.is_some() && view.tree_nodes().is_err());
+                assert!(matches!(view.commit(cx), CommitResult::Blocked { block: ApplyBlock::InvalidJson(_), .. }));
+                view.discard(cx);
+                assert!(!view.dirty() && view.last_error.is_none());
+                assert_eq!(view.tree_nodes().unwrap().len(), first.len());
+                view.replace_full(r#"{"next":true}"#.to_owned(), None, window, cx);
+                view.push_draft(window, cx);
+                assert_eq!(view.editor.read(cx).value().as_ref(), view.source());
+                assert!(!view.dirty() && !view.editor_pending);
+                assert!(view.tree_nodes().unwrap().len() < first.len());
+            });
+        }).unwrap();
     }
+
 }

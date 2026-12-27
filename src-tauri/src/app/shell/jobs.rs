@@ -64,7 +64,12 @@ pub enum JobDone {
 
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio"))
+    RUNTIME.get_or_init(|| {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        #[cfg(test)]
+        builder.worker_threads(2);
+        builder.enable_all().build().expect("tokio")
+    })
 }
 
 pub fn job_request(model: &WorkbenchModel, job: PendingJob, token: TaskToken) -> JobRequest {

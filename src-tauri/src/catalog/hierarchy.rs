@@ -1770,8 +1770,6 @@ pub fn match_span(haystack: &str, needle: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::model::KindReport;
-
     fn table(name: &str) -> ObjectRow {
         ObjectRow::table(name, Some(3))
     }
@@ -1801,582 +1799,100 @@ mod tests {
         connection
     }
 
-    fn labels(tree: &NavTree) -> Vec<(NavKind, String)> {
-        tree.visible().into_iter().map(|row| (row.kind, row.label)).collect()
-    }
-
-    /// 会话当前库以外的库只带回来一个库名（没有错误、没有模式）：展开这一行时按库读，
-    /// 先显示加载态，再按层出现模式/分组/对象。
     #[test]
-    fn a_non_current_database_loads_layer_by_layer_with_a_loading_state() {
-        let mut pg = connection(
-            Engine::Postgres,
-            vec![
-                database("shop", vec![schema("public", vec![table("orders")])]),
-                database("audit", Vec::new()),
-            ],
-        );
-        pg.outline_only = true;
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let conn_id = connection_node_id("conn-postgres");
-        tree.expand(&conn_id);
-        let current = database_node_id("conn-postgres", "shop");
-        let other = database_node_id("conn-postgres", "audit");
-        let other_node = tree.node(&other).unwrap();
-        assert!(other_node.error.is_none(), "别的库不是错误状态");
-        assert!(other_node.expandable, "别的库可以展开");
-        assert!(other_node.unloaded, "别的库标成还没读");
-        assert!(!tree.needs_database(&current), "当前库随连接一次读出，不需要再读");
-        assert!(tree.needs_database(&other));
+    fn catalog_continuations_keep_prior_results_and_identity() {
+        {
+            let mut first = NavConnection::new("first", "First", Engine::Mysql, ConnStatus::Connected);
+            first.outline_only = true;
+            first.databases = vec![DatabaseNode { name: "shop".into(), error: None, schemas: vec![SchemaNode::empty("")] }];
+            let mut second = first.clone();
+            second.id = "second".into();
+            let mut tree = NavTree::new();
+            tree.apply(&[first.clone(), second.clone()]);
+            let group = group_node_id("first", "shop", "", ObjectKind::Table);
+            assert!(tree.begin_group(&group));
+            let changed = std::iter::once("second".to_owned()).collect();
+            tree.apply_changed(&[first.clone(), second.clone()], &changed);
+            assert!(tree.node(&group).unwrap().loading, "另一个连接到达不能清除在途读取");
+            assert!(!tree.needs_group(&group));
+            tree.set_kind_slice(&group, &[ObjectRow::table("orders", None)], 1, 0, None);
+            tree.apply_changed(&[first, second], &changed);
+            assert!(!tree.node(&group).unwrap().unloaded);
+            assert_eq!(tree.node(&group).unwrap().loaded, 1);
+        }
+        {
+            let mut first = schema("public", vec![table("a")]);
+            first.total = 3;
+            let pg = connection(Engine::Postgres, vec![database("shop", vec![first])]);
+            let mut tree = NavTree::new();
+            tree.apply(&[pg]);
+            let group = group_node_id("conn-postgres", "shop", "public", ObjectKind::Table);
+            assert_eq!(tree.node(&group).unwrap().total, 3);
 
-        // 展开：先显示加载态。
-        tree.expand(&other);
-        assert!(tree.begin_database(&other));
-        assert!(tree.node(&other).unwrap().loading);
-        assert!(!tree.needs_database(&other), "在途读取不重复发请求");
-        assert!(!tree.begin_database(&other));
-        let row = tree.visible().into_iter().find(|row| row.id == other).unwrap();
-        assert!(row.loading, "库行渲染加载指示");
+            tree.begin_scope(&group);
+            assert!(tree.node(&group).unwrap().loading);
+            assert!(tree.append_objects(&group, &[table("b"), table("c")], 3, None));
+            let names: Vec<&str> = tree
+                .node(&group)
+                .unwrap()
+                .children
+                .iter()
+                .filter_map(|id| tree.node(id))
+                .map(|node| node.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["a", "b", "c"]);
 
-        // 读回 schema：出现模式与（未读的）对象种类分组。
-        tree.set_database(&other, Ok(vec![SchemaNode::empty("public")]));
-        let node = tree.node(&other).unwrap();
-        assert!(!node.loading && node.error.is_none() && !node.unloaded);
-        let schema_id = schema_node_id("conn-postgres", "audit", "public");
-        assert!(tree.node(&schema_id).is_some(), "按库读回的 schema 出现在树下");
-        let group = group_node_id("conn-postgres", "audit", "public", ObjectKind::Table);
-        assert!(tree.needs_group(&group), "对象仍按种类分页按需读");
-        tree.begin_group(&group);
-        tree.set_kind_page(&group, &[table("login")], 1, None);
-        let login = object_node_id("conn-postgres", "audit", "public", &table("login"));
-        assert!(tree.node(&login).is_some(), "按种类读回的对象挂在这个分组下");
-        tree.expand(&schema_id);
-        tree.expand(&group);
-        assert!(tree.visible().iter().any(|row| row.id == login));
-        // 当前库的树没被这次按库读取改动。
-        assert!(tree.node(&schema_node_id("conn-postgres", "shop", "public")).is_some(), "当前库的模式不受影响");
-    }
+            tree.begin_scope(&group);
+            assert!(tree.append_objects(&group, &[], 3, Some("连接中断".to_owned())));
+            assert_eq!(tree.node(&group).unwrap().error.as_deref(), Some("连接中断"));
+            assert_eq!(tree.node(&group).unwrap().children.len(), 3, "追加失败保留已有对象");
+            assert!(!tree.node(&group).unwrap().loading, "失败后离开加载态");
+        }
+        {
+            // SQLite 的对象直接挂在连接下：续读延续已有的 main 身份，不另造空库/空模式。
+            let sqlite = connection(Engine::Sqlite, vec![database("main", vec![schema("", vec![table("a")])])]);
+            let mut tree = NavTree::new();
+            tree.apply(&[sqlite]);
+            let conn = connection_node_id("conn-sqlite");
+            tree.expand(&conn);
+            let group = group_node_id("conn-sqlite", "main", "", ObjectKind::Table);
+            assert!(tree.node(&group).is_some(), "首屏的 main 分组");
 
-    /// 按库读取失败只在这个库上留原因；重试从同一个库再读，成功后清掉原因。
-    #[test]
-    fn a_failed_database_read_keeps_the_reason_on_that_database_only() {
-        let mut pg = connection(Engine::Postgres, vec![database("audit", Vec::new())]);
-        pg.outline_only = true;
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        tree.expand(&connection_node_id("conn-postgres"));
-        let other = database_node_id("conn-postgres", "audit");
-        tree.begin_database(&other);
-        tree.set_database(&other, Err("读取库表失败：permission denied".to_owned()));
-        let node = tree.node(&other).unwrap();
-        assert!(!node.loading);
-        assert_eq!(node.error.as_deref(), Some("读取库表失败：permission denied"));
-        assert!(node.unloaded, "失败后仍可按库重试");
-        assert!(!tree.needs_database(&other), "带原因的库走重试入口而不是自动重读");
-        assert!(tree.node(&connection_node_id("conn-postgres")).unwrap().error.is_none());
+            tree.begin_scope(&conn);
+            assert!(tree.append_objects(&conn, &[table("b")], 2, None));
+            let groups: Vec<&NavNode> = tree
+                .nodes()
+                .filter(|node| node.kind == NavKind::Group && node.parent.as_deref() == Some(conn.as_str()))
+                .collect();
+            assert_eq!(groups.len(), 1, "续读不能再造一个空 library 分组");
+            assert_eq!(groups[0].id, group);
+            assert_eq!(groups[0].database, "main");
 
-        assert!(tree.begin_database(&other));
-        assert!(tree.node(&other).unwrap().error.is_none());
-        tree.set_database(&other, Ok(vec![SchemaNode::empty("public")]));
-        assert!(tree.node(&other).unwrap().error.is_none());
-        assert!(!tree.node(&other).unwrap().unloaded);
-    }
-    #[test]
-    fn progressive_connections_preserve_other_inflight_and_loaded_groups() {
-        let mut first = NavConnection::new("first", "First", Engine::Mysql, ConnStatus::Connected);
-        first.outline_only = true;
-        first.databases = vec![DatabaseNode { name: "shop".into(), error: None, schemas: vec![SchemaNode::empty("")] }];
-        let mut second = first.clone();
-        second.id = "second".into();
-        let mut tree = NavTree::new();
-        tree.apply(&[first.clone(), second.clone()]);
-        let group = group_node_id("first", "shop", "", ObjectKind::Table);
-        assert!(tree.begin_group(&group));
-        let changed = std::iter::once("second".to_owned()).collect();
-        tree.apply_changed(&[first.clone(), second.clone()], &changed);
-        assert!(tree.node(&group).unwrap().loading, "另一个连接到达不能清除在途读取");
-        assert!(!tree.needs_group(&group));
-        tree.set_kind_slice(&group, &[ObjectRow::table("orders", None)], 1, 0, None);
-        tree.apply_changed(&[first, second], &changed);
-        assert!(!tree.node(&group).unwrap().unloaded);
-        assert_eq!(tree.node(&group).unwrap().loaded, 1);
-    }
+            let names: Vec<String> = tree
+                .node(&group)
+                .unwrap()
+                .children
+                .iter()
+                .filter_map(|id| tree.node(id))
+                .map(|node| format!("{}:{}", node.database, node.name))
+                .collect();
+            assert_eq!(names, vec!["main:a".to_owned(), "main:b".to_owned()]);
+            // 重复的续读结果不再加行。
+            assert!(!tree.append_objects(&conn, &[table("b")], 2, None));
+            assert_eq!(tree.node(&group).unwrap().children.len(), 2);
 
-    #[test]
-    fn unknown_totals_keep_paging_and_survive_failed_reads() {
-        let mut connection = NavConnection::new("huge", "Huge", Engine::Mysql, ConnStatus::Connected);
-        connection.outline_only = true;
-        connection.databases = vec![DatabaseNode { name: "shop".into(), error: None, schemas: vec![SchemaNode::empty("")] }];
-        let mut tree = NavTree::new();
-        tree.apply(&[connection.clone()]);
-        let group = group_node_id("huge", "shop", "", ObjectKind::Table);
-        tree.set_kind_total_known(&group, false);
-        tree.set_kind_slice(&group, &[ObjectRow::table("a", None)], 2, 0, None);
-        assert!(tree.node(&group).unwrap().has_more);
-        tree.set_kind_slice(&group, &[], 0, 1, Some("timeout".into()));
-        assert!(tree.node(&group).unwrap().total_unknown);
-        assert_eq!(tree.node(&group).unwrap().loaded, 1);
-        tree.apply(&[connection]);
-        assert!(tree.node(&group).unwrap().total_unknown);
-        tree.set_kind_total_known(&group, true);
-        tree.set_kind_slice(&group, &[ObjectRow::table("b", None)], 2, 1, None);
-        assert!(!tree.node(&group).unwrap().has_more);
-        assert!(!tree.node(&group).unwrap().total_unknown);
-        assert_eq!(tree.node(&group).unwrap().total, 2);
-    }
-
-    #[test]
-    fn huge_outline_stays_lazy_and_kind_pages_have_independent_cursors() {
-        let mut connection = NavConnection::new("huge", "Huge", Engine::Mysql, ConnStatus::Connected);
-        connection.outline_only = true;
-        connection.databases = vec![DatabaseNode { name: "shop".into(), error: None, schemas: vec![SchemaNode::empty("")] }];
-        let mut tree = NavTree::new();
-        tree.apply(&[connection.clone()]);
-        assert!(tree.nodes.len() < 12, "未知的十万对象目录不创建对象行");
-        let group = group_node_id("huge", "shop", "", ObjectKind::Table);
-        let views = group_node_id("huge", "shop", "", ObjectKind::View);
-        assert!(tree.needs_group(&group));
-        assert!(tree.begin_group(&group));
-        assert!(!tree.begin_group(&group), "重复展开不产生第二个请求");
-        let page: Vec<_> = (0..100).map(|i| ObjectRow::table(format!("table_{i:06}"), None)).collect();
-        tree.set_kind_slice(&group, &page, 100_000, 0, None);
-        assert_eq!(tree.node(&group).unwrap().loaded, 100);
-        assert!(tree.node(&group).unwrap().has_more);
-        assert!(!tree.needs_group(&group));
-        assert!(tree.needs_group(&views), "读取表不会预读视图、函数或触发器");
-        let next: Vec<_> = (100..200).map(|i| ObjectRow::table(format!("table_{i:06}"), None)).collect();
-        tree.set_kind_slice(&group, &next, 100_000, 100, Some("slow".into()));
-        assert_eq!(tree.node(&group).unwrap().loaded, 100, "失败不推进游标");
-        tree.set_kind_slice(&group, &next, 100_000, 100, None);
-        assert_eq!(tree.node(&group).unwrap().loaded, 200);
-        assert_eq!(tree.node(&group).unwrap().children.len(), 200);
-        assert!(tree.nodes.len() < 215);
-        tree.apply(&[connection]);
-        assert_eq!(tree.node(&group).unwrap().children.len(), 200, "概要刷新期间保留已读内容");
-        tree.set_kind_slice(&group, &page, 100_000, 0, None);
-        assert_eq!(tree.node(&group).unwrap().loaded, 100);
-        assert_eq!(tree.node(&group).unwrap().children.len(), 100, "刷新成功后重新从第一页续读");
-    }
-
-    #[test]
-    fn relational_hierarchy_follows_each_engine_and_skips_empty_titles() {
-        // PostgreSQL：连接 → 库 → 模式 → 对象种类 → 对象。
-        let pg = connection(
-            Engine::Postgres,
-            vec![database("shop", vec![schema("public", vec![table("orders")])])],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        assert_eq!(tree.roots().len(), 1);
-        let conn_id = connection_node_id("conn-postgres");
-        assert_eq!(tree.visible().len(), 1, "默认只有连接行");
-        tree.expand(&conn_id);
-        let db_id = database_node_id("conn-postgres", "shop");
-        tree.expand(&db_id);
-        let schema_id = schema_node_id("conn-postgres", "shop", "public");
-        tree.expand(&schema_id);
-        let group_id = group_node_id("conn-postgres", "shop", "public", ObjectKind::Table);
-        tree.expand(&group_id);
-        let rows = labels(&tree);
-        assert_eq!(rows[0].0, NavKind::Connection);
-        assert_eq!((rows[1].0, rows[1].1.as_str()), (NavKind::Database, "shop"));
-        assert_eq!((rows[2].0, rows[2].1.as_str()), (NavKind::Schema, "public"));
-        assert_eq!(rows[3].0, NavKind::Group);
-        assert_eq!((rows[4].0, rows[4].1.as_str()), (NavKind::Object, "orders"));
-
-        // MySQL：没有模式层。
-        let my = connection(Engine::Mysql, vec![database("shop", vec![schema("", vec![table("orders")])])]);
-        let mut tree = NavTree::new();
-        tree.apply(&[my]);
-        tree.expand(&connection_node_id("conn-mysql"));
-        tree.expand(&database_node_id("conn-mysql", "shop"));
-        let kinds: Vec<NavKind> = tree.visible().into_iter().map(|row| row.kind).collect();
-        assert!(kinds.contains(&NavKind::Database));
-        assert!(!kinds.contains(&NavKind::Schema), "MySQL 不画空模式标题");
-
-        // SQLite：连接下面直接是对象种类。
-        let lite = connection(Engine::Sqlite, vec![database("main", vec![schema("", vec![table("notes")])])]);
-        let mut tree = NavTree::new();
-        tree.apply(&[lite]);
-        tree.expand(&connection_node_id("conn-sqlite"));
-        let kinds: Vec<NavKind> = tree.visible().into_iter().map(|row| row.kind).collect();
-        assert!(!kinds.contains(&NavKind::Database), "SQLite 不画库标题");
-        assert!(!kinds.contains(&NavKind::Schema));
-        assert!(kinds.contains(&NavKind::Group));
-    }
-
-    #[test]
-    fn routines_and_triggers_never_open_a_data_page() {
-        let pg = connection(
-            Engine::Postgres,
-            vec![database(
-                "shop",
-                vec![schema(
-                    "public",
-                    vec![
-                        table("orders"),
-                        ObjectRow::fresh("touch", ObjectKind::Trigger),
-                        ObjectRow::fresh("total", ObjectKind::Function),
-                    ],
-                )],
-            )],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let trigger_id = object_node_id("conn-postgres", "shop", "public", &ObjectRow::fresh("touch", ObjectKind::Trigger));
-        let function_id = object_node_id("conn-postgres", "shop", "public", &ObjectRow::fresh("total", ObjectKind::Function));
-        let table_id = object_node_id("conn-postgres", "shop", "public", &table("orders"));
-        assert!(!tree.node(&trigger_id).unwrap().object().unwrap().opens_data());
-        assert!(!tree.node(&function_id).unwrap().object().unwrap().opens_data());
-        assert!(tree.node(&table_id).unwrap().object().unwrap().opens_data());
-        assert_eq!(tree.activate(&trigger_id), NavAction::OpenStructure(trigger_id.clone()));
-        assert_eq!(tree.activate(&function_id), NavAction::OpenStructure(function_id));
-        // 表一次激活就打开数据页，不先停在读取列/索引上。
-        assert_eq!(tree.activate(&table_id), NavAction::OpenData(table_id.clone()));
-        assert!(tree.needs_details(&table_id), "列/索引仍留给展开箭头按需读取");
-    }
-
-    #[test]
-    fn local_kind_failure_keeps_sibling_objects_and_retry_stays_on_that_group() {
-        let mut broken = schema("public", vec![table("orders")]);
-        broken.kind_reports = vec![
-            KindReport {
-                kind: ObjectKind::Table,
-                total: 1,
-                error: None,
-            },
-            KindReport {
-                kind: ObjectKind::Function,
-                total: 0,
-                error: Some("permission denied for function".to_owned()),
-            },
-        ];
-        let pg = connection(Engine::Postgres, vec![database("shop", vec![broken])]);
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let table_group = group_node_id("conn-postgres", "shop", "public", ObjectKind::Table);
-        let function_group = group_node_id("conn-postgres", "shop", "public", ObjectKind::Function);
-        assert!(tree.node(&table_group).unwrap().error.is_none());
-        assert_eq!(
-            tree.node(&function_group).unwrap().error.as_deref(),
-            Some("permission denied for function")
-        );
-        let object_id = object_node_id("conn-postgres", "shop", "public", &table("orders"));
-        assert!(tree.node(&object_id).is_some(), "表对象仍在，失败不清兄弟节点");
-    }
-
-    #[test]
-    fn stale_objects_are_marked_once_and_removed_on_the_next_refresh() {
-        let pg = |objects: Vec<ObjectRow>| connection(Engine::Postgres, vec![database("shop", vec![schema("public", objects)])]);
-        let mut tree = NavTree::new();
-        tree.apply(&[pg(vec![table("orders"), table("people")])]);
-        let orders = object_node_id("conn-postgres", "shop", "public", &table("orders"));
-        assert!(!tree.node(&orders).unwrap().stale);
-        assert!(tree.target_usable(&orders));
-
-        tree.apply(&[pg(vec![table("people")])]);
-        assert!(tree.node(&orders).unwrap().stale, "第一次缺失先标 stale");
-        assert!(!tree.target_usable(&orders), "stale 对象不再是可用目标");
-
-        tree.apply(&[pg(vec![table("people")])]);
-        assert!(tree.node(&orders).is_none(), "第二次刷新才移除");
-        let people = object_node_id("conn-postgres", "shop", "public", &table("people"));
-        assert!(!tree.node(&people).unwrap().stale);
-    }
-
-    #[test]
-    fn same_name_objects_in_different_scopes_have_distinct_identity() {
-        let pg = connection(
-            Engine::Postgres,
-            vec![
-                database("shop", vec![schema("public", vec![table("orders")])]),
-                database("archive", vec![schema("public", vec![table("orders")])]),
-            ],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let first = object_node_id("conn-postgres", "shop", "public", &table("orders"));
-        let second = object_node_id("conn-postgres", "archive", "public", &table("orders"));
-        assert_ne!(first, second);
-        assert_eq!(tree.node(&first).unwrap().object().unwrap().database, "shop");
-        assert_eq!(tree.node(&second).unwrap().object().unwrap().database, "archive");
-    }
-
-    /// R6：树节点的加载态在失败、超时、取消后都收起，转圈不会一直转（空闲时也不再请求动画帧）。
-    #[test]
-    fn loading_ends_on_failure_timeout_and_cancel() {
-        let timeout = crate::catalog::nav_read::METADATA_TIMEOUT_MESSAGE;
-        let shop = || vec![database("shop", vec![schema("public", vec![table("orders")])]), database("audit", Vec::new())];
-        let mut outline = connection(Engine::Postgres, shop());
-        outline.outline_only = true;
-        let mut tree = NavTree::new();
-        tree.apply(&[outline]);
-        let other = database_node_id("conn-postgres", "audit");
-        // 超时：库清单读取超时，原因落在库节点上，加载态收起。
-        assert!(tree.begin_database(&other));
-        tree.set_database(&other, Err(timeout.to_owned()));
-        assert!(!tree.node(&other).unwrap().loading, "超时后离开加载态");
-        assert_eq!(tree.node(&other).unwrap().error.as_deref(), Some(timeout));
-
-        let mut tree = NavTree::new();
-        tree.apply(&[connection(Engine::Postgres, shop())]);
-        let object = object_node_id("conn-postgres", "shop", "public", &table("orders"));
-        let group = group_node_id("conn-postgres", "shop", "public", ObjectKind::Table);
-
-        // 失败：对象的列/索引读取报错。
-        assert!(tree.begin_details(&object));
-        tree.set_details(&object, Err("连接中断".to_owned()), Err("连接中断".to_owned()));
-        assert!(!tree.node(&object).unwrap().loading, "失败后离开加载态");
-        assert_eq!(tree.node(&object).unwrap().error.as_deref(), Some("连接中断"));
-
-        // 超时：分组读取超时同样收起。
-        assert!(tree.begin_group(&group));
-        tree.set_kind_page(&group, &[], 0, Some(timeout.to_owned()));
-        assert!(!tree.node(&group).unwrap().loading);
-
-        // 取消：读取被作废（换了更新的读取、整条连接刷新），只收起加载态，不留错误、不动子节点。
-        let children = tree.node(&group).unwrap().children.clone();
-        assert!(tree.begin_group(&group));
-        assert!(tree.end_loading(&group), "收起了在途的加载态");
-        let node = tree.node(&group).unwrap();
-        assert!(!node.loading && node.error.is_none());
-        assert_eq!(node.children, children);
-        assert!(!tree.end_loading(&group), "没有在途读取时不算变化");
-        assert!(!tree.end_loading("missing"));
-    }
-
-    #[test]
-    fn continuation_appends_objects_and_failure_keeps_loaded_ones() {
-        let mut first = schema("public", vec![table("a")]);
-        first.total = 3;
-        let pg = connection(Engine::Postgres, vec![database("shop", vec![first])]);
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let group = group_node_id("conn-postgres", "shop", "public", ObjectKind::Table);
-        assert_eq!(tree.node(&group).unwrap().total, 3);
-
-        tree.begin_scope(&group);
-        assert!(tree.node(&group).unwrap().loading);
-        assert!(tree.append_objects(&group, &[table("b"), table("c")], 3, None));
-        let names: Vec<&str> = tree
-            .node(&group)
-            .unwrap()
-            .children
-            .iter()
-            .filter_map(|id| tree.node(id))
-            .map(|node| node.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["a", "b", "c"]);
-
-        tree.begin_scope(&group);
-        assert!(tree.append_objects(&group, &[], 3, Some("连接中断".to_owned())));
-        assert_eq!(tree.node(&group).unwrap().error.as_deref(), Some("连接中断"));
-        assert_eq!(tree.node(&group).unwrap().children.len(), 3, "追加失败保留已有对象");
-        assert!(!tree.node(&group).unwrap().loading, "失败后离开加载态");
-    }
-
-
-    #[test]
-    fn sqlite_continuation_keeps_main_identity_and_never_duplicates_rows() {
-        // SQLite 的对象直接挂在连接下：续读延续已有的 main 身份，不另造空库/空模式。
-        let sqlite = connection(Engine::Sqlite, vec![database("main", vec![schema("", vec![table("a")])])]);
-        let mut tree = NavTree::new();
-        tree.apply(&[sqlite]);
-        let conn = connection_node_id("conn-sqlite");
-        tree.expand(&conn);
-        let group = group_node_id("conn-sqlite", "main", "", ObjectKind::Table);
-        assert!(tree.node(&group).is_some(), "首屏的 main 分组");
-
-        tree.begin_scope(&conn);
-        assert!(tree.append_objects(&conn, &[table("b")], 2, None));
-        let groups: Vec<&NavNode> = tree
-            .nodes()
-            .filter(|node| node.kind == NavKind::Group && node.parent.as_deref() == Some(conn.as_str()))
-            .collect();
-        assert_eq!(groups.len(), 1, "续读不能再造一个空 library 分组");
-        assert_eq!(groups[0].id, group);
-        assert_eq!(groups[0].database, "main");
-
-        let names: Vec<String> = tree
-            .node(&group)
-            .unwrap()
-            .children
-            .iter()
-            .filter_map(|id| tree.node(id))
-            .map(|node| format!("{}:{}", node.database, node.name))
-            .collect();
-        assert_eq!(names, vec!["main:a".to_owned(), "main:b".to_owned()]);
-        // 重复的续读结果不再加行。
-        assert!(!tree.append_objects(&conn, &[table("b")], 2, None));
-        assert_eq!(tree.node(&group).unwrap().children.len(), 2);
-
-        // 分组级重试只补充这一类的对象，并清掉分组自己的错误。
-        let view_group = group_node_id("conn-sqlite", "main", "", ObjectKind::View);
-        assert!(!tree.set_kind_page(&view_group, &[], 0, None), "不存在的分组不假装成功");
-        tree.set_error(&group, "读取失败");
-        assert!(tree.begin_group(&group));
-        assert!(tree.set_kind_page(&group, &[table("c")], 3, None));
-        let node = tree.node(&group).unwrap();
-        assert!(node.error.is_none());
-        assert_eq!(node.total, 3);
-        assert_eq!(node.children.len(), 3);
-    }
-
-    #[test]
-    fn details_load_columns_and_indexes_with_their_own_errors() {
-        let pg = connection(
-            Engine::Postgres,
-            vec![database("shop", vec![schema("public", vec![table("orders")])])],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let object = object_node_id("conn-postgres", "shop", "public", &table("orders"));
-        assert!(tree.needs_details(&object));
-        assert!(tree.begin_details(&object));
-        tree.set_details(
-            &object,
-            Ok(vec![ColumnInfo {
-                name: "id".to_owned(),
-                data_type: "integer".to_owned(),
-                nullable: false,
-                primary: true,
-            }]),
-            Err("索引读取失败".to_owned()),
-        );
-        let columns = column_group_id(&object);
-        let column = column_node_id(&object, "id");
-        assert!(tree.node(&columns).is_some());
-        assert_eq!(tree.node(&column).unwrap().name, "id");
-        assert_eq!(tree.node(&object).unwrap().error.as_deref(), Some("索引读取失败"));
-        assert!(!tree.node(&object).unwrap().loading);
-
-        // 列节点右方向键插入列名，插到对象节点的父链上。
-        let action = tree.activate(&column);
-        match action {
-            NavAction::InsertColumn { object_id, column } => {
-                assert_eq!(object_id, object);
-                assert_eq!(column, "id");
-            }
-            other => panic!("列节点应插入列名：{other:?}"),
+            // 分组级重试只补充这一类的对象，并清掉分组自己的错误。
+            let view_group = group_node_id("conn-sqlite", "main", "", ObjectKind::View);
+            assert!(!tree.set_kind_page(&view_group, &[], 0, None), "不存在的分组不假装成功");
+            tree.set_error(&group, "读取失败");
+            assert!(tree.begin_group(&group));
+            assert!(tree.set_kind_page(&group, &[table("c")], 3, None));
+            let node = tree.node(&group).unwrap();
+            assert!(node.error.is_none());
+            assert_eq!(node.total, 3);
+            assert_eq!(node.children.len(), 3);
         }
     }
 
-    #[test]
-    fn search_keeps_the_tree_shape_with_highlight_and_restores_the_tree() {
-        let pg = connection(
-            Engine::Postgres,
-            vec![database("shop", vec![schema("public", vec![table("orders"), table("people")])])],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        let schema_id = schema_node_id("conn-postgres", "shop", "public");
-        tree.expand(&schema_id);
-        let group = group_node_id("conn-postgres", "shop", "public", ObjectKind::Table);
-        tree.expand(&group);
-        tree.focus_last();
-        let before_focus = tree.focus().unwrap().to_owned();
-
-        assert!(tree.search("ord"));
-        let rows = tree.visible();
-        // 筛选保留树结构：命中的对象连同连接 / 库 / 模式 / 分组一起出现，未命中的同级对象隐藏。
-        let hits: Vec<_> = rows.iter().filter(|row| row.highlight.is_some()).collect();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].label, "orders");
-        let (start, end) = hits[0].highlight.expect("命中要高亮");
-        assert_eq!(&hits[0].label[start..end].to_lowercase(), "ord");
-        assert!(rows.iter().all(|row| row.label != "people"), "未命中的对象不出现");
-        for kind in [NavKind::Connection, NavKind::Database, NavKind::Schema, NavKind::Group] {
-            assert!(rows.iter().any(|row| row.kind == kind && row.expanded), "祖先 {kind:?} 自动展开");
-        }
-        let at = rows.iter().position(|row| row.label == "orders").unwrap();
-        assert!(rows[at].depth > 0, "命中行保留树缩进");
-
-        assert!(tree.search("nothing-matches"));
-        assert!(tree.visible().is_empty(), "没有命中时不留空壳祖先");
-        assert!(tree.search("ord"));
-
-        assert!(tree.clear_search());
-        assert!(tree.query().is_empty());
-        assert!(tree.is_expanded(&group), "清除搜索后展开状态恢复");
-        assert_eq!(tree.focus(), Some(before_focus.as_str()));
-        assert!(tree.visible().iter().any(|row| row.kind == NavKind::Object));
-    }
-
-    #[test]
-    fn keyboard_moves_over_visible_rows_and_opens_objects() {
-        let pg = connection(
-            Engine::Postgres,
-            vec![database("shop", vec![schema("public", vec![table("orders")])])],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[pg]);
-        tree.focus_first();
-        assert_eq!(tree.focus(), Some(connection_node_id("conn-postgres").as_str()));
-        // 右方向键先展开连接。
-        assert_eq!(tree.activate(&connection_node_id("conn-postgres")), NavAction::Load(connection_node_id("conn-postgres")));
-        tree.move_focus(1);
-        let database = database_node_id("conn-postgres", "shop");
-        assert_eq!(tree.focus(), Some(database.as_str()));
-        // 折叠后焦点回到父节点。
-        tree.collapse(&database);
-        tree.retreat(&database);
-        assert_eq!(tree.focus(), Some(connection_node_id("conn-postgres").as_str()));
-        tree.focus_last();
-        assert!(tree.focus().is_some());
-    }
-
-    #[test]
-    fn redis_keyspaces_and_mongo_collections_follow_their_own_models() {
-        let mut redis = NavConnection::new("cache", "缓存", Engine::Redis, ConnStatus::Connected);
-        redis.default_database = Some("3".to_owned());
-        let mut tree = NavTree::new();
-        tree.apply(&[redis]);
-        tree.expand(&connection_node_id("cache"));
-        let rows = tree.visible();
-        assert!(rows.iter().all(|row| row.kind != NavKind::Database && row.kind != NavKind::Schema));
-        let keyspace = rows.iter().find(|row| row.kind == NavKind::Keyspace).expect("键空间节点");
-        assert_eq!(keyspace.label, "db3", "键空间用会话实际库号，不凭空列 16 个");
-        assert_eq!(
-            tree.activate(&keyspace.id),
-            NavAction::OpenKeyspace {
-                connection_id: "cache".to_owned(),
-                keyspace: "3".to_owned(),
-            }
-        );
-
-        let mongo = connection(
-            Engine::Mongodb,
-            vec![database(
-                "app",
-                vec![schema("", vec![ObjectRow::fresh("users", ObjectKind::Table)])],
-            )],
-        );
-        let mut tree = NavTree::new();
-        tree.apply(&[mongo]);
-        tree.expand(&connection_node_id("conn-mongodb"));
-        tree.expand(&database_node_id("conn-mongodb", "app"));
-        let rows = tree.visible();
-        assert!(rows.iter().all(|row| row.kind != NavKind::Group), "集合不套关系型对象种类");
-        let collection = rows.iter().find(|row| row.kind == NavKind::Object).expect("集合节点");
-        assert!(matches!(tree.activate(&collection.id), NavAction::OpenDocuments(_)));
-    }
-
-    #[test]
-    fn disconnected_and_failed_connections_do_not_invent_children() {
-        let mut offline = NavConnection::new("cache", "缓存", Engine::Postgres, ConnStatus::Disconnected);
-        offline.databases = vec![database("shop", vec![schema("public", vec![table("orders")])])];
-        let mut tree = NavTree::new();
-        tree.apply(&[offline]);
-        tree.expand(&connection_node_id("cache"));
-        assert_eq!(tree.visible().len(), 1, "断开时只显示连接本身");
-
-        let mut failed = NavConnection::new("pg", "销售库", Engine::Postgres, ConnStatus::Connected);
-        failed.error = Some("密码错误".to_owned());
-        let mut tree = NavTree::new();
-        tree.apply(&[failed]);
-        assert_eq!(tree.node(&connection_node_id("pg")).unwrap().error.as_deref(), Some("密码错误"));
-        assert_eq!(tree.visible().len(), 1);
-    }
 
 }

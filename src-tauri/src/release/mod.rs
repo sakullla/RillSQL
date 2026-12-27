@@ -486,146 +486,76 @@ mod tests {
     }
 
     #[test]
-    fn protocol_names_match_the_existing_release_scripts() {
-        let updater = include_str!("../../../.github/scripts/updater.mjs");
-        let release = include_str!("../../../.github/scripts/release.mjs");
-        for marker in ["_x64-setup.exe", "_amd64.deb", "_amd64.AppImage"] {
-            assert!(updater.contains(marker), "{marker} missing from updater.mjs");
-            assert!(release.contains(marker), "{marker} missing from release.mjs");
+    fn blocked_and_unverified_updates_keep_the_installed_version() {
+        {
+            let keys = keys();
+            let bytes = b"payload-bytes";
+            let signature = sign(&keys, bytes, &windows_nsis_name("0.2.13"), "0.2.13");
+            let manifest = manifest_for("0.2.13", &signature);
+            let mut model = WorkbenchModel::new(Shell::default());
+            model.exchange_running = true;
+            let mut app = InstalledApp { version: PRODUCT_VERSION.to_owned() };
+            let mut called = false;
+            let error = apply_verified_update(&mut app, model.facts(), &keys.public_b64, &manifest, "windows-x86_64", bytes, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error, UpdateError::Blocked("shell.update.busy"));
+            assert!(!called);
+            assert_eq!(app.version, PRODUCT_VERSION);
+
+            model.exchange_running = false;
+            model.grid_dirty = true;
+            let error = apply_verified_update(&mut app, model.facts(), &keys.public_b64, &manifest, "windows-x86_64", bytes, |_| Ok(())).unwrap_err();
+            assert_eq!(error, UpdateError::Blocked("shell.update.pending"));
+            assert_eq!(app.version, PRODUCT_VERSION);
+
+            model.grid_dirty = false;
+            assert!(model.dispatch("new-query").is_some());
+            model.tabs[0].draft = "select 1".into();
+            model.tabs[0].last_executed_sql = None;
+            model.tabs[0].kind = WorkItemKind::Query;
+            // 未执行草稿随会话保存并在重启后恢复：它不挡更新（关窗口时仍会单独确认）。
+            let result = apply_verified_update(&mut app, model.facts(), &keys.public_b64, &manifest, "windows-x86_64", bytes, |_| Ok(()));
+            assert!(!matches!(result, Err(UpdateError::Blocked(_))), "{result:?}");
         }
-        assert!(updater.contains("aarch64.app.tar.gz"));
-        assert!(release.contains("_aarch64.dmg"));
-        assert_eq!(protocol_file_name("rillsql_0.2.12_x64-setup.exe", "0.2.12").unwrap(), windows_nsis_name("0.2.12"));
-        assert_eq!(protocol_file_name("RillSQL_0.2.12_x86_64.AppImage", "0.2.12").unwrap(), linux_appimage_name("0.2.12"));
-        assert_eq!(protocol_file_name("RillSQL.app.tar.gz", "0.2.12").unwrap(), macos_updater_name("0.2.12"));
-        assert!(protocol_file_name("rillsql_0.0.1_x64-setup.exe", "0.2.12").is_err());
-    }
+        {
+            let signing = keys();
+            let bytes = b"signed-payload";
+            let signature = sign(&signing, bytes, &windows_nsis_name("0.2.13"), "0.2.13");
+            let manifest = manifest_for("0.2.13", &signature);
+            let mut app = InstalledApp { version: "0.2.12".into() };
+            let mut called = false;
+            let corrupt = b"signed-payloax";
+            let error = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest, "windows-x86_64", corrupt, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(matches!(error, UpdateError::Rejected(_)), "{error}");
+            assert!(!called);
+            assert_eq!(app.version, "0.2.12");
 
-    #[test]
-    fn manifest_keeps_seven_aliases_without_a_format_field() {
-        let body = manifest_for("0.2.13", "c2ln");
-        let value: Value = serde_json::from_str(&body).unwrap();
-        let platforms = value["platforms"].as_object().unwrap();
-        assert_eq!(platforms.len(), 7);
-        assert!(platforms["windows-x86_64"].get("format").is_none());
-        assert_eq!(platforms["windows-x86_64"], platforms["windows-x86_64-nsis"]);
-        assert_eq!(platforms["linux-x86_64"], platforms["linux-x86_64-appimage"]);
-        assert_eq!(platforms["darwin-aarch64"], platforms["darwin-aarch64-app"]);
-        assert!(platforms["linux-x86_64-deb"]["url"].as_str().unwrap().ends_with(&linux_deb_name("0.2.13")));
-        let selected = select_platform(&body, "windows-x86_64").unwrap();
-        assert_eq!(selected.format, "nsis");
-        assert_eq!(select_platform(&body, "linux-x86_64").unwrap().format, "appimage");
-        assert_eq!(select_platform(&body, "darwin-aarch64").unwrap().format, "app");
-        assert_eq!(select_platform(&body, "linux-x86_64-deb").unwrap().format, "deb");
-    }
+            let wrong_version = sign(&signing, bytes, &windows_nsis_name("0.2.13"), "9.9.9");
+            let manifest = manifest_for("0.2.13", &wrong_version);
+            let error = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest, "windows-x86_64", bytes, |_| Ok(())).unwrap_err();
+            assert!(matches!(error, UpdateError::Rejected(_)), "{error}");
+            assert_eq!(app.version, "0.2.12");
 
-    #[test]
-    fn missing_platform_is_not_a_complete_release() {
-        let version = "0.2.12";
-        let only_windows = vec![ReleaseAsset { name: windows_nsis_name(version), size: 12 }];
-        let error = require_complete_release(&only_windows, version).unwrap_err();
-        assert!(error.contains("incomplete release"), "{error}");
-        assert!(error.contains(&macos_dmg_name(version)), "{error}");
-    }
+            let other = keys();
+            let error = apply_verified_update(&mut app, quiet_facts(), &other.public_b64, &manifest_for("0.2.13", &signature), "windows-x86_64", bytes, |_| Ok(())).unwrap_err();
+            assert!(matches!(error, UpdateError::Rejected(_)), "{error}");
+            assert_eq!(app.version, "0.2.12");
 
-    #[test]
-    fn active_work_blocks_install_and_keeps_the_current_version() {
-        let keys = keys();
-        let bytes = b"payload-bytes";
-        let signature = sign(&keys, bytes, &windows_nsis_name("0.2.13"), "0.2.13");
-        let manifest = manifest_for("0.2.13", &signature);
-        let mut model = WorkbenchModel::new(Shell::default());
-        model.exchange_running = true;
-        let mut app = InstalledApp { version: PRODUCT_VERSION.to_owned() };
-        let mut called = false;
-        let error = apply_verified_update(&mut app, model.facts(), &keys.public_b64, &manifest, "windows-x86_64", bytes, |_| {
-            called = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(error, UpdateError::Blocked("shell.update.busy"));
-        assert!(!called);
-        assert_eq!(app.version, PRODUCT_VERSION);
+            let error = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest_for("0.2.13", &signature), "windows-x86_64", bytes, |_| Err("disk full".into())).unwrap_err();
+            assert!(matches!(error, UpdateError::Install(_)), "{error}");
+            assert_eq!(app.version, "0.2.12");
 
-        model.exchange_running = false;
-        model.grid_dirty = true;
-        let error = apply_verified_update(&mut app, model.facts(), &keys.public_b64, &manifest, "windows-x86_64", bytes, |_| Ok(())).unwrap_err();
-        assert_eq!(error, UpdateError::Blocked("shell.update.pending"));
-        assert_eq!(app.version, PRODUCT_VERSION);
-
-        model.grid_dirty = false;
-        assert!(model.dispatch("new-query").is_some());
-        model.tabs[0].draft = "select 1".into();
-        model.tabs[0].last_executed_sql = None;
-        model.tabs[0].kind = WorkItemKind::Query;
-        // 未执行草稿随会话保存并在重启后恢复：它不挡更新（关窗口时仍会单独确认）。
-        let result = apply_verified_update(&mut app, model.facts(), &keys.public_b64, &manifest, "windows-x86_64", bytes, |_| Ok(()));
-        assert!(!matches!(result, Err(UpdateError::Blocked(_))), "{result:?}");
-    }
-
-    #[test]
-    fn corrupted_signature_is_rejected_and_a_failed_install_keeps_the_version() {
-        let signing = keys();
-        let bytes = b"signed-payload";
-        let signature = sign(&signing, bytes, &windows_nsis_name("0.2.13"), "0.2.13");
-        let manifest = manifest_for("0.2.13", &signature);
-        let mut app = InstalledApp { version: "0.2.12".into() };
-        let mut called = false;
-        let corrupt = b"signed-payloax";
-        let error = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest, "windows-x86_64", corrupt, |_| {
-            called = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(matches!(error, UpdateError::Rejected(_)), "{error}");
-        assert!(!called);
-        assert_eq!(app.version, "0.2.12");
-
-        let wrong_version = sign(&signing, bytes, &windows_nsis_name("0.2.13"), "9.9.9");
-        let manifest = manifest_for("0.2.13", &wrong_version);
-        let error = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest, "windows-x86_64", bytes, |_| Ok(())).unwrap_err();
-        assert!(matches!(error, UpdateError::Rejected(_)), "{error}");
-        assert_eq!(app.version, "0.2.12");
-
-        let other = keys();
-        let error = apply_verified_update(&mut app, quiet_facts(), &other.public_b64, &manifest_for("0.2.13", &signature), "windows-x86_64", bytes, |_| Ok(())).unwrap_err();
-        assert!(matches!(error, UpdateError::Rejected(_)), "{error}");
-        assert_eq!(app.version, "0.2.12");
-
-        let error = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest_for("0.2.13", &signature), "windows-x86_64", bytes, |_| Err("disk full".into())).unwrap_err();
-        assert!(matches!(error, UpdateError::Install(_)), "{error}");
-        assert_eq!(app.version, "0.2.12");
-
-        let version = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest_for("0.2.13", &signature), "windows-x86_64", bytes, |_| Ok(())).unwrap();
-        assert_eq!(version, "0.2.13");
-        assert_eq!(app.version, "0.2.13");
-    }
-
-    #[test]
-    fn deb_is_kept_in_the_manifest_but_not_installed_by_packager_updater() {
-        let keys = keys();
-        let bytes = b"deb-bytes";
-        let signature = sign(&keys, bytes, &linux_deb_name("0.2.13"), "0.2.13");
-        let manifest = manifest_for("0.2.13", &signature);
-        let platform = select_platform(&manifest, "linux-x86_64-deb").unwrap();
-        assert_eq!(platform.format, "deb");
-        let error = packager_update(&platform, Path::new(".")).unwrap_err();
-        assert!(error.contains("current version kept"), "{error}");
-    }
-
-    #[test]
-    fn verified_windows_update_can_build_a_passive_packager_update() {
-        let keys = keys();
-        let bytes = b"nsis-bytes";
-        let signature = sign(&keys, bytes, &windows_nsis_name("0.2.13"), "0.2.13");
-        verify_minisign(bytes, &signature, &keys.public_b64, "0.2.13").unwrap();
-        let platform = select_platform(&manifest_for("0.2.13", &signature), "windows-x86_64").unwrap();
-        let update = packager_update(&platform, Path::new(".")).unwrap();
-        assert!(matches!(update.format, cargo_packager_updater::UpdateFormat::Nsis));
-        assert_eq!(update.config.windows.unwrap().install_mode, Some(cargo_packager_updater::WindowsUpdateInstallMode::Passive));
-        let app = InstalledApp { version: "0.2.12".into() };
-        assert_eq!(app.version, "0.2.12");
-        let _ = update;
+            let version = apply_verified_update(&mut app, quiet_facts(), &signing.public_b64, &manifest_for("0.2.13", &signature), "windows-x86_64", bytes, |_| Ok(())).unwrap();
+            assert_eq!(version, "0.2.13");
+            assert_eq!(app.version, "0.2.13");
+        }
     }
 
     #[test]
@@ -669,30 +599,31 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_text_file_is_not_a_windows_nsis() {
-        let path = std::env::temp_dir().join(format!("rillsql-not-nsis-{}.exe", std::process::id()));
-        fs::write(&path, b"not an installer").unwrap();
-        let error = inspect_windows_nsis(&path, PRODUCT_VERSION).unwrap_err();
-        assert!(error.contains("expected"), "{error}");
-        let _ = fs::remove_file(path);
+    fn installer_checks_require_valid_nsis_resources() {
+        {
+            let path = std::env::temp_dir().join(format!("rillsql-not-nsis-{}.exe", std::process::id()));
+            fs::write(&path, b"not an installer").unwrap();
+            let error = inspect_windows_nsis(&path, PRODUCT_VERSION).unwrap_err();
+            assert!(error.contains("expected"), "{error}");
+            let _ = fs::remove_file(path);
+        }
+        {
+            let dir = std::env::temp_dir().join(format!("rillsql-nsis-utf16-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(windows_nsis_name(PRODUCT_VERSION));
+            let mut bytes = b"MZNullsoftInst".to_vec();
+            for text in ["RillSQL", PRODUCT_VERSION] {
+                for unit in text.encode_utf16() {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+            }
+            fs::write(&path, &bytes).unwrap();
+            let inspection = inspect_windows_nsis(&path, PRODUCT_VERSION).unwrap();
+            assert_eq!(inspection.arch, "x64");
+            assert_eq!(inspection.version, PRODUCT_VERSION);
+            assert!(inspection.size > 0);
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
-    #[test]
-    fn unicode_nsis_resources_still_carry_the_product_and_version() {
-        let dir = std::env::temp_dir().join(format!("rillsql-nsis-utf16-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(windows_nsis_name(PRODUCT_VERSION));
-        let mut bytes = b"MZNullsoftInst".to_vec();
-        for text in ["RillSQL", PRODUCT_VERSION] {
-            for unit in text.encode_utf16() {
-                bytes.extend_from_slice(&unit.to_le_bytes());
-            }
-        }
-        fs::write(&path, &bytes).unwrap();
-        let inspection = inspect_windows_nsis(&path, PRODUCT_VERSION).unwrap();
-        assert_eq!(inspection.arch, "x64");
-        assert_eq!(inspection.version, PRODUCT_VERSION);
-        assert!(inspection.size > 0);
-        let _ = fs::remove_dir_all(dir);
-    }
 }

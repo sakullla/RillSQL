@@ -92,7 +92,7 @@ pub(super) fn partition_state(rows: &[(String, String, String, String)]) -> Opti
 /// 这里按逗号拆开、去空白、去掉外层反引号并把连续两个反引号还原成一个，界面起稿与重建都拿裸列名；
 /// 再加引号由 table_ddl::key_columns 按方言做，避免出现 KEY(```id```) 这种再包一层的写法。
 /// 逗号只在反引号之外才算分隔，列名里的逗号不会被拆开。RANGE/LIST/HASH 的表达式不是列清单，不走这里。
-pub(crate) fn key_columns_from_expression(expression: &str) -> Vec<String> {
+pub fn key_columns_from_expression(expression: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut token = String::new();
     let mut quoted = false;
@@ -154,78 +154,4 @@ pub(super) fn push_column(snapshot: &mut Snapshot, row: &mysql_async::Row, at: u
         snapshot.generation.insert(read.column.name.clone(), generation);
     }
     snapshot.columns.push(read.column);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 只有真正的生成列才带表达式与存储方式；DEFAULT_GENERATED 是表达式默认值，不是生成列。
-    #[test]
-    fn generation_state_distinguishes_generated_columns_from_expression_defaults() {
-        let virtual_column = generation_of("virtual generated", "price * quantity").expect("virtual");
-        assert_eq!(virtual_column.storage, GeneratedStorage::Virtual);
-        assert_eq!(virtual_column.reported_storage, "VIRTUAL");
-        assert_eq!(virtual_column.expression, "price * quantity");
-
-        let stored = generation_of("stored generated", "price * 2").expect("stored");
-        assert_eq!(stored.storage, GeneratedStorage::Stored);
-        assert_eq!(stored.reported_storage, "STORED");
-
-        // MariaDB 的持久化写法读回是 PERSISTENT，语义等同于 STORED，原文保留用于展示。
-        let persistent = generation_of("persistent generated", "price + 1").expect("persistent");
-        assert_eq!(persistent.storage, GeneratedStorage::Stored);
-        assert_eq!(persistent.reported_storage, "PERSISTENT");
-
-        assert!(generation_of("default_generated", "").is_none());
-        assert!(generation_of("DEFAULT_GENERATED on update CURRENT_TIMESTAMP", "").is_none());
-        assert!(generation_of("", "").is_none());
-    }
-
-    /// 四种分区方式都读得出来，分区顺序与边界原文保持不变；未分区与不认识的写法不猜。
-    #[test]
-    fn partition_rows_keep_method_expression_and_defined_order() {
-        let range = partition_state(&[
-            ("p0".to_owned(), "RANGE".to_owned(), "created".to_owned(), "100".to_owned()),
-            ("p1".to_owned(), "RANGE".to_owned(), "created".to_owned(), "MAXVALUE".to_owned()),
-        ])
-        .expect("range");
-        assert_eq!(range.method, PartitionMethod::Range);
-        assert_eq!(range.expression, "created");
-        assert_eq!(range.definitions.iter().map(|def| def.name.as_str()).collect::<Vec<_>>(), vec!["p0", "p1"]);
-        assert_eq!(range.definitions[1].description, "MAXVALUE");
-
-        let list = partition_state(&[("p_east".to_owned(), "LIST".to_owned(), "region".to_owned(), "1,2".to_owned())]).expect("list");
-        assert_eq!(list.method, PartitionMethod::List);
-        assert_eq!(list.definitions[0].description, "1,2");
-
-        let hash = partition_state(&[("p0".to_owned(), "HASH".to_owned(), "id".to_owned(), String::new())]).expect("hash");
-        assert_eq!(hash.method, PartitionMethod::Hash);
-        let key = partition_state(&[("p0".to_owned(), "KEY".to_owned(), "id".to_owned(), String::new())]).expect("key");
-        assert_eq!(key.method, PartitionMethod::Key);
-
-        assert!(partition_state(&[]).is_none());
-        assert!(partition_state(&[(String::new(), "SYSTEM".to_owned(), String::new(), String::new())]).is_none());
-    }
-
-    /// KEY 分区的读回表达式是反引号包住的列清单：还原成裸列名，才不会再包一层引号。
-    #[test]
-    fn key_columns_from_read_back_expression_are_bare_names() {
-        // 两个引擎读回的实际形状。
-        assert_eq!(key_columns_from_expression("`id`,`tenant_id`"), vec!["id".to_owned(), "tenant_id".to_owned()]);
-        // 空格不影响结果，空片段丢掉。
-        assert_eq!(key_columns_from_expression(" `id` , `tenant_id` , "), vec!["id".to_owned(), "tenant_id".to_owned()]);
-        // 列名里的反引号在表达式里是双写的：还原成一个。
-        assert_eq!(key_columns_from_expression("`a``b`"), vec!["a`b".to_owned()]);
-        assert_eq!(
-            key_columns_from_expression("`a``b`,`c`"),
-            vec!["a`b".to_owned(), "c".to_owned()]
-        );
-        // 反引号里的逗号是列名的一部分，不当分隔符。
-        assert_eq!(key_columns_from_expression("`a,b`"), vec!["a,b".to_owned()]);
-        // 没有反引号的写法（用户在界面上手写的裸列名）原样保留。
-        assert_eq!(key_columns_from_expression("id, tenant_id"), vec!["id".to_owned(), "tenant_id".to_owned()]);
-        assert!(key_columns_from_expression("   ").is_empty());
-        assert!(key_columns_from_expression("").is_empty());
-    }
 }

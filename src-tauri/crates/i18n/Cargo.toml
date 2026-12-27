@@ -1,0 +1,13 @@
+[package]
+name = "rillsql-i18n"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../src/i18n/mod.rs"
+
+[features]
+test-support = []

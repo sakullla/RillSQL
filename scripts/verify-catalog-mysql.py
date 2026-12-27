@@ -2,7 +2,7 @@
 
 Run in a temporary venv with mysql-mimic==3.0.5 installed (fixture / fixture):
   python scripts/verify-catalog-mysql.py --delay 0.5
-  cargo test --manifest-path src-tauri/Cargo.toml --locked mysql_catalog_latency_fixture -- --ignored --nocapture
+  cargo test --manifest-path src-tauri/Cargo.toml -p rillsql-engine --lib --locked mysql_catalog_latency_fixture -- --ignored --nocapture
 
 This is a protocol fixture, not a real MySQL server. It binds loopback only.
 """

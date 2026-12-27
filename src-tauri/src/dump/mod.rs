@@ -3,7 +3,7 @@
 
 pub mod commands;
 #[allow(clippy::module_inception)]
-pub(crate) mod dump;
+pub mod dump;
 pub(crate) mod order;
 
 pub fn module_id() -> &'static str {

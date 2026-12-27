@@ -652,6 +652,7 @@ impl RowSink for NopSink {
 }
 
 /// 继续读取用的唤醒。先登记等待再看标志，避免通知发生在等待之前。
+#[derive(Default)]
 pub struct Pace {
     notify: tokio::sync::Notify,
     want: AtomicBool,
@@ -661,12 +662,7 @@ pub struct Pace {
 
 impl Pace {
     pub fn new() -> Self {
-        Self {
-            notify: tokio::sync::Notify::new(),
-            want: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            done: AtomicBool::new(false),
-        }
+        Self::default()
     }
 
     pub fn request(&self) {
@@ -1261,20 +1257,5 @@ fn utf8_len(first: u8) -> usize {
         3
     } else {
         4
-    }
-}
-
-#[cfg(test)]
-mod buffer_ownership_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn revealing_rows_moves_the_payload_instead_of_copying_each_prefix() {
-        let rows: Vec<_> = (0..10_000).map(|index| vec![Some(index.to_string()), Some("x".repeat(256))]).collect();
-        let original = rows[0][1].as_ref().unwrap().as_ptr();
-        let value = reveal_rows(&NopSink, 0, vec!["id".into(), "body".into()], vec!["int".into(), "text".into()], rows, true, None, 10_000, &AtomicBool::new(false)).await.unwrap();
-        assert_eq!(value.rows.len(), 10_000);
-        assert!(value.truncated);
-        assert_eq!(value.rows[0][1].as_ref().unwrap().as_ptr(), original);
     }
 }

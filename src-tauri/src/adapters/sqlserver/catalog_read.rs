@@ -669,38 +669,3 @@ fn sqlserver_search_failure(database: &str, error: &tiberius::error::Error) -> S
     };
     SearchFailure::new(database, sqlserver_failure_kind(code), Some(crate::error_text::chain(error)))
 }
-
-#[cfg(test)]
-mod database_scope_tests {
-    use super::*;
-    use crate::catalog::read::read_database_outline;
-    use crate::connections::model::Engine;
-    use crate::connections::CatalogSession;
-
-    /// 按库读 SQL Server 时，目录视图与只在当前库生效的函数都要换成三段名；
-    /// 空库名（当前库路径）保持原样。
-    #[test]
-    fn sqlserver_sql_is_scoped_with_three_part_names() {
-        let schemas = metadata_sql().schemas.unwrap();
-        let scoped = sqlserver_qualified(schemas, "audit");
-        assert!(scoped.contains("[audit].sys.schemas"), "{scoped}");
-        assert!(!scoped.contains("FROM sys.schemas"), "{scoped}");
-
-        let trigger = kind_sql(ObjectKind::Trigger).list;
-        let scoped = sqlserver_qualified(trigger, "au]dit");
-        assert!(scoped.contains("[au]]dit].sys.triggers"), "方括号要按 SQL 规则转义：{scoped}");
-        assert!(!scoped.contains("OBJECT_NAME(t.parent_id)"), "父对象名要按目标库查：{scoped}");
-        assert!(scoped.contains("(SELECT name FROM [au]]dit].sys.objects WHERE object_id = t.parent_id)"), "{scoped}");
-
-        assert_eq!(sqlserver_qualified(trigger, "  "), trigger, "当前库不加限定");
-    }
-
-    /// 按库读取必须有库名；不分库的引擎不需要这条路径。
-    #[tokio::test]
-    async fn a_database_scope_read_needs_a_database_on_a_layered_engine() {
-        let missing = read_database_outline(Engine::Postgres, &CatalogSession::Scripted, "  ").await.unwrap_err();
-        assert!(missing.contains("数据库名"), "{missing}");
-        let flat = read_database_outline(Engine::Sqlite, &CatalogSession::Scripted, "main").await.unwrap_err();
-        assert!(flat.contains("不需要按库再读"), "{flat}");
-    }
-}

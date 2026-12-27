@@ -2104,7 +2104,7 @@ impl WorkbenchModel {
                     self.notice_key = Some("history.page.needName");
                     self.notice_detail.clear();
                 } else if self.active_tab().is_some_and(|tab| tab.kind.is_query() && !tab.draft.trim().is_empty())
-                    || self.history.preview_plan(&self.known_ids()).is_some_and(|plan| !plan.sql.trim().is_empty())
+                    || self.history.selected_source().is_some_and(|source| !source.sql.trim().is_empty())
                 {
                     self.enqueue(PendingJob::SaveNamed);
                 } else {
@@ -4051,12 +4051,6 @@ impl WorkbenchModel {
             .into_iter()
             .map(|row| self.normalize_nav_row(row))
             .collect()
-    }
-
-    /// 树节点按当前连接清单归一化后的展示副本（连接名、路径与连接根标签）。
-    #[cfg(test)]
-    pub(super) fn nav_node_display(&self, node_id: &str) -> Option<NavNode> {
-        self.nav.node(node_id).map(|node| self.normalize_nav_node(node.clone()))
     }
 
     /// 节点展示副本：连接改名/换环境后，树结构保持不动，读出时把展示名与路径对齐到当前连接清单。

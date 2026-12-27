@@ -1917,7 +1917,11 @@ async fn run_case(
             });
         });
         apply_cell(cx, &view, cell).await?;
-        crate::app::shell::tests::t9_resize(window, cx, cell.width, cell.height).await;
+        if let Err(error) = crate::app::shell::tests::t9_resize(window, cx, cell.width, cell.height).await {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+            return Err(format!("{stem}: {error}"));
+        }
+        cx.update(|cx| view.update(cx, |_, cx| cx.notify()));
         let rendered = window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
@@ -1980,7 +1984,7 @@ fn base_scenario_list() -> [(&'static str, Scenario, u32); 9] {
 #[test]
 #[ignore = "native UX matrix: hidden window + real renderer; run explicitly with --ignored"]
 fn workspace_core_ux_offscreen_matrix() {
-    let _interface_locale = crate::i18n::ThreadInterfaceLocaleGuard::new();
+    let _interface_locale = crate::i18n::ThreadInterfaceLocaleGuard::acquire();
     let out = PathBuf::from(std::env::var("RILLSQL_UX_OUT").expect("RILLSQL_UX_OUT"));
     std::fs::create_dir_all(&out).expect("output dir");
     let data = std::env::var("RILLSQL_UX_DATA").map(PathBuf::from).unwrap_or_else(|_| {
@@ -2540,30 +2544,6 @@ pub(super) fn fixture(data: &Path) -> UxFixture {
     });
     let (services, rows) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("page fixture");
     UxFixture { services, rows, connected: &["shop-main", "demo-uat", "cache", "docs"], history_file: data.join("pages").join("query-history.sqlite") }
-}
-
-/// 两个 Redis 与两个 MongoDB 替身，都已连上；分屏的同类页面用例用它读到真实回执。
-pub(in crate::app::shell) fn stores(data: &Path) -> Arc<AppServices> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let file = data.join("connections.sqlite");
-    let ports = [serve(serve_redis), serve(serve_redis), serve(serve_mongo), serve(serve_mongo)];
-    crate::app::views::grid::runtime_for_views().spawn(async move {
-        let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(file))));
-        for (id, engine, port) in [("redis-west", Engine::Redis, ports[0]), ("redis-east", Engine::Redis, ports[1]), ("mongo-west", Engine::Mongodb, ports[2]), ("mongo-east", Engine::Mongodb, ports[3])] {
-            let mut draft = ConnectionDraft::blank(engine);
-            draft.id = Some(id.to_owned());
-            draft.name = id.to_owned();
-            draft.save_password = false;
-            draft.host = "127.0.0.1".to_owned();
-            draft.port = port.to_string();
-            draft.tls_mode = TlsMode::Off;
-            services.connections.save(draft, SecretInput::default()).await.map_err(|error| error.message()).expect("save store");
-            let outcome = services.connections.open(id, SecretInput::default()).await.expect("open store");
-            assert!(outcome.connected, "{id} 没有连上替身");
-        }
-        let _ = tx.send(services);
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(120)).expect("stores")
 }
 
 /// 历史与已存查询每个场景重写一遍：前面场景真实执行过的语句不会混进画面，时间也固定。

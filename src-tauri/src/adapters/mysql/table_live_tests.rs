@@ -170,7 +170,7 @@ fn drafts_of(snapshot: &Snapshot) -> Vec<ColumnDraft> {
 fn table_features_round_trip_on_real_servers() {
     let mysql_port = std::env::var("RILLSQL_TABLE_MYSQL_PORT").unwrap_or_else(|_| "3426".to_owned());
     let mariadb_port = std::env::var("RILLSQL_TABLE_MARIADB_PORT").unwrap_or_else(|_| "3427".to_owned());
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         for (engine, port) in [(Engine::Mysql, mysql_port), (Engine::Mariadb, mariadb_port)] {
             run_engine(engine, port).await;
         }

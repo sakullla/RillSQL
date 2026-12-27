@@ -21,7 +21,7 @@ mod routine_definition;
 pub(in crate::adapters) mod table_ddl;
 // table_read 里的 KEY 列清单还原（key_columns_from_expression）要在结构界面的起稿边界复用，
 // 因此比同组其它模块宽一级：只放宽可见性，不加新接口。
-pub(crate) mod table_read;
+pub mod table_read;
 #[cfg(test)]
 mod index_live_tests;
 #[cfg(test)]

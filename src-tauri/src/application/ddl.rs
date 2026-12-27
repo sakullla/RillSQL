@@ -24,7 +24,7 @@ pub fn require_execute(confirmed: bool) -> Result<(), String> {
 }
 
 /// 一次结构执行的结果：回执加共享事务效果，供命令层区分“已应用未提交”与最终结果。
-pub(crate) struct Executed {
+pub struct Executed {
     pub receipt: Receipt,
     pub effect: TransactionEffect,
     pub transaction: Option<TransactionSnapshot>,
@@ -90,7 +90,7 @@ pub async fn execute_request(service: &Service, connection_id: &str, request: &R
 }
 
 /// 执行结构变更并把每一步的结果登记到共享事务，返回带事务效果的回执。
-pub(crate) async fn execute_request_tracked(
+pub async fn execute_request_tracked(
     service: &Service,
     connection_id: &str,
     request: &Request,

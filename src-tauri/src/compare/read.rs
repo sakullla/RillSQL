@@ -777,37 +777,3 @@ pub async fn list_schemas(service: &Service, connection_id: &str, database: &str
         .ok_or_else(|| format!("{} 缺少 schema 查询", adapter(engine).meta().label()))?;
     transfer_of(engine).schema_names(&held.session, sql).await
 }
-
-#[cfg(test)]
-mod run_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_read_past_the_timeout_stops_the_run_with_a_clear_message() {
-        let mut run = Run::new("read-timeout-test", 15);
-        run.timeout = Duration::from_millis(20);
-        assert!(progress_of("read-timeout-test").is_some(), "开始后登记进度");
-        let result = run.bounded(std::future::pending::<()>()).await;
-        let message = result.expect_err("挂起的读取必须超时");
-        assert!(message.contains("15 秒") && message.contains("超时"), "{message}");
-        assert!(run.timed_out() && run.stopped());
-        assert!(run.bounded(async { 1 }).await.is_ok(), "超时只标记这次对比，不影响已完成的读取");
-        drop(run);
-        assert!(progress_of("read-timeout-test").is_none(), "结束后不再登记进度");
-        assert!(timeout_message(0).contains(&DEFAULT_READ_TIMEOUT_SECS.to_string()), "超时设为不限时按默认上限说明");
-    }
-
-    #[tokio::test]
-    async fn progress_counts_up_within_a_stage_and_resets_on_the_next() {
-        let run = Run::new("progress-test", 0);
-        run.add_total(10);
-        run.add_done(3);
-        assert_eq!(progress_of("progress-test"), Some(Progress { stage: Stage::Listing, done: 3, total: 10 }));
-        run.stage(Stage::Reading);
-        run.add_total(4);
-        run.add_done(1);
-        assert_eq!(progress_of("progress-test"), Some(Progress { stage: Stage::Reading, done: 1, total: 4 }));
-        request_cancel("progress-test");
-        assert!(run.cancelled() && run.stopped() && !run.timed_out());
-    }
-}

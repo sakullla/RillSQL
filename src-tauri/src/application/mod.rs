@@ -1,15 +1,15 @@
 //! 面向 GPUI 的应用服务。核心模块不依赖 GPUI 类型。
 //! Tauri command 只做参数转发；确认、JSON 校验、会话和健康标记从这里进入。
 
-pub(crate) mod ddl;
+pub mod ddl;
 pub(crate) mod files;
-pub(crate) mod grid;
-pub(crate) mod guard;
-pub(crate) mod mongo;
-pub(crate) mod redis;
-pub(crate) mod tasks;
-pub(crate) mod work;
-pub(crate) mod write_error;
+pub mod grid;
+pub mod guard;
+pub mod mongo;
+pub mod redis;
+pub mod tasks;
+pub mod work;
+pub mod write_error;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,8 +23,8 @@ use crate::grid::commands::{CommitDto, CommitRequest};
 use crate::grid::request_grid_export_cancel;
 use crate::state::{ImportReport, Platform, StateStore};
 
-pub(crate) use tasks::{run_blocking, TaskBoard, TaskOutcome};
-pub(crate) use work::{cancel_compare, cancel_dump, cancel_migrate, compare_cancelled, compare_progress};
+pub use tasks::{run_blocking, TaskBoard, TaskOutcome};
+pub use work::{cancel_compare, cancel_dump, cancel_migrate, compare_cancelled, compare_progress};
 
 pub struct AppServices {
     pub connections: Arc<Service>,
@@ -154,7 +154,7 @@ impl AppServices {
         self.connections.import_file(path, passphrase).await
     }
 
-    pub(crate) async fn insert_imported_connection(&self, draft: &ConnectionDraft) -> Result<crate::connections::store::ImportInsert, ServiceError> {
+    pub async fn insert_imported_connection(&self, draft: &ConnectionDraft) -> Result<crate::connections::store::ImportInsert, ServiceError> {
         let outcome = self.connections.insert_imported_connection(draft).await?;
         if matches!(outcome, crate::connections::store::ImportInsert::Inserted) {
             // 导入自己生成连接 id：按 id 记不到快照上，直接重读一次连接列表把快照对齐。

@@ -162,6 +162,20 @@ impl RedisPane {
                 this.child(div().id("redis-cluster-fallback").test_support().child(kit::pill(SharedString::from(self.text("redis.cluster.fallbackChip")), p.warn, p.warn_soft)))
             })
             .child(tabs_wrap)
+            .when(self.page == Page::Keys && self.viewport_w < kit::NARROW_PAGE_WIDTH, |this| {
+                let (icon, label) = if self.keys_visible(self.viewport_w) {
+                    (IconName::ChevronRight, self.text("redis.nav.value"))
+                } else {
+                    (IconName::ChevronLeft, self.text("redis.nav.keys"))
+                };
+                this.child(
+                    div()
+                        .id("redis-nav-strip")
+                        .test_support()
+                        .flex_none()
+                        .child(action("redis-nav-toggle", Some(icon), &label, Kind::Tool, entity).small()),
+                )
+            })
             .child(self.render_status(p))
             .into_any_element()
     }

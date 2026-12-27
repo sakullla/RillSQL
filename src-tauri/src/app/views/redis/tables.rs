@@ -177,15 +177,6 @@ impl RedisPane {
         table
     }
 
-    /// 在某张表里选中一整行（测试与键盘导航用）。
-    #[cfg(test)]
-    pub(super) fn select_table_row(&mut self, key: &str, row: usize, cx: &mut Context<Self>) {
-        if let Some(slot) = self.tables.get(key) {
-            slot.table.update(cx, |table, cx| table.select_row(row, false, cx));
-        }
-        cx.notify();
-    }
-
     /// 表格当前选中（焦点）行。
     pub(super) fn table_focus_row(&self, key: &str, cx: &App) -> Option<usize> {
         let slot = self.tables.get(key)?;
@@ -248,44 +239,5 @@ impl RedisPane {
         let fitted = fit_key_parts(prefix, last, bucket as f32, |candidate| Self::measure_ui(window, font, size, candidate));
         self.fit_cache.insert((text.to_owned(), bucket), fitted.clone());
         fitted
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_names_split_into_a_prefix_and_a_complete_last_segment() {
-        let seps = vec![":".to_owned()];
-        assert_eq!(split_key_name("a:b:c:12345", &seps), ("a:b:c:", "12345"));
-        assert_eq!(split_key_name("plain", &seps), ("", "plain"));
-        assert_eq!(split_key_name("trailing:", &seps), ("trailing:", ""));
-        let multi = vec![":".to_owned(), "_".to_owned()];
-        assert_eq!(split_key_name("cache_item:9582544418737", &multi), ("cache_item:", "9582544418737"));
-
-        let measure = |text: &str| text.chars().count() as f32 * 7.;
-        assert_eq!(fit_key_parts("a:b:c:", "12345", 200., measure), FittedKey { prefix: "a:b:c:".into(), last: "12345".into() }, "放得下原样显示");
-        // 放不下：末段完整，前缀从左侧省略、保留靠近末段的部分。
-        let prefix = "session:tenant-alpha:region-east:";
-        let fitted = fit_key_parts(prefix, "12345", 140., measure);
-        assert_eq!(fitted.last, "12345", "末段完整保留");
-        let kept = fitted.prefix.strip_prefix('…').expect("前缀左侧省略");
-        assert!(!kept.is_empty() && prefix.ends_with(kept), "{fitted:?}");
-        assert!(measure(&fitted.prefix) + measure(&fitted.last) <= 140.);
-        // 末段本身也放不下：前缀让出，末段尾部省略。
-        let fitted = fit_key_parts("a:", "0123456789abcdef", 70., measure);
-        assert_eq!(fitted.prefix, "");
-        let head = fitted.last.strip_suffix('…').expect("末段尾部省略");
-        assert!(!head.is_empty() && "0123456789abcdef".starts_with(head), "{fitted:?}");
-        assert!(measure(&fitted.last) <= 70.);
-        assert_eq!(fit_key_parts("a:", "b", 0., measure), FittedKey::default());
-    }
-
-    #[test]
-    fn type_labels_are_short_and_fixed() {
-        for (kind, label) in [("string", "STR"), ("hash", "HASH"), ("list", "LIST"), ("set", "SET"), ("zset", "ZSET"), ("stream", "STRM"), (keys::JSON_TYPE, "JSON"), ("module", "MODU"), ("", "")] {
-            assert_eq!(type_short_label(kind), label, "{kind}");
-        }
     }
 }

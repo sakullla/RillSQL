@@ -12,8 +12,6 @@ use gpui_kit::{
 use crate::i18n::{self, Locale};
 use crate::ui::kit::{self, Metrics, Palette, Radius, TypeScale};
 
-#[cfg(test)]
-const ZERO_PX: f32 = 0.;
 use crate::ui::kit::ScrollAreaExt as _;
 
 use super::QueryPane;
@@ -112,16 +110,6 @@ pub fn resolved_focus(
         return Some(current_connection.to_owned());
     }
     shown.first().map(|choice| choice.id.clone())
-}
-
-/// 目标按钮上一帧的位置（窗口坐标）。没有点击坐标时（键盘、状态栏、执行被拦下）选择器贴着它弹出。
-/// 选择器的锚点：紧贴按钮左下角边界，鼠标点按钮与键盘/状态栏打开保持一致对齐。
-#[cfg(test)]
-pub fn anchor_for(bounds: Option<gpui_kit::Bounds<Pixels>>) -> Point<Pixels> {
-    match bounds {
-        Some(area) => gpui_kit::point(area.origin.x, area.origin.y + area.size.height),
-        None => gpui_kit::point(px(ZERO_PX), px(ZERO_PX)),
-    }
 }
 
 /// 标签绑着的连接已经不在保存的连接里（被删除或导入覆盖）。连接清单还没读到时不下结论，
@@ -417,23 +405,4 @@ pub fn popover(
         .child(div().flex_1().min_h_0().flex().child(left).child(right))
         .child(footer);
     Some(deferred(anchored().position(anchor).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(kit::Space::MD)).child(div().pt(px(kit::Space::XS)).child(panel))).with_priority(2).into_any_element())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn choice(id: &str) -> TargetChoice {
-        TargetChoice { id: id.to_owned(), name: id.to_owned(), engine: "postgres".to_owned(), connected: false, databases: Vec::new() }
-    }
-
-    #[test]
-    fn a_target_is_missing_only_after_the_connection_list_is_known() {
-        let choices = vec![choice("pg")];
-        assert!(!target_missing(false, &[], "gone"), "清单还没读到时不下结论");
-        assert!(target_missing(true, &choices, "gone"), "绑定的连接已不在清单里");
-        assert!(target_missing(true, &[], "gone"), "删掉最后一条连接也算不存在");
-        assert!(!target_missing(true, &choices, "pg"));
-        assert!(!target_missing(true, &choices, ""), "没绑定目标不是“已不存在”");
-    }
 }

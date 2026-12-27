@@ -1,0 +1,16 @@
+[package]
+name = "rillsql-formats"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../src/export/formats.rs"
+
+[dependencies]
+rillsql-i18n = { path = "../i18n" }
+serde_json.workspace = true
+calamine = "=0.38.0"
+rust_xlsxwriter = { version = "=0.102.0", features = ["constant_memory"] }

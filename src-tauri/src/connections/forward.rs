@@ -59,14 +59,6 @@ pub trait DirectTcpOpener: Send + Sync {
     async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<Pipe, ForwardError>;
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenRecord {
-    pub id: u64,
-    pub host: String,
-    pub port: u16,
-}
-
 pub struct Forwarder {
     listener: TcpListener,
 }
@@ -84,33 +76,6 @@ impl Forwarder {
             .local_addr()
             .map(|addr| addr.port())
             .map_err(|err| ForwardError::Bind(err.to_string()))
-    }
-
-    /// 每接受一条本地连接，就向数据库地址新开一条 direct-tcpip。
-    /// `tls_server_name` 与 `bastion_host` 只用于约束调用方不要把它们当成通道目标。
-    #[cfg(test)]
-    pub async fn serve_n<O: DirectTcpOpener + 'static>(
-        self,
-        opener: Arc<O>,
-        channel_host: &str,
-        channel_port: u16,
-        tls_server_name: &str,
-        bastion_host: &str,
-        accepts: usize,
-    ) -> Result<(), ForwardError> {
-        let _keep_identity_separate = (tls_server_name, bastion_host);
-        for _ in 0..accepts {
-            let (stream, _) = self
-                .listener
-                .accept()
-                .await
-                .map_err(|err| ForwardError::Io(err.to_string()))?;
-            let remote = opener.open_direct_tcpip(channel_host, channel_port).await?;
-            tokio::spawn(async move {
-                let _ = copy_both(stream, remote).await;
-            });
-        }
-        Ok(())
     }
 
     /// 持续接受本地连接，直到 `shutdown` 结束。每条 accept 在独立任务里打开 direct-tcpip（带超时），
@@ -156,39 +121,4 @@ async fn copy_both(mut local: TcpStream, mut remote: Pipe) -> Result<(), Forward
     let inbound = tokio::io::copy(&mut remote_read, &mut local_write);
     tokio::try_join!(outbound, inbound).map_err(|err| ForwardError::Io(err.to_string()))?;
     Ok(())
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub struct RecordingOpener {
-    pub opens: Arc<std::sync::Mutex<Vec<OpenRecord>>>,
-    next: Arc<std::sync::atomic::AtomicU64>,
-}
-
-#[cfg(test)]
-impl RecordingOpener {
-    pub fn new() -> Self {
-        Self {
-            opens: Arc::new(std::sync::Mutex::new(Vec::new())),
-            next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        }
-    }
-}
-
-#[cfg(test)]
-#[async_trait::async_trait]
-impl DirectTcpOpener for RecordingOpener {
-    async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<Pipe, ForwardError> {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.opens
-            .lock()
-            .expect("opens")
-            .push(OpenRecord {
-                id,
-                host: host.to_owned(),
-                port,
-            });
-        let (client, _server) = tokio::io::duplex(64);
-        Ok(Pipe::new(client))
-    }
 }

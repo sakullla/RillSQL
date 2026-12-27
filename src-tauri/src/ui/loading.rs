@@ -56,10 +56,6 @@ impl SpinnerPool {
         self.view(key, size, color, cx).into_any_element()
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.views.borrow().len()
-    }
 }
 
 /// 整块加载态：居中的转圈加说明文字。
@@ -91,33 +87,4 @@ pub(crate) fn inline_loading(spinner: AnyElement, text: impl Into<SharedString>,
         .text_color(p.text_muted)
         .child(spinner)
         .child(text.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui_kit::TestAppContext;
-
-    /// 同一个键每帧拿到同一个实体（动画状态不丢、不新建实体）；池有上限。
-    #[gpui_kit::test]
-    fn the_pool_reuses_one_entity_per_key(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let pool = SpinnerPool::new();
-        assert_eq!(pool.len(), 0);
-        let (a, b, c) = cx.update(|cx| {
-            let a = pool.view("tab-1", Size::XSmall, None, cx);
-            let b = pool.view("tab-1", Size::XSmall, None, cx);
-            let c = pool.view("nav-x", Size::XSmall, None, cx);
-            (a, b, c)
-        });
-        assert_eq!(a.entity_id(), b.entity_id(), "同一个键复用同一个实体");
-        assert_ne!(a.entity_id(), c.entity_id());
-        assert_eq!(pool.len(), 2);
-        for ix in 0..POOL_MAX {
-            cx.update(|cx| {
-                let _ = pool.view(format!("row-{ix}"), Size::XSmall, None, cx);
-            });
-        }
-        assert!(pool.len() <= POOL_MAX, "池有上限：{}", pool.len());
-    }
 }

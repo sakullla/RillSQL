@@ -127,7 +127,7 @@ impl RedisPane {
                 self.viewer_key.clear();
                 self.entry_viewer = None;
                 self.entry_viewer_sub = None;
-                self.entry_viewer_tag.clear();
+                self.entry_viewer_position = None;
                 self.entry_target = None;
                 match to {
                     LeaveTo::Key(name) => {

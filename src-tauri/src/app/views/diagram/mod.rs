@@ -98,8 +98,6 @@ pub struct DiagramPane {
     /// 画板在窗口里的位置与大小：滚轮按指针缩放、适应视口都按它算。
     board: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     search_input: Option<EntityInput>,
-    /// 用户关掉了画布上的操作提示：本次运行里不再出现。
-    hint_closed: bool,
 }
 
 struct EntityInput {
@@ -147,7 +145,6 @@ impl DiagramPane {
             content_y0: 0.,
             board: std::rc::Rc::new(std::cell::Cell::new(gpui_kit::Bounds::default())),
             search_input: None,
-            hint_closed: false,
         }
     }
 
@@ -908,225 +905,8 @@ fn auto_layout(tables: &[DiagramTable], edges: &[DiagramEdge], heights: &std::co
 mod tests {
     use super::*;
 
-    #[test]
-    fn layout_borrows_tables_and_foreign_columns_keep_qualified_names_distinct() {
-        let diagram = Diagram {
-            database: "main".into(),
-            schema: String::new(),
-            tables: vec![
-                DiagramTable { name: "a.b".into(), columns: Vec::new(), outside: Vec::new() },
-                DiagramTable { name: "parent".into(), columns: Vec::new(), outside: Vec::new() },
-            ],
-            edges: vec![DiagramEdge {
-                name: "fk".into(),
-                from_table: "a.b".into(),
-                from_columns: vec!["c".into()],
-                to_table: "parent".into(),
-                to_columns: vec!["id".into()],
-            }],
-            omitted: Vec::new(),
-            notice: None,
-        };
-        let columns = layout_columns(&diagram.tables, &diagram.edges);
-        assert!(std::ptr::eq(columns[0][0], &diagram.tables[1]));
-        assert!(std::ptr::eq(columns[1][0], &diagram.tables[0]));
-        let foreign = foreign_columns(&diagram);
-        assert!(foreign.contains(&("a.b", "c")));
-        assert!(!foreign.contains(&("a", "b.c")), "dots inside identifiers cannot alias another column");
-    }
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Point, TestAppContext, WindowBounds, WindowOptions, px, size};
-
-    #[test]
-    fn failure_text_names_the_target_and_retry_stays_available() {
-        let dir = std::env::temp_dir().join(format!("rillsql-diagram-error-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let mut pane = DiagramPane::new(services);
-        pane.connection_id = "notes".into();
-        pane.label = "笔记 / main".into();
-        pane.error = "笔记 / main：读取失败：权限不足".into();
-        let text = pane.lines().join("\n");
-        assert!(text.contains("笔记 / main"), "{text}");
-        assert!(text.contains("读取失败：权限不足"), "{text}");
-        pane.clear_target();
-        assert!(pane.connection_id.is_empty());
-        assert!(pane.label.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn typed_columns_zoom_and_open_request_do_not_run_sql() {
-        let dir = std::env::temp_dir().join(format!("rillsql-diagram-open-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let mut pane = DiagramPane::new(services);
-        pane.connection_id = "notes".into();
-        pane.database = "main".into();
-        pane.diagram = Some(Arc::new(Diagram {
-            database: "main".into(),
-            schema: String::new(),
-            tables: vec![DiagramTable {
-                name: "orders".into(),
-                columns: vec![
-                    crate::diagram::DiagramColumn { name: "id".into(), type_name: "INTEGER".into(), primary: true },
-                    crate::diagram::DiagramColumn { name: "customer_id".into(), type_name: "INTEGER".into(), primary: false },
-                ],
-                outside: Vec::new(),
-            }],
-            edges: Vec::new(),
-            omitted: Vec::new(),
-            notice: None,
-        }));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("pk orders.id"), "{text}");
-        assert!(text.contains("type orders.id INTEGER"), "{text}");
-        assert!(text.contains("column orders.customer_id"), "{text}");
-        pane.focus_search("ord".into());
-        assert_eq!(pane.highlight.as_deref(), Some("orders"));
-        assert!(pane.center_pending);
-        pane.zoom = 1.;
-        pane.zoom = clamp_zoom(pane.zoom + 5.);
-        assert_eq!(pane.zoom, 2.);
-        pane.zoom = clamp_zoom(pane.zoom - 5.);
-        assert_eq!(pane.zoom, 0.4);
-        pane.request_open("orders", false);
-        let open = pane.take_open().expect("导航请求");
-        assert_eq!(open.table, "orders");
-        assert!(!open.structure);
-        assert!(pane.take_open().is_none());
-        pane.request_open("missing", true);
-        assert!(pane.take_open().is_none(), "不存在的表不能变成打开请求");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn object_spec_skips_non_relational_engines() {
-        assert_eq!(spec_from_object("notes|笔记|main||customers|sqlite|dev").as_deref(), Some("notes|main||笔记"));
-        assert!(spec_from_object("cache|缓存|0||key|redis|dev").is_none());
-        assert!(spec_from_object("docs|文档|app||users|mongodb|dev").is_none());
-    }
-
-    #[gpui_kit::test]
-    fn sqlite_diagram_shows_cards_wires_hover_and_does_not_write(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-diagram-ui-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let database = dir.join("shop.sqlite");
-        let config = dir.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        crate::app::views::grid::runtime_for_views().spawn(async move {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).create_if_missing(true))
-                .await
-                .unwrap();
-            sqlx::query("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)").execute(&pool).await.unwrap();
-            sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, note TEXT, FOREIGN KEY (customer_id) REFERENCES customers(id))")
-                .execute(&pool)
-                .await
-                .unwrap();
-            sqlx::query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)").execute(&pool).await.unwrap();
-            sqlx::query("CREATE TABLE invoices (id INTEGER PRIMARY KEY, customer_id INTEGER, FOREIGN KEY (customer_id) REFERENCES missing_customers(id))")
-                .execute(&pool)
-                .await
-                .unwrap();
-            sqlx::query("INSERT INTO customers (id, name) VALUES (1, 'Ada')").execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO orders (id, customer_id, note) VALUES (1, 1, 'one')").execute(&pool).await.unwrap();
-            let master_before: Vec<(String, String)> = sqlx::query_as("SELECT type, name FROM sqlite_master ORDER BY type, name").fetch_all(&pool).await.unwrap();
-            let rows_before: i64 = sqlx::query_scalar("SELECT count(*) FROM orders").fetch_one(&pool).await.unwrap();
-            pool.close().await;
-            let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(config.join("connections.sqlite")))));
-            services.connections.open_sqlite_for_test("notes", "笔记", &database).await.unwrap();
-            let _ = tx.send((services, database, master_before, rows_before));
-        });
-        let (services, database, master_before, rows_before) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("diagram setup");
-        cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1200.), px(800.)) };
-            let (window, view) = gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-                cx,
-                |window, cx| cx.new(|cx| crate::app::shell::Workbench::with_services(window, cx, services, false)),
-            )
-            .expect("workbench");
-            (window, view)
-        });
-        cx.update_window(window, |_, _, cx| {
-            view.update(cx, |view, cx| {
-                view.model.object_spec = Some("cache|缓存|0||key|redis|dev".into());
-                view.perform("open-diagram", cx);
-                assert_eq!(view.model.notice_key, Some("diagram.unsupported"));
-                view.model.object_spec = Some("notes|笔记|main||customers|sqlite|dev".into());
-                view.perform("open-diagram", cx);
-            });
-        })
-        .unwrap();
-        assert!(pump(cx, window, &view, |view, app| {
-            let text = view.diagram_text(app);
-            text.contains("customers") && text.contains("orders") && text.contains("wire") && text.contains("missing_customers")
-        }), "关系图没有显示表、连线或范围外的外键");
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("diagram-card:orders").is_some(), "订单表没有可悬停卡片");
-            assert!(window.try_find("diagram-card:customers").is_some(), "客户表没有可悬停卡片");
-            assert_eq!(window.find("diagram-card:orders").label(), Some("card orders"));
-            view.update(cx, |view, cx| {
-                let text = view.diagram_text(cx);
-                assert!(!text.contains(&i18n::text(Locale::ZhCn, "diagram.readonly")), "只读说明只在悬停提示里，文字清单不列：{text}");
-                assert!(text.contains("customers.id") || text.contains("fk orders.customer_id") || text.contains("orders.customer_id"), "{text}");
-                assert!(text.contains("->") && text.contains("customers"), "{text}");
-                assert!(text.contains("outside") && text.contains("missing_customers"), "{text}");
-                assert!(text.contains("omitted") || text.contains("没有读到的表") || text.contains("missing_customers"), "{text}");
-                assert!(view.diagram_column("customers", cx).unwrap() < view.diagram_column("orders", cx).unwrap(), "{text}");
-            });
-            window.hover("diagram-card:orders", cx);
-            view.update(cx, |view, cx| {
-                let hot = view.diagram_text(cx);
-                assert!(hot.contains("hot orders"), "{hot}");
-                assert!(hot.contains("linked customers"), "{hot}");
-                assert!(hot.contains("hot-wire"), "{hot}");
-                assert!(hot.contains("dim notes"), "{hot}");
-            });
-            window.double_click("diagram-card:orders", cx);
-            view.update(cx, |view, cx| {
-                let text = view.diagram_text(cx);
-                assert!(text.contains("open-data orders"), "{text}");
-            });
-            if window.try_find("diagram-pad").is_some() {
-                window.hover("diagram-pad", cx);
-                view.update(cx, |view, cx| {
-                    let text = view.diagram_text(cx);
-                    assert!(text.contains("card orders"), "{text}");
-                    assert!(!text.contains("hot orders"), "{text}");
-                    assert!(!text.contains("hot-wire"), "{text}");
-                    assert!(text.contains("wire") && text.contains("missing_customers"), "{text}");
-                });
-            }
-            view.update(cx, |view, cx| view.perform("open-diagram:missing|main||缺", cx));
-        })
-        .unwrap();
-        assert!(pump(cx, window, &view, |view, app| {
-            let text = view.diagram_text(app);
-            text.contains("还没有打开") && !text.contains("column 0 card customers")
-        }), "失败的关系图看起来像读全了");
-        let (tx, rx) = std::sync::mpsc::channel();
-        crate::app::views::grid::runtime_for_views().spawn(async move {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database).read_only(true))
-                .await
-                .unwrap();
-            let master_after: Vec<(String, String)> = sqlx::query_as("SELECT type, name FROM sqlite_master ORDER BY type, name").fetch_all(&pool).await.unwrap();
-            let rows_after: i64 = sqlx::query_scalar("SELECT count(*) FROM orders").fetch_one(&pool).await.unwrap();
-            pool.close().await;
-            let _ = tx.send((master_after, rows_after));
-        });
-        let (master_after, rows_after) = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("reread");
-        assert_eq!(master_before, master_after);
-        assert_eq!(rows_before, rows_after);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     fn sample_diagram() -> Diagram {
         Diagram {
@@ -1157,113 +937,6 @@ mod tests {
             omitted: Vec::new(),
             notice: None,
         }
-    }
-
-    fn sample_pane(tag: &str) -> (DiagramPane, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rillsql-diagram-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let mut pane = DiagramPane::new(services);
-        pane.connection_id = "notes".into();
-        pane.database = "shop".into();
-        pane.label = "笔记 / shop".into();
-        pane.diagram = Some(Arc::new(sample_diagram()));
-        (pane, dir)
-    }
-
-    /// 卡片的键盘等价操作与鼠标手势一一对应：Enter = 双击打开数据，Shift+Enter = 看结构，
-    /// 菜单键 / Shift+F10 = 右键菜单，Esc 收起；未知表不产生打开请求。
-    #[test]
-    fn card_keyboard_equivalents_match_the_mouse_gestures() {
-        let (mut pane, dir) = sample_pane("card-keys");
-        assert!(pane.card_key("orders", "enter", false), "Enter 由卡片处理");
-        let open = pane.take_open().expect("Enter = 打开表数据");
-        assert_eq!((open.table.as_str(), open.structure), ("orders", false));
-        assert!(pane.card_key("orders", "enter", true), "Shift+Enter 由卡片处理");
-        assert!(pane.take_open().expect("Shift+Enter = 看结构").structure);
-        assert!(pane.card_key("orders", "contextmenu", false), "菜单键 = 右键菜单");
-        assert_eq!(pane.menu_request.as_ref().map(|(name, _)| name.as_str()), Some("orders"));
-        assert_eq!(pane.selected.as_deref(), Some("orders"), "打开菜单的卡片同时被选中");
-        assert!(pane.card_key("orders", "escape", false), "Esc 收起菜单与选中");
-        assert!(pane.menu_request.is_none() && pane.selected.is_none());
-        assert!(pane.card_key("orders", "f10", true), "Shift+F10 = 右键菜单");
-        let (target, at) = pane.take_menu().expect("外壳取走表级菜单请求");
-        assert_eq!((target.connection_id.as_str(), target.database.as_str(), target.table.as_str()), ("notes", "shop", "orders"));
-        assert!(at.is_none(), "键盘打开的菜单没有指针位置");
-        assert!(pane.take_menu().is_none(), "菜单请求只取一次");
-        assert!(pane.card_key("customers", " ", false), "空格选中卡片");
-        assert_eq!(pane.selected.as_deref(), Some("customers"));
-        assert!(!pane.card_key("orders", "f10", false), "单独 F10 不抢系统菜单");
-        assert!(pane.card_key("missing", "enter", false));
-        assert!(pane.take_open().is_none(), "不存在的表不能变成打开请求");
-        assert!(!pane.take_back(), "键盘操作不触发返回");
-        // 卡片在各预设下沿用共享控件的高对比度焦点环。
-        for preset in kit::ThemePreset::ALL {
-            for dark in [false, true] {
-                let p = Palette::for_preset(preset, dark);
-                let style = kit::interaction_style(&p, false);
-                assert_eq!(style.hover_bg, Some(p.hover));
-                assert_eq!(style.active_bg, Some(p.active));
-                assert_eq!(style.ring, Some(p.accent_text));
-                assert_eq!(style.ring_width, kit::FOCUS_RING_W);
-                assert!(style.focusable);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 页面级键盘：+/-/0 缩放，Esc 收起菜单与悬停。
-    #[test]
-    fn pane_keys_zoom_and_dismiss_without_touching_the_diagram() {
-        let (mut pane, dir) = sample_pane("pane-keys");
-        assert!(pane.pane_key("="));
-        assert!((pane.zoom - 1.1).abs() < 1e-4, "{}", pane.zoom);
-        assert!(pane.pane_key("-"));
-        assert!((pane.zoom - 1.).abs() < 1e-4, "{}", pane.zoom);
-        pane.pan_x = 40.;
-        pane.pan_y = 24.;
-        assert!(pane.pane_key("0"));
-        assert_eq!((pane.pan_x, pane.pan_y, pane.zoom), (0., 0., 1.));
-        pane.selected = Some("orders".into());
-        pane.hovered = Some("orders".into());
-        assert!(pane.pane_key("escape"));
-        assert!(pane.selected.is_none() && pane.hovered.is_none());
-        assert!(!pane.pane_key("x"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 四种状态各自的下一步与文字：无目标不显示成错误，空图给重新读取，失败给重试。
-    #[test]
-    fn four_states_carry_the_matching_next_step() {
-        let (mut pane, dir) = sample_pane("states");
-        assert_eq!(pane.state(), PaneState::Cards);
-        assert!(pane.lines().iter().any(|line| line == "column 0 card customers"));
-
-        let mut empty = sample_diagram();
-        empty.tables.clear();
-        empty.edges.clear();
-        empty.notice = Some("这个库只有视图。".into());
-        pane.diagram = Some(Arc::new(empty));
-        assert_eq!(pane.state(), PaneState::Empty);
-        let text = pane.lines().join("\n");
-        assert!(text.contains("这个库只有视图。"), "空图要说明为什么空：{text}");
-
-        pane.diagram = None;
-        pane.error = "笔记 / shop：读取失败：权限不足".into();
-        assert_eq!(pane.state(), PaneState::Error);
-        assert!(pane.lines().join("\n").contains("权限不足"));
-
-        pane.error.clear();
-        pane.clear_target();
-        assert_eq!(pane.state(), PaneState::NeedTarget);
-        let text = pane.lines().join("\n");
-        assert!(text.contains(&i18n::text(Locale::ZhCn, "diagram.needTarget")), "{text}");
-        assert!(!text.contains(&i18n::text(Locale::ZhCn, "diagram.failed")), "没有目标不是读取失败：{text}");
-
-        pane.loading = true;
-        assert_eq!(pane.state(), PaneState::Loading);
-        pane.loading = false;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct PaneHost {
@@ -1471,182 +1144,6 @@ mod tests {
         diagram_holds_at(cx, 1360.);
     }
 
-    #[gpui_kit::test]
-    fn diagram_four_states_and_keyboard_hold_at_900(cx: &mut TestAppContext) {
-        diagram_holds_at(cx, 900.);
-    }
-
-    #[gpui_kit::test]
-    fn diagram_four_states_and_keyboard_hold_at_640(cx: &mut TestAppContext) {
-        diagram_holds_at(cx, 640.);
-    }
-
-    /// 单击选中卡片、点画布空白取消；右键请求表级菜单（外壳弹出）；拖卡片只移动它、不算单击。
-    #[gpui_kit::test]
-    fn card_clicks_select_drag_and_request_the_table_menu(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (window, pane) = open_diagram_window(cx, 1360.);
-        cx.update(|cx| fill_state(&pane, "cards", cx));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("diagram-card:orders", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert_eq!(cx.update(|cx| pane.read(cx).selected.clone()).as_deref(), Some("orders"), "单击选中卡片");
-        let text = cx.update(|cx| pane.read(cx).lines().join("\n"));
-        assert!(text.contains("hot orders") && text.contains("linked customers") && text.contains("hot-wire"), "选中后关联保持高亮：{text}");
-        cx.update_window(window, |_, window, cx| {
-            window.click_at("diagram-board", gpui_kit::point(px(6.), px(6.)), cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert!(cx.update(|cx| pane.read(cx).selected.is_none()), "点画布空白取消选中");
-
-        cx.update_window(window, |_, window, cx| {
-            window.right_click("diagram-card:customers", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        let request = cx.update(|cx| pane.update(cx, |pane, _| pane.take_menu()));
-        let (target, at) = request.expect("右键要请求表级菜单");
-        assert_eq!(target.table, "customers");
-        assert!(at.is_some(), "右键菜单弹在指针处");
-        assert_eq!(cx.update(|cx| pane.read(cx).selected.clone()).as_deref(), Some("customers"));
-
-        // 拖动卡片：只记偏移，不切换选中；重排布局清掉偏移。
-        cx.update(|cx| {
-            pane.update(cx, |pane, _| {
-                pane.selected = None;
-                pane.begin_card_drag("orders", 100., 100.);
-                assert!(pane.pointer_move(160., 130.));
-                pane.pointer_up();
-                assert_eq!(pane.offsets.get("orders").copied(), Some((60., 30.)));
-                assert!(pane.selected.is_none(), "拖动不是单击");
-                pane.zoom = 2.;
-                pane.begin_card_drag("orders", 0., 0.);
-                assert!(pane.pointer_move(20., 0.));
-                pane.pointer_up();
-                assert_eq!(pane.offsets.get("orders").copied(), Some((70., 30.)), "偏移按缩放换算回画布坐标");
-            });
-        });
-        cx.update(|cx| pane.update(cx, |pane, cx| pane.command("diagram-layout-reset", cx)));
-        assert!(cx.update(|cx| pane.read(cx).offsets.is_empty()));
-
-        // 滚轮平移画布，不缩放。
-        let before = cx.update(|cx| (pane.read(cx).pan_y, pane.read(cx).zoom));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.scroll("diagram-board", ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-50.))), cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        let after = cx.update(|cx| (pane.read(cx).pan_y, pane.read(cx).zoom));
-        assert!((after.0 - (before.0 - 50.)).abs() < 0.5, "滚轮平移：{before:?} -> {after:?}");
-        assert_eq!(after.1, before.1, "不按修饰键滚动不缩放");
-    }
-
-    /// 没有外键关系的表铺成多列，而不是一条竖排；长表折叠到键列与前几列。
-    #[test]
-    fn isolated_tables_spread_into_a_grid_and_long_tables_fold() {
-        let tables: Vec<DiagramTable> = (0..30)
-            .map(|index| DiagramTable {
-                name: format!("t{index:02}"),
-                columns: (0..20)
-                    .map(|column| crate::diagram::DiagramColumn { name: format!("c{column}"), type_name: "int".into(), primary: column == 18 })
-                    .collect(),
-                outside: Vec::new(),
-            })
-            .collect();
-        let foreign = std::collections::HashSet::new();
-        let (rows, hidden) = visible_columns(&tables[0], &foreign, false);
-        assert_eq!(rows.len(), SHOW_ROWS);
-        assert!(rows.contains(&18), "主键列不能被折叠掉");
-        assert_eq!(hidden, 20 - SHOW_ROWS);
-        let (rows, hidden) = visible_columns(&tables[0], &foreign, true);
-        assert_eq!((rows.len(), hidden), (20, 0), "展开后显示全部列");
-        let heights: std::collections::HashMap<String, f32> = tables.iter().map(|table| (table.name.clone(), 300.)).collect();
-        let places = auto_layout(&tables, &[], &heights);
-        assert_eq!(places.len(), 30);
-        let xs: std::collections::BTreeSet<i32> = places.values().map(|(x, _)| *x as i32).collect();
-        assert!(xs.len() >= 4, "30 张无关系的表至少铺成 4 列：{xs:?}");
-        let max_y = places.values().map(|(_, y)| *y).fold(0f32, f32::max);
-        let max_x = places.values().map(|(x, _)| *x).fold(0f32, f32::max);
-        assert!(max_x + CARD_W >= max_y * 0.8, "整体接近横向比例：宽 {max_x} 高 {max_y}");
-    }
-
-    /// 低缩放（0.4x–0.7x）保底可读表头/行高、收紧卡片并隐藏类型副标，且在全部 4 套浅/深主题下渲染稳定。
-    #[gpui_kit::test]
-    fn low_zoom_keeps_cards_legible_and_non_overlapping_across_all_themes(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        for zoom in [0.4f32, 0.55, 0.65, 0.7] {
-            let zm = zoom_card_metrics(zoom);
-            assert!(zm.compact, "zoom={zoom} 应进入低缩放紧凑模式");
-            assert!(zm.head_h >= COMPACT_HEAD_MIN_H, "zoom={zoom} 表头高度应 >= {COMPACT_HEAD_MIN_H}: {}", zm.head_h);
-            assert!(zm.row_h >= COMPACT_ROW_MIN_H, "zoom={zoom} 行高应 >= {COMPACT_ROW_MIN_H}: {}", zm.row_h);
-            assert!(!zm.show_types, "zoom={zoom} 隐藏列类型防止挤压列名");
-        }
-        let normal = zoom_card_metrics(1.0);
-        assert!(!normal.compact && normal.show_types && normal.show_col_badge);
-
-        let (window, pane) = open_diagram_window(cx, 1000.);
-        cx.update(|cx| fill_state(&pane, "cards", cx));
-        for preset in kit::ThemePreset::ALL {
-            for dark in [false, true] {
-                cx.update(|cx| {
-                    kit::set_theme_preset(preset, cx);
-                    kit::apply_theme(dark, cx);
-                });
-                for zoom in [0.45f32, 0.65] {
-                    cx.update(|cx| {
-                        pane.update(cx, |pane, cx| {
-                            pane.zoom = zoom;
-                            cx.notify();
-                        });
-                    });
-                    cx.update_window(window, |_, window, cx| {
-                        window.render_frame(cx);
-                        let head = window.find("diagram-card-head:orders").bounds();
-                        assert!(
-                            f32::from(head.size.height) >= COMPACT_HEAD_MIN_H - 0.5,
-                            "{preset:?}/dark={dark}/zoom={zoom} 低缩放卡片头高度不足：{head:?}"
-                        );
-                        let c1 = window.find("diagram-card:customers").bounds();
-                        let c2 = window.find("diagram-card:orders").bounds();
-                        assert!(
-                            f32::from(c1.right()) <= f32::from(c2.origin.x) + 0.5,
-                            "{preset:?}/dark={dark}/zoom={zoom} 相邻列卡片不应横向重叠：{c1:?} vs {c2:?}"
-                        );
-                    })
-                    .unwrap();
-                }
-            }
-        }
-    }
-
-    fn pump(
-        cx: &mut TestAppContext,
-        window: gpui_kit::AnyWindowHandle,
-        view: &gpui_kit::Entity<crate::app::shell::Workbench>,
-        mut ready: impl FnMut(&crate::app::shell::Workbench, &gpui_kit::App) -> bool,
-    ) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            let done = cx.update(|app| ready(view.read(app), app));
-            if done {
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-    }
 }
 
 const CARD_W: f32 = 240.;
@@ -1833,7 +1330,6 @@ impl Render for DiagramPane {
         };
         let viewport_w = window.viewport_size().width.as_f32();
         let pad_metrics = metrics.for_viewport(viewport_w);
-        let narrow = viewport_w < kit::NARROW_PAGE_WIDTH;
         let layout_pad = pad_metrics.page_pad;
         let searching = !self.search.trim().is_empty();
         let match_count = self.matches.len();
@@ -1939,7 +1435,7 @@ impl Render for DiagramPane {
                 .truncate()
                 .text_size(px(TypeScale::SM))
                 .text_color(p.text_muted)
-                .tooltip_text(t("diagram.readonly"))
+                .tooltip_text(SharedString::from(format!("{}\n{}", t("diagram.readonly"), t("diagram.hint"))))
                 .child(SharedString::from(facts.join(" · ")));
             let mut header = kit::PageHeader::new("diagram-header", t("catalog.tree.diagram")).leading(back).badge(facts);
             // 宽窗口里工具与标题同一行；窄窗口单独一行，搜索与缩放都不会被挤掉。
@@ -1956,7 +1452,7 @@ impl Render for DiagramPane {
                 }
                 None
             };
-            div().flex_none().flex().flex_col().border_b_1().border_color(p.line).child(header).children(toolbar).into_any_element()
+            div().flex_none().flex().flex_col().child(header).children(toolbar).into_any_element()
         });
 
         let pane_state = self.state();
@@ -2422,8 +1918,7 @@ impl Render for DiagramPane {
                         .when(!(is_selected || is_hit), |this| this.border_1())
                         .border_color(border)
                         .bg(card_bg)
-                        .when(is_selected, |this| this.shadow_md())
-                        .when(!is_selected, |this| this.shadow_sm())
+                        .when(is_selected, |this| this.shadow_sm())
                         .overflow_hidden()
                         .child(
                             div()
@@ -2532,43 +2027,6 @@ impl Render for DiagramPane {
                 canvas_box = canvas_box.child(card);
             }
             body = body.child(canvas_box);
-            // 画布左下角的操作提示：第一次用的人知道能拖、能滚、能右键。
-            if !narrow && !self.hint_closed {
-                let close = {
-                    let entity = entity.clone();
-                    kit::icon_button("diagram-hint-close", IconName::X, t("diagram.hintClose"), move |_, _, cx| {
-                        entity.update(cx, |pane, cx| {
-                            pane.hint_closed = true;
-                            cx.notify();
-                        })
-                    })
-                    .xsmall()
-                };
-                body = body.child(
-                    div()
-                        .id("diagram-hint")
-                        .test_support()
-                        .occlude()
-                        .absolute()
-                        .left(px(layout_pad))
-                        .bottom(px(Space::LG))
-                        .max_w(gpui_kit::relative(0.9))
-                        .pl(px(Space::LG))
-                        .pr(px(Space::XS))
-                        .py(px(Space::XS))
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::SM))
-                        .rounded(px(Radius::CONTROL))
-                        .bg(p.raised)
-                        .border_1()
-                        .border_color(p.line)
-                        .text_size(px(TypeScale::SM))
-                        .text_color(p.text_muted)
-                        .child(div().min_w_0().child(t("diagram.hint")))
-                        .child(close),
-                );
-            }
         } else {
             // 兜底与 NeedTarget 同一份呈现，不再出现第五种状态。
             body = body.child(div().size_full().flex().flex_col().items_start().justify_center().px(px(layout_pad)).child(need_target_state));

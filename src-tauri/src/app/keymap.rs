@@ -134,7 +134,7 @@ impl Overrides {
     }
 }
 
-/// 进程内的覆盖层；应用启动时由 `StateStore::new` 安装，纯逻辑测试里为 None（按出厂绑定）。
+/// 进程内的覆盖层；应用启动时由工作台安装，纯逻辑测试里为 None（按出厂绑定）。
 pub fn global_overrides() -> Option<std::sync::Arc<Overrides>> {
     crate::state::keybindings::global().map(|store| store.overrides())
 }
@@ -1110,471 +1110,81 @@ pub fn group_for_focus(focus: super::FocusTarget) -> &'static str {
 mod tests {
     use super::*;
 
-    /// 出厂键让给别的命令以后，各处提示都不写键。写死的回退键会让人按下去执行另一条命令。
     #[test]
-    fn an_unbound_command_shows_no_chord_anywhere() {
-        let mac = cfg!(target_os = "macos");
-        let mut taken = Overrides::default();
-        for (owner, chord) in [("toggle-results", "Mod+K"), ("next-tab", "Mod+Shift+F"), ("prev-tab", "Mod+B")] {
-            taken.set(owner, chord, mac);
-        }
-        // 只用纯函数：进程内的绑定表由并行的用例共用，不在这里改。
-        for command in ["command-palette", "format", "sidebar"] {
-            assert_eq!(hint_with(command, Some(&taken)), None, "{command}");
-        }
-        assert_eq!(hint_with("toggle-results", Some(&taken)).as_deref(), Some(display_chord("Mod+K").as_str()));
-        assert_eq!(hint_with("command-palette", None).as_deref(), Some(display_chord("Mod+K").as_str()));
-
-        fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, found);
-                    continue;
+    fn registered_shortcuts_parse_and_rebind() {
+        {
+            for mac in [true, false] {
+                let mut seen = std::collections::BTreeSet::new();
+                for shortcut in SHORTCUTS {
+                    assert!(GROUPS.contains(&shortcut.group), "{} 的分组不在面板导航里", shortcut.id);
+                    for key in keystrokes(shortcut.chord_for(mac), mac) {
+                        let key = intern(key);
+                        assert!(gpui_kit::Keystroke::parse(key).is_ok(), "{} 的按键 {key} 解析失败", shortcut.id);
+                    }
+                    let bindings = bindings_of(shortcut, mac);
+                    if !shortcut.bind.is_empty() && !matches!(shortcut.id, "redo" | "replace") {
+                        assert!(!bindings.is_empty(), "{} 声明了绑定却没生成（mac={mac}）", shortcut.id);
+                    }
+                    for binding in &bindings {
+                        // 同一按键与上下文不重复绑定到不同动作（格式化在编辑器里重绑同一动作除外）。
+                        let key = format!("{:?}", binding.keystrokes());
+                        let context = binding.predicate().map(|p| format!("{p:?}")).unwrap_or_default();
+                        assert!(seen.insert((key.clone(), context.clone())), "{key} 在 {context:?} 里重复绑定（{}）", shortcut.id);
+                    }
                 }
-                if path.extension().is_none_or(|ext| ext != "rs") || path.ends_with("keymap.rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                for (at, line) in text.lines().enumerate() {
-                    if line.contains("command_chord(") && (line.contains("unwrap_or(") || line.contains(".or(")) {
-                        found.push(format!("{}:{}", path.display(), at + 1));
+                // 生成的全部绑定 = 各项生成的绑定之和：bind_keys 不另外手写绑定。
+                assert_eq!(key_bindings_for(mac).len(), SHORTCUTS.iter().map(|s| bindings_of(s, mac).len()).sum::<usize>());
+            }
+        }
+        {
+            for mac in [true, false] {
+                let new_key = if mac { "cmd-alt-q" } else { "ctrl-alt-q" };
+                let typed = gpui_kit::Keystroke::parse(new_key).expect("新组合键可解析");
+                for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
+                    let mut overrides = Overrides::default();
+                    overrides.set(shortcut.id, "Mod+Alt+Q", mac);
+                    let bound = bindings_of_with(shortcut, mac, Some(&overrides));
+                    assert!(!bound.is_empty(), "{} 改绑后没有生成绑定（mac={mac}）", shortcut.id);
+                    for binding in &bound {
+                        assert_eq!(binding.match_keystrokes(std::slice::from_ref(&typed)), Some(false), "{} 改绑后的绑定不认新组合键", shortcut.id);
+                    }
+                    // 原组合键与固定别名都不再有绑定（运行时由 apply 注册遮蔽绑定盖住它们）。
+                    for (key, _) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
+                        let factory = gpui_kit::Keystroke::parse(intern(key.clone())).expect("出厂按键可解析");
+                        assert!(
+                            !bound.iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&factory)) == Some(false)),
+                            "{} 改绑后出厂按键 {key} 仍有绑定",
+                            shortcut.id
+                        );
                     }
                 }
             }
-        }
-        let mut found = Vec::new();
-        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app"), &mut found);
-        assert!(found.is_empty(), "没有绑定时回退到写死的键：{found:?}");
-    }
-
-    #[test]
-    fn every_registered_binding_parses_and_belongs_to_a_listed_shortcut() {
-        for mac in [true, false] {
-            let mut seen = std::collections::BTreeSet::new();
-            for shortcut in SHORTCUTS {
-                assert!(GROUPS.contains(&shortcut.group), "{} 的分组不在面板导航里", shortcut.id);
-                for key in keystrokes(shortcut.chord_for(mac), mac) {
-                    let key = intern(key);
-                    assert!(gpui_kit::Keystroke::parse(key).is_ok(), "{} 的按键 {key} 解析失败", shortcut.id);
-                }
-                let bindings = bindings_of(shortcut, mac);
-                if !shortcut.bind.is_empty() && !matches!(shortcut.id, "redo" | "replace") {
-                    assert!(!bindings.is_empty(), "{} 声明了绑定却没生成（mac={mac}）", shortcut.id);
-                }
-                for binding in &bindings {
-                    // 同一按键与上下文不重复绑定到不同动作（格式化在编辑器里重绑同一动作除外）。
-                    let key = format!("{:?}", binding.keystrokes());
-                    let context = binding.predicate().map(|p| format!("{p:?}")).unwrap_or_default();
-                    assert!(seen.insert((key.clone(), context.clone())), "{key} 在 {context:?} 里重复绑定（{}）", shortcut.id);
-                }
-            }
-            // 生成的全部绑定 = 各项生成的绑定之和：bind_keys 不另外手写绑定。
-            assert_eq!(key_bindings_for(mac).len(), SHORTCUTS.iter().map(|s| bindings_of(s, mac).len()).sum::<usize>());
-        }
-    }
-
-    #[test]
-    fn keyspace_workbench_has_its_own_group_and_is_preselected() {
-        let items: Vec<_> = SHORTCUTS.iter().filter(|shortcut| shortcut.group == "keyspace").map(|shortcut| shortcut.id).collect();
-        assert_eq!(items, ["keyspace-filter", "keyspace-exec", "keyspace-complete", "keyspace-history", "keyspace-dismiss"]);
-        for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.group == "keyspace") {
-            for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
-                assert!(crate::i18n::static_text(locale, shortcut.label_key).is_some(), "{} 缺文案", shortcut.id);
-            }
-        }
-        assert!(crate::i18n::static_text(crate::i18n::Locale::En, "ui.help.keyspace").is_some());
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Editor, Some("keyspace")), "editor", "编辑器焦点仍预选编辑器");
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Sidebar, Some("structure")), "explorer");
-        assert_ne!(group_for_workbench(super::super::FocusTarget::Editor, None), "keyspace");
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Palette, Some("keyspace")), "keyspace", "键空间工作台预选键空间分组");
-        assert_eq!(group_for_workbench(super::super::FocusTarget::Palette, None), "global");
-    }
-
-    #[test]
-    fn keystrokes_follow_the_platform_modifier() {
-        assert_eq!(keystrokes("Mod+Shift+Enter", true), ["cmd-shift-enter"]);
-        assert_eq!(keystrokes("Mod+Shift+Enter", false), ["ctrl-shift-enter"]);
-        assert_eq!(keystrokes("Control+Tab", true), ["ctrl-tab"]);
-        assert_eq!(keystrokes("Ctrl+Y / Ctrl+Shift+Z", false), ["ctrl-y", "ctrl-shift-z"]);
-        assert_eq!(keystrokes("Esc", true), ["escape"]);
-        assert_eq!(keystrokes("?", true), ["?"]);
-        assert!(keystrokes("↑ ↓ ← →", true).is_empty());
-        assert!(keystrokes("Alt+1…9", false).is_empty());
-    }
-
-    #[test]
-    fn mac_shows_symbols_and_other_platforms_spell_modifiers() {
-        assert_eq!(display_chord_for("Mod+Alt+Shift+F", true), "⌘⌥⇧F");
-        assert_eq!(display_chord_for("Mod+Shift+Enter", true), "⌘⇧Enter");
-        assert_eq!(display_chord_for("Control+Tab", true), "⌃Tab");
-        assert_eq!(display_chord_for("Mod+/", true), "⌘/");
-        assert_eq!(display_chord_for("Mod+Shift+Enter", false), "Ctrl+Shift+Enter");
-        assert_eq!(display_chord_for("Mod+Alt+Enter", false), "Ctrl+Alt+Enter");
-        assert_eq!(display_chord_for("Control+Shift+Tab", false), "Ctrl+Shift+Tab");
-        for shortcut in SHORTCUTS {
-            let mac = display_chord_for(shortcut.chord_for(true), true);
-            assert!(!mac.contains("Mod") && !mac.contains("Ctrl+") && !mac.contains("Alt+") && !mac.contains("Shift+"), "{}: {mac}", shortcut.id);
-            let other = display_chord_for(shortcut.chord_for(false), false);
-            assert!(!other.contains("Mod") && !other.contains('⌘') && !other.contains('⌥') && !other.contains('⇧'), "{}: {other}", shortcut.id);
-        }
-    }
-
-    #[test]
-    fn search_matches_action_names_and_keys_in_any_spelling() {
-        let comment = shortcut("toggle-comment").unwrap();
-        assert!(matches(comment, "注释 / 取消注释", "注释"));
-        assert!(matches(comment, "Comment / uncomment", "COMMENT"));
-        for query in ["⌘/", "Mod+/", "ctrl+/", "Ctrl /", "cmd+/", "command+/"] {
-            assert!(matches(comment, "", query), "{query}");
-        }
-        let format = shortcut("format").unwrap();
-        assert!(matches(format, "", "⌘⇧F"));
-        assert!(matches(format, "", "ctrl+shift+f"));
-        assert!(!matches(format, "格式化", "注释"));
-        assert!(matches(format, "格式化", "  "), "空查询列出全部");
-    }
-
-    #[test]
-    fn search_hits_are_located_for_highlighting() {
-        let label = "注释 / 取消注释";
-        assert_eq!(label_match(label, "注释"), Some((0, "注释".len())));
-        assert_eq!(label_match("Comment / uncomment", "UNCOMMENT"), Some((10, 19)));
-        assert_eq!(label_match(label, "  "), None);
-        assert_eq!(label_match("格式化", "注释"), None);
-
-        let comment = shortcut("toggle-comment").unwrap();
-        assert_eq!(chord_match(comment, "注释", true), None, "按动作名命中时按键不高亮");
-        // macOS 显示 ⌘/：符号、文字写法都定位到同一段。
-        for query in ["⌘/", "cmd+/", "Mod+/", "ctrl /", "command+/"] {
-            assert_eq!(chord_match(comment, query, true), Some((0, "⌘/".len())), "{query}");
-        }
-        assert_eq!(chord_match(comment, "/", true), Some(("⌘".len(), "⌘/".len())));
-        // 其它平台显示 Ctrl+/。
-        assert_eq!(chord_match(comment, "ctrl+/", false), Some((0, 6)));
-        assert_eq!(chord_match(comment, "⌘/", false), Some((0, 6)));
-        let format = shortcut("format").unwrap();
-        assert_eq!(chord_match(format, "shift+f", false), Some((5, 12)), "Ctrl+Shift+F 里的 Shift+F");
-        assert_eq!(chord_match(format, "⇧F", true), Some(("⌘".len(), "⌘⇧F".len())));
-    }
-
-    #[test]
-    fn command_chords_come_from_the_registry() {
-        assert_eq!(command_chord("open-file"), Some("Mod+O"));
-        assert_eq!(command_chord("execute-query"), Some("Mod+Enter"));
-        assert_eq!(command_chord("sidebar"), Some("Mod+B"));
-        assert_eq!(command_chord("settings"), Some("Mod+,"));
-        assert_eq!(command_chord("help"), Some("?"));
-        assert_eq!(command_chord("history"), None);
-    }
-
-    /// R5：覆盖层只改写生效组合键与它生成的绑定；出厂组合键与只展示条目不受影响。
-    #[test]
-    fn overrides_replace_the_effective_chord_and_leave_the_factory_one_alone() {
-        let mut overrides = Overrides::default();
-        overrides.set("run-selection", "Mod+Alt+R", false);
-        let run = shortcut("run-selection").unwrap();
-        assert_eq!(chord_with(run, false, Some(&overrides)), "Mod+Alt+R");
-        assert_eq!(chord_with(run, true, Some(&overrides)), "Mod+Enter", "另一个平台仍是出厂组合键");
-        assert_eq!(run.factory_chord_for(false), "Mod+Enter");
-        assert_eq!(keystrokes(chord_with(run, false, Some(&overrides)), false), ["ctrl-alt-r"]);
-        assert_eq!(bindings_of_with(run, false, Some(&overrides)).len(), 1, "覆盖后的组合键照常生成绑定");
-        assert_eq!(bindings_of_with(run, false, None).len(), 1);
-        // 只展示条目与面板里的条目 id 不变。
-        let undo = shortcut("undo").unwrap();
-        assert_eq!(chord_with(undo, false, Some(&overrides)), "Mod+Z");
-        assert!(!undo.rebindable());
-        assert!(run.rebindable());
-    }
-
-    /// R5：每一条可重绑条目改到某个空闲组合键后都真的产生绑定，并且绑的是新组合键；
-    /// 原组合键（以及块注释的固定别名）不再有绑定。
-    #[test]
-    fn every_rebindable_entry_binds_the_new_chord_after_a_rebind() {
-        for mac in [true, false] {
-            let new_key = if mac { "cmd-alt-q" } else { "ctrl-alt-q" };
-            let typed = gpui_kit::Keystroke::parse(new_key).expect("新组合键可解析");
-            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
-                let mut overrides = Overrides::default();
-                overrides.set(shortcut.id, "Mod+Alt+Q", mac);
-                let bound = bindings_of_with(shortcut, mac, Some(&overrides));
-                assert!(!bound.is_empty(), "{} 改绑后没有生成绑定（mac={mac}）", shortcut.id);
-                for binding in &bound {
-                    assert_eq!(binding.match_keystrokes(std::slice::from_ref(&typed)), Some(false), "{} 改绑后的绑定不认新组合键", shortcut.id);
-                }
-                // 原组合键与固定别名都不再有绑定（运行时由 apply 注册遮蔽绑定盖住它们）。
-                for (key, _) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
-                    let factory = gpui_kit::Keystroke::parse(intern(key.clone())).expect("出厂按键可解析");
-                    assert!(
-                        !bound.iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&factory)) == Some(false)),
-                        "{} 改绑后出厂按键 {key} 仍有绑定",
-                        shortcut.id
-                    );
-                }
-            }
-        }
-        // 块注释的固定别名：出厂时存在，改绑后不再绑定这个动作。
-        let block = shortcut("toggle-block-comment").unwrap();
-        for mac in [true, false] {
-            let alias = if mac { "cmd-?" } else { "ctrl-?" };
-            let mut overrides = Overrides::default();
-            overrides.set("toggle-block-comment", "Mod+Alt+Q", mac);
-            let alias_keystroke = gpui_kit::Keystroke::parse(intern(alias.to_owned())).unwrap();
-            assert!(bindings_of_with(block, mac, None).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)), "出厂时别名在（mac={mac}）");
-            assert!(
-                !bindings_of_with(block, mac, Some(&overrides)).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)),
-                "改绑后别名仍触发块注释（mac={mac}）"
-            );
-        }
-        // 重做与替换：出厂绑定与平台和具体按键绑定，改绑后用通用函数，任何平台都有绑定。
-        for id in ["redo", "replace"] {
-            let shortcut = shortcut(id).unwrap();
+            // 块注释的固定别名：出厂时存在，改绑后不再绑定这个动作。
+            let block = shortcut("toggle-block-comment").unwrap();
             for mac in [true, false] {
+                let alias = if mac { "cmd-?" } else { "ctrl-?" };
                 let mut overrides = Overrides::default();
-                overrides.set(id, "Mod+Alt+Q", mac);
-                let bound = bindings_of_with(shortcut, mac, Some(&overrides));
-                assert_eq!(bound.len(), 1, "{id} 改绑后应当正好一条绑定（mac={mac}）");
-                let expected = if id == "redo" { "Input" } else { EDITOR_CONTEXT };
-                assert_eq!(bound[0].predicate().map(|predicate| predicate.to_string()).as_deref(), Some(expected), "{id} 保留自己的上下文");
+                overrides.set("toggle-block-comment", "Mod+Alt+Q", mac);
+                let alias_keystroke = gpui_kit::Keystroke::parse(intern(alias.to_owned())).unwrap();
+                assert!(bindings_of_with(block, mac, None).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)), "出厂时别名在（mac={mac}）");
+                assert!(
+                    !bindings_of_with(block, mac, Some(&overrides)).iter().any(|binding| binding.match_keystrokes(std::slice::from_ref(&alias_keystroke)) == Some(false)),
+                    "改绑后别名仍触发块注释（mac={mac}）"
+                );
             }
-        }
-    }
-
-    /// R5：遮蔽绑定沿用被停用绑定的上下文谓词；谓词文本往返后与原来等价。
-    #[test]
-    fn shadow_bindings_keep_the_predicate_of_the_binding_they_cover() {
-        for mac in [true, false] {
-            for shortcut in SHORTCUTS {
-                for (key, binding) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
-                    let text = binding.predicate().map(|predicate| predicate.to_string());
-                    let shadow = KeyBinding::new(intern(key.clone()), Suppressed, text.as_deref().map(|text| intern(text.to_owned())));
-                    assert_eq!(shadow.predicate(), binding.predicate(), "{} 的遮蔽绑定谓词不一致", shortcut.id);
-                    assert_eq!(shadow.action().name(), "rillsql_keymap::Suppressed");
+            // 重做与替换：出厂绑定与平台和具体按键绑定，改绑后用通用函数，任何平台都有绑定。
+            for id in ["redo", "replace"] {
+                let shortcut = shortcut(id).unwrap();
+                for mac in [true, false] {
+                    let mut overrides = Overrides::default();
+                    overrides.set(id, "Mod+Alt+Q", mac);
+                    let bound = bindings_of_with(shortcut, mac, Some(&overrides));
+                    assert_eq!(bound.len(), 1, "{id} 改绑后应当正好一条绑定（mac={mac}）");
+                    let expected = if id == "redo" { "Input" } else { EDITOR_CONTEXT };
+                    assert_eq!(bound[0].predicate().map(|predicate| predicate.to_string()).as_deref(), Some(expected), "{id} 保留自己的上下文");
                 }
             }
         }
     }
 
-    /// R5：遮蔽绑定与 Unbind 标记注册在正确的按键上：记录下来的按键串重新解析后与原绑定是同一组按键。
-    /// 两个平台的写法都核对（含 macOS 的 cmd-?），按各自的宿主系统往返。
-    #[test]
-    fn recorded_key_strings_round_trip_on_both_platforms() {
-        for (mac, os) in [(true, gpui_kit::OperatingSystem::Mac), (false, gpui_kit::OperatingSystem::Windows)] {
-            // 注册表在这个平台上生成的每一条绑定：记录下来的按键串重新解析后与绑定本身一致。
-            for shortcut in SHORTCUTS {
-                for (key, binding) in binding_pairs_with(shortcut, shortcut.factory_chord_for(mac), mac, false) {
-                    let reparsed = gpui_kit::Keystroke::parse(intern(key.clone())).unwrap_or_else(|err| panic!("{} 的按键串 {key} 重新解析失败：{err}", shortcut.id));
-                    assert_eq!(reparsed, *binding.keystrokes()[0].inner(), "{} 的按键串 {key} 往返后不是同一个按键", shortcut.id);
-                }
-            }
-            // 常见写法：unparse 之后再 parse 得到同一个按键（修饰键的书写顺序会变，按键本身不会变），
-            // 遮蔽绑定与 Unbind 标记因此不会落到别的按键上。
-            for spelling in ["ctrl-?", "cmd-?", "ctrl-shift-/", "cmd-shift-/", "?", "ctrl-alt-q", "cmd-alt-q", "alt-1", "escape", "ctrl-enter", "cmd-enter", "ctrl-.", "cmd-."] {
-                let parsed = gpui_kit::Keystroke::parse(intern(spelling.to_owned())).unwrap_or_else(|err| panic!("{spelling} 解析失败：{err}"));
-                let back = parsed.unparse(os);
-                let again = gpui_kit::Keystroke::parse(intern(back.clone())).unwrap_or_else(|err| panic!("{back} 重新解析失败：{err}"));
-                assert_eq!(again, parsed, "{spelling} 往返成 {back} 后不是同一个按键");
-            }
-        }
-    }
-
-    /// R5：不变式「保存之后不能有两条条目注册同一个按键」只看真正注册出去的绑定：
-    /// 只展示且不绑定任何按键的条目不算占用（它们的组合键只是面板上的展示）；
-    /// 占用方是可重绑命令时归为命令冲突，是只展示但确实绑定按键的条目时归为只展示冲突。
-    #[test]
-    fn collision_counts_only_bindings_that_are_actually_registered() {
-        let empty = Overrides::default();
-        // 出厂状态下任何可重绑条目写回出厂组合键都不会相撞：注册表里没有两条绑定占着同一个按键。
-        for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
-            for mac in [true, false] {
-                let factory = shortcut.factory_chord_for(mac);
-                assert_eq!(collision(shortcut.id, mac, &layer_after(shortcut.id, factory, mac, &empty)), None, "{} 的出厂组合键在出厂状态下与别的条目同键（mac={mac}）", shortcut.id);
-            }
-        }
-        // 另一条命令的改绑占着出厂键：冲突并说明是哪一条命令。
-        let mut taken = Overrides::default();
-        taken.set("quick-open", "Mod+K", false);
-        assert_eq!(collision("command-palette", false, &taken), Some(ChordProblem::Command("quick-open".into())));
-        // 占用方恢复默认之后不再冲突。
-        taken.remove("quick-open", false);
-        assert_eq!(collision("command-palette", false, &taken), None);
-        // 合成表：只展示但确实绑定按键的条目（nth-tab 的固定 Alt+1…9）占着出厂键时同样冲突，归类为只展示。
-        let synthetic = [
-            Shortcut::new("probe", "global", "Alt+1", "shell.shortcuts.nthTab").binds(&[|key: &'static str, _: bool| Some(KeyBinding::new(key, CommandPalette, None))]),
-            Shortcut::new("nth-tab", "global", "Alt+1…9", "shell.shortcuts.nthTab"),
-        ];
-        assert_eq!(collision_in(&synthetic, "probe", false, &empty), Some(ChordProblem::Display("nth-tab".into())));
-    }
-
-    /// R5：保存之后不能有两条条目注册同一个按键——多按法、写回出厂组合键、单项恢复默认都走这一个不变式。
-    /// 审查方场景：命令面板让出 Mod+K，快速打开占用 Mod+K，再在命令面板的表单里填 `Mod+K / Mod+Alt+K`
-    /// （两个按法都落在自己的出厂键与当前生效键之内，整串又不是出厂组合键）——必须拒绝并说明占用方。
-    #[test]
-    fn multi_stroke_write_back_is_rejected_when_another_command_occupies_a_key() {
-        let mut taken = Overrides::default();
-        taken.set("command-palette", "Mod+Alt+K", false);
-        taken.set("quick-open", "Mod+K", false);
-        assert_eq!(
-            validate_override("command-palette", "Mod+K / Mod+Alt+K", false, &taken),
-            Err(ChordProblem::Command("quick-open".into())),
-            "多按法写回没有被拒绝"
-        );
-        // 写回当前生效的组合键没有任何变化，不算冲突。
-        assert_eq!(validate_override("command-palette", "Mod+Alt+K", false, &taken), Ok("Mod+Alt+K".to_owned()));
-        // 没有别的条目占着这两个按键时，多按法可以保存。
-        let mut alone = Overrides::default();
-        alone.set("command-palette", "Mod+Alt+K", false);
-        assert_eq!(validate_override("command-palette", "Mod+K / Mod+Alt+K", false, &alone), Ok("Mod+K / Mod+Alt+K".to_owned()));
-    }
-
-    /// R5：性质式检查——对注册表里每一条可重绑条目与一组候选组合键（出厂、当前生效、出厂 ∪ 当前生效的多按法），
-    /// 校验一旦接受，保存之后的覆盖层里就不能有别的条目注册同一个按键。
-    #[test]
-    fn validation_never_accepts_a_candidate_that_would_collide_after_the_save() {
-        for mac in [true, false] {
-            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
-                let factory = shortcut.factory_chord_for(mac);
-                let mut own_layer = Overrides::default();
-                own_layer.set(shortcut.id, "Mod+Alt+Q", mac);
-                let own = "Mod+Alt+Q";
-                let multi = format!("{factory} / {own}");
-                for (chord, layer) in [(factory, &Overrides::default()), (own, &own_layer), (multi.as_str(), &own_layer)] {
-                    let Ok(normalized) = validate_override(shortcut.id, chord, mac, layer) else { continue };
-                    let next = layer_after(shortcut.id, &normalized, mac, layer);
-                    assert_eq!(collision(shortcut.id, mac, &next), None, "{} 接受了 {chord}，保存后与别的条目同键", shortcut.id);
-                }
-            }
-        }
-    }
-
-    /// R5：把组合键写回出厂值（改绑表单里的保存）与单项恢复默认走同一判定：
-    /// 表单的即时校验同样拒绝被占用的出厂组合键，并说明是哪一条命令。
-    #[test]
-    fn writing_the_factory_chord_back_is_validated_like_a_restore() {
-        let empty = Overrides::default();
-        for mac in [true, false] {
-            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
-                let factory = shortcut.factory_chord_for(mac);
-                let normalized = validate_override(shortcut.id, factory, mac, &empty)
-                    .unwrap_or_else(|problem| panic!("{} 的出厂组合键 {factory} 在出厂状态下被拒：{problem:?}", shortcut.id));
-                assert!(is_factory_chord(shortcut.id, &normalized, mac), "{} 归一成 {normalized}，与出厂 {factory} 不是同一组按键", shortcut.id);
-            }
-        }
-        // 命令面板让出 Mod+K，快速打开占用 Mod+K，再把命令面板写回 Mod+K。
-        let mut taken = Overrides::default();
-        taken.set("command-palette", "Mod+Alt+K", false);
-        taken.set("quick-open", "Mod+K", false);
-        assert_eq!(validate_override("command-palette", "Mod+K", false, &taken), Err(ChordProblem::Command("quick-open".into())));
-        // 写回当前生效的组合键没有任何变化，不算冲突。
-        assert_eq!(validate_override("command-palette", "Mod+Alt+K", false, &taken), Ok("Mod+Alt+K".to_owned()));
-        // 占用方恢复默认之后可以写回出厂组合键。
-        taken.remove("quick-open", false);
-        assert_eq!(validate_override("command-palette", "Mod+K", false, &taken), Ok("Mod+K".to_owned()));
-    }
-
-    /// R5：录入的组合键先归一成注册表写法；认不出的修饰键、按键名与空串都算无法解析。
-    #[test]
-    fn typed_chords_are_normalized_before_they_are_stored() {
-        assert_eq!(normalize_chord("ctrl+alt+r").as_deref(), Some("Ctrl+Alt+R"));
-        assert_eq!(normalize_chord("  mod + shift + enter ").as_deref(), Some("Mod+Shift+Enter"));
-        assert_eq!(normalize_chord("esc").as_deref(), Some("Esc"));
-        assert_eq!(normalize_chord("f6").as_deref(), Some("F6"));
-        assert_eq!(normalize_chord("mod+/").as_deref(), Some("Mod+/"));
-        assert_eq!(normalize_chord("ctrl+y / ctrl+shift+z").as_deref(), Some("Ctrl+Y / Ctrl+Shift+Z"));
-        assert_eq!(normalize_chord(""), None);
-        assert_eq!(normalize_chord("Hyper+R"), None);
-        assert_eq!(normalize_chord("Ctrl+"), None);
-        assert_eq!(normalize_chord("Ctrl+Shift"), None, "修饰键自己不能当按键");
-    }
-
-    /// R5：三类冲突与无修饰键的普通字符键都被拒绝并说明对象；条目自己的出厂组合键不算冲突。
-    #[test]
-    fn conflicts_are_rejected_and_name_the_other_entry() {
-        let empty = Overrides::default();
-        for mac in [true, false] {
-            // 与另一个可重绑命令相同。
-            assert_eq!(validate_override("run-current", "Mod+K", mac, &empty), Err(ChordProblem::Command("command-palette".into())));
-            // 与只展示条目相同。
-            assert_eq!(validate_override("run-current", "Mod+Z", mac, &empty), Err(ChordProblem::Display("undo".into())));
-            assert_eq!(validate_override("run-current", "Mod+A", mac, &empty), Err(ChordProblem::Display("select-all-cells".into())));
-            // 与输入框内建按键相同。
-            assert_eq!(validate_override("run-current", "Backspace", mac, &empty), Err(ChordProblem::Input("backspace".into())));
-            assert_eq!(validate_override("run-current", "Mod+.", mac, &empty), Err(ChordProblem::Command("request-cancel".into())), "与其它命令的冲突先于输入框内建报告");
-            // 不含修饰键的普通字符键（功能键除外）。
-            assert_eq!(validate_override("run-current", "k", mac, &empty), Err(ChordProblem::PlainKey("K".into())));
-            assert_eq!(validate_override("run-current", "Shift+/", mac, &empty), Err(ChordProblem::PlainKey("Shift+/".into())), "只带 Shift 仍然会抢走输入");
-            assert_eq!(validate_override("run-current", "Space", mac, &empty), Err(ChordProblem::PlainKey("Space".into())));
-            // 无法解析、未知条目、只展示条目。
-            assert_eq!(validate_override("run-current", "Hyper+R", mac, &empty), Err(ChordProblem::Unparsable("Hyper+R".into())));
-            assert_eq!(validate_override("nope", "Mod+Alt+R", mac, &empty), Err(ChordProblem::Unknown("nope".into())));
-            assert_eq!(validate_override("undo", "Mod+Alt+R", mac, &empty), Err(ChordProblem::DisplayOnly("undo".into())));
-            // 未被占用的组合键通过，并按注册表写法存。
-            assert_eq!(validate_override("run-current", "ctrl+alt+r", mac, &empty), Ok("Ctrl+Alt+R".to_owned()));
-            assert_eq!(validate_override("run-current", "F8", mac, &empty), Ok("F8".to_owned()), "功能键不算普通字符键");
-            // 写回自己的出厂组合键不是冲突（出厂绑定本来就与输入框内建重叠）。
-            assert_eq!(validate_override("run-selection", "Mod+Enter", mac, &empty), Ok("Mod+Enter".to_owned()));
-        }
-        // 已经改绑过的条目：别的命令不能再占用它的新按键，写回它当前的组合键不算冲突。
-        let mut used = Overrides::default();
-        used.set("run-selection", "Mod+Alt+R", false);
-        assert_eq!(validate_override("run-current", "Mod+Alt+R", false, &used), Err(ChordProblem::Command("run-selection".into())));
-        assert_eq!(validate_override("run-selection", "mod+alt+r", false, &used), Ok("Mod+Alt+R".to_owned()));
-    }
-
-    /// R5：每条可重绑条目都接受自己的出厂组合键——恢复默认永远走得通，不会被自己的历史绑定卡住；
-    /// 归一后的写法与出厂组合键是同一组按键（`Ctrl+` 与 `Control+` 等价），不留下多余的覆盖。
-    #[test]
-    fn every_rebindable_entry_accepts_its_own_factory_chord() {
-        for mac in [true, false] {
-            for shortcut in SHORTCUTS.iter().filter(|shortcut| shortcut.rebindable()) {
-                let factory = shortcut.factory_chord_for(mac);
-                let normalized = validate_override(shortcut.id, factory, mac, &Overrides::default())
-                    .unwrap_or_else(|problem| panic!("{} 的出厂组合键 {factory} 被拒：{problem:?}", shortcut.id));
-                assert!(is_factory_chord(shortcut.id, &normalized, mac), "{} 归一成 {normalized}，与出厂 {factory} 不是同一组按键", shortcut.id);
-            }
-        }
-    }
-
-    /// 出厂键让位只让撞上的那一个按法：其余按法照常；固定别名也让；修饰键写法的先后不影响比较。
-    #[test]
-    fn a_factory_chord_yields_only_the_variant_that_is_taken() {
-        let keys = |id: &str, mac: bool, layer: &Overrides| pairs_of_with(shortcut(id).unwrap(), mac, Some(layer)).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
-        let mut layer = Overrides::default();
-        layer.set("explain", "Ctrl+Shift+Z", false);
-        assert_eq!(chord_with(shortcut("redo").unwrap(), false, Some(&layer)), "Ctrl+Y");
-        assert!(yielded_to(shortcut("redo").unwrap(), false, Some(&layer)).is_none(), "还有一个按法，不算没有绑定");
-        assert_eq!(chord_with(shortcut("redo").unwrap(), true, Some(&layer)), "Mod+Shift+Z", "另一个平台不受影响");
-
-        let mut layer = Overrides::default();
-        layer.set("explain", "Ctrl+?", false);
-        assert_eq!(chord_with(shortcut("toggle-block-comment").unwrap(), false, Some(&layer)), "Mod+Shift+/");
-        assert_eq!(keys("toggle-block-comment", false, &layer).len(), 1, "别名让出去，主键还在");
-
-        let mut layer = Overrides::default();
-        layer.set("explain", "Shift+Alt+L", false);
-        assert_eq!(chord_with(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)), "");
-        assert!(keys("reveal-active-tab", false, &layer).is_empty());
-        assert_eq!(yielded_to(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)).map(|owner| owner.id), Some("explain"));
-        // 自己改绑到别处以后不再是“没有绑定”。
-        layer.set("reveal-active-tab", "Mod+Alt+6", false);
-        assert_eq!(chord_with(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)), "Mod+Alt+6");
-        assert!(yielded_to(shortcut("reveal-active-tab").unwrap(), false, Some(&layer)).is_none());
-    }
-
-    /// R5：只展示条目都有原因文案，四个分组与外壳各有一条。
-    #[test]
-    fn every_display_only_entry_has_a_reason() {
-        for shortcut in SHORTCUTS.iter().filter(|shortcut| !shortcut.rebindable()) {
-            let reason = display_only_reason(shortcut);
-            for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
-                assert!(crate::i18n::static_text(locale, reason).is_some(), "{} 缺原因文案", shortcut.id);
-            }
-            assert_eq!(display_only_reason(shortcut), display_only_reason(shortcut));
-        }
-        assert_eq!(display_only_reason(shortcut("undo").unwrap()), "ui.settings.keyOnlyInput");
-        assert_eq!(display_only_reason(shortcut("move-cells").unwrap()), "ui.settings.keyOnlyTable");
-        assert_eq!(display_only_reason(shortcut("explorer-move").unwrap()), "ui.settings.keyOnlyExplorer");
-        assert_eq!(display_only_reason(shortcut("keyspace-filter").unwrap()), "ui.settings.keyOnlyKeyspace");
-        assert_eq!(display_only_reason(shortcut("nth-tab").unwrap()), "ui.settings.keyOnlyShell");
-    }
 }

@@ -4,7 +4,7 @@ use roxmltree::{Document, Node};
 use super::{blank, plain, valid_host, ProfileRow};
 use crate::connections::model::{parse_port, ConnectionDraft, Engine, SshAuthKind, TlsMode};
 
-pub(crate) fn parse_navicat(bytes: &[u8]) -> Result<Vec<ProfileRow>, String> {
+pub fn parse_navicat(bytes: &[u8]) -> Result<Vec<ProfileRow>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "NCX 文件编码无效或文件已加密")?;
     let xml = Document::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|_| "NCX 不是可读取的 XML 文件")?;
@@ -208,93 +208,5 @@ fn apply_ssh(node: Node<'_, '_>, draft: &mut ConnectionDraft, row: &mut ProfileR
     draft.ssh_auth = SshAuthKind::Password;
     if field(node, "SSH_AuthenMethod") != "PASSWORD" || !field(node, "SSH_PrivateKey").is_empty() {
         row.block("未验证此 NCX SSH 认证方式，无法保留认证条件");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn export(rows: &str) -> Vec<ProfileRow> {
-        parse_navicat(format!("<Connections Ver=\"1.5\">{rows}</Connections>").as_bytes()).unwrap()
-    }
-
-    #[test]
-    fn mixed_ncx_keeps_targets_routes_and_discards_credentials() {
-        let rows = export(
-            r#"
-            <Connection ConnectionName="PG" ConnType="POSTGRESQL" ServiceProvider="Default" Host="127.0.0.1" Port="5432" Database="reports" UserName="reader" Password="ncx-db-secret" UseAdvanced="false" SSL="false" SSH="false" HTTP="false"/>
-            <Connection ConnectionName="local" ConnType="SQLITE" DatabaseFileName="relative.sqlite" CipherName="" HTTP="false"/>
-            <Connection ConnectionName="proxied" ConnType="MYSQL" Host="db.example" Port="3306" UserName="reader" HTTP="true" HTTP_URL="https://ncx-http-secret@invalid/tunnel.php" SSH="false" SSL="false"/>
-            <Connection ConnectionName="tunnel" ConnType="MYSQL" Host="db.internal" Port="3307" UserName="dbuser" SSL="false" HTTP="false" SSH="true" SSH_Host="bastion.example" SSH_Port="2222" SSH_UserName="relay" SSH_AuthenMethod="PASSWORD" SSH_PrivateKey="" SSH_Password="ncx-ssh-secret" SSH_Passphrase="ncx-private-secret"/>
-        "#,
-        );
-        assert_eq!(rows.len(), 4);
-        let pg = rows[0].draft.as_ref().unwrap();
-        assert!(rows[0].issues(pg).is_empty());
-        assert_eq!(
-            (&*pg.host, &*pg.database, pg.tls_mode),
-            ("127.0.0.1", "reports", TlsMode::Off)
-        );
-        let sqlite = rows[1].draft.as_ref().unwrap();
-        assert_eq!(sqlite.file_path, "relative.sqlite");
-        assert!(rows[1]
-            .issues(sqlite)
-            .iter()
-            .any(|i| i.field == "file_path"));
-        assert!(rows[2].blockers.iter().any(|msg| msg.contains("HTTP")));
-        let tunnel = rows[3].draft.as_ref().unwrap();
-        assert!(rows[3].issues(tunnel).is_empty());
-        assert!(tunnel.ssh_on);
-        assert_eq!(
-            (
-                &*tunnel.host,
-                &*tunnel.ssh_host,
-                &*tunnel.ssh_port,
-                &*tunnel.ssh_user
-            ),
-            ("db.internal", "bastion.example", "2222", "relay")
-        );
-        let mut edited = tunnel.clone();
-        edited.ssh_on = false;
-        assert!(!rows[3].issues(&edited).is_empty());
-        assert!(!format!("{rows:?}").contains("ncx-"));
-    }
-
-    #[test]
-    fn unsupported_access_conditions_keep_row_blocked() {
-        for extra in [
-            r#"ConnectionParameters="host=other""#,
-            r#"ReadOnly="true""#,
-            r#"UseAdvanced="true""#,
-            r#"UnverifiedProxy="true""#,
-        ] {
-            let rows = export(&format!(
-                r#"<Connection ConnType="POSTGRESQL" Host="h" Port="5432" UserName="r" SSH="false" HTTP="false" SSL="false" {extra}/>"#
-            ));
-            let draft = rows[0].draft.as_ref().unwrap();
-            assert!(!rows[0].issues(draft).is_empty());
-        }
-        let rows = export(
-            r#"<Connection ConnType="POSTGRESQL" SSL="true" HTTP="false" SSH="false"/><Connection ConnType="unk"/>"#,
-        );
-        assert!(rows[0].blockers.iter().any(|msg| msg.contains("明文")));
-        assert!(rows[1].draft.is_none());
-    }
-
-    #[test]
-    fn broken_xml_unknown_container_and_unverified_version_are_file_errors() {
-        for file in [
-            "",
-            "<Connections",
-            "<config/>",
-            "<Connections Ver='2.0'/>",
-            "<Connections Ver='1.5'>ciphertext</Connections>",
-        ] {
-            assert!(parse_navicat(file.as_bytes()).is_err());
-        }
-        assert!(parse_navicat(b"<Connections Ver='1.5'/>")
-            .unwrap()
-            .is_empty());
     }
 }

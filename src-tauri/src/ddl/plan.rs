@@ -208,7 +208,7 @@ const NO_COLUMN_CHANGE: &str = "没有字段变更。";
 const NO_DEFINITION_CHANGE: [&str; 2] = ["定义没有改动，没有发送。", "定义没有改动，没有生成语句。"];
 
 /// 预览拦下的原因只是“草稿和现状一样”：界面据此用说明而不是错误的口吻。
-pub(crate) fn is_no_change(text: &str) -> bool {
+pub fn is_no_change(text: &str) -> bool {
     text == NO_COLUMN_CHANGE || NO_DEFINITION_CHANGE.contains(&text)
 }
 
@@ -353,7 +353,7 @@ fn validate_index(snapshot: &Snapshot, table: &str, draft: &IndexDraft, replacin
 }
 
 /// 能写前缀长度的列类型：字符串与二进制（含 TEXT/BLOB）。
-pub(crate) fn prefixable_type(type_name: &str) -> bool {
+pub fn prefixable_type(type_name: &str) -> bool {
     let lower = type_name.to_ascii_lowercase();
     ["char", "text", "blob", "binary"].iter().any(|word| lower.contains(word))
 }
@@ -840,7 +840,7 @@ fn index_definition(snapshot: &Snapshot, index: &Index, qualified: &str) -> Opti
 }
 
 /// 供结构页复制或展示单条索引的建索引 SQL。
-pub(crate) fn index_sql_for_display(snapshot: &Snapshot, index: &Index) -> Option<String> {
+pub fn index_sql_for_display(snapshot: &Snapshot, index: &Index) -> Option<String> {
     let engine = snapshot.engine;
     let qualified = display_qualified(snapshot);
     if is_primary_index(index) {
@@ -859,7 +859,7 @@ pub(crate) fn index_sql_for_display(snapshot: &Snapshot, index: &Index) -> Optio
 }
 
 /// 供结构页复制或展示单条外键的约束 SQL。
-pub(crate) fn fk_sql_for_display(snapshot: &Snapshot, key: &ForeignKey) -> Option<String> {
+pub fn fk_sql_for_display(snapshot: &Snapshot, key: &ForeignKey) -> Option<String> {
     let draft = ForeignKeyDraft {
         name: if key.name.is_empty() { format!("fk_{}", snapshot.name) } else { key.name.clone() },
         columns: key.columns.clone(),
@@ -872,7 +872,7 @@ pub(crate) fn fk_sql_for_display(snapshot: &Snapshot, key: &ForeignKey) -> Optio
     add_fk_sql(snapshot, &snapshot.name, &draft).ok()
 }
 
-pub(crate) enum Change<'a> {
+pub enum Change<'a> {
     Add(&'a ColumnDraft),
     Drop(&'a Column),
     Modify { original: &'a Column, draft: &'a ColumnDraft },
@@ -908,7 +908,7 @@ fn diff_columns<'a>(snapshot: &'a Snapshot, drafts: &'a [ColumnDraft]) -> Vec<Ch
 ///
 /// 草稿里没有专有形态（None）表示“这一列不是 ENUM/SET 或不是生成列”，也用于还没带这些字段的旧调用方：
 /// 此时完全按原有规则判断变化，不会给普通列凭空生成 MODIFY。
-pub(crate) fn shape_changed(snapshot: &Snapshot, original: &Column, draft: &ColumnDraft) -> bool {
+pub fn shape_changed(snapshot: &Snapshot, original: &Column, draft: &ColumnDraft) -> bool {
     if let Some(wanted) = draft.enum_set.as_ref() {
         match snapshot.enum_sets.get(&original.name) {
             Some(current) if current.kind == wanted.kind && current.values == wanted.values => {}
@@ -1134,7 +1134,7 @@ fn validate_columns(snapshot: &Snapshot, columns: &[ColumnDraft], create: bool) 
 
 /// 已有自增列移出主键（或本来就不在主键里）时能否保留自增。新建表、新加的列和刚打开自增的列都必须在主键里。
 /// 已经不在主键里的自增列维持现状；把自增列移出主键时，它还得是另一个索引的第一列（有的引擎要求自增列是键的开头）。
-pub(crate) fn auto_keyed_elsewhere(snapshot: &Snapshot, column: &ColumnDraft, create: bool) -> bool {
+pub fn auto_keyed_elsewhere(snapshot: &Snapshot, column: &ColumnDraft, create: bool) -> bool {
     if create {
         return false;
     }
@@ -1529,7 +1529,7 @@ pub(crate) fn primary_key_drafts(drafts: &[ColumnDraft]) -> Vec<&ColumnDraft> {
 }
 
 /// 已有表的主键列名，按主键顺序。读到的主键索引与列上的主键标记一致时按索引的列顺序，否则按字段顺序。
-pub(crate) fn primary_key_names(snapshot: &Snapshot) -> Vec<String> {
+pub fn primary_key_names(snapshot: &Snapshot) -> Vec<String> {
     let flagged: Vec<&str> = snapshot.columns.iter().filter(|column| column.primary).map(|column| column.name.as_str()).collect();
     if let Some(index) = snapshot.indexes.iter().find(|index| is_primary_index(index)) {
         let ordered: Vec<&str> = index.columns.iter().map(|column| column.name.as_str()).collect();
@@ -1541,7 +1541,7 @@ pub(crate) fn primary_key_names(snapshot: &Snapshot) -> Vec<String> {
 }
 
 /// 按快照起稿的草稿填上主键顺序（按 `original` 对应）。
-pub(crate) fn assign_pk_order(snapshot: &Snapshot, drafts: &mut [ColumnDraft]) {
+pub fn assign_pk_order(snapshot: &Snapshot, drafts: &mut [ColumnDraft]) {
     let order = primary_key_names(snapshot);
     for draft in drafts.iter_mut() {
         draft.pk_order = draft
@@ -1555,7 +1555,7 @@ pub(crate) fn assign_pk_order(snapshot: &Snapshot, drafts: &mut [ColumnDraft]) {
 
 /// 改表草稿相对现状的主键变化。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PrimaryKeyChange {
+pub struct PrimaryKeyChange {
     /// 现在的主键列（原列名，按主键顺序）。为空表示表上还没有主键。
     pub before: Vec<String>,
     /// 改完后的主键列（新列名，按主键顺序）。为空表示去掉主键。
@@ -1565,7 +1565,7 @@ pub(crate) struct PrimaryKeyChange {
 }
 
 /// 草稿改变了主键的组成或顺序时给出变化；只是给主键列改名不算。
-pub(crate) fn primary_key_change(snapshot: &Snapshot, drafts: &[ColumnDraft]) -> Option<PrimaryKeyChange> {
+pub fn primary_key_change(snapshot: &Snapshot, drafts: &[ColumnDraft]) -> Option<PrimaryKeyChange> {
     let before = primary_key_names(snapshot);
     let wanted = primary_key_drafts(drafts);
     let same = wanted.len() == before.len() && wanted.iter().zip(&before).all(|(draft, name)| draft.original.as_deref() == Some(name.as_str()));
@@ -1829,7 +1829,7 @@ struct SqlIdent {
 }
 
 /// 视图语句头的记号（方言读自己的修饰时也用它）。
-pub(crate) struct Tok {
+pub struct Tok {
     start: usize,
     end: usize,
     pub(crate) kind: TokKind,
@@ -2193,82 +2193,5 @@ pub(crate) fn finish(engine: Engine, rebuild: bool, target: String, blocked: Vec
         target,
         original: String::new(),
         restore: Vec::new(),
-    }
-}
-
-#[cfg(test)]
-mod literal_quoting_tests {
-    use super::*;
-    use crate::ddl::model::{Column, DefaultSpec, EnumSetDraft, EnumSetKind};
-
-    /// 一张已有 id 列的 MySQL 表；sql_mode 由调用方给出。
-    fn snapshot(sql_mode: &str) -> Snapshot {
-        let mut snapshot = Snapshot::bare(Engine::Mysql, "app", "app", "t");
-        snapshot.server_version = "8.4.13".to_owned();
-        snapshot.sql_mode = sql_mode.to_owned();
-        snapshot.row_count = Some(0);
-        snapshot.columns.push(Column {
-            name: "id".to_owned(),
-            type_name: "bigint".to_owned(),
-            nullable: false,
-            default_sql: None,
-            primary: true,
-            auto: false,
-            generated: false,
-            default_constraint: None,
-        });
-        snapshot
-    }
-
-    fn drafts(value: &str) -> Vec<ColumnDraft> {
-        vec![
-            ColumnDraft {
-                original: Some("id".to_owned()),
-                name: "id".to_owned(),
-                type_name: "bigint".to_owned(),
-                nullable: false,
-                default: DefaultSpec::None,
-                comment: String::new(),
-                primary: true,
-                auto: false,
-                dropped: false,
-                ..ColumnDraft::default()
-            },
-            ColumnDraft {
-                original: None,
-                name: "note".to_owned(),
-                type_name: "enum".to_owned(),
-                nullable: true,
-                default: DefaultSpec::None,
-                comment: String::new(),
-                primary: false,
-                auto: false,
-                dropped: false,
-                enum_set: Some(EnumSetDraft { kind: EnumSetKind::Enum, values: vec![value.to_owned()] }),
-                ..ColumnDraft::default()
-            },
-        ]
-    }
-
-    /// 新增字段与修改字段一样按会话的转义方式写 ENUM/SET 候选值：
-    /// NO_BACKSLASH_ESCAPES 会话下反斜杠不是转义符，不能再翻倍。
-    #[test]
-    fn added_enum_column_follows_the_session_backslash_mode() {
-        let one = char::from(92);
-        let value = format!("a{one}b");
-        let action = Action::AlterColumns { table: "t".to_owned(), columns: drafts(&value) };
-        // MySQL 家族的标识符不额外加引号：语句里就是裸列名。
-        let prefix = "ALTER TABLE app.t ADD COLUMN note enum(";
-
-        let unescaped = plan(&snapshot("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"), &action);
-        assert!(unescaped.blocked.is_empty(), "{:?}", unescaped.blocked);
-        let added = unescaped.steps.iter().find(|step| step.label.contains("note")).expect("add column step");
-        // 反斜杠原样写出：一个反斜杠，不是两个。
-        assert_eq!(added.sql, format!("{prefix}'a{one}b');"), "{:?}", unescaped.steps);
-
-        // 默认 sql_mode（反斜杠是转义符）下同一个值要翻倍。
-        let plain = plan(&snapshot(""), &action);
-        let added = plain.steps.iter().find(|step| step.label.contains("note")).expect("add column step");
-        assert_eq!(added.sql, format!("{prefix}'a{one}{one}b');"));
     }
 }

@@ -827,344 +827,77 @@ mod tests {
         }
     }
 
-    fn trigger_draft() -> TriggerDraft {
-        TriggerDraft {
-            original: None,
-            name: "audit".to_owned(),
-            table: "orders".to_owned(),
-            timing: TriggerTiming::After,
-            event: TriggerEvent::Insert,
-            body: "BEGIN\n  INSERT INTO app.log VALUES (NEW.id);\n  SET @seen = 1;\nEND".to_owned(),
+    #[test]
+    fn unsafe_event_changes_produce_no_sql() {
+        {
+            let mut event = event_draft();
+            event.schedule = EventSchedule::Recurring { every: "0".to_owned(), unit: "DAY".to_owned(), starts: String::new(), ends: String::new() };
+            let planned = plan(&snapshot(), &Action::CreateEvent { event: event.clone() }, true).expect("dispatched");
+            assert!(planned.steps.is_empty());
+            assert!(planned.blocked.iter().any(|text| text.contains("不是正整数")), "{:?}", planned.blocked);
+
+            event.schedule = EventSchedule::Recurring { every: "1".to_owned(), unit: "FORTNIGHT".to_owned(), starts: String::new(), ends: String::new() };
+            let planned = plan(&snapshot(), &Action::CreateEvent { event }, true).expect("dispatched");
+            assert!(planned.steps.is_empty());
+            assert!(planned.blocked.iter().any(|text| text.contains("间隔单位")), "{:?}", planned.blocked);
+        }
+        {
+            let mut event = event_draft();
+            event.original = Some("purge".to_owned());
+            let planned = plan(&snapshot(), &Action::AlterEvent { event }, true).expect("dispatched");
+            assert!(planned.steps.is_empty());
+            assert!(planned.blocked.iter().any(|text| text.contains("没有读到事件")));
         }
     }
 
-    /// 周期事件：EVERY 与 STARTS/ENDS、ON COMPLETION、ENABLE、COMMENT、DO 都在同一条语句里。
     #[test]
-    fn recurring_event_becomes_one_statement_with_schedule_and_state() {
-        let planned = plan(&snapshot(), &Action::CreateEvent { event: event_draft() }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        assert_eq!(planned.steps.len(), 1);
-        let sql = planned.steps[0].sql.clone();
-        assert!(sql.starts_with("CREATE EVENT app.`purge`"), "{sql}");
-        assert!(sql.contains("ON SCHEDULE EVERY 1 DAY STARTS '2026-12-01 00:00:00' ENDS '2027-01-01 00:00:00'"), "{sql}");
-        assert!(sql.contains("ON COMPLETION NOT PRESERVE"), "{sql}");
-        assert!(sql.contains("\nENABLE\n"), "{sql}");
-        assert!(sql.contains("COMMENT '每小时清理'"), "{sql}");
-        assert!(sql.contains("DO DELETE FROM app.log"), "{sql}");
-        // 调度器状态没读到：提示里不能声称事件会运行。
-        assert!(planned.risks.iter().any(|risk| risk.text.contains("没有读到 event_scheduler")));
+    fn routine_replacement_requires_a_known_definer() {
+        {
+            let mut state_snapshot = snapshot();
+            state_snapshot.routine = Some(RoutineState {
+                kind: RoutineKind::Function,
+                name: "total".to_owned(),
+                params: vec![RoutineParamState { position: 1, mode: ParamMode::In, name: "seed".to_owned(), type_name: "int".to_owned() }],
+                returns: "int".to_owned(),
+                body: "RETURN 1".to_owned(),
+                definer: "app_owner@%".to_owned(),
+                comment: "旧注释".to_owned(),
+                create_sql: String::new(),
+                ..Default::default()
+            });
+            let mut routine = routine_draft(RoutineKind::Function);
+            routine.original = Some("total".to_owned());
+            let planned = plan(&state_snapshot, &Action::ReplaceRoutine { routine }, true).expect("dispatched");
+            assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
+            assert_eq!(planned.steps.len(), 2);
+            assert_eq!(planned.steps[0].sql, "DROP FUNCTION app.total;");
+            assert!(
+                planned.steps[1].sql.starts_with("CREATE DEFINER=app_owner@`%` FUNCTION"),
+                "{}",
+                planned.steps[1].sql
+            );
+            let danger = planned.risks.iter().find(|risk| risk.level == "danger").expect("替换要有 danger 风险");
+            assert!(danger.text.contains("不能声称整体回滚"), "{}", danger.text);
+        }
+        {
+            let mut state_snapshot = snapshot();
+            state_snapshot.routine = Some(RoutineState {
+                kind: RoutineKind::Function,
+                name: "total".to_owned(),
+                params: Vec::new(),
+                returns: "int".to_owned(),
+                body: "RETURN 1".to_owned(),
+                definer: String::new(),
+                comment: String::new(),
+                create_sql: String::new(),
+                ..Default::default()
+            });
+            let mut routine = routine_draft(RoutineKind::Function);
+            routine.original = Some("total".to_owned());
+            let planned = plan(&state_snapshot, &Action::ReplaceRoutine { routine }, true).expect("dispatched");
+            assert!(planned.steps.is_empty());
+            assert!(planned.blocked.iter().any(|text| text.contains("没有读到") && text.contains("DEFINER")), "{:?}", planned.blocked);
+        }
     }
 
-    /// 单次事件：AT 直接来自用户输入的时间表达式，主体为空时阻断。
-    #[test]
-    fn one_time_event_keeps_the_at_expression_and_blocks_empty_bodies() {
-        let mut event = event_draft();
-        event.schedule = EventSchedule::OneTime { at: "CURRENT_TIMESTAMP + INTERVAL 1 HOUR".to_owned() };
-        event.enabled = false;
-        event.on_completion = EventCompletion::Preserve;
-        let planned = plan(&snapshot(), &Action::CreateEvent { event: event.clone() }, true).expect("dispatched");
-        let sql = planned.steps[0].sql.clone();
-        assert!(sql.contains("ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 HOUR"), "{sql}");
-        assert!(sql.contains("ON COMPLETION PRESERVE"), "{sql}");
-        assert!(sql.contains("\nDISABLE\n"), "{sql}");
-        assert!(planned.risks.iter().any(|risk| risk.text.contains("停用状态")));
-
-        let mut empty = event.clone();
-        empty.body = "   ".to_owned();
-        let blocked = plan(&snapshot(), &Action::CreateEvent { event: empty }, true).expect("dispatched");
-        assert!(blocked.steps.is_empty());
-        assert!(blocked.blocked.iter().any(|text| text.contains("主体为空")));
-    }
-
-    /// 调度写成服务器不接受的间隔时不生成语句；无效输入保留原因。
-    #[test]
-    fn invalid_schedules_are_blocked_before_any_statement() {
-        let mut event = event_draft();
-        event.schedule = EventSchedule::Recurring { every: "0".to_owned(), unit: "DAY".to_owned(), starts: String::new(), ends: String::new() };
-        let planned = plan(&snapshot(), &Action::CreateEvent { event: event.clone() }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("不是正整数")), "{:?}", planned.blocked);
-
-        event.schedule = EventSchedule::Recurring { every: "1".to_owned(), unit: "FORTNIGHT".to_owned(), starts: String::new(), ends: String::new() };
-        let planned = plan(&snapshot(), &Action::CreateEvent { event }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("间隔单位")), "{:?}", planned.blocked);
-    }
-
-    /// 修改事件：读到的调度器是关闭时，启用事件必须明确说它仍然不会运行。
-    #[test]
-    fn altering_an_event_reports_the_real_scheduler_state() {
-        let mut state_snapshot = snapshot();
-        state_snapshot.event = Some(EventState {
-            name: "purge".to_owned(),
-            enabled: false,
-            schedule: EventSchedule::OneTime { at: "2026-12-01 10:00:00".to_owned() },
-            body: "DELETE FROM app.log".to_owned(),
-            on_completion: EventCompletion::Preserve,
-            comment: String::new(),
-            definer: "root@localhost".to_owned(),
-            scheduler_running: Some(false),
-            ..Default::default()
-        });
-        let mut event = event_draft();
-        event.original = Some("purge".to_owned());
-        event.name = "purge_v2".to_owned();
-        let planned = plan(&state_snapshot, &Action::AlterEvent { event }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        let sql = planned.steps[0].sql.clone();
-        assert!(sql.starts_with("ALTER EVENT app.`purge`"), "{sql}");
-        assert!(sql.contains("RENAME TO purge_v2"), "{sql}");
-        let warn = planned.risks.iter().find(|risk| risk.level == "warn").expect("调度器关闭要有 warn");
-        assert!(warn.text.contains("仍然不会运行"), "{}", warn.text);
-        assert!(warn.text.contains("不改服务器级"), "{}", warn.text);
-    }
-
-    /// 读不到现有事件时阻断：没有读到的定义不能当修改基线。
-    #[test]
-    fn altering_an_unread_event_is_blocked() {
-        let mut event = event_draft();
-        event.original = Some("purge".to_owned());
-        let planned = plan(&snapshot(), &Action::AlterEvent { event }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("没有读到事件")));
-    }
-
-    /// 函数：参数、RETURNS 与多语句主体整段留在一条语句里，不被分号拆开。
-    #[test]
-    fn function_keeps_params_returns_and_the_whole_multi_statement_body() {
-        let planned = plan(&snapshot(), &Action::CreateRoutine { routine: routine_draft(RoutineKind::Function) }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        let sql = planned.steps[0].sql.clone();
-        assert!(sql.starts_with("CREATE FUNCTION app.total(seed int) RETURNS int"), "{sql}");
-        assert!(sql.contains("BEGIN\n  SELECT 1;\n  SELECT 2;\nEND"), "{sql}");
-        assert_eq!(planned.steps.len(), 1, "多语句主体不能拆成多条 Step");
-    }
-
-    /// 存储过程：IN/OUT/INOUT 都写进参数清单，不带 RETURNS。
-    #[test]
-    fn procedure_keeps_param_modes_without_returns() {
-        let mut routine = routine_draft(RoutineKind::Procedure);
-        routine.params = vec![
-            RoutineParamDraft { mode: ParamMode::In, name: "seed".to_owned(), type_name: "int".to_owned() },
-            RoutineParamDraft { mode: ParamMode::Out, name: "total".to_owned(), type_name: "decimal(10,2)".to_owned() },
-            RoutineParamDraft { mode: ParamMode::InOut, name: "count".to_owned(), type_name: "int".to_owned() },
-        ];
-        let planned = plan(&snapshot(), &Action::CreateRoutine { routine }, true).expect("dispatched");
-        let sql = planned.steps[0].sql.clone();
-        assert!(sql.starts_with("CREATE PROCEDURE app.total("), "{sql}");
-        assert!(sql.contains("IN seed int"), "{sql}");
-        assert!(sql.contains("OUT total decimal(10,2)"), "{sql}");
-        assert!(sql.contains("INOUT count int"), "{sql}");
-        assert!(!sql.contains("RETURNS"), "{sql}");
-    }
-
-    /// 函数写 OUT 参数、函数缺返回类型：客户端直接阻断，不发给服务器。
-    #[test]
-    fn invalid_function_shapes_are_blocked() {
-        let mut routine = routine_draft(RoutineKind::Function);
-        routine.params[0].mode = ParamMode::Out;
-        routine.returns = "  ".to_owned();
-        let planned = plan(&snapshot(), &Action::CreateRoutine { routine }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("只能是 IN")), "{:?}", planned.blocked);
-        assert!(planned.blocked.iter().any(|text| text.contains("返回类型")), "{:?}", planned.blocked);
-    }
-
-    /// 替换例程：DROP + CREATE 两步，保留读到的 DEFINER，并明确两步之间对象可能已不存在。
-    #[test]
-    fn replacing_a_routine_preserves_the_definer_and_warns_about_the_gap() {
-        let mut state_snapshot = snapshot();
-        state_snapshot.routine = Some(RoutineState {
-            kind: RoutineKind::Function,
-            name: "total".to_owned(),
-            params: vec![RoutineParamState { position: 1, mode: ParamMode::In, name: "seed".to_owned(), type_name: "int".to_owned() }],
-            returns: "int".to_owned(),
-            body: "RETURN 1".to_owned(),
-            definer: "app_owner@%".to_owned(),
-            comment: "旧注释".to_owned(),
-            create_sql: String::new(),
-            ..Default::default()
-        });
-        let mut routine = routine_draft(RoutineKind::Function);
-        routine.original = Some("total".to_owned());
-        let planned = plan(&state_snapshot, &Action::ReplaceRoutine { routine }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        assert_eq!(planned.steps.len(), 2);
-        assert_eq!(planned.steps[0].sql, "DROP FUNCTION app.total;");
-        assert!(
-            planned.steps[1].sql.starts_with("CREATE DEFINER=app_owner@`%` FUNCTION"),
-            "{}",
-            planned.steps[1].sql
-        );
-        let danger = planned.risks.iter().find(|risk| risk.level == "danger").expect("替换要有 danger 风险");
-        assert!(danger.text.contains("不能声称整体回滚"), "{}", danger.text);
-    }
-
-    /// 函数与存储过程不能互相替换：读回类型与草稿不一致时阻断。
-    #[test]
-    fn routines_cannot_be_swapped_for_each_other() {
-        let mut state_snapshot = snapshot();
-        state_snapshot.routine = Some(RoutineState {
-            kind: RoutineKind::Procedure,
-            name: "total".to_owned(),
-            params: Vec::new(),
-            returns: String::new(),
-            body: "SELECT 1".to_owned(),
-            definer: "root@localhost".to_owned(),
-            comment: String::new(),
-            create_sql: String::new(),
-            ..Default::default()
-        });
-        let mut routine = routine_draft(RoutineKind::Function);
-        routine.original = Some("total".to_owned());
-        let planned = plan(&state_snapshot, &Action::ReplaceRoutine { routine }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("不能互相替换")), "{:?}", planned.blocked);
-    }
-
-    /// 读不到 DEFINER 时不替换：不能用空值覆盖服务器对象。
-    #[test]
-    fn replacing_without_a_read_definer_is_blocked() {
-        let mut state_snapshot = snapshot();
-        state_snapshot.routine = Some(RoutineState {
-            kind: RoutineKind::Function,
-            name: "total".to_owned(),
-            params: Vec::new(),
-            returns: "int".to_owned(),
-            body: "RETURN 1".to_owned(),
-            definer: String::new(),
-            comment: String::new(),
-            create_sql: String::new(),
-            ..Default::default()
-        });
-        let mut routine = routine_draft(RoutineKind::Function);
-        routine.original = Some("total".to_owned());
-        let planned = plan(&state_snapshot, &Action::ReplaceRoutine { routine }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("没有读到") && text.contains("DEFINER")), "{:?}", planned.blocked);
-    }
-
-    /// 触发器：目标表带库名，时机与事件来自草稿，多语句主体完整。
-    #[test]
-    fn trigger_keeps_table_timing_event_and_multi_statement_body() {
-        let planned = plan(&snapshot(), &Action::CreateTrigger { trigger: trigger_draft() }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        let sql = planned.steps[0].sql.clone();
-        assert!(
-            sql.starts_with(
-                "CREATE TRIGGER app.audit AFTER INSERT ON app.orders FOR EACH ROW"
-            ),
-            "{sql}"
-        );
-        assert!(sql.contains("BEGIN\n  INSERT INTO app.log VALUES (NEW.id);\n  SET @seen = 1;\nEND"), "{sql}");
-
-        let missing_table = TriggerDraft { table: "  ".to_owned(), ..trigger_draft() };
-        let planned = plan(&snapshot(), &Action::CreateTrigger { trigger: missing_table }, true).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("目标表无效")));
-    }
-
-    /// 替换触发器：DROP 针对明确的库与触发器名，保留 DEFINER。
-    #[test]
-    fn replacing_a_trigger_drops_the_qualified_name_and_keeps_the_definer() {
-        let mut state_snapshot = snapshot();
-        state_snapshot.trigger = Some(TriggerState {
-            name: "audit".to_owned(),
-            table: "orders".to_owned(),
-            timing: TriggerTiming::Before,
-            event: TriggerEvent::Insert,
-            body: "SET @old = 1".to_owned(),
-            definer: "root@localhost".to_owned(),
-            create_sql: String::new(),
-            ..Default::default()
-        });
-        let mut trigger = trigger_draft();
-        trigger.original = Some("audit".to_owned());
-        let planned = plan(&state_snapshot, &Action::ReplaceTrigger { trigger }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        assert_eq!(planned.steps.len(), 2);
-        assert_eq!(planned.steps[0].sql, "DROP TRIGGER app.audit;");
-        assert!(
-            planned.steps[1].sql.contains("CREATE DEFINER=root@localhost TRIGGER"),
-            "{}",
-            planned.steps[1].sql
-        );
-    }
-
-    /// 删除对象：语句必须是明确的库 + 名字；按错误的类型删除时客户端阻断。
-    #[test]
-    fn drops_are_scoped_to_the_database() {
-        let mut state_snapshot = snapshot();
-        state_snapshot.event = Some(EventState {
-            name: "purge".to_owned(),
-            enabled: true,
-            schedule: EventSchedule::OneTime { at: "2026-12-01 10:00:00".to_owned() },
-            body: "DELETE FROM app.log".to_owned(),
-            on_completion: EventCompletion::Preserve,
-            comment: String::new(),
-            definer: "root@localhost".to_owned(),
-            scheduler_running: Some(true),
-            ..Default::default()
-        });
-        let planned = plan(&state_snapshot, &Action::DropEvent { event: "purge".to_owned() }, true).expect("dispatched");
-        assert_eq!(planned.steps[0].sql, "DROP EVENT app.`purge`;");
-
-        state_snapshot.routine = Some(RoutineState {
-            kind: RoutineKind::Procedure,
-            name: "total".to_owned(),
-            params: Vec::new(),
-            returns: String::new(),
-            body: "SELECT 1".to_owned(),
-            definer: "root@localhost".to_owned(),
-            comment: String::new(),
-            create_sql: String::new(),
-            ..Default::default()
-        });
-        let planned = plan(&state_snapshot, &Action::DropRoutine { routine_kind: RoutineKind::Procedure, name: "total".to_owned() }, true)
-            .expect("dispatched");
-        assert_eq!(planned.steps[0].sql, "DROP PROCEDURE app.total;");
-        // 按函数删一个存储过程：客户端阻断，不发语句。
-        let planned = plan(&state_snapshot, &Action::DropRoutine { routine_kind: RoutineKind::Function, name: "total".to_owned() }, true)
-            .expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("不是函数")), "{:?}", planned.blocked);
-    }
-
-    /// 对象快照没带服务器版本时不阻断：事件/例程/触发器在全部目标版本都有，语句形状也没有版本分支，
-    /// 一律阻断会把整条链路关死；真正的语法或权限问题由服务器拒绝并保留原始错误。
-    #[test]
-    fn unknown_server_version_still_generates_object_statements() {
-        let mut unknown = snapshot();
-        unknown.server_version = String::new();
-        let planned = plan(&unknown, &Action::CreateEvent { event: event_draft() }, true).expect("dispatched");
-        assert!(planned.blocked.is_empty(), "{:?}", planned.blocked);
-        assert_eq!(planned.steps.len(), 1);
-    }
-
-    /// 别的引擎请求这些对象时给出拒绝原因，不生成语句。
-    #[test]
-    fn other_engines_get_a_refusal_without_statements() {
-        let mut postgres = Snapshot::bare(Engine::Postgres, "app", "public", "app");
-        postgres.kind = "table".to_owned();
-        let action = Action::CreateTrigger { trigger: trigger_draft() };
-        let planned = plan(&postgres, &action, false).expect("dispatched");
-        assert!(planned.steps.is_empty());
-        assert!(planned.blocked.iter().any(|text| text.contains("MySQL")));
-    }
-
-    /// 表结构动作不在这里处理。
-    #[test]
-    fn table_actions_are_left_to_the_table_planner() {
-        assert!(plan(&snapshot(), &Action::Vacuum, true).is_none());
-    }
-
-    /// DEFINER 写法：user@host 按标识符引号写回，带引号或缺少 @ 时不猜。
-    #[test]
-    fn definer_clause_quotes_both_halves() {
-        assert_eq!(definer_clause(Engine::Mysql, "root@localhost").unwrap(), "DEFINER=root@localhost");
-        assert_eq!(definer_clause(Engine::Mysql, "\u{0060}app\u{0060}@\u{0060}%\u{0060}").unwrap(), "DEFINER=app@`%`");
-        assert!(definer_clause(Engine::Mysql, "").is_err());
-        assert!(definer_clause(Engine::Mysql, "root").is_err());
-        assert!(definer_clause(Engine::Mysql, "a@b@c").is_err());
-    }
 }

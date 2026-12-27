@@ -512,17 +512,13 @@ impl Workbench {
         let shown: Vec<usize> = (0..cols.len()).filter(|index| state.rows.is_empty() || cols[*index].has_data(&state.rows)).collect();
         let total_width: f32 = shown.iter().map(|index| cols[*index].width()).sum();
         let width = self.model.layout().content_width as f32;
-        let narrow_header = width < 620.;
         let filter_w = if width < 820. { 160. } else { 240. };
         let filter = self.input_for(DraftField::OverviewFilter, &self.model.text("catalog.overview.filter"), false, window, cx);
-        let mut header = kit::PageHeader::new("overview-header", path)
+        let header = kit::PageHeader::new("overview-header", path)
             .width(width)
             .subtitle(format!("{} · {count_text}{size_text}", self.model.text(heading_key)))
             .action(div().w(px(filter_w)).child(filter.prefix(kit::input_prefix(IconName::Search, kit::IconSize::INLINE, p.text_muted)).cleanable(true)))
             .action(kit::icon_button("overview-refresh", IconName::RefreshCw, self.t("catalog.overview.refresh"), act("overview-refresh", cx)).small());
-        if !narrow_header {
-            header = header.leading(kit::engine_badge(target.engine.as_str(), kit::HitArea::CONTROL));
-        }
         let missing_banner = state.missing.as_ref().map(|reason| {
             let text = format!("{}：{}", self.model.text("catalog.overview.statsMissing"), self.model.text(reason));
             div()
@@ -699,8 +695,6 @@ impl Workbench {
             .px(px(pad))
             .flex()
             .items_center()
-            .border_b_1()
-            .border_color(p.line_soft)
             .when(selected, |this| this.bg(p.selection))
             .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
             .text_size(px(TypeScale::SM));

@@ -389,27 +389,3 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     }
     index
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_and_key_completion_rank_prefixes_and_context() {
-        let keys = vec!["user:1001".to_owned(), "user:1002".to_owned(), "order:9".to_owned()];
-        let (start, end, cmds) = complete_command_line("hge", 3, &keys, Locale::ZhCn);
-        assert_eq!((start, end), (0, 3));
-        assert!(cmds.iter().any(|c| c.label == "HGET"));
-        assert!(cmds.iter().any(|c| c.label == "HGETALL"));
-
-        let (kstart, kend, key_items) = complete_command_line("HGETALL us", 10, &keys, Locale::ZhCn);
-        assert_eq!((kstart, kend), (8, 10));
-        assert_eq!(key_items.len(), 2);
-        assert_eq!(key_items[0].label, "user:1001");
-        assert_eq!(key_items[0].kind, "key");
-
-        let (_, _, dbs) = complete_command_line("SELECT 1", 8, &keys, Locale::En);
-        assert!(dbs.iter().any(|d| d.insert == "1" && d.kind == "database"));
-        assert!(dbs.iter().any(|d| d.insert == "15"));
-    }
-}

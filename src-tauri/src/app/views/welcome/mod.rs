@@ -48,33 +48,3 @@ impl WelcomePage {
         plan_from_saved(item, known)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn welcome_reopen_does_not_execute() {
-        let page = WelcomePage { has_connections: true, work_tab: WelcomeWorkTab::Recent };
-        let entry = HistoryEntry {
-            id: "1".into(),
-            sql: "select '你好'".into(),
-            connection_id: "c".into(),
-            connection_name: "本地".into(),
-            database_name: "main".into(),
-            engine: "sqlite".into(),
-            started_at: "2026-11-07T00:00:00Z".into(),
-            finished_at: None,
-            status: "ok".into(),
-            elapsed_ms: None,
-            summary: String::new(),
-        };
-        let mut known = std::collections::BTreeSet::new();
-        known.insert("c".into());
-        let plan = page.open_recent(&entry, &known);
-        assert!(!plan.execute);
-        assert_eq!(plan.sql, "select '你好'");
-        assert_eq!(page.effective_work_tab(false, true), WelcomeWorkTab::Saved);
-        assert_eq!(page.effective_work_tab(true, false), WelcomeWorkTab::Recent);
-    }
-}

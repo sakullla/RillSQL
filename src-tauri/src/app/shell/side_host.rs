@@ -593,11 +593,6 @@ impl Workbench {
         self.closed_reports.clear();
     }
 
-    #[cfg(test)]
-    pub(super) fn holds_pane(&self, pane: EntityId) -> bool {
-        self.tool_panes().iter().any(|held| held.id() == pane)
-    }
-
     /// 某个标签的页面。
     pub(super) fn tool_tab(&self, id: &str) -> Option<&ToolPane> {
         self.tool_tabs.get(id).map(|tab| &tab.pane)

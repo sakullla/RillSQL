@@ -295,22 +295,6 @@ impl Snapshot {
 
 #[cfg(test)]
 impl Snapshot {
-    pub(crate) fn sample_index_failure() -> Self {
-        let mut snapshot = Self::bare(Engine::Postgres, "app", "public", "orders");
-        snapshot.columns.push(Column {
-            name: "note".to_owned(),
-            type_name: "text".to_owned(),
-            nullable: true,
-            default_sql: None,
-            primary: false,
-            auto: false,
-            generated: false,
-            default_constraint: None,
-        });
-        snapshot.index_error = Some("permission denied".to_owned());
-        snapshot.foreign_key_error = Some("fk denied".to_owned());
-        snapshot
-    }
 }
 
 /// 列默认值的四种状态（ADR-7）。无默认值不写 DEFAULT；NULL 写 `DEFAULT NULL`；字面量由方言按列类型

@@ -6,23 +6,23 @@
 //! 键空间浏览一律走 SCAN 游标（禁 KEYS）；写删类操作由前端确认后携带 confirmed 标记执行。
 //! 会话经 `Session::as_redis()` 专属接口取得。
 
-pub(crate) mod batch;
+pub mod batch;
 pub(crate) mod catalog;
-pub(crate) mod cluster;
+pub mod cluster;
 pub mod commands;
-pub(crate) mod complete;
-pub(crate) mod connect;
-pub(crate) mod conn;
+pub mod complete;
+pub mod connect;
+pub mod conn;
 pub(crate) mod console;
-pub(crate) mod diag;
+pub mod diag;
 mod english;
-pub(crate) mod exec;
-#[cfg(test)]
-pub(crate) mod fake;
-pub(crate) mod keys;
-pub(crate) mod keyspace;
-pub(crate) mod scan;
-pub(crate) mod transactions;
+pub mod exec;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
+pub mod keys;
+pub mod keyspace;
+pub mod scan;
+pub mod transactions;
 
 use crate::adapters::{Capabilities, CatalogDialect, Connector, EngineAdapter, EngineMeta, FieldHint, FormField, UrlScheme, Workbench};
 use crate::connections::model::{Engine, SavedConnection, TlsMode};

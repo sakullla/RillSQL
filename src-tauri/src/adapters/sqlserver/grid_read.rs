@@ -135,7 +135,7 @@ fn tds_row_cells(row: &tiberius::Row, width: usize) -> Result<Vec<Cell>, String>
     Ok((0..width).map(|index| tds_cell(row, index)).collect())
 }
 
-pub(crate) async fn sqlserver_rows(client: &TdsHandle, sql: &str) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
+pub async fn sqlserver_rows(client: &TdsHandle, sql: &str) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
     let mut locked = client.lock().await;
     let mut stream = locked.simple_query(sql).await.map_err(db_err)?;
     let mut names: Vec<String> = Vec::new();
@@ -328,20 +328,4 @@ pub(crate) fn column_traits(type_name: &str, identity: bool, computed: bool, def
         })
         .map(str::to_owned);
     (false, default)
-}
-
-#[cfg(test)]
-mod column_trait_tests {
-    use super::column_traits;
-
-    #[test]
-    fn describe_keeps_default_constraints_and_marks_computed_columns() {
-        assert_eq!(column_traits("datetime2", false, false, Some("(getdate())")), (false, Some("(getdate())".to_owned())));
-        assert_eq!(column_traits("int", false, false, Some("((0))")), (false, Some("((0))".to_owned())));
-        assert_eq!(column_traits("nvarchar", false, false, Some("(NULL)")), (false, None));
-        assert_eq!(column_traits("int", true, false, None), (false, None));
-        assert_eq!(column_traits("int", false, true, None), (true, None));
-        assert_eq!(column_traits("rowversion", false, false, None), (true, None));
-        assert_eq!(column_traits("nvarchar", false, false, None), (false, None));
-    }
 }

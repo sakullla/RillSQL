@@ -183,17 +183,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_receipt_belongs_to_the_run_that_started_it() {
-        let mut runs = Runs::default();
-        let (first, _) = runs.begin("tab-1#1", "west / main".into(), vec!["a".into()]);
-        assert_eq!(runs.block(), Some("writes.running"));
-        assert!(runs.settle(first + 1).is_none());
-        assert_eq!(runs.settle(first).map(|run| run.statements), Some(vec!["a".to_owned()]));
-        assert!(runs.settle(first).is_none(), "同一份回执只落一次");
-        assert_eq!(runs.block(), None);
-    }
-
-    #[test]
     fn an_unknown_outcome_blocks_until_it_is_checked() {
         let mut runs = Runs::default();
         let (id, _) = runs.begin("tab-1#1", "west / main".into(), vec!["a".into()]);

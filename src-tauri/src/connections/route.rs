@@ -154,11 +154,3 @@ pub fn on_tls_failure(_plan_mode: TlsMode) -> Retry {
         reason: "不会改用 localhost，也不会关闭主机名验证或退回明文后重试",
     }
 }
-
-#[cfg(test)]
-pub fn channel_target(route: &Route) -> Option<(String, u16)> {
-    Some((
-        route.channel_target_host.clone()?,
-        route.channel_target_port?,
-    ))
-}

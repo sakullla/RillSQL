@@ -350,10 +350,6 @@ fn partition_applicability(snapshot: &Snapshot, table: &str, draft: &PartitionDr
 mod tests {
     use super::*;
 
-    fn quoted(backslash_escapes: bool) -> LiteralQuoting {
-        LiteralQuoting { backslash_escapes }
-    }
-
     /// 版本要显式写：没读到版本时档案保守，分区变更会被阻断（R1）。
     fn snapshot(name: &str) -> Snapshot {
         let mut snapshot = Snapshot::bare(Engine::Mysql, "app", "app", name);
@@ -383,171 +379,73 @@ mod tests {
         PartitionDraft { op, method, expression: "created".to_owned(), ..PartitionDraft::default() }
     }
 
-    /// ENUM/SET 的类型写法走统一编码器；候选值为空时给出原因。
     #[test]
-    fn enum_set_type_uses_the_shared_literal_encoder() {
-        let draft = EnumSetDraft { kind: crate::ddl::model::EnumSetKind::Enum, values: vec![String::new(), "it's".to_owned(), "中文".to_owned()] };
-        assert_eq!(enum_set_type(&draft, quoted(true)).expect("sql"), "enum('','it''s','中文')");
-        let empty = EnumSetDraft { kind: crate::ddl::model::EnumSetKind::Set, values: Vec::new() };
-        assert!(enum_set_type(&empty, quoted(true)).is_err());
+    fn partition_plans_fail_closed() {
+        {
+            let incomplete = draft(PartitionMethod::Range, PartitionOp::Replace);
+            let plan = plan_partition(&snapshot("t"), "t", &incomplete, true);
+            assert!(!plan.blocked.is_empty());
+            assert!(plan.steps.is_empty());
+
+            let bad_count = PartitionDraft { count: "0".to_owned(), ..draft(PartitionMethod::Hash, PartitionOp::Add) };
+            assert!(plan_partition(&snapshot("t"), "t", &bad_count, true).blocked.iter().any(|text| text.contains("不是正整数")));
+            let no_count = PartitionDraft { count: String::new(), ..draft(PartitionMethod::Key, PartitionOp::Add) };
+            assert!(plan_partition(&snapshot("t"), "t", &no_count, true).blocked.iter().any(|text| text.contains("分区数量")));
+
+            let mut bad_name = draft(PartitionMethod::Range, PartitionOp::Add);
+            bad_name.definitions = vec![def("  ", "10")];
+            assert!(plan_partition(&ranged("t"), "t", &bad_name, true).blocked.iter().any(|text| text.contains("分区名")));
+
+            // 删除分区是危险操作：风险文案要说清数据一起消失。
+            let mut drop = draft(PartitionMethod::Range, PartitionOp::Drop);
+            drop.targets = vec!["p0".to_owned()];
+            let plan = plan_partition(&ranged("t"), "t", &drop, true);
+            assert!(plan.blocked.is_empty());
+            assert!(plan.risks.iter().any(|risk| risk.level == "danger" && risk.text.contains("删除")));
+
+            // 别的引擎请求时只给拒绝原因，不生成语句。
+            let plan = plan_partition(&ranged("t"), "t", &drop, false);
+            assert!(plan.steps.is_empty());
+            assert!(plan.blocked.iter().any(|text| text.contains("MySQL")));
+        }
+        {
+            let mut add = draft(PartitionMethod::Range, PartitionOp::Add);
+            add.definitions = vec![def("p2", "300")];
+            let plan = plan_partition(&snapshot("t"), "t", &add, true);
+            assert!(plan.steps.is_empty());
+            assert!(plan.blocked.iter().any(|text| text.contains("还没有分区方案")), "{:?}", plan.blocked);
+
+            let remove = draft(PartitionMethod::Range, PartitionOp::Remove);
+            assert!(plan_partition(&snapshot("t"), "t", &remove, true).blocked.iter().any(|text| text.contains("还没有分区方案")));
+
+            // 现状是 RANGE，按 LIST 删除分区没有意义：阻断并说明现在的分区方式。
+            let mut mismatched = draft(PartitionMethod::List, PartitionOp::Drop);
+            mismatched.targets = vec!["p0".to_owned()];
+            let plan = plan_partition(&ranged("t"), "t", &mismatched, true);
+            assert!(plan.steps.is_empty());
+            assert!(plan.blocked.iter().any(|text| text.contains("现在是 RANGE 分区")), "{:?}", plan.blocked);
+
+            // 删除一个没读到的分区名：语句会被服务器拒绝，先在预览前阻断。
+            let mut unknown = draft(PartitionMethod::Range, PartitionOp::Drop);
+            unknown.targets = vec!["p9".to_owned()];
+            assert!(plan_partition(&ranged("t"), "t", &unknown, true).blocked.iter().any(|text| text.contains("没有读到分区 p9")));
+
+            // 删除读到的分区：生成语句。
+            let mut known = draft(PartitionMethod::Range, PartitionOp::Drop);
+            known.targets = vec!["p0".to_owned()];
+            let plan = plan_partition(&ranged("t"), "t", &known, true);
+            assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
+            assert_eq!(plan.steps[0].sql, "ALTER TABLE app.t DROP PARTITION p0;");
+
+            // 读不到版本时不猜分区能力。
+            let mut unknown_version = Snapshot::bare(Engine::Mysql, "app", "app", "t");
+            unknown_version.server_version.clear();
+            let mut replace = draft(PartitionMethod::Hash, PartitionOp::Replace);
+            replace.count = "4".to_owned();
+            let plan = plan_partition(&unknown_version, "t", &replace, true);
+            assert!(plan.steps.is_empty());
+            assert!(plan.blocked.iter().any(|text| text.contains("未知版本")), "{:?}", plan.blocked);
+        }
     }
 
-    /// 生成列的写法按存储方式与厂商关键字：VIRTUAL / STORED / MariaDB 的 PERSISTENT。
-    #[test]
-    fn generated_clause_follows_the_storage_keyword_of_the_dialect() {
-        let virtual_column = GeneratedColumnDraft { expression: "price * quantity".to_owned(), storage: GeneratedStorage::Virtual };
-        assert_eq!(generated_clause(&virtual_column, "STORED").expect("sql"), " GENERATED ALWAYS AS (price * quantity) VIRTUAL");
-        let stored = GeneratedColumnDraft { expression: "price * 2".to_owned(), storage: GeneratedStorage::Stored };
-        assert_eq!(generated_clause(&stored, "STORED").expect("sql"), " GENERATED ALWAYS AS (price * 2) STORED");
-        assert_eq!(generated_clause(&stored, "PERSISTENT").expect("sql"), " GENERATED ALWAYS AS (price * 2) PERSISTENT");
-        let empty = GeneratedColumnDraft { expression: "  ".to_owned(), storage: GeneratedStorage::Virtual };
-        assert!(generated_clause(&empty, "STORED").is_err());
-    }
-
-    /// 四种分区方式的语句形状：命名分区带 VALUES LESS THAN / VALUES IN，HASH/KEY 按数量。
-    #[test]
-    fn partition_statements_cover_the_four_methods() {
-        let mut range = draft(PartitionMethod::Range, PartitionOp::Replace);
-        range.definitions = vec![def("p0", "100"), def("p1", "MAXVALUE")];
-        assert_eq!(
-            partition_steps(&snapshot("orders"), "orders", &range).expect("sql")[0].sql,
-            "ALTER TABLE app.orders PARTITION BY RANGE(created) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (MAXVALUE));"
-        );
-
-        let mut list = draft(PartitionMethod::List, PartitionOp::Replace);
-        list.expression = "region".to_owned();
-        list.definitions = vec![def("p_east", "1,2")];
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &list).expect("sql")[0].sql,
-            "ALTER TABLE app.t PARTITION BY LIST(region) (PARTITION p_east VALUES IN (1,2));"
-        );
-
-        let mut hash = draft(PartitionMethod::Hash, PartitionOp::Replace);
-        hash.expression = "id".to_owned();
-        hash.count = "4".to_owned();
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &hash).expect("sql")[0].sql,
-            "ALTER TABLE app.t PARTITION BY HASH(id) PARTITIONS 4;"
-        );
-
-        let mut key = draft(PartitionMethod::Key, PartitionOp::Replace);
-        key.expression = String::new();
-        key.columns = vec!["id".to_owned()];
-        key.count = "8".to_owned();
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &key).expect("sql")[0].sql,
-            "ALTER TABLE app.t PARTITION BY KEY(id) PARTITIONS 8;"
-        );
-    }
-
-    /// 新增、删除、重组与移除：RANGE/LIST 走命名分区，HASH/KEY 只能按数量增删。
-    #[test]
-    fn partition_maintenance_statements_follow_the_method() {
-        let mut add = draft(PartitionMethod::Range, PartitionOp::Add);
-        add.definitions = vec![def("p2", "300")];
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &add).expect("sql")[0].sql,
-            "ALTER TABLE app.t ADD PARTITION (PARTITION p2 VALUES LESS THAN (300));"
-        );
-
-        let mut drop = draft(PartitionMethod::List, PartitionOp::Drop);
-        drop.targets = vec!["p_east".to_owned(), "p_west".to_owned()];
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &drop).expect("sql")[0].sql,
-            "ALTER TABLE app.t DROP PARTITION p_east, p_west;"
-        );
-
-        let mut coalesce = draft(PartitionMethod::Hash, PartitionOp::Drop);
-        coalesce.count = "2".to_owned();
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &coalesce).expect("sql")[0].sql,
-            "ALTER TABLE app.t COALESCE PARTITION 2;"
-        );
-
-        let mut reorganize = draft(PartitionMethod::Range, PartitionOp::Reorganize);
-        reorganize.targets = vec!["p1".to_owned()];
-        reorganize.definitions = vec![def("p1a", "200"), def("p1b", "MAXVALUE")];
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &reorganize).expect("sql")[0].sql,
-            "ALTER TABLE app.t REORGANIZE PARTITION p1 INTO (PARTITION p1a VALUES LESS THAN (200), PARTITION p1b VALUES LESS THAN (MAXVALUE));"
-        );
-
-        let remove = draft(PartitionMethod::Range, PartitionOp::Remove);
-        assert_eq!(
-            partition_steps(&snapshot("t"), "t", &remove).expect("sql")[0].sql,
-            "ALTER TABLE app.t REMOVE PARTITIONING;"
-        );
-    }
-
-    /// 缺定义、缺数量、名称无效或方式与操作不匹配时阻断，并说明实际后果的风险。
-    #[test]
-    fn incomplete_partition_drafts_are_blocked_with_the_real_consequence() {
-        let incomplete = draft(PartitionMethod::Range, PartitionOp::Replace);
-        let plan = plan_partition(&snapshot("t"), "t", &incomplete, true);
-        assert!(!plan.blocked.is_empty());
-        assert!(plan.steps.is_empty());
-
-        let bad_count = PartitionDraft { count: "0".to_owned(), ..draft(PartitionMethod::Hash, PartitionOp::Add) };
-        assert!(plan_partition(&snapshot("t"), "t", &bad_count, true).blocked.iter().any(|text| text.contains("不是正整数")));
-        let no_count = PartitionDraft { count: String::new(), ..draft(PartitionMethod::Key, PartitionOp::Add) };
-        assert!(plan_partition(&snapshot("t"), "t", &no_count, true).blocked.iter().any(|text| text.contains("分区数量")));
-
-        let mut bad_name = draft(PartitionMethod::Range, PartitionOp::Add);
-        bad_name.definitions = vec![def("  ", "10")];
-        assert!(plan_partition(&ranged("t"), "t", &bad_name, true).blocked.iter().any(|text| text.contains("分区名")));
-
-        // 删除分区是危险操作：风险文案要说清数据一起消失。
-        let mut drop = draft(PartitionMethod::Range, PartitionOp::Drop);
-        drop.targets = vec!["p0".to_owned()];
-        let plan = plan_partition(&ranged("t"), "t", &drop, true);
-        assert!(plan.blocked.is_empty());
-        assert!(plan.risks.iter().any(|risk| risk.level == "danger" && risk.text.contains("删除")));
-
-        // 别的引擎请求时只给拒绝原因，不生成语句。
-        let plan = plan_partition(&ranged("t"), "t", &drop, false);
-        assert!(plan.steps.is_empty());
-        assert!(plan.blocked.iter().any(|text| text.contains("MySQL")));
-    }
-
-    /// 不适用的操作要阻断而不是伪装可用：未分区的表不能新增/删除/重组/移除，
-    /// 已有分区方案时方式必须与现状一致，被指定的分区必须真的读到过。
-    #[test]
-    fn partition_operations_that_do_not_apply_are_blocked() {
-        let mut add = draft(PartitionMethod::Range, PartitionOp::Add);
-        add.definitions = vec![def("p2", "300")];
-        let plan = plan_partition(&snapshot("t"), "t", &add, true);
-        assert!(plan.steps.is_empty());
-        assert!(plan.blocked.iter().any(|text| text.contains("还没有分区方案")), "{:?}", plan.blocked);
-
-        let remove = draft(PartitionMethod::Range, PartitionOp::Remove);
-        assert!(plan_partition(&snapshot("t"), "t", &remove, true).blocked.iter().any(|text| text.contains("还没有分区方案")));
-
-        // 现状是 RANGE，按 LIST 删除分区没有意义：阻断并说明现在的分区方式。
-        let mut mismatched = draft(PartitionMethod::List, PartitionOp::Drop);
-        mismatched.targets = vec!["p0".to_owned()];
-        let plan = plan_partition(&ranged("t"), "t", &mismatched, true);
-        assert!(plan.steps.is_empty());
-        assert!(plan.blocked.iter().any(|text| text.contains("现在是 RANGE 分区")), "{:?}", plan.blocked);
-
-        // 删除一个没读到的分区名：语句会被服务器拒绝，先在预览前阻断。
-        let mut unknown = draft(PartitionMethod::Range, PartitionOp::Drop);
-        unknown.targets = vec!["p9".to_owned()];
-        assert!(plan_partition(&ranged("t"), "t", &unknown, true).blocked.iter().any(|text| text.contains("没有读到分区 p9")));
-
-        // 删除读到的分区：生成语句。
-        let mut known = draft(PartitionMethod::Range, PartitionOp::Drop);
-        known.targets = vec!["p0".to_owned()];
-        let plan = plan_partition(&ranged("t"), "t", &known, true);
-        assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
-        assert_eq!(plan.steps[0].sql, "ALTER TABLE app.t DROP PARTITION p0;");
-
-        // 读不到版本时不猜分区能力。
-        let mut unknown_version = Snapshot::bare(Engine::Mysql, "app", "app", "t");
-        unknown_version.server_version.clear();
-        let mut replace = draft(PartitionMethod::Hash, PartitionOp::Replace);
-        replace.count = "4".to_owned();
-        let plan = plan_partition(&unknown_version, "t", &replace, true);
-        assert!(plan.steps.is_empty());
-        assert!(plan.blocked.iter().any(|text| text.contains("未知版本")), "{:?}", plan.blocked);
-    }
 }

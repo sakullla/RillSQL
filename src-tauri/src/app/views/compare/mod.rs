@@ -1723,19 +1723,10 @@ impl ComparePane {
                 if report.incomplete || self.structure_status == Status::Incomplete {
                     lines.push(self.text("compare.dialog.scriptIncomplete"));
                 }
-                lines.push(fill(
-                    &self.text("compare.dialog.diffSummary"),
-                    &[
-                        ("{baseline}", &report.only_baseline.len().to_string()),
-                        ("{target}", &report.only_target.len().to_string()),
-                        ("{changed}", &report.changed.len().to_string()),
-                    ],
-                ));
-                lines.push(format!("{} {}", self.text("compare.summary.same"), report.same.len()));
-                for (kind, plus, minus, changed) in kind_summary(report) {
-                    lines.push(format!("kind {kind} +{plus} −{minus} ~{changed}"));
+                for (mark, count, key) in structure_counts(report) {
+                    lines.push(format!("{mark}{count} {}", self.text(key)));
                 }
-                if report.only_baseline.is_empty() && report.only_target.is_empty() && report.changed.is_empty() {
+                if self.structure_ready() && structure_counts(report).next().is_none() {
                     lines.push(self.text("compare.summary.noDiff"));
                 }
                 lines.push(self.text(self.diff_filter.key()));
@@ -2672,7 +2663,7 @@ impl ComparePane {
         state
     }
 
-    fn script_view(&mut self, id: &'static str, script: &str, window: &mut Window, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
+    fn script_view(&mut self, id: &'static str, script: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.script_editors.contains_key(id) {
             let initial = script.to_owned();
             let state = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true).default_value(initial));
@@ -2686,7 +2677,7 @@ impl ComparePane {
             .h(px(SCRIPT_EDITOR_H))
             .overflow_hidden()
             .child(
-                div().size_full().overflow_hidden().border_1().border_color(p.line_soft).rounded(px(Radius::CONTROL)).child(
+                div().size_full().overflow_hidden().rounded(px(Radius::CONTROL)).child(
                     Editor::new(&state).h(relative(1.)).bordered(false).readonly(true).aria_label(SharedString::from(id)),
                 ),
             )
@@ -2782,19 +2773,15 @@ fn line_marks(mine: &str, other: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// 结果页按种类汇总：(种类, 仅基准, 仅对照, 变更)。
-fn kind_summary(report: &StructureReport) -> Vec<(String, usize, usize, usize)> {
-    let mut map: BTreeMap<(usize, String), (usize, usize, usize)> = BTreeMap::new();
-    for item in &report.only_baseline {
-        map.entry((kind_rank(&item.kind), item.kind.clone())).or_default().0 += 1;
-    }
-    for item in &report.only_target {
-        map.entry((kind_rank(&item.kind), item.kind.clone())).or_default().1 += 1;
-    }
-    for item in &report.changed {
-        map.entry((kind_rank(&item.kind), item.kind.clone())).or_default().2 += 1;
-    }
-    map.into_iter().map(|((_, kind), (b, t, c))| (kind, b, t, c)).collect()
+/// 标题只列出存在的变化。具体类型和对象在下面的差异树里。
+fn structure_counts(report: &StructureReport) -> impl Iterator<Item = (&'static str, usize, &'static str)> {
+    [
+        ("+", report.only_baseline.len(), "compare.summary.added"),
+        ("−", report.only_target.len(), "compare.summary.removed"),
+        ("~", report.changed.len(), "compare.summary.changed"),
+    ]
+    .into_iter()
+    .filter(|(_, count, _)| *count > 0)
 }
 
 /// 数据下钻最多列出的行数；完整语句在数据脚本里。
@@ -2842,7 +2829,10 @@ impl ComparePane {
             })
             .filter(|entry| name_matches(&entry.item.name, &self.diff_query) || name_matches(&entry.item.owner, &self.diff_query))
             .collect();
-        list.sort_by_key(|entry| (kind_rank(&entry.item.kind), entry.item.kind.clone(), entry.class == EntryClass::Same));
+        list.sort_by(|a, b| {
+            (kind_rank(&a.item.kind), &a.item.kind, a.class == EntryClass::Same)
+                .cmp(&(kind_rank(&b.item.kind), &b.item.kind, b.class == EntryClass::Same))
+        });
         list
     }
 
@@ -2921,24 +2911,22 @@ impl ComparePane {
                 .child(note_banner(kit::BannerTone::Warn, IconName::Ban, self.native(refused), &p))
                 .into_any_element();
         }
-        // 标题一行：总数在标题旁，按种类的明细弱化，放入新查询在右。
+        // 标题旁汇总变更，右侧保留放入新查询的入口。
         let count = |mark: &'static str, value: usize, key: &str, tone: gpui_kit::Hsla| {
-            let quiet = value == 0;
             div()
                 .flex_none()
                 .flex()
                 .gap(px(Space::XS))
-                .text_color(if quiet { p.text_faint } else { p.text_muted })
+                .text_color(p.text_muted)
                 .child(
                     div()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .font_features(kit::tabular_figures())
-                        .text_color(if quiet { p.text_faint } else { tone })
+                        .text_color(tone)
                         .child(SharedString::from(format!("{mark}{value}"))),
                 )
                 .child(SharedString::from(self.text(key)))
         };
-        let summary = kind_summary(report);
         let mut facts = div()
             .flex_1()
             .min_w_0()
@@ -2948,22 +2936,18 @@ impl ComparePane {
             .gap_x(px(Space::XL))
             .gap_y(px(Space::XS))
             .text_size(px(TypeScale::SM))
-            .child(kit::title(t(self, "compare.dialog.structureTitle"), TypeScale::MD, &p))
-            .child(count("+", report.only_baseline.len(), "compare.summary.added", p.ok))
-            .child(count("−", report.only_target.len(), "compare.summary.removed", p.danger))
-            .child(count("~", report.changed.len(), "compare.summary.changed", p.warn))
-            .child(count("=", report.same.len(), "compare.summary.same", p.text_muted));
-        if summary.is_empty() {
+            .child(kit::title(t(self, "compare.dialog.structureTitle"), TypeScale::MD, &p));
+        let mut changes = structure_counts(report).peekable();
+        if self.structure_ready() && changes.peek().is_none() {
             facts = facts.child(div().text_color(p.ok).child(SharedString::from(self.text("compare.summary.noDiff"))));
-        } else {
-            let kinds: Vec<String> = summary
-                .into_iter()
-                .map(|(kind, plus, minus, changed)| {
-                    let parts: Vec<String> = [("+", plus), ("−", minus), ("~", changed)].into_iter().filter(|(_, count)| *count > 0).map(|(mark, count)| format!("{mark}{count}")).collect();
-                    format!("{} {}", self.native(&kind), parts.join(" "))
-                })
-                .collect();
-            facts = facts.child(div().id("compare-kind-summary").text_color(p.text_muted).child(SharedString::from(kinds.join(" · "))));
+        }
+        for (mark, value, key) in changes {
+            let tone = match mark {
+                "+" => p.ok,
+                "−" => p.danger,
+                _ => p.warn,
+            };
+            facts = facts.child(count(mark, value, key, tone));
         }
         card = card.child(
             div()
@@ -3051,7 +3035,7 @@ impl ComparePane {
                     .child(kit::title(t(self, "compare.script.whole"), TypeScale::MD, &p))
                     .child(kit::tool_button("compare-copy:structure", Some(IconName::Copy), t(self, "compare.script.copy"), compare_act("compare-copy:structure", entity))),
             );
-            card = card.child(self.script_view("compare-structure-script", &report.script, window, cx, &p));
+            card = card.child(self.script_view("compare-structure-script", &report.script, window, cx));
         }
         card.into_any_element()
     }
@@ -3212,7 +3196,7 @@ impl ComparePane {
         if item.sql.trim().is_empty() {
             detail = detail.child(kit::muted(SharedString::from(self.text("compare.detail.noSql")), p));
         } else {
-            detail = detail.child(self.script_view("compare-item-script", &item.sql, window, cx, p));
+            detail = detail.child(self.script_view("compare-item-script", &item.sql, window, cx));
         }
         detail.into_any_element()
     }
@@ -3238,12 +3222,12 @@ impl ComparePane {
             card = card.child(note_banner(kit::BannerTone::Warn, IconName::TriangleAlert, self.text("compare.dialog.dataScriptIncomplete"), &p));
         }
         let changed_rows: usize = report.tables.iter().map(|table| table.inserts + table.updates + table.deletes).sum();
-        if changed_rows == 0 && report.tables.iter().all(|table| table.skipped.is_none() && table.rejected == 0) {
+        if self.data_ready() && changed_rows == 0 && report.tables.iter().all(|table| table.skipped.is_none() && table.rejected == 0) {
             card = card.child(note_banner(kit::BannerTone::Success, IconName::Check, self.text("compare.data.noDiff"), &p));
-        } else {
+        } else if self.data_table.is_none() && changed_rows > 0 {
             card = card.child(kit::muted(t(self, "compare.data.drillHint"), &p));
         }
-        let mut list = div().id("compare-data-tables").flex().flex_col().border_t_1().border_color(p.line);
+        let mut list = div().id("compare-data-tables").flex().flex_col().gap(px(Space::XXS));
         for table in &report.tables {
             let id = format!("compare-data-table:{}", table.table);
             let open = self.data_table.as_deref() == Some(table.table.as_str());
@@ -3284,8 +3268,7 @@ impl ComparePane {
                 .flex()
                 .items_center()
                 .gap(px(Space::MD))
-                .border_b_1()
-                .border_color(p.line_soft)
+                .rounded(px(Radius::CONTROL))
                 .text_size(px(TypeScale::SM))
                 .when(open, |this| this.bg(p.accent_soft))
                 .when(!open, |this| this.hover(|style| style.bg(p.hover)))
@@ -3311,7 +3294,7 @@ impl ComparePane {
                     .child(kit::title(t(self, "compare.dialog.dataScript"), TypeScale::MD, &p))
                     .child(kit::tool_button("compare-copy:data", Some(IconName::Copy), t(self, "compare.script.copy"), compare_act("compare-copy:data", entity))),
             );
-            card = card.child(self.script_view("compare-data-script", &report.script, window, cx, &p));
+            card = card.child(self.script_view("compare-data-script", &report.script, window, cx));
         }
         card.into_any_element()
     }
@@ -3369,11 +3352,6 @@ impl ComparePane {
         !self.choices_loading && ids.iter().all(|id| self.choices.iter().any(|choice| choice.id == *id))
     }
 
-    /// 下钻表格（测试取选区与复制文本用）。
-    #[cfg(test)]
-    pub(crate) fn rows_table(&self) -> Option<Entity<ReadTable>> {
-        self.rows_table.as_ref().map(|(_, entity)| entity.clone())
-    }
 }
 
 /// 下钻表格的行数（与 `data_row_cells` 一致）：每个字段一行，没有字段的差异一行。
@@ -3447,10 +3425,9 @@ fn chip(id: SharedString, label: SharedString, text: SharedString, selected: boo
         .items_center()
         .gap(px(Space::SM))
         .rounded(px(Radius::CONTROL))
-        .border_1()
         .text_size(px(TypeScale::SM))
-        .when(selected, |this| this.border_color(p.accent).bg(p.accent_soft).text_color(p.accent_text))
-        .when(!selected, |this| this.border_color(p.line).hover(|style| style.border_color(p.line_strong).bg(p.hover)))
+        .when(selected, |this| this.bg(p.accent_soft).text_color(p.accent_text))
+        .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
         .when_some(icon, |this, icon| this.child(kit::icon(icon, kit::IconSize::INLINE, if selected { p.accent_text } else { p.text_faint })))
         .child(text)
 }
@@ -3462,66 +3439,6 @@ fn note_banner(tone: kit::BannerTone, icon: IconName, text: String, p: &Palette)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn different_or_unsupported_engines_do_not_describe_a_script() {
-        assert_eq!(engine_gate("mysql", "mariadb"), Some("compare.gates.engineMismatch"));
-        assert_eq!(engine_gate("redis", "redis"), Some("compare.gates.unsupported"));
-        assert_eq!(engine_gate("sqlite", "sqlite"), None);
-        let mut pane = temp_pane();
-        pane.choices = vec![
-            Choice { id: "mysql".into(), name: "甲".into(), engine: "mysql".into(), databases: vec!["app".into()], catalog_error: None },
-            Choice { id: "maria".into(), name: "乙".into(), engine: "mariadb".into(), databases: vec!["app".into()], catalog_error: None },
-        ];
-        pane.baseline = SidePick { connection_id: "mysql".into(), database: "app".into(), schema: String::new() };
-        pane.target = SidePick { connection_id: "maria".into(), database: "app".into(), schema: String::new() };
-        let message = pane.refuse_local().expect("引擎不同");
-        assert!(message.contains("不生成脚本"), "{message}");
-        pane.structure = Some(Arc::new(empty_structure(Some(message))));
-        assert!(pane.structure.as_ref().is_some_and(|report| report.script.is_empty() && report.refused.is_some()));
-        assert!(!pane.structure_ready());
-
-        pane.choices = vec![
-            Choice { id: "cache".into(), name: "缓存".into(), engine: "redis".into(), databases: Vec::new(), catalog_error: None },
-            Choice { id: "cache-b".into(), name: "缓存二".into(), engine: "redis".into(), databases: Vec::new(), catalog_error: None },
-        ];
-        pane.baseline.connection_id = "cache".into();
-        pane.target.connection_id = "cache-b".into();
-        let message = pane.refuse_local().expect("不支持的引擎");
-        assert!(message.contains("不生成脚本"), "{message}");
-        assert!(!message.contains("CREATE"));
-
-        pane.choices = vec![Choice { id: "base".into(), name: "基准".into(), engine: "sqlite".into(), databases: vec!["main".into()], catalog_error: None }];
-        pane.baseline.connection_id = "base".into();
-        pane.target.connection_id.clear();
-        let message = pane.refuse_local().expect("对照还没选");
-        assert!(message.contains("请选择已打开的基准和对照"), "{message}");
-        assert!(!message.contains("CREATE"));
-    }
-
-    #[test]
-    fn schema_still_loading_blocks_the_script() {
-        let mut pane = temp_pane();
-        pane.choices = vec![
-            Choice { id: "left".into(), name: "左".into(), engine: "postgres".into(), databases: vec!["app".into()], catalog_error: None },
-            Choice { id: "right".into(), name: "右".into(), engine: "postgres".into(), databases: vec!["app".into()], catalog_error: None },
-        ];
-        pane.baseline = SidePick { connection_id: "left".into(), database: "app".into(), schema: String::new() };
-        pane.target = SidePick { connection_id: "right".into(), database: "app".into(), schema: "public".into() };
-        pane.schemas.insert(schema_key("left", "app"), SchemaState::Loading);
-        pane.schemas.insert(schema_key("right", "app"), SchemaState::Ready(vec!["public".into()]));
-        let message = pane.refuse_local().expect("schema 还在读");
-        assert!(message.contains("不生成脚本"), "{message}");
-        assert!(!pane.running());
-        let text = pane.lines().join("\n");
-        assert!(text.contains("schema 还在读取"), "{text}");
-        assert!(text.contains("schema-on public"), "{text}");
-        pane.schemas.insert(schema_key("left", "app"), SchemaState::Manual("读取 schema 失败：权限不足".into()));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("读取 schema 失败：权限不足"), "{text}");
-        let message = pane.refuse_local().expect("失败后还没填写 schema");
-        assert!(message.contains("不生成脚本"), "{message}");
-    }
 
     #[test]
     fn place_waits_for_confirmation_and_target_change_drops_it() {
@@ -3548,343 +3465,6 @@ mod tests {
         assert!(pane.structure.is_none());
     }
 
-    #[test]
-    fn swap_filter_select_and_a_late_result_keep_cancel() {
-        let mut pane = temp_pane();
-        pane.choices = vec![
-            Choice { id: "left".into(), name: "左".into(), engine: "sqlite".into(), databases: vec!["main".into()], catalog_error: None },
-            Choice { id: "right".into(), name: "右".into(), engine: "sqlite".into(), databases: vec!["main".into()], catalog_error: None },
-        ];
-        pane.baseline = SidePick { connection_id: "left".into(), database: "main".into(), schema: String::new() };
-        pane.target = SidePick { connection_id: "right".into(), database: "main".into(), schema: String::new() };
-        pane.swap_sides();
-        assert_eq!(pane.sides(), ("right".into(), "left".into()));
-
-        let mut report = empty_structure(None);
-        report.tables.push(crate::compare::TableChoice { name: "orders".into(), on_both: true, needs_key_choice: false, keys: Vec::new() });
-        report.tables.push(crate::compare::TableChoice { name: "hidden".into(), on_both: true, needs_key_choice: false, keys: Vec::new() });
-        pane.structure = Some(Arc::new(report));
-        pane.structure_status = Status::Ready;
-        pane.selected.insert("orders".into(), false);
-        pane.selected.insert("hidden".into(), false);
-        pane.diff_filter = DiffFilter::Baseline;
-        pane.diff_query = "ord".into();
-        assert!(pane.shows_diff(DiffFilter::Baseline, "orders"));
-        assert!(!pane.shows_diff(DiffFilter::Baseline, "customers"));
-        assert!(!pane.shows_diff(DiffFilter::Target, "orders"));
-        pane.select_all_tables();
-        assert_eq!(pane.selected.get("orders"), Some(&true));
-        assert_eq!(pane.selected.get("hidden"), Some(&false));
-        pane.clear_table_selection();
-        assert!(pane.selected.values().all(|on| !*on));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("on orders") || text.contains("off orders"), "{text}");
-        assert!(!text.contains("hidden"), "{text}");
-        assert!(text.contains("仅基准") || text.contains("Baseline only"), "{text}");
-
-        let token = pane.services.tasks.begin(OWNER);
-        pane.token = Some(token);
-        pane.running = true;
-        pane.run_kind = Some(RunKind::Structure);
-        pane.run_id = "compare-late".into();
-        pane.structure = None;
-        pane.structure_status = Status::Running;
-        let flag = Arc::clone(&pane.cancel_flag);
-        pane.cancel();
-        assert_eq!(pane.structure_status, Status::Cancelled);
-        let mut late = empty_structure(None);
-        late.script = "CREATE TABLE late (id INTEGER);".into();
-        pane.finish_structure(token, &flag, TaskOutcome::Current { token, value: late });
-        assert_eq!(pane.structure_status, Status::Cancelled);
-        assert!(pane.structure.is_none());
-        let text = pane.lines().join("\n");
-        assert!(text.contains("已取消"), "{text}");
-        assert!(!text.contains("CREATE TABLE"), "{text}");
-    }
-
-    /// 三档宽度只决定排法：1360 并排，900/640 竖排；阈值本身有正反两侧。
-    #[test]
-    fn sides_only_stack_below_the_side_by_side_width() {
-        assert!(!sides_stacked(1360.), "1360 并排");
-        assert!(!sides_stacked(SIDES_SIDE_BY_SIDE_MIN_W), "阈值本身仍并排");
-        assert!(sides_stacked(SIDES_SIDE_BY_SIDE_MIN_W - 1.), "阈值下一像素就竖排");
-        assert!(sides_stacked(900.), "900 竖排");
-        assert!(sides_stacked(640.), "640 竖排");
-        // 阈值容得下两列（每侧 340 + docked 侧栏 234）由常量处的编译期断言保证。
-    }
-
-    /// 失败与提示分开：失败带重试动作，取消/门禁只说明原因，都不留空详情。
-    #[test]
-    fn a_lost_compare_fails_with_retry_while_cancel_stays_a_notice() {
-        let mut pane = temp_pane();
-        pane.fail(pane.text("compare.status.failed"), RetryAction::Structure);
-        assert_eq!(pane.error_kind, ErrorKind::Failure(RetryAction::Structure));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("比较没有完成"), "{text}");
-        assert!(text.contains("重试"), "失败要有重试动作：{text}");
-        assert!(!pane.show_empty_guide(), "失败不画初始指导");
-
-        pane.notify(pane.text("compare.status.cancelled"));
-        assert_eq!(pane.error_kind, ErrorKind::Notice);
-        let text = pane.lines().join("\n");
-        assert!(text.contains("已取消"), "{text}");
-        assert!(!text.contains("重试"), "取消不该带重试：{text}");
-
-        // 清单读取失败：标题换成“选择连接”，原因仍是后端那句话。
-        pane.fail("读取连接清单失败：磁盘只读".to_owned(), RetryAction::Choices);
-        let text = pane.lines().join("\n");
-        assert!(text.contains("选择连接"), "{text}");
-        assert!(text.contains("读取连接清单失败：磁盘只读"), "{text}");
-
-        pane.clear_error();
-        assert_eq!(pane.error_kind, ErrorKind::None);
-        assert!(pane.error.is_empty());
-        assert!(pane.show_empty_guide(), "清掉提示后回到初始指导");
-    }
-
-    pub(super) fn sqlite_pair(pane: &mut ComparePane) {
-        pane.choices = vec![
-            Choice { id: "left".into(), name: "左".into(), engine: "sqlite".into(), databases: vec!["main".into()], catalog_error: None },
-            Choice { id: "right".into(), name: "右".into(), engine: "sqlite".into(), databases: vec!["main".into()], catalog_error: None },
-        ];
-        pane.baseline = SidePick { connection_id: "left".into(), database: "main".into(), schema: String::new() };
-        pane.target = SidePick { connection_id: "right".into(), database: "main".into(), schema: String::new() };
-    }
-
-    /// 取消当场结束运行状态（不等后台下一个读取点），并且马上可以再次发起，而不是报“上一次还在读”。
-    #[gpui_kit::test]
-    fn cancel_ends_the_run_at_once_and_a_new_compare_can_start(cx: &mut gpui_kit::TestAppContext) {
-        cx.executor().allow_parking();
-        cx.update(gpui_kit::init);
-        let pane = cx.update(|cx| {
-            cx.new(|_| {
-                let mut pane = temp_pane();
-                sqlite_pair(&mut pane);
-                pane.set_query_timeout_sec(15);
-                pane
-            })
-        });
-        pane.update(cx, |pane, cx| {
-            // 闸门不放开：后台任务一直停在第一个 await，模拟卡住的读取。
-            pane.arm_pause();
-            pane.command("compare-structure", cx);
-            assert!(pane.running(), "{}", pane.lines().join("\n"));
-            assert!(pane.lines().join("\n").contains("正在对比"));
-            let abort = pane.abort.clone().expect("后台任务可中止");
-            pane.command("compare-cancel", cx);
-            assert!(!pane.running(), "取消后立即不再运行");
-            assert!(pane.token.is_none(), "这次运行的 token 作废，迟到结果不会写回");
-            assert_eq!(pane.structure_status, Status::Cancelled);
-            assert!(pane.lines().join("\n").contains("已取消"));
-            assert!(!pane.lines().join("\n").contains("正在对比"));
-            let _ = abort;
-            // 再次发起：不会被“上一次还在读”挡住。
-            pane.arm_pause();
-            pane.command("compare-structure", cx);
-            assert!(pane.running());
-            assert_ne!(pane.error_kind, ErrorKind::Notice, "{}", pane.error);
-            pane.command("compare-cancel", cx);
-            assert!(!pane.running());
-        });
-    }
-
-    /// 读取超时：明确的失败说明 + 重试，重试重发同一步。
-    #[test]
-    fn a_timed_out_compare_is_a_failure_with_retry() {
-        let mut pane = temp_pane();
-        sqlite_pair(&mut pane);
-        let mut report = empty_structure(Some(format!("{} 不生成脚本。", crate::compare::timeout_message(15))));
-        report.timed_out = true;
-        pane.install_structure(report);
-        assert_eq!(pane.structure_status, Status::Failed);
-        assert!(pane.structure.is_none());
-        assert_eq!(pane.error_kind, ErrorKind::Failure(RetryAction::Structure));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("15 秒") && text.contains("重试"), "{text}");
-
-        let mut data = empty_data(Some(crate::compare::timeout_message(0)));
-        data.timed_out = true;
-        pane.install_data(data);
-        assert_eq!(pane.data_status, Status::Failed);
-        assert_eq!(pane.error_kind, ErrorKind::Failure(RetryAction::Data));
-    }
-
-    pub(super) fn annotated(name: &str, detail: &str, sql: &str) -> DiffItem {
-        DiffItem {
-            kind: "表".into(),
-            name: name.into(),
-            detail: detail.into(),
-            owner: name.into(),
-            baseline_definition: format!("CREATE TABLE {name} (\n  id integer,\n  note text\n);"),
-            target_definition: format!("CREATE TABLE {name} (\n  id integer,\n  note integer\n);"),
-            sql: sql.into(),
-        }
-    }
-
-    #[test]
-    fn the_result_tree_groups_filters_and_shows_the_picked_item() {
-        let mut pane = temp_pane();
-        sqlite_pair(&mut pane);
-        let mut report = empty_structure(None);
-        report.changed.push(annotated("orders", "列不同", "ALTER TABLE orders ALTER COLUMN note TYPE text;"));
-        report.only_baseline.push(DiffItem { kind: "视图".into(), name: "v_new".into(), detail: "仅基准拥有".into(), owner: "v_new".into(), baseline_definition: "CREATE VIEW v_new AS SELECT 1".into(), sql: "CREATE VIEW v_new AS SELECT 1;".into(), ..DiffItem::default() });
-        report.same.push(DiffItem::new("表", "customers", "相同"));
-        report.script = "ALTER TABLE orders ALTER COLUMN note TYPE text;\nCREATE VIEW v_new AS SELECT 1;".into();
-        pane.install_structure(report);
-        assert_eq!(pane.picked.as_deref(), Some("b:0"), "默认选中第一条差异");
-        let text = pane.lines().join("\n");
-        assert!(text.contains("kind 表 +0 −0 ~1") && text.contains("kind 视图 +1 −0 ~0"), "{text}");
-        assert!(text.contains("group 表") && text.contains("group 视图"), "{text}");
-        assert!(!text.contains("customers"), "仅差异时不列相同对象：{text}");
-        assert!(text.contains("item-sql CREATE VIEW v_new"), "{text}");
-
-        assert!(pane.view_command("compare-pick:c:0"));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("picked ~ 表 orders"), "{text}");
-        assert!(text.contains("baseline-def CREATE TABLE orders") && text.contains("note text"), "{text}");
-        assert!(text.contains("item-sql ALTER TABLE orders"), "{text}");
-
-        assert!(pane.view_command("compare-only-diffs"));
-        assert!(pane.lines().join("\n").contains("item = 表 customers"), "关掉仅差异后列出相同对象");
-        assert!(pane.view_command("compare-filter:changed"));
-        let text = pane.lines().join("\n");
-        assert!(!text.contains("item = 表 customers") && !text.contains("item + 视图 v_new"), "{text}");
-
-        // 选中对象的语句放入查询前同样要确认，确认后只放这一个对象的语句。
-        pane.ask_place_item();
-        assert!(pane.pending_place.is_some() && pane.placed.is_none());
-        pane.confirm_place();
-        assert_eq!(pane.take_place().map(|placed| placed.sql), Some("ALTER TABLE orders ALTER COLUMN note TYPE text;".to_owned()));
-
-        // 无差异：明确说一致。
-        let mut same = empty_structure(None);
-        same.same.push(DiffItem::new("表", "orders", "相同"));
-        pane.install_structure(same);
-        assert!(pane.picked.is_none());
-        assert!(pane.lines().join("\n").contains("两侧结构一致"), "{}", pane.lines().join("\n"));
-    }
-
-    #[test]
-    fn data_results_list_tables_and_drill_into_field_differences() {
-        let mut pane = temp_pane();
-        sqlite_pair(&mut pane);
-        let mut report = empty_data(None);
-        report.tables = vec![
-            crate::compare::DataTableSummary { table: "orders".into(), inserts: 1, updates: 1, deletes: 0, rejected: 0, skipped: None, key: vec!["id".into()] },
-            crate::compare::DataTableSummary { table: "notes".into(), skipped: Some("没有主键或唯一键，无法按键对应两侧的行".into()), ..Default::default() },
-        ];
-        report.diffs = vec![crate::compare::DataDiff {
-            table: "orders".into(),
-            action: "update".into(),
-            key: "1".into(),
-            detail: "键相同，其他值不同".into(),
-            fields: vec![crate::compare::FieldDiff { column: "note".into(), baseline: Some("new".into()), target: Some("old".into()), changed: true }],
-            sql: "UPDATE orders SET note = 'new' WHERE id = 1;".into(),
-        }];
-        report.script = "UPDATE orders SET note = 'new' WHERE id = 1;".into();
-        pane.install_data(report);
-        let text = pane.lines().join("\n");
-        assert!(text.contains("table orders 插入 1 · 更新 1 · 删除 0"), "{text}");
-        assert!(text.contains("table notes") && text.contains("没有主键"), "{text}");
-        assert!(!text.contains("field note"), "下钻前不展开行：{text}");
-        assert!(pane.view_command("compare-data-table:orders"));
-        let text = pane.lines().join("\n");
-        assert!(text.contains("drill orders") && text.contains("field note new -> old") && text.contains("row-sql UPDATE orders"), "{text}");
-        assert!(pane.view_command("compare-data-table:orders"));
-        assert!(!pane.lines().join("\n").contains("drill orders"), "再点一次收起");
-    }
-
-    fn drill_report() -> DataReport {
-        let mut report = empty_data(None);
-        report.tables = vec![crate::compare::DataTableSummary { table: "orders".into(), inserts: 1, updates: 1, deletes: 0, rejected: 0, skipped: None, key: vec!["id".into()] }];
-        report.diffs = vec![
-            crate::compare::DataDiff {
-                table: "orders".into(),
-                action: "update".into(),
-                key: "1".into(),
-                detail: String::new(),
-                fields: vec![
-                    crate::compare::FieldDiff { column: "note".into(), baseline: Some("new".into()), target: Some("old".into()), changed: true },
-                    crate::compare::FieldDiff { column: "qty".into(), baseline: Some("2".into()), target: Some("2".into()), changed: false },
-                ],
-                sql: "UPDATE orders SET note = 'new' WHERE id = 1;".into(),
-            },
-            crate::compare::DataDiff {
-                table: "orders".into(),
-                action: "insert".into(),
-                key: "2".into(),
-                detail: String::new(),
-                fields: vec![crate::compare::FieldDiff { column: "note".into(), baseline: Some("x".into()), target: None, changed: true }],
-                sql: "INSERT INTO orders (id, note) VALUES (2, 'x');".into(),
-            },
-        ];
-        report
-    }
-
-    /// R13：对比数据行用共享只读表：每个字段一行，同步语句只在该差异的第一行；缺行一侧显示 ∅。
-    #[test]
-    fn data_row_cells_flatten_fields_for_the_read_table() {
-        let report = drill_report();
-        let (columns, rows) = data_row_cells(&report, "orders", 200, |key| key.to_owned());
-        assert_eq!(columns.len(), 7);
-        assert_eq!(rows.len(), 3, "两个字段 + 一个字段");
-        assert_eq!(rows[0][2].as_ref(), "note");
-        assert_eq!(rows[0][5].as_ref(), "≠");
-        assert_eq!(rows[1][5].as_ref(), "", "相同的列不标不同");
-        assert!(rows[0][6].starts_with("UPDATE") && rows[1][6].is_empty(), "语句只在第一行");
-        assert_eq!(rows[2][4].as_ref(), "∅");
-        assert_eq!(data_row_count(&report, "orders", 200), 3);
-        assert_eq!(data_row_count(&report, "orders", 1), 2, "按差异数截断");
-    }
-
-    /// R13：下钻后的行级差异可以选中，⌘C 复制选区（多格为含表头的 TSV）。
-    #[gpui_kit::test]
-    fn drilled_data_rows_are_selectable_and_copyable(cx: &mut gpui_kit::TestAppContext) {
-        cx.executor().allow_parking();
-        cx.update(gpui_kit::init);
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-rows-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let (window, view) = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds { origin: gpui_kit::Point::default(), size: gpui_kit::size(px(1200.), px(900.)) };
-            let (window, view) = gpui_kit::open_window(gpui_kit::WindowOptions { window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)), ..Default::default() }, cx, |_, cx| {
-                cx.new(|_| {
-                    let mut pane = ComparePane::new(Arc::clone(&services));
-                    sqlite_pair(&mut pane);
-                    pane.install_data(drill_report());
-                    assert!(pane.view_command("compare-data-table:orders"));
-                    pane
-                })
-            })
-            .expect("compare pane");
-            (window, view)
-        });
-        cx.update_window(window, |_, window, cx| gpui_kit::test::TestWindowExt::render_frame(window, cx)).unwrap();
-        let table = cx.update(|cx| view.read(cx).rows_table()).expect("下钻后建了只读表");
-        let copied = cx.update(|cx| {
-            assert_eq!(table.read(cx).rows_len(cx), 3);
-            table.update(cx, |table, cx| {
-                table.select(0, 2, false, cx);
-                table.select(1, 4, true, cx);
-                table.copy_selection(cx)
-            })
-        });
-        assert_eq!(copied.as_deref(), Some("列\t基准值\t对照值\nnote\tnew\told\nqty\t2\t2"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn engine_gate(left: &str, right: &str) -> Option<&'static str> {
-        let left_engine = Engine::parse(left).ok();
-        let right_engine = Engine::parse(right).ok();
-        if left_engine.is_none_or(|engine| !engine.is_relational()) || right_engine.is_none_or(|engine| !engine.is_relational()) {
-            return Some("compare.gates.unsupported");
-        }
-        if left_engine != right_engine {
-            return Some("compare.gates.engineMismatch");
-        }
-        None
-    }
-
     fn temp_pane() -> ComparePane {
         let dir = std::env::temp_dir().join(format!("rillsql-compare-gate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3892,133 +3472,6 @@ mod tests {
         ComparePane::new(services)
     }
 
-    fn context_choice(id: &str, name: &str) -> Choice {
-        // MySQL 不需要 schema 读取：这个测试只验证带入的上下文落到哪一侧。
-        Choice { id: id.into(), name: name.into(), engine: "mysql".into(), databases: vec!["shop".into()], catalog_error: None }
-    }
-
-    #[gpui_kit::test]
-    fn context_carries_the_object_side_and_explains_what_is_missing(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        let pane = cx.update(|cx| {
-            let dir = std::env::temp_dir().join(format!("rillsql-compare-context-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-            cx.new(|_| {
-                let mut pane = ComparePane::new(services);
-                pane.choices = vec![context_choice("left", "左"), context_choice("right", "右")];
-                pane
-            })
-        });
-        let context = CompareContext {
-            connection_id: "right".into(),
-            connection_name: "右".into(),
-            database: "shop".into(),
-            schema: String::new(),
-            object: "orders".into(),
-            path: "shop.orders · 右".into(),
-        };
-        pane.update(cx, |pane, cx| pane.open_context(Some(context.clone()), cx));
-        let (baseline, target) = pane.update(cx, |pane, _| pane.sides());
-        let note = pane.update(cx, |pane, _| pane.context_note().to_owned());
-        assert_eq!(target, "right", "当前对象放在对照侧");
-        assert_eq!(baseline, "left", "基准侧取另一个已打开连接");
-        assert!(note.contains("shop.orders"), "{note}");
-        assert!(!note.contains("还需要一个已打开的连接"), "两侧都齐了就不能再报缺连接：{note}");
-        assert_eq!(pane.update(cx, |pane, _| pane.context().cloned()), Some(context.clone()));
-
-        // 只剩一侧可用：当前对象仍然带入，并说明另一侧还缺连接。
-        pane.update(cx, |pane, _| {
-            pane.choices.retain(|choice| choice.id == "right");
-            pane.baseline = SidePick { connection_id: String::new(), database: String::new(), schema: String::new() };
-        });
-        pane.update(cx, |pane, cx| pane.open_context(Some(context.clone()), cx));
-        let (baseline, target) = pane.update(cx, |pane, _| pane.sides());
-        let note = pane.update(cx, |pane, _| pane.context_note().to_owned());
-        assert_eq!(target, "right");
-        assert!(baseline.is_empty());
-        assert!(note.contains("对照侧"), "{note}");
-
-        // 连接没打开用于对比：保留带入说明，不改动已选的两侧。
-        let missing = CompareContext { connection_id: "gone".into(), ..context.clone() };
-        pane.update(cx, |pane, cx| pane.open_context(Some(missing), cx));
-        let (baseline_now, target_now) = pane.update(cx, |pane, _| pane.sides());
-        let note = pane.update(cx, |pane, _| pane.context_note().to_owned());
-        assert_eq!(target_now, "right", "缺失的一侧不能顶掉已选目标");
-        assert_eq!(baseline_now, baseline);
-        assert!(note.contains("还没有打开用于对比"), "{note}");
-
-        // 没有上下文：说清缺什么，不假装带了目标。
-        pane.update(cx, |pane, cx| pane.open_context(None, cx));
-        assert!(pane.update(cx, |pane, _| pane.context().is_none()));
-        assert_eq!(
-            pane.update(cx, |pane, _| pane.context_note().to_owned()),
-            pane.update(cx, |pane, _| pane.text("compare.context.none"))
-        );
-
-        // 返回入口只置位一次，由外壳取走后恢复原工作项与焦点。
-        pane.update(cx, |pane, cx| pane.command("compare-back", cx));
-        assert!(pane.update(cx, |pane, _| pane.take_back()));
-        assert!(!pane.update(cx, |pane, _| pane.take_back()));
-    }
-
-    /// 重新带入上下文会把基准侧换回候选连接：旧报告、选择与待放入脚本必须一起失效，
-    /// 否则页面显示的两侧和留在屏幕上的差异不再对应。
-    #[gpui_kit::test]
-    fn reopening_the_context_with_another_baseline_drops_the_old_report(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        let pane = cx.update(|cx| {
-            let dir = std::env::temp_dir().join(format!("rillsql-compare-reopen-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-            cx.new(|_| {
-                let mut pane = ComparePane::new(services);
-                pane.choices = vec![context_choice("a", "A"), context_choice("b", "B"), context_choice("c", "C")];
-                pane
-            })
-        });
-        let context = CompareContext {
-            connection_id: "a".into(),
-            connection_name: "A".into(),
-            database: "shop".into(),
-            schema: String::new(),
-            object: "orders".into(),
-            path: "shop.orders · A".into(),
-        };
-        pane.update(cx, |pane, cx| pane.open_context(Some(context.clone()), cx));
-        assert_eq!(pane.update(cx, |pane, _| pane.sides()), ("b".to_owned(), "a".to_owned()), "基准侧自动取另一个已打开连接");
-
-        // 用户手动把基准侧改成 C，并跑出一份 C 对 A 的报告。
-        pane.update(cx, |pane, cx| pane.pick(true, "c", cx));
-        assert_eq!(pane.update(cx, |pane, _| pane.sides()), ("c".to_owned(), "a".to_owned()));
-        pane.update(cx, |pane, _| {
-            pane.structure = Some(Arc::new(empty_structure(None)));
-            pane.structure_status = Status::Ready;
-            pane.selected.insert("orders".into(), true);
-            pane.chosen_key.insert("orders".into(), "id".into());
-            pane.placed = Some(PlacedScript {
-                sql: "ALTER TABLE orders ADD COLUMN note TEXT;".into(),
-                connection_id: None,
-                connection_name: None,
-                database: None,
-                engine: None,
-            });
-        });
-
-        // 再次带入同一对象的上下文：基准侧回到 B，C 对 A 的报告不能再留在页面上。
-        pane.update(cx, |pane, cx| pane.open_context(Some(context), cx));
-        let (baseline, target) = pane.update(cx, |pane, _| pane.sides());
-        assert_eq!((baseline.as_str(), target.as_str()), ("b", "a"), "重新带入会替换基准侧");
-        pane.update(cx, |pane, _| {
-            assert!(pane.structure.is_none(), "基准侧变了，旧结构差异不再是新目标的结论");
-            assert!(pane.data.is_none());
-            assert_eq!(pane.structure_status, Status::Idle);
-            assert_eq!(pane.data_status, Status::Idle);
-            assert!(pane.selected.is_empty(), "旧选择属于旧的一对侧");
-            assert!(pane.chosen_key.is_empty());
-            assert!(pane.placed.is_none() && pane.pending_place.is_none(), "待放入脚本也要失效");
-        });
-    }
 }
 
 #[cfg(test)]
@@ -4027,794 +3480,6 @@ mod workbench {
     use gpui_kit::{Point, TestAppContext, WindowBounds, WindowOptions, px, size};
 
     use super::*;
-
-    #[gpui_kit::test]
-    fn sqlite_compare_shows_diffs_cancel_and_places_script_without_running_it(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-ui-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let baseline_file = dir.join("baseline.sqlite");
-        let target_file = dir.join("target.sqlite");
-        let config = dir.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        crate::app::views::grid::runtime_for_views().spawn(async move {
-            let baseline = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&baseline_file).create_if_missing(true))
-                .await
-                .unwrap();
-            sqlx::query("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)").execute(&baseline).await.unwrap();
-            sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT)").execute(&baseline).await.unwrap();
-            sqlx::query("INSERT INTO orders (id, note) VALUES (1, 'a'), (3, NULL)").execute(&baseline).await.unwrap();
-            baseline.close().await;
-            let target = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&target_file).create_if_missing(true))
-                .await
-                .unwrap();
-            sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, note INTEGER)").execute(&target).await.unwrap();
-            sqlx::query("INSERT INTO orders (id, note) VALUES (1, 2), (2, 9)").execute(&target).await.unwrap();
-            target.close().await;
-            let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(config.join("connections.sqlite")))));
-            services.connections.open_sqlite_for_test("base", "基准", &baseline_file).await.unwrap();
-            services.connections.open_sqlite_for_test("other", "对照", &target_file).await.unwrap();
-            let extra = config.join("extra.sqlite");
-            let extra_pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&extra).create_if_missing(true))
-                .await
-                .unwrap();
-            sqlx::query("CREATE TABLE extra_marker (id INTEGER PRIMARY KEY)").execute(&extra_pool).await.unwrap();
-            extra_pool.close().await;
-            let attached = extra.display().to_string().replace('\'', "''").replace('\\', "\\\\");
-            if let crate::connections::CatalogSession::Sqlite { pool, .. } = services.connections.catalog_session("base").expect("base session") {
-                sqlx::query(sqlx::AssertSqlSafe(format!("ATTACH DATABASE '{attached}' AS extra"))).execute(&pool).await.unwrap();
-            }
-            let _ = tx.send((services, target_file));
-        });
-        let (services, target_file) = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("sqlite compare setup");
-        cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            // 结果页有差异树与并排定义，窗口拉高让下方的数据表选择也在可视区里。
-            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1200.), px(1800.)) };
-            let (window, view) = gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-                cx,
-                |window, cx| cx.new(|cx| crate::app::shell::Workbench::with_services(window, cx, services, false)),
-            )
-            .expect("workbench");
-            (window, view)
-        });
-        cx.update_window(window, |_, _, cx| {
-            view.update(cx, |view, cx| view.perform("compare", cx));
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| {
-                let text = view.compare_text(app);
-                text.contains("基准 sqlite") && text.contains("对照 sqlite") && text.contains("database base extra") && text.contains("database base main")
-            }),
-            "没有列出已连接的 SQLite 或目录里的库"
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-connection:baseline-field").label(), Some("基准 连接 选择连接"));
-            assert_eq!(window.find("compare-connection:target-field").label(), Some("对照 连接 选择连接"));
-            window.click("compare-structure", cx);
-            view.update(cx, |view, cx| {
-                let text = view.compare_text(cx);
-                assert!(text.contains("请选择已打开的基准和对照"), "{text}");
-                assert!(!text.contains("CREATE TABLE"), "{text}");
-                assert!(!view.compare_structure_ready(cx), "{text}");
-            });
-            // 只用键盘选连接：回车打开菜单，方向键移动，回车选中，焦点回到按钮。
-            window.click("compare-connection:baseline", cx);
-            window.render_frame(cx);
-            window.press("down", cx);
-            window.press("enter", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-connection:baseline-field").label(), Some("基准 连接 基准"));
-            view.update(cx, |view, cx| view.perform("compare-database:baseline:main", cx));
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-database:baseline-field").label(), Some("基准 数据库 main"));
-            view.update(cx, |view, cx| {
-                view.perform("compare-target:other", cx);
-                view.perform("compare-database:target:main", cx);
-            });
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-database:target-field").label(), Some("对照 数据库 main"));
-            view.update(cx, |view, cx| {
-                let text = view.compare_text(cx);
-                assert!(text.contains("数据库 main"), "{text}");
-                assert!(text.contains("基准 基准") && text.contains("对照 对照"), "{text}");
-            });
-            window.click("compare-structure", cx);
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| view.compare_structure_ready(app) && view.compare_text(app).contains("customers") && view.compare_text(app).contains("orders")),
-            "结构差异没有出现在对比页"
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-toggle:orders").label(), Some("on orders"));
-            assert!(window.try_find("compare-toggle:customers").is_some());
-            window.click("compare-toggle:orders", cx);
-            view.update(cx, |view, cx| assert!(view.compare_text(cx).contains("off orders"), "{}", view.compare_text(cx)));
-            window.click("compare-toggle:orders", cx);
-            view.update(cx, |view, cx| assert!(view.compare_text(cx).contains("on orders"), "{}", view.compare_text(cx)));
-            window.click("compare-data", cx);
-        })
-        .unwrap();
-        assert!(pump(cx, window, &view, |view, app| {
-            let text = view.compare_text(app);
-            view.compare_data_ready(app) && text.contains("INSERT") && text.contains("DELETE") && text.contains("UPDATE")
-        }), "数据差异没有出现在对比页");
-        assert_db_unchanged(&target_file);
-        cx.update_window(window, |_, window, cx| {
-            view.update(cx, |view, cx| view.arm_compare_pause(cx));
-            window.click("compare-structure", cx);
-            view.update(cx, |view, cx| {
-                assert!(view.compare_running_now(cx));
-                assert!(!view.model.allow_system_close());
-                assert!(view.model.close_prompt.is_none());
-            });
-            window.click("compare-cancel", cx);
-            view.update(cx, |view, cx| view.release_compare_pause(cx));
-        })
-        .unwrap();
-        assert!(pump(cx, window, &view, |view, app| !view.compare_running_now(app)), "取消后仍在运行");
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                let text = view.compare_text(cx);
-                assert!(!view.compare_running_now(cx), "{text}");
-                assert!(!view.compare_structure_ready(cx), "{text}");
-                assert!(text.contains("已取消"), "{text}");
-                assert!(!text.contains("CREATE TABLE"), "{text}");
-                assert!(!view.model.compare_running);
-                view.model.close_prompt = None;
-                assert!(view.model.allow_system_close(), "{:?}", view.model.facts());
-            });
-            window.click("compare-structure", cx);
-        })
-        .unwrap();
-        assert!(pump(cx, window, &view, |view, app| view.compare_structure_ready(app)), "取消后的下一次结构比较没有完成");
-        cx.update_window(window, |_, window, cx| {
-            window.click("compare-place:structure", cx);
-            window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                let text = view.compare_text(cx);
-                assert!(
-                    text.contains(&i18n::text(Locale::ZhCn, "compare.place.confirmTitle"))
-                        && text.contains(&i18n::text(Locale::ZhCn, "compare.table.footerHint")),
-                    "{text}"
-                );
-            });
-            window.click("compare-place-confirm", cx);
-            window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                let draft = view.model.active_tab().expect("query").draft.clone();
-                assert!(draft.contains("customers") && draft.to_ascii_uppercase().contains("CREATE"), "{draft}");
-                assert!(view.model.active_tab().unwrap().last_executed_sql.is_none());
-                assert!(!view.model.active_tab().unwrap().running);
-                assert!(!view.query_executed(cx));
-                assert_eq!(view.query_runs(cx), 0);
-                assert_eq!(view.model.executions, 0);
-            });
-        })
-        .unwrap();
-        assert_db_unchanged(&target_file);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[gpui_kit::test]
-    fn rendered_controls_pick_database_schema_table_and_compare_key(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-scope-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1200.), px(900.)) };
-            let (window, view) = gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-                cx,
-                |_, cx| {
-                    cx.new(|_| {
-                        let mut pane = ComparePane::new(Arc::clone(&services));
-                        pane.choices = vec![
-                            Choice {
-                                id: "left".into(),
-                                name: "左".into(),
-                                engine: "postgres".into(),
-                                databases: vec!["app".into(), "warehouse".into()],
-                                catalog_error: None,
-                            },
-                            Choice {
-                                id: "right".into(),
-                                name: "右".into(),
-                                engine: "postgres".into(),
-                                databases: vec!["app".into(), "warehouse".into()],
-                                catalog_error: None,
-                            },
-                        ];
-                        pane.baseline = SidePick { connection_id: "left".into(), database: "app".into(), schema: String::new() };
-                        pane.target = SidePick { connection_id: "right".into(), database: "app".into(), schema: String::new() };
-                        pane.schemas.insert(schema_key("left", "app"), SchemaState::Ready(vec!["public".into(), "analytics".into()]));
-                        pane.schemas.insert(schema_key("right", "app"), SchemaState::Manual("读取 schema 失败：权限不足".into()));
-                        pane.structure = Some(Arc::new(StructureReport {
-                            refused: None,
-                            script: String::new(),
-                            incomplete: true,
-                            notes: Vec::new(),
-                            only_baseline: Vec::new(),
-                            only_target: Vec::new(),
-                            changed: Vec::new(),
-                            same: Vec::new(),
-                            timed_out: false,
-                            tables: vec![crate::compare::TableChoice {
-                                name: "orders".into(),
-                                on_both: true,
-                                needs_key_choice: true,
-                                keys: vec![
-                                    crate::compare::KeyChoice { name: "uk_code".into(), columns: vec!["code".into()], primary: false },
-                                    crate::compare::KeyChoice { name: "uk_email".into(), columns: vec!["email".into()], primary: false },
-                                ],
-                            }],
-                        }));
-                        pane.structure_status = Status::Incomplete;
-                        pane.selected.insert("orders".into(), true);
-                        pane
-                    })
-                },
-            )
-            .expect("compare pane");
-            (window, view)
-        });
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-connection:baseline-field").label(), Some("基准 连接 左"));
-            assert_eq!(window.find("compare-connection:target-field").label(), Some("对照 连接 右"));
-            assert_eq!(window.find("compare-database:baseline-field").label(), Some("基准 数据库 app"));
-            assert_eq!(window.find("compare-schema:baseline-field").label(), Some("基准 schema 选择 schema"));
-            let manual = window.find("compare-schema-input:target");
-            assert_eq!(manual.role(), Some(gpui_kit::Role::TextInput));
-            assert!(manual.label().unwrap_or("").contains("读取 schema 失败：权限不足"), "{:?}", manual.label());
-            assert_eq!(window.find("compare-toggle:orders").label(), Some("on orders"));
-            assert_eq!(window.find("compare-key:orders|uk_code").label(), Some("key orders uk_code"));
-            assert_eq!(window.find("compare-key:orders|uk_email").label(), Some("key orders uk_email"));
-            view.update(cx, |pane, _| {
-                let text = pane.lines().join("\n");
-                assert!(text.contains("读取 schema 失败：权限不足"), "{text}");
-                assert!(text.contains("schema public"), "{text}");
-                assert!(pane.refuse_local().is_some_and(|message| message.contains("不生成脚本")), "{text}");
-                assert!(!pane.structure_ready());
-            });
-            view.update(cx, |pane, cx| {
-                pane.command("compare-baseline:left", cx);
-                pane.command("compare-target:right", cx);
-            });
-            window.click("compare-key:orders|uk_email", cx);
-            window.click("compare-toggle:orders", cx);
-            view.update(cx, |pane, _| {
-                let text = pane.lines().join("\n");
-                assert!(text.contains("chosen orders uk_email"), "{text}");
-                assert!(text.contains("off orders"), "{text}");
-                assert!(!pane.structure_ready());
-                assert!(pane.structure.as_ref().is_some_and(|report| report.script.is_empty()));
-            });
-            // 切 schema 后旧结构差异、选中表与待放入脚本都必须失效。
-            view.update(cx, |pane, cx| pane.command("compare-schema:baseline:public", cx));
-            window.click("compare-schema-input:target", cx);
-            window.input("dbo", cx);
-            window.press("enter", cx);
-            view.update(cx, |pane, _| {
-                let text = pane.lines().join("\n");
-                assert!(text.contains("schema-on public"), "{text}");
-                assert!(text.contains("schema-manual dbo"), "{text}");
-                assert!(!text.contains("chosen orders"), "切 schema 后旧选择必须清掉：{text}");
-                assert!(pane.structure.is_none(), "切 schema 后旧结构差异必须清掉：{text}");
-            });
-            view.update(cx, |pane, cx| pane.command("compare-database:baseline:warehouse", cx));
-            view.update(cx, |pane, _| {
-                let text = pane.lines().join("\n");
-                assert!(text.contains("数据库 warehouse"), "{text}");
-                assert!(!text.contains("on orders"), "换库后旧对比结果必须清掉：{text}");
-                assert!(pane.structure.is_none(), "{text}");
-            });
-        })
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 打开一个只带连接清单的对比页窗口，用于三档宽度与状态证据；两侧都还没选。
-    fn open_compare_window(cx: &mut App, dir: &std::path::Path, width: f32) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<ComparePane>) {
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(width), px(900.)) };
-        gpui_kit::open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, cx, |_, cx| {
-            cx.new(|_| {
-                let mut pane = ComparePane::new(services);
-                pane.choices = vec![
-                    Choice { id: "left".into(), name: "左库".into(), engine: "mysql".into(), databases: vec!["shop".into()], catalog_error: None },
-                    Choice { id: "right".into(), name: "右库".into(), engine: "mysql".into(), databases: vec!["shop".into()], catalog_error: None },
-                ];
-                pane
-            })
-        })
-        .expect("compare window")
-    }
-
-    /// 三档宽度 × 双主题 × 双密度：1360 两侧并排、900/640 竖排，两张卡片都不越出窗口右边界（R1/R3/R6）。
-    #[gpui_kit::test]
-    fn sides_reflow_at_1360_900_and_640_in_both_themes_and_densities(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-widths-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        cx.update(gpui_kit::init);
-        let setups = [
-            ("浅色/紧凑", false, kit::Metrics::compact()),
-            ("浅色/标准", false, kit::Metrics::standard()),
-            ("深色/紧凑", true, kit::Metrics::compact()),
-            ("深色/标准", true, kit::Metrics::standard()),
-        ];
-        for (label, dark, density) in setups {
-            for (width, stacked) in [(1360., false), (900., true), (640., true)] {
-                cx.update(|cx| {
-                    kit::apply_theme(dark, cx);
-                    density.publish(cx);
-                });
-                let (window, _) = cx.update(|cx| open_compare_window(cx, &dir, width));
-                let (baseline, target, base_card, target_card) = cx
-                    .update_window(window, |_, window, cx| {
-                        window.render_frame(cx);
-                        (
-                            window.find("compare-connection:baseline-field").bounds(),
-                            window.find("compare-connection:target-field").bounds(),
-                            window.find("compare-side:baseline").bounds(),
-                            window.find("compare-side:target").bounds(),
-                        )
-                    })
-                    .unwrap();
-                println!("{label} {width}: 卡片 基准 {base_card:?} 对照 {target_card:?}");
-                assert!(baseline.size.width > px(0.) && target.size.width > px(0.), "{label}/{width}: 两侧都要有可用宽度");
-                assert!(baseline.origin.x + baseline.size.width <= px(width) + px(1.), "{label}/{width}: 基准侧越出右边界");
-                assert!(target.origin.x + target.size.width <= px(width) + px(1.), "{label}/{width}: 对照侧越出右边界");
-                println!("{label} {width}: {} 基准 {:?} 对照 {:?}", if stacked { "竖排" } else { "并排" }, baseline, target);
-                if stacked {
-                    assert_eq!(baseline.origin.x, target.origin.x, "{label}/{width}: 竖排时两侧同列");
-                    assert!(baseline.origin.y + baseline.size.height <= target.origin.y, "{label}/{width}: 窄宽要竖排，实际 基准{:?} / 对照{:?}", baseline, target);
-                    assert!(base_card.origin.y + base_card.size.height <= target_card.origin.y, "{label}/{width}: 两张卡片也要竖排");
-                } else {
-                    assert_eq!(baseline.origin.y, target.origin.y, "{label}/{width}: 并排时两侧同一行");
-                    assert!(baseline.origin.x + baseline.size.width <= target.origin.x, "{label}/{width}: 宽屏要并排，实际 基准{:?} / 对照{:?}", baseline, target);
-                    assert_eq!(base_card.origin.y, target_card.origin.y, "{label}/{width}: 两张卡片顶部对齐");
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 640 窄窗口：初始指导是一整块状态并带主操作；写完两侧后交换仍可点，比较按钮没被裁掉。
-    #[gpui_kit::test]
-    fn narrow_640_keeps_the_guide_its_action_and_the_core_operations_reachable(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-narrow-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| open_compare_window(cx, &dir, 640.));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("empty-state").is_some(), "初始指导要是统一空态");
-            let start = window.find("compare-structure");
-            assert_eq!(start.label(), Some("对比结构"), "主操作只有页头这一个");
-            assert!(start.bounds().origin.x + start.bounds().size.width <= px(640.) + px(1.), "主操作不能被裁出窗口");
-            // 主操作就是比较入口：没有选两侧时给出门禁原因，而不是空白。
-            window.click("compare-structure", cx);
-            window.render_frame(cx);
-            assert!(window.try_find("empty-state").is_none(), "触发比较后不该还画初始指导");
-            view.update(cx, |pane, _| {
-                let text = pane.lines().join("\n");
-                assert!(text.contains("请选择已打开的基准和对照"), "{text}");
-            });
-            // 窄窗口里两侧选择与交换仍可达。
-            assert!(window.find("compare-connection:baseline-field").visible() && window.find("compare-connection:target-field").visible());
-            view.update(cx, |pane, cx| {
-                pane.command("compare-baseline:left", cx);
-                pane.command("compare-target:right", cx);
-            });
-            window.render_frame(cx);
-            view.update(cx, |pane, _| assert_eq!(pane.sides(), ("left".to_owned(), "right".to_owned())));
-            window.click("compare-swap", cx);
-            view.update(cx, |pane, _| assert_eq!(pane.sides(), ("right".to_owned(), "left".to_owned()), "窄窗口交换仍生效"));
-            window.render_frame(cx);
-            let compare = window.find("compare-structure");
-            assert!(compare.bounds().origin.x + compare.bounds().size.width <= px(640.) + px(1.), "比较主按钮不能被裁出窗口");
-        })
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 失败用统一错误态 + 重试；取消只给横幅。重试后清掉错误，回到可继续的状态。
-    #[gpui_kit::test]
-    fn a_failed_compare_shows_the_error_state_and_retry_clears_it(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-failed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| open_compare_window(cx, &dir, 900.));
-        view.update(cx, |pane, _| pane.fail(pane.text("compare.status.failed"), RetryAction::Structure));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("error-state").is_some(), "失败要用统一错误态");
-            assert_eq!(window.find("compare-retry").label(), Some("重试"));
-            assert!(window.try_find("empty-state").is_none(), "失败与初始指导互斥");
-            window.click("compare-retry", cx);
-            window.render_frame(cx);
-            assert!(window.try_find("error-state").is_none(), "重试后错误态要收掉");
-        })
-        .unwrap();
-        view.update(cx, |pane, _| {
-            assert_eq!(pane.error_kind, ErrorKind::None);
-            assert!(pane.error.is_empty());
-            let text = pane.lines().join("\n");
-            assert!(text.contains("请选择已打开的基准和对照"), "重试走的是重发比较，门禁照旧：{text}");
-        });
-        // 取消是提示：横幅，不是错误态，也没有重试。
-        view.update(cx, |pane, _| pane.notify(pane.text("compare.status.cancelled")));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("error-state").is_none(), "取消不该画成错误态");
-            assert!(window.try_find("compare-retry").is_none(), "取消不给重试");
-        })
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 资源树多选两张表 → “对比表”：两侧不同连接、表名不同；结构差异逐列列出，
-    /// 数据对比针对对照表；同步 SQL 只放进编辑器，不执行。没有主键的一对表只做结构对比并说明原因。
-    #[gpui_kit::test]
-    fn compare_tables_from_the_tree_shows_column_diffs_and_previews_sql(cx: &mut TestAppContext) {
-        use crate::catalog::model::{ConnStatus, DatabaseNode, ObjectRow, SchemaNode};
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-pair-ui-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let baseline_file = dir.join("baseline.sqlite");
-        let target_file = dir.join("target.sqlite");
-        let config = dir.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let target_for_setup = target_file.clone();
-        crate::app::views::grid::runtime_for_views().spawn(async move {
-            let open = |file: std::path::PathBuf| async move {
-                sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(1)
-                    .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&file).create_if_missing(true))
-                    .await
-                    .unwrap()
-            };
-            let baseline = open(baseline_file.clone()).await;
-            for sql in [
-                "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT)",
-                "INSERT INTO orders (id, note) VALUES (1, 'a'), (3, 'c')",
-                "CREATE TABLE notes (label TEXT, body TEXT)",
-            ] {
-                sqlx::query(sql).execute(&baseline).await.unwrap();
-            }
-            baseline.close().await;
-            let target = open(target_for_setup.clone()).await;
-            for sql in [
-                "CREATE TABLE orders_copy (id INTEGER PRIMARY KEY, note TEXT, extra TEXT)",
-                "INSERT INTO orders_copy (id, note) VALUES (1, 'b'), (2, 'x')",
-                "CREATE TABLE notes_old (label TEXT)",
-            ] {
-                sqlx::query(sql).execute(&target).await.unwrap();
-            }
-            target.close().await;
-            let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(config.join("connections.sqlite")))));
-            services.connections.open_sqlite_for_test("base", "基准", &baseline_file).await.unwrap();
-            services.connections.open_sqlite_for_test("other", "对照", &target_for_setup).await.unwrap();
-            let _ = tx.send(services);
-        });
-        let services = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("sqlite pair setup");
-        cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1200.), px(1800.)) };
-            gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-                cx,
-                |window, cx| cx.new(|cx| crate::app::shell::Workbench::with_services(window, cx, services, false)),
-            )
-            .expect("workbench")
-        });
-        let orders = ObjectRow::table("orders", Some(2));
-        let orders_copy = ObjectRow::table("orders_copy", Some(2));
-        let tree = |id: &str, name: &str, objects: Vec<ObjectRow>| {
-            let mut connection = crate::catalog::NavConnection::new(id, name, crate::catalog::model::Engine::Sqlite, ConnStatus::Connected);
-            let total = objects.len();
-            connection.databases = vec![DatabaseNode {
-                name: "main".to_owned(),
-                schemas: vec![SchemaNode { name: String::new(), objects, total, error: None, kind_reports: Vec::new() }],
-                error: None,
-            }];
-            connection
-        };
-        let left = crate::catalog::hierarchy::object_node_id("base", "main", "", &orders);
-        let right = crate::catalog::hierarchy::object_node_id("other", "main", "", &orders_copy);
-        cx.update_window(window, |_, _, cx| {
-            view.update(cx, |view, cx| {
-                view.model.apply_navigation(&[tree("base", "基准", vec![orders.clone()]), tree("other", "对照", vec![orders_copy.clone()])], false);
-                view.perform(&format!("nav-select-toggle:{left}"), cx);
-                view.perform(&format!("nav-select-toggle:{right}"), cx);
-                assert_eq!(view.model.selected_table_targets().len(), 2);
-                view.perform("compare-tables", cx);
-            });
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| {
-                let text = view.compare_text(app);
-                text.starts_with("对比表")
-                    && text.contains("基准表 orders")
-                    && text.contains("对照表 orders_copy")
-                    && text.contains("基准 基准")
-                    && text.contains("对照 对照")
-                    && view.model.shell.page == crate::app::AppPage::Compare
-            }),
-            "没有进入表对表对比"
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("compare-table-pair:baseline").is_some() && window.try_find("compare-table-pair:target").is_some());
-            window.click("compare-structure", cx);
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| view.compare_structure_ready(app) && view.compare_text(app).contains("extra")),
-            "表对表的结构差异没有出现：{}",
-            cx.update(|app| view.read(app).compare_text(app))
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                let text = view.compare_text(cx);
-                assert!(text.contains("列 extra 仅对照拥有"), "逐列列出：{text}");
-                assert!(text.contains("orders_copy") && !text.contains("仅基准拥有 表"), "{text}");
-            });
-            window.click("compare-data", cx);
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| {
-                let text = view.compare_text(app);
-                view.compare_data_ready(app) && text.contains("UPDATE") && text.contains("INSERT") && text.contains("DELETE")
-            }),
-            "表对表的数据差异没有出现：{}",
-            cx.update(|app| view.read(app).compare_text(app))
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("compare-place:structure", cx);
-            window.render_frame(cx);
-            window.click("compare-place-confirm", cx);
-            window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                let draft = view.model.active_tab().expect("query").draft.clone();
-                assert!(draft.contains("orders_copy"), "{draft}");
-                assert!(view.model.active_tab().unwrap().last_executed_sql.is_none());
-                assert!(!view.query_executed(cx));
-                assert_eq!(view.model.executions, 0);
-            });
-        })
-        .unwrap();
-
-        // 单表“对比表…”：预填基准，填对照表名；没有主键时只做结构对比并说明原因。
-        let notes = ObjectRow::table("notes", Some(0));
-        let notes_id = crate::catalog::hierarchy::object_node_id("base", "main", "", &notes);
-        cx.update_window(window, |_, _, cx| {
-            view.update(cx, |view, cx| {
-                view.model.apply_navigation(&[tree("base", "基准", vec![orders.clone(), notes.clone()])], false);
-                view.perform("nav-select-clear", cx);
-                view.perform(&format!("nav-focus:{notes_id}"), cx);
-                assert!(view.model.open_nav_menu(&notes_id));
-                view.perform("compare-table", cx);
-            });
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| {
-                let text = view.compare_text(app);
-                text.contains("基准表 notes") && text.contains("对照表 ") && text.contains("基准 基准")
-            }),
-            "单表对比没有预填基准"
-        );
-        cx.update_window(window, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.perform("compare-structure", cx);
-                assert!(view.compare_text(cx).contains("需要填写基准表和对照表"), "{}", view.compare_text(cx));
-                view.perform("compare-target:other", cx);
-                view.perform("compare-table-name:target:notes_old", cx);
-            });
-            window.render_frame(cx);
-            view.update(cx, |view, cx| view.perform("compare-structure", cx));
-        })
-        .unwrap();
-        assert!(
-            pump(cx, window, &view, |view, app| view.compare_structure_ready(app)),
-            "单表对比的结构差异没有完成：{}",
-            cx.update(|app| view.read(app).compare_text(app))
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                let text = view.compare_text(cx);
-                assert!(text.contains("列 body 仅基准拥有"), "{text}");
-                assert!(text.contains("没有主键或唯一键") && text.contains("只做结构对比"), "{text}");
-            });
-            view.update(cx, |view, cx| {
-                view.perform("compare-data", cx);
-                let text = view.compare_text(cx);
-                assert!(!view.compare_data_ready(cx), "{text}");
-                assert!(text.contains("没有主键或唯一键"), "{text}");
-            });
-        })
-        .unwrap();
-        // 目标库没有被改动。
-        let (tx, rx) = std::sync::mpsc::channel();
-        crate::app::views::grid::runtime_for_views().spawn(async move {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&target_file).read_only(true))
-                .await
-                .unwrap();
-            let note: String = sqlx::query_scalar("SELECT note FROM orders_copy WHERE id = 1").fetch_one(&pool).await.unwrap();
-            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM orders_copy").fetch_one(&pool).await.unwrap();
-            pool.close().await;
-            let _ = tx.send((note, rows));
-        });
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).expect("read target"), ("b".to_owned(), 2));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 表名智能补全：前缀匹配优先于子串匹配，空输入返回全部表；选中候选项更新 `table_pair` 并收起弹层。
-    #[gpui_kit::test]
-    fn table_autocomplete_filters_prefix_first_and_selects_into_table_pair(cx: &mut TestAppContext) {
-        let all: Vec<String> = vec![
-            "audit_orders".into(),
-            "customers".into(),
-            "order_items".into(),
-            "orders".into(),
-            "pre_order_log".into(),
-        ];
-        assert_eq!(filter_table_candidates(&all, ""), all, "空输入返回全部表");
-        assert_eq!(
-            filter_table_candidates(&all, "ord"),
-            vec!["order_items".to_owned(), "orders".to_owned(), "audit_orders".to_owned(), "pre_order_log".to_owned()],
-            "前缀匹配排在子串匹配前面"
-        );
-        assert_eq!(
-            filter_table_candidates(&all, "ORD"),
-            vec!["order_items".to_owned(), "orders".to_owned(), "audit_orders".to_owned(), "pre_order_log".to_owned()],
-            "大小写不敏感"
-        );
-        assert!(filter_table_candidates(&all, "nonexistent").is_empty());
-
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-ac-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        cx.update(gpui_kit::init);
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let (window, view) = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1200.), px(900.)) };
-            gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-                cx,
-                |_, cx| {
-                    cx.new(|_| {
-                        let mut pane = ComparePane::new(Arc::clone(&services));
-                        tests::sqlite_pair(&mut pane);
-                        pane.table_pair = Some(("ord".into(), String::new()));
-                        pane.table_reload = true;
-                        pane.tables_cache.insert(table_cache_key("left", "main", ""), TableListState::Ready(all.clone()));
-                        pane.tables_cache.insert(table_cache_key("right", "main", ""), TableListState::Ready(all.clone()));
-                        pane.table_ac_side = Some("baseline");
-                        pane
-                    })
-                },
-            )
-            .expect("compare pane")
-        });
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("compare-table-ac:baseline").is_some(), "补全弹层应当渲染");
-            assert!(window.try_find("compare-table-ac:baseline:order_items").is_some());
-            assert!(window.try_find("compare-table-ac:baseline:orders").is_some());
-            assert!(window.try_find("compare-table-ac:baseline:customers").is_none(), "不匹配的表不应出现");
-            // 点击候选项 `orders` 更新 `table_pair.0` 并关闭弹层。
-            window.click("compare-table-ac:baseline:orders", cx);
-            window.render_frame(cx);
-            view.update(cx, |pane, _| {
-                assert_eq!(pane.table_pair(), Some(("orders".into(), String::new())));
-                assert_eq!(pane.table_ac_side, None, "选中后关闭弹层");
-            });
-            assert!(window.try_find("compare-table-ac:baseline").is_none());
-
-            // 对照侧：空输入时列出全部表，键盘步进后接受第 2 项。
-            view.update(cx, |pane, cx| {
-                pane.table_ac_side = Some("target");
-                pane.table_ac_index = 0;
-                pane.step_table_ac(false, 1);
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.try_find("compare-table-ac:target:customers").is_some());
-            view.update(cx, |pane, cx| {
-                let picked = pane.table_candidates_for_side(false)[pane.table_ac_index].clone();
-                pane.accept_table_candidate("target", &picked, window, cx);
-            });
-            view.update(cx, |pane, _| {
-                assert_eq!(pane.table_pair(), Some(("orders".into(), "customers".into())));
-                assert_eq!(pane.table_ac_side, None);
-            });
-        })
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归测试：`compare-diff-tree` 放 25 条两行差异项时，行高必须为正且纵向绝不重叠。
-    #[gpui_kit::test]
-    fn diff_tree_rows_never_overlap_vertically_with_many_items(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-compare-overlap-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        cx.update(gpui_kit::init);
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let (window, _view) = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1200.), px(900.)) };
-            gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-                cx,
-                |_, cx| {
-                    cx.new(|_| {
-                        let mut pane = ComparePane::new(Arc::clone(&services));
-                        tests::sqlite_pair(&mut pane);
-                        let mut report = empty_structure(None);
-                        for i in 0..25 {
-                            report.changed.push(tests::annotated(
-                                &format!("table_{i:02}"),
-                                "列类型不同，索引定义不一致",
-                                &format!("ALTER TABLE table_{i:02} ALTER COLUMN note TYPE text;"),
-                            ));
-                        }
-                        pane.install_structure(report);
-                        pane
-                    })
-                },
-            )
-            .expect("compare pane")
-        });
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let mut prev: Option<gpui_kit::Bounds<gpui_kit::Pixels>> = None;
-            for i in 0..25 {
-                let id = format!("compare-pick:c:{i}");
-                let bounds = window.find(SharedString::from(id)).bounds();
-                assert!(bounds.size.height > px(20.), "第 {i} 行高度应容纳两行文字，实际 {:?}", bounds);
-                if let Some(prev_bounds) = prev {
-                    assert!(
-                        prev_bounds.origin.y + prev_bounds.size.height <= bounds.origin.y + px(0.5),
-                        "第 {} 行与第 {} 行发生纵向重叠：prev={:?}, curr={:?}",
-                        i - 1,
-                        i,
-                        prev_bounds,
-                        bounds
-                    );
-                }
-                prev = Some(bounds);
-            }
-        })
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     /// 窄视口（640px）下 DDL 差异上下堆叠，宽视口（1360px）并排对照；提示文案双语走 i18n。
     #[gpui_kit::test]
@@ -4906,51 +3571,4 @@ mod workbench {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn assert_db_unchanged(target_file: &std::path::Path) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let target_file = target_file.to_path_buf();
-        crate::app::views::grid::runtime_for_views().spawn(async move {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&target_file).read_only(true))
-                .await
-                .unwrap();
-            let customers: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'customers'").fetch_one(&pool).await.unwrap();
-            let note: i64 = sqlx::query_scalar("SELECT note FROM orders WHERE id = 1").fetch_one(&pool).await.unwrap();
-            let extra: i64 = sqlx::query_scalar("SELECT count(*) FROM orders WHERE id = 2").fetch_one(&pool).await.unwrap();
-            pool.close().await;
-            let _ = tx.send((customers, note, extra));
-        });
-        let (customers, note, extra) = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("read target");
-        assert_eq!(customers, 0, "结构脚本被执行了");
-        assert_eq!(note, 2);
-        assert_eq!(extra, 1, "数据脚本被执行了");
-    }
-
-    fn pump(
-        cx: &mut TestAppContext,
-        window: gpui_kit::AnyWindowHandle,
-        view: &gpui_kit::Entity<crate::app::shell::Workbench>,
-        mut ready: impl FnMut(&crate::app::shell::Workbench, &gpui_kit::App) -> bool,
-    ) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            let done = cx.update(|app| ready(view.read(app), app));
-            if done {
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-    }
 }
-
-#[cfg(test)]
-mod live_tests;

@@ -621,23 +621,6 @@ fn binary_literal(engine: Engine, hex: &str) -> String {
     sql_syntax(engine).binary_literal(hex)
 }
 
-#[cfg(test)]
-#[allow(clippy::items_after_test_module)]
-pub(crate) mod value_family_test {
-    use super::value_family;
-
-    pub fn test_names() -> std::collections::HashMap<&'static str, super::ValueFamily> {
-        let mut map = std::collections::HashMap::new();
-        for name in [
-            "datetime2", "datetimeoffset", "smalldatetime", "money", "smallmoney", "bit",
-            "uniqueidentifier", "nvarchar", "varbinary", "int", "float", "date", "text",
-        ] {
-            map.insert(name, value_family(name));
-        }
-        map
-    }
-}
-
 fn is_binary_name(name: &str) -> bool {
     matches!(name, "bytea" | "blob" | "binary" | "varbinary" | "image" | "raw" | "byte") || name.ends_with("blob")
 }
@@ -720,4 +703,3 @@ pub fn looks_like_preview(value: &str, preview_bytes: Option<usize>) -> bool {
         None => false,
     }
 }
-

@@ -364,4 +364,3 @@ mod tests {
         assert_eq!(names, ["nsis", "app", "dmg", "deb", "appimage"]);
     }
 }
-

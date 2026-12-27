@@ -9,8 +9,8 @@ mod dbeaver;
 mod jdbc;
 mod navicat;
 
-pub(crate) use dbeaver::parse_dbeaver;
-pub(crate) use navicat::parse_navicat;
+pub use dbeaver::parse_dbeaver;
+pub use navicat::parse_navicat;
 
 /// Old profiles can contain a full URI even where a host or name is expected.
 pub(crate) fn import_display_value(value: &str) -> String {
@@ -42,7 +42,7 @@ pub(crate) fn import_display_value(value: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProfileRow {
+pub struct ProfileRow {
     pub name: String,
     pub draft: Option<ConnectionDraft>,
     pub blockers: Vec<String>,
@@ -146,7 +146,7 @@ fn issue(field: &str, message: &str) -> FieldError {
     }
 }
 
-pub(crate) fn absolute_path(path: &str) -> bool {
+pub fn absolute_path(path: &str) -> bool {
     // Never resolve a source-relative name against RillSQL's current directory.
     std::path::Path::new(path).is_absolute() && !path.contains("${")
 }

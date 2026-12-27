@@ -181,7 +181,7 @@ async fn create_scratch(live: &Live, table: &str) -> LiveRun {
 #[test]
 #[ignore = "requires the docker/compose.yaml fixtures; run scripts/verify-execution-risk.py"]
 fn execution_risk_on_real_fixtures() {
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         let postgres = Live::remote(Engine::Postgres, "RILLSQL_RISK_PG_PORT", "5432", "postgres", "rillsql", "postgres").await;
         let mysql = Live::remote(Engine::Mysql, "RILLSQL_RISK_MYSQL_PORT", "3306", "rillsql", "rillsql", "rillsql").await;
         let mariadb = Live::remote(Engine::Mariadb, "RILLSQL_RISK_MARIADB_PORT", "3307", "rillsql", "rillsql", "rillsql").await;

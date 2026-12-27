@@ -8,18 +8,15 @@ mod live;
 mod sql;
 mod store;
 
-pub(crate) use live::{
-    assemble_foreign_keys, commit_with_preview as commit_mutations_with_preview, describe, fetch_cells, foreign_keys, insert_line, plan_count, plan_page, push_foreign_key, read_full_cell,
-    request_cancel as request_grid_export_cancel, run_count, run_export, run_page, ExportMode, ExportSpec, ForeignKey, Mutation, MutationKind, LivePage,
-};
-pub(crate) use sql::{
-    compile_where, decimal_text, delete_sql, gate_filter_expression, insert_sql, integer_text, looks_like_preview, preview_envelope, qualified_name, quote_ident, reject_literal,
-    reject_literal_with, select_list, sql_cell, update_sql, value_family, PreviewValue, ValueFamily, DEFAULT_PREVIEW_BYTES,
-};
-pub(crate) use store::{refresh_located, Cell, Column, Engine, Filter, FilterOp, Sort, TableSchema};
+pub use live::{describe, foreign_keys, read_full_cell, request_cancel as request_grid_export_cancel, run_count, ForeignKey, Mutation};
+pub(crate) use live::{assemble_foreign_keys, commit_with_preview as commit_mutations_with_preview, fetch_cells, insert_line, plan_count, plan_page, push_foreign_key, run_export, run_page, ExportMode, ExportSpec, MutationKind, LivePage};
+pub use sql::{compile_where, decimal_text, delete_sql, gate_filter_expression, insert_sql, integer_text, looks_like_preview, preview_envelope, qualified_name, quote_ident, reject_literal_with, sql_cell, update_sql, value_family, PreviewValue, ValueFamily, DEFAULT_PREVIEW_BYTES};
+pub(crate) use sql::{reject_literal, select_list};
+pub use store::{Cell, Column, Engine, Filter, FilterOp, Sort, TableSchema};
+pub(crate) use store::refresh_located;
 
 /// 本地校验/参数拒绝产生的失败诊断：没有发送 SQL，不伪造服务器原文。
-pub(crate) fn local_failure_info(sql: &str) -> ErrorInfo {
+pub fn local_failure_info(sql: &str) -> ErrorInfo {
     failure_info(sql, String::new(), FailureSource::LocalValidation, ErrorCategory::Unrecognized, WriteOutcome::NotSent)
 }
 
@@ -28,7 +25,7 @@ pub(crate) fn local_failure_info(sql: &str) -> ErrorInfo {
 /// - 明确识别为服务器拒绝的原文归为服务器拒绝，即使其中带 timeout 也不当作断连；
 /// - 其余无法确认来源的文本保持 `Unknown`：可能写入的语句仍是写入未知，
 ///   不能把“没认出来”强改成已拒绝/未写入。
-pub(crate) fn database_failure_info(sql: &str, message: &str) -> ErrorInfo {
+pub fn database_failure_info(sql: &str, message: &str) -> ErrorInfo {
     let (_, mut info) = crate::query::exec::classify_failure_with(
         "",
         sql,
@@ -108,7 +105,7 @@ fn failure_info(sql: &str, raw_message: String, source: FailureSource, category:
 }
 
 /// 用现有定位规则判断结果行。调用方只提供列名和单元格，不复制主键比较。
-pub(crate) fn locate_sheet<'a>(schema: &TableSchema, columns: &[String], rows: impl IntoIterator<Item = &'a Vec<Option<String>>>) -> Vec<LocatedSheetRow> {
+pub fn locate_sheet<'a>(schema: &TableSchema, columns: &[String], rows: impl IntoIterator<Item = &'a Vec<Option<String>>>) -> Vec<LocatedSheetRow> {
     // 同名列沿用原来的最后一列取值规则；定位只需要唯一键，不能复制正文/BLOB。
     let keys: Vec<_> = schema.key.iter().map(|name| (name, columns.iter().enumerate().filter_map(|(index, column)| (column == name).then_some(index)).collect::<Vec<_>>())).collect();
     let mut stored = rows
@@ -147,7 +144,7 @@ fn cell_text(cell: Cell) -> Option<String> {
     }
 }
 
-pub(crate) struct LocatedSheetRow {
+pub struct LocatedSheetRow {
     pub located: bool,
     pub locator: Vec<(String, Option<String>)>,
 }

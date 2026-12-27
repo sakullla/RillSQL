@@ -28,12 +28,12 @@ impl Engine {
         crate::adapters::registry::parse(value).ok_or_else(|| format!("不支持的数据库 {value}"))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn default_port(self) -> Option<u16> {
         crate::adapters::adapter(self).meta().default_port()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_remote(self) -> bool {
         !crate::adapters::adapter(self).meta().file_based()
     }
@@ -317,7 +317,7 @@ pub struct ConnectionDraft {
 }
 
 impl ConnectionDraft {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn blank(engine: Engine) -> Self {
         let env = if !engine.is_remote() {
             "local".to_owned()

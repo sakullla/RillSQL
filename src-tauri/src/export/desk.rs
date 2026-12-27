@@ -331,7 +331,7 @@ pub(crate) fn create_failure_message(
     message
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn export_loaded(spec: &LoadedExport) -> TaskView {
     spec.write()
 }

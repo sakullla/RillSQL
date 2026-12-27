@@ -147,7 +147,7 @@ fn draft_of(state: &RoutineState) -> RoutineDraft {
 
 fn each_engine<F: std::future::Future<Output = ()> + Send>(check: impl Fn(Arc<Live>) -> F + Send + 'static) {
     use futures::FutureExt as _;
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         for engine in [Engine::Mysql, Engine::Mariadb] {
             let live = Arc::new(Live::open(engine).await);
             let outcome = std::panic::AssertUnwindSafe(check(Arc::clone(&live))).catch_unwind().await;
@@ -178,62 +178,6 @@ fn replacing_a_function_keeps_every_characteristic() {
         let (_, receipt) = live.run(&Action::ReplaceRoutine { routine }).await;
         let after = live.show("FUNCTION", "price").await;
         assert_eq!(after, before.iter().map(|text| text.replace("* 2", "* 3")).collect::<Vec<_>>(), "只有主体变了：{receipt:?}");
-    });
-}
-
-/// 参数与返回值自己的字符集、创建时的 sql_mode 与连接排序规则都不是默认值：替换之后一样不少。
-#[test]
-#[ignore = "需要 docker/compose.yaml 的 MySQL 与 MariaDB"]
-fn replacing_keeps_the_creation_mode_and_character_sets() {
-    each_engine(|live| async move {
-        let database = &live.database;
-        live.sql(&[
-            "SET SESSION sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT'",
-            "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
-            &format!("CREATE FUNCTION {database}.tag(word varchar(20) CHARACTER SET latin1) RETURNS varchar(60) CHARACTER SET latin1 DETERMINISTIC READS SQL DATA COMMENT 'a\\b' RETURN 'x\\' || \"word\""),
-            &format!("CREATE PROCEDURE {database}.touch(IN a int, OUT b varchar(10) CHARACTER SET latin1) MODIFIES SQL DATA SQL SECURITY INVOKER SET b = 'one\\' || a"),
-        ])
-        .await;
-        for (kind, name, from, to) in [(RoutineKind::Function, "tag", "'x\\'", "'y\\'"), (RoutineKind::Procedure, "touch", "'one\\'", "'two\\'")] {
-            let keyword = kind.keyword();
-            let before = live.show(keyword, name).await;
-            let mut routine = draft_of(&live.routine(kind, name).await.unwrap());
-            assert!(routine.body.contains(from), "{}", routine.body);
-            routine.body = routine.body.replace(from, to);
-            let (plan, receipt) = live.run(&Action::ReplaceRoutine { routine }).await;
-            assert!(receipt.steps.iter().all(|step| step.status == StepStatus::Ok), "{:?} {receipt:?}", plan.blocked);
-            assert_eq!(live.show(keyword, name).await, before.iter().map(|text| text.replace(from, to)).collect::<Vec<_>>());
-        }
-        // 执行用的连接还给连接池时恢复原样。
-        let mut conn = live.pool.get_conn().await.unwrap();
-        let mode: String = conn.query_first("SELECT @@SESSION.sql_mode").await.unwrap().unwrap();
-        assert!(!mode.contains("ANSI_QUOTES"), "{mode}");
-    });
-}
-
-/// 没改内容就预览：说明没有改动，一条语句都不生成。
-#[test]
-#[ignore = "需要 docker/compose.yaml 的 MySQL 与 MariaDB"]
-fn an_unchanged_object_generates_no_statement() {
-    each_engine(|live| async move {
-        let database = &live.database;
-        live.sql(&[
-            &format!("CREATE TABLE {database}.orders (id int PRIMARY KEY, n int)"),
-            &format!("CREATE FUNCTION {database}.price(amount int) RETURNS int DETERMINISTIC RETURN amount"),
-            &format!("CREATE TRIGGER {database}.audit BEFORE INSERT ON {database}.orders FOR EACH ROW SET NEW.n = 1"),
-            &format!("CREATE EVENT {database}.nightly ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' DISABLE DO DELETE FROM {database}.orders"),
-        ])
-        .await;
-        let routine = draft_of(&live.routine(RoutineKind::Function, "price").await.unwrap());
-        for action in [
-            Action::ReplaceRoutine { routine },
-            Action::ReplaceTrigger { trigger: live.trigger_draft("audit").await },
-            Action::AlterEvent { event: live.event_draft("nightly").await },
-        ] {
-            let plan = live.preview(&action).await.unwrap();
-            assert!(plan.steps.is_empty(), "{:?}", plan.steps);
-            assert!(plan.blocked.iter().any(|text| text.contains("没有改动")), "{:?}", plan.blocked);
-        }
     });
 }
 

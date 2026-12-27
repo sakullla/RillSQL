@@ -72,50 +72,6 @@ fn rendered_controls_keep_invalid_json_and_unconfirmed_delete(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn sidebar_mongo_button_opens_the_browser(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let dir = std::env::temp_dir().join(format!("rillsql-mongo-side-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-    let (window, view) = open_workbench(cx, services);
-    cx.update_window(window, |_, window, cx| {
-        view.update(cx, |workbench, cx| {
-            workbench.model.connections.rows.push(crate::connections::ConnectionRecord {
-                saved: crate::connections::model::SavedConnection {
-                    id: "docs".into(),
-                    name: "文档".into(),
-                    engine: Engine::Mongodb,
-                    env: "local".into(),
-                    host: Some("127.0.0.1".into()),
-                    port: Some(27017),
-                    database: Some("admin".into()),
-                    username: Some("root".into()),
-                    file_path: None,
-                    replica_set: None,
-                    tls: None,
-                    ssh: None,
-                    password_saved: false,
-                    ssh_password_saved: false,
-                    read_only: false,
-                },
-                ssh_host_key: None,
-            });
-            cx.notify();
-        });
-        window.render_frame(cx);
-        assert_eq!(window.find("side-open-mongo-docs").label(), Some("集合文档 文档"));
-        window.click("side-open-mongo-docs", cx);
-        window.render_frame(cx);
-        assert_eq!(window.find("mongo-insert").label(), Some("新增文档"));
-    })
-    .unwrap();
-    assert!(pump_status(cx, window, |text| text.contains("还没有打开")), "侧栏打开后，未连接不应显示成功");
-    let status = status_label(cx, window);
-    assert!(!status.contains("note=已新增"), "{status}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[gpui_kit::test]
 fn live_mongo_pages_filters_inserts_replaces_and_deletes(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let dir = std::env::temp_dir().join(format!("rillsql-mongo-live-{}", uuid::Uuid::new_v4()));
@@ -376,30 +332,6 @@ pub(super) fn pump(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, v
     }
 }
 
-fn pump_status(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, mut ready: impl FnMut(&str) -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let label = status_label(cx, window);
-        if ready(&label) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(40));
-    }
-}
-
-fn status_label(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) -> String {
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.find("mongo-status").label().unwrap_or("").to_owned()
-    })
-    .unwrap_or_default()
-}
-
 pub(super) fn open_pane(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<MongoPane>) {
     cx.update(gpui_kit::init);
     cx.update(|cx| {
@@ -410,20 +342,6 @@ pub(super) fn open_pane(cx: &mut TestAppContext, services: Arc<AppServices>) -> 
             |_, cx| cx.new(|_| MongoPane::new(services)),
         )
         .expect("mongo pane");
-        (window, view)
-    })
-}
-
-fn open_workbench(cx: &mut TestAppContext, services: Arc<AppServices>) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<crate::app::shell::Workbench>) {
-    cx.update(gpui_kit::init);
-    cx.update(|cx| {
-        let bounds = gpui_kit::Bounds { origin: Point::default(), size: size(px(1360.), px(800.)) };
-        let (window, view) = gpui_kit::open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            cx,
-            |window, cx| cx.new(|cx| crate::app::shell::Workbench::with_services(window, cx, services, false)),
-        )
-        .expect("workbench");
         (window, view)
     })
 }

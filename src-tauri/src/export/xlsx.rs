@@ -40,7 +40,7 @@ pub fn write_xlsx(columns: &[String], rows: &[Vec<Option<String>>]) -> Result<Ve
     string_workbook(columns, rows, |_| Ok(()))?.save_to_buffer().map_err(|error| error.to_string())
 }
 
-pub(crate) fn write_xlsx_file(columns: &[String], rows: &[Vec<Option<String>>], path: &std::path::Path, progress: impl FnMut(usize) -> Result<(), String>) -> Result<(), String> {
+pub fn write_xlsx_file(columns: &[String], rows: &[Vec<Option<String>>], path: &std::path::Path, progress: impl FnMut(usize) -> Result<(), String>) -> Result<(), String> {
     string_workbook(columns, rows, progress)?.save(path).map_err(|error| error.to_string())
 }
 

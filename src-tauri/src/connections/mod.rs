@@ -2,24 +2,27 @@
 
 pub mod commands;
 pub(crate) mod drivers;
-pub(crate) mod error_codes;
-pub(crate) mod export;
+pub mod error_codes;
+pub mod export;
 pub(crate) mod forward;
-pub(crate) mod groups;
+pub mod groups;
 mod hostkey;
-pub(crate) mod model;
+pub mod model;
 pub(crate) mod route;
-pub(crate) mod secrets;
+pub mod secrets;
 mod service;
-pub(crate) mod stages;
-pub(crate) mod store;
-pub(crate) mod transaction;
-pub(crate) mod vault;
+#[cfg(any(test, feature = "test-support"))]
+#[path = "tests/fixtures.rs"]
+mod fixtures;
+pub mod stages;
+pub mod store;
+pub mod transaction;
+pub mod vault;
 pub(crate) mod verify;
 
 pub(crate) use service::default_config_path;
 pub use service::{report_failure_text, CancelTransport, CatalogSession, EphemeralRead, Service, SessionCondition, SessionHealth, SessionStatus};
-pub(crate) use service::{ConnectionRecord, DeleteOutcome, OpenOutcome, SaveOutcome, ServiceError};
+pub use service::{ConnectionRecord, DeleteOutcome, OpenOutcome, SaveOutcome, ServiceError};
 
 pub fn module_id() -> &'static str {
     let _linked = (

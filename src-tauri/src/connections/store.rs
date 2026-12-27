@@ -12,27 +12,27 @@ use crate::connections::model::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImportConflictKind {
+pub enum ImportConflictKind {
     Duplicate,
     NameTaken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ImportConflict {
+pub struct ImportConflict {
     pub kind: ImportConflictKind,
     pub existing_name: String,
     pub existing_target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ImportInsert {
+pub enum ImportInsert {
     Inserted,
     Conflict(ImportConflict),
     MissingEnvironment,
 }
 
 /// 比较已经规范化的连接，来源 ID 和本机保存密码的状态不参与判重。
-pub(crate) fn import_conflict(candidate: &SavedConnection, existing: &SavedConnection) -> Option<ImportConflict> {
+pub fn import_conflict(candidate: &SavedConnection, existing: &SavedConnection) -> Option<ImportConflict> {
     let same_target = candidate.engine == existing.engine
         && candidate.host == existing.host
         && candidate.port == existing.port

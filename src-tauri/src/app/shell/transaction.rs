@@ -692,530 +692,137 @@ impl ControlStatementKind<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::adapter;
-    use crate::connections::model::Engine;
-    use crate::transaction::{
-        AbortedRecovery, DuplicateBegin, ImplicitCommitSupport, PendingControl, SettingOption,
-        TransactionSettings, UnknownReason, UnknownTransaction,
-    };
-
-    fn capabilities(engine: Engine) -> TransactionCapabilities {
-        adapter(engine)
-            .transaction()
-            .map(|dialect| dialect.capabilities())
-            .unwrap_or(TransactionCapabilities::UNSUPPORTED)
-    }
-
-    fn snapshot(state: TransactionState) -> TransactionSnapshot {
-        TransactionSnapshot {
-            connection: "c1".to_owned(),
-            state,
-            generation: 1,
-            revision: 1,
-            depth: Some(1),
-            settings: TransactionSettings::default(),
-            savepoints: Vec::new(),
-            last_effect: TransactionEffect::Unchanged,
-            unresolved: None,
-        }
-    }
 
     #[test]
-    fn every_control_action_has_a_stable_id_round_trip() {
-        assert_eq!(
-            TransactionCommand::parse(BEGIN),
-            Some(TransactionCommand::Begin)
-        );
-        assert_eq!(
-            TransactionCommand::parse(COMMIT),
-            Some(TransactionCommand::Commit)
-        );
-        assert_eq!(
-            TransactionCommand::parse(ROLLBACK),
-            Some(TransactionCommand::Rollback)
-        );
-        assert_eq!(
-            TransactionCommand::parse(RESOLVE_COMMITTED),
-            Some(TransactionCommand::Resolve(UnknownResolution::Committed))
-        );
-        assert_eq!(
-            TransactionCommand::parse(RESOLVE_ROLLED_BACK),
-            Some(TransactionCommand::Resolve(UnknownResolution::RolledBack))
-        );
-        let rollback = TransactionCommand::savepoint_rollback_id("sp 1");
-        assert_eq!(rollback, "tx-savepoint-rollback:sp 1");
-        assert_eq!(
-            TransactionCommand::parse(&rollback),
-            Some(TransactionCommand::RollbackToSavepoint("sp 1".to_owned()))
-        );
-        let release = TransactionCommand::savepoint_release_id("sp1");
-        assert_eq!(
-            TransactionCommand::parse(&release),
-            Some(TransactionCommand::ReleaseSavepoint("sp1".to_owned()))
-        );
-        assert_eq!(
-            TransactionCommand::parse(&TransactionCommand::isolation_id(Some("serializable"))),
-            Some(TransactionCommand::Isolation(Some(
-                "serializable".to_owned()
-            )))
-        );
-        assert_eq!(
-            TransactionCommand::parse(&TransactionCommand::isolation_id(None)),
-            Some(TransactionCommand::Isolation(None)),
-            "默认项用稳定标记表示服务器默认"
-        );
-        assert_eq!(
-            TransactionCommand::parse(&TransactionCommand::mode_id(None)),
-            Some(TransactionCommand::Mode(None))
-        );
-        assert_eq!(
-            TransactionCommand::parse("tx-savepoint"),
-            None,
-            "菜单动作不是命令"
-        );
-        assert_eq!(TransactionCommand::parse("not-a-command"), None);
-    }
+    fn unresolved_transactions_block_close_until_confirmed() {
+        {
+            use crate::app::shell::WorkbenchModel;
+            use crate::app::Shell;
 
-    #[test]
-    fn idle_and_active_actions_follow_the_shared_state() {
-        let pg = capabilities(Engine::Postgres);
-        let idle = TransactionActions::of(&snapshot(TransactionState::Idle), pg);
-        assert!(
-            idle.begin && !idle.commit && !idle.rollback,
-            "自动提交下没有可提交/回滚的事务"
-        );
-        assert!(
-            idle.isolation && idle.mode,
-            "PostgreSQL 的隔离级别与只读/读写模式都可选"
-        );
-        let sqlserver = capabilities(Engine::Sqlserver);
-        let idle = TransactionActions::of(&snapshot(TransactionState::Idle), sqlserver);
-        assert!(idle.isolation && !idle.mode, "SQL Server 没有事务模式选项");
+            let mut model = WorkbenchModel::new(Shell::default());
+            let unknown = vec![fact("a", TransactionState::Unknown)];
+            assert!(
+                model.open_transaction_guard(GuardCause::Quit, unknown),
+                "未知事务也要拦下关闭"
+            );
+            assert!(
+                model.transaction_guard.is_none(),
+                "未知状态不打开可以提交/回滚绕过的对话框"
+            );
+            assert_eq!(model.notice_key, Some("transaction.guard.unknown"));
+            assert_eq!(model.notice_detail, "a");
 
-        let active = TransactionActions::of(&snapshot(TransactionState::Active), pg);
-        assert!(
-            !active.begin,
-            "活动事务中不再提供开始入口（部分回滚用保存点）"
-        );
-        assert!(active.commit && active.rollback && active.savepoints);
-
-        let aborted = TransactionActions::of(&snapshot(TransactionState::Aborted), pg);
-        assert!(!aborted.commit, "中止事务不能提交");
-        assert!(
-            aborted.rollback && aborted.savepoint_recovery,
-            "PostgreSQL 可以回滚到保存点恢复"
-        );
-
-        let unknown = TransactionActions::of(&snapshot(TransactionState::Unknown), pg);
-        assert!(
-            !unknown.begin && !unknown.commit,
-            "未知状态不据此开始或提交"
-        );
-        assert!(
-            unknown.rollback && unknown.resolve,
-            "未知状态下可以回滚或独立核对"
-        );
-    }
-
-    #[test]
-    fn an_unresolved_old_transaction_stays_visible_on_an_idle_session() {
-        let mut idle = snapshot(TransactionState::Idle);
-        idle.unresolved = Some(UnknownTransaction {
-            reason: UnknownReason::ConnectionLost,
-            generation: 2,
-            state: TransactionState::Active,
-            pending: PendingControl::Commit,
-            identity_confirmed: false,
-            identity_ambiguous: false,
-        });
-        let actions = TransactionActions::of(&idle, capabilities(Engine::Postgres));
-        assert!(actions.begin, "新会话仍可开始自己的事务");
-        assert!(
-            actions.resolve,
-            "旧事务的未知结果必须给出独立核对入口（R10）"
-        );
-        assert_eq!(
-            unresolved_state_key(&idle),
-            Some("transaction.state.active")
-        );
-        assert_eq!(unresolved_hint_key(), "transaction.unresolved.hint");
-        for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
-            let hint = crate::i18n::text(locale, unresolved_hint_key());
-            assert_ne!(hint, unresolved_hint_key(), "旧事务提示需要两种语言");
-            let state = crate::i18n::text(locale, unresolved_state_key(&idle).unwrap());
-            assert_ne!(state, "transaction.state.active");
-        }
-        assert_eq!(
-            unresolved_state_key(&snapshot(TransactionState::Idle)),
-            None,
-            "没有旧记录时不显示提示"
-        );
-    }
-
-    #[test]
-    fn savepoint_release_and_mode_entries_follow_the_dialect() {
-        let sqlserver = capabilities(Engine::Sqlserver);
-        let active = TransactionActions::of(&snapshot(TransactionState::Active), sqlserver);
-        assert!(active.savepoints, "SQL Server 有原生保存点");
-        assert!(!sqlserver.release_savepoint, "SQL Server 没有释放保存点");
-
-        let sqlite = capabilities(Engine::Sqlite);
-        let idle = TransactionActions::of(&snapshot(TransactionState::Idle), sqlite);
-        assert!(idle.mode, "SQLite 的事务模式入口");
-        let mysql = capabilities(Engine::Mysql);
-        let idle = TransactionActions::of(&snapshot(TransactionState::Idle), mysql);
-        assert!(idle.mode, "MySQL 的只读/读写事务模式入口");
-
-        let mongo = TransactionCapabilities::UNSUPPORTED;
-        let none = TransactionActions::of(&snapshot(TransactionState::Idle), mongo);
-        assert!(!none.begin && !none.isolation && !none.mode && !none.resolve);
-    }
-
-    #[test]
-    fn aborted_recovery_is_only_offered_where_the_dialect_allows_it() {
-        let sqlserver = TransactionCapabilities {
-            aborted: AbortedRecovery::RollbackOnly,
-            ..capabilities(Engine::Sqlserver)
-        };
-        let actions = TransactionActions::of(&snapshot(TransactionState::Aborted), sqlserver);
-        assert!(!actions.savepoint_recovery, "SQL Server 中止后只能整体回滚");
-
-        let mysql = capabilities(Engine::Mysql);
-        assert_eq!(mysql.aborted, AbortedRecovery::NotApplicable);
-        assert_eq!(mysql.duplicate_begin, DuplicateBegin::EndsPrevious);
-        assert_eq!(mysql.implicit_commit, ImplicitCommitSupport::MysqlFamily);
-    }
-
-    #[test]
-    fn state_and_effect_labels_never_echo_the_key() {
-        for state in [
-            TransactionState::Idle,
-            TransactionState::Active,
-            TransactionState::Aborted,
-            TransactionState::Unknown,
-        ] {
-            for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
-                let key = state_key(state);
-                let text = crate::i18n::text(locale, key);
-                assert_ne!(text, key, "{key} {locale:?}");
-                assert!(!text.is_empty(), "{key}");
-            }
-        }
-        for effect in [
-            TransactionEffect::Began,
-            TransactionEffect::StillActive,
-            TransactionEffect::Committed,
-            TransactionEffect::RolledBack,
-            TransactionEffect::Aborted,
-            TransactionEffect::ImplicitCommit,
-            TransactionEffect::Unknown,
-        ] {
-            let key = effect_key(effect).expect("效果文案");
-            for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
-                assert_ne!(crate::i18n::text(locale, key), key, "{key} {locale:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn every_setting_option_has_translated_labels() {
-        let engines = [
-            Engine::Postgres,
-            Engine::Mysql,
-            Engine::Mariadb,
-            Engine::Sqlite,
-            Engine::Sqlserver,
-        ];
-        for engine in engines {
-            let capabilities = capabilities(engine);
-            let groups = [
-                (
-                    isolation_label_key as fn(&str) -> String,
-                    capabilities.isolation,
-                ),
-                (mode_label_key, capabilities.mode),
+            let facts = vec![
+                fact("idle", TransactionState::Idle),
+                fact("b", TransactionState::Active),
+                fact("c", TransactionState::Aborted),
             ];
-            for (label_key, support) in groups {
-                for SettingOption { id, .. } in support.options {
-                    let key = label_key(id);
-                    for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
-                        assert_ne!(crate::i18n::text(locale, &key), key, "{key} {engine:?}");
-                    }
-                }
-            }
+            assert!(
+                model.open_transaction_guard(GuardCause::Quit, facts),
+                "活动与中止事务都要保护"
+            );
+            assert_eq!(
+                model
+                    .transaction_guard
+                    .as_ref()
+                    .map(|guard| guard.current.connection_id.as_str()),
+                Some("b")
+            );
+            assert_eq!(
+                model
+                    .transaction_guard
+                    .as_ref()
+                    .map(TransactionGuard::remaining),
+                Some(1)
+            );
+
+            assert!(model.dispatch("tx-guard-commit").is_some());
+            let request = model.transaction_request.take().expect("提交请求");
+            assert_eq!(request.guard, Some(GuardDecision::Commit));
+            assert_eq!(
+                model.guard_finished(Err("connection lost".to_owned())),
+                GuardOutcome::Stopped
+            );
+            assert!(model.guard_open(), "失败后对话框保留");
+            assert_eq!(
+                model
+                    .transaction_guard
+                    .as_ref()
+                    .and_then(|guard| guard.error.clone())
+                    .as_deref(),
+                Some("connection lost")
+            );
+
+            assert!(model.dispatch("tx-guard-commit").is_some());
+            let request = model.transaction_request.take().expect("重试提交");
+            assert_eq!(request.guard, Some(GuardDecision::Commit));
+            assert_eq!(
+                model.guard_finished(Ok(TransactionEffect::Committed)),
+                GuardOutcome::Pending,
+                "确认后轮到下一条连接"
+            );
+            assert_eq!(
+                model
+                    .transaction_guard
+                    .as_ref()
+                    .map(|guard| guard.current.connection_id.as_str()),
+                Some("c")
+            );
+            assert!(
+                !model
+                    .transaction_guard
+                    .as_ref()
+                    .unwrap()
+                    .allows(GuardDecision::Commit),
+                "中止连接只能回滚后继续"
+            );
+
+            assert!(model.dispatch("tx-guard-rollback").is_some());
+            let request = model.transaction_request.take().expect("回滚请求");
+            assert_eq!(request.guard, Some(GuardDecision::Rollback));
+            assert_eq!(
+                model.guard_finished(Ok(TransactionEffect::RolledBack)),
+                GuardOutcome::Continue(GuardFollowup::Quit)
+            );
+            assert!(!model.guard_open());
         }
-    }
+        {
+            use crate::app::shell::WorkbenchModel;
+            use crate::app::Shell;
 
-    #[test]
-    fn bar_state_keeps_receipts_with_their_own_connection() {
-        let mut bar = TransactionBarState::default();
-        bar.align("c1");
-        bar.note(
-            TransactionEffect::Committed,
-            Some("transaction.effect.committed"),
-            String::new(),
-        );
-        bar.toggle_menu(TransactionMenu::Savepoints);
-        bar.align("c1");
-        assert_eq!(
-            bar.effect,
-            Some(TransactionEffect::Committed),
-            "同一连接继续显示回执"
-        );
-        assert_eq!(bar.menu, Some(TransactionMenu::Savepoints));
-        bar.align("c2");
-        assert_eq!(bar.effect, None, "切换连接不把上一连接的回执挂到新连接上");
-        assert_eq!(bar.menu, None);
-    }
+            let mut model = WorkbenchModel::new(Shell::default());
+            assert!(model.open_transaction_guard(
+                GuardCause::Disconnect,
+                vec![fact("a", TransactionState::Active)]
+            ));
+            assert!(model.dispatch("tx-guard-rollback").is_some());
+            let _request = model.transaction_request.take().expect("回滚请求");
+            assert_eq!(
+                model.guard_finished(Ok(TransactionEffect::Unknown)),
+                GuardOutcome::Stopped,
+                "结果未知不显示正常结束"
+            );
+            assert!(model.guard_open());
+            assert!(model.dispatch("tx-guard-cancel").is_some());
+            assert!(!model.guard_open(), "取消后保持原状");
+            assert!(model.transaction_request.is_none(), "取消不发任何事务命令");
+        }
+        {
+            use crate::app::shell::WorkbenchModel;
+            use crate::app::Shell;
 
-    #[test]
-    fn the_suggested_savepoint_skips_names_already_in_the_transaction() {
-        let mut snapshot = snapshot(TransactionState::Active);
-        snapshot.savepoints = vec![
-            SavepointName::parse("sp1").unwrap(),
-            SavepointName::parse("sp2").unwrap(),
-        ];
-        assert_eq!(suggested_savepoint(&snapshot), "sp3");
-        snapshot.savepoints.clear();
-        assert_eq!(suggested_savepoint(&snapshot), "sp1");
-    }
-
-    #[test]
-    fn the_model_blocks_closing_unknown_transactions_and_asks_one_connection_at_a_time() {
-        use crate::app::shell::WorkbenchModel;
-        use crate::app::Shell;
-
-        let mut model = WorkbenchModel::new(Shell::default());
-        let unknown = vec![fact("a", TransactionState::Unknown)];
-        assert!(
-            model.open_transaction_guard(GuardCause::Quit, unknown),
-            "未知事务也要拦下关闭"
-        );
-        assert!(
-            model.transaction_guard.is_none(),
-            "未知状态不打开可以提交/回滚绕过的对话框"
-        );
-        assert_eq!(model.notice_key, Some("transaction.guard.unknown"));
-        assert_eq!(model.notice_detail, "a");
-
-        let facts = vec![
-            fact("idle", TransactionState::Idle),
-            fact("b", TransactionState::Active),
-            fact("c", TransactionState::Aborted),
-        ];
-        assert!(
-            model.open_transaction_guard(GuardCause::Quit, facts),
-            "活动与中止事务都要保护"
-        );
-        assert_eq!(
-            model
-                .transaction_guard
-                .as_ref()
-                .map(|guard| guard.current.connection_id.as_str()),
-            Some("b")
-        );
-        assert_eq!(
-            model
-                .transaction_guard
-                .as_ref()
-                .map(TransactionGuard::remaining),
-            Some(1)
-        );
-
-        assert!(model.dispatch("tx-guard-commit").is_some());
-        let request = model.transaction_request.take().expect("提交请求");
-        assert_eq!(request.guard, Some(GuardDecision::Commit));
-        assert_eq!(
-            model.guard_finished(Err("connection lost".to_owned())),
-            GuardOutcome::Stopped
-        );
-        assert!(model.guard_open(), "失败后对话框保留");
-        assert_eq!(
-            model
-                .transaction_guard
-                .as_ref()
-                .and_then(|guard| guard.error.clone())
-                .as_deref(),
-            Some("connection lost")
-        );
-
-        assert!(model.dispatch("tx-guard-commit").is_some());
-        let request = model.transaction_request.take().expect("重试提交");
-        assert_eq!(request.guard, Some(GuardDecision::Commit));
-        assert_eq!(
-            model.guard_finished(Ok(TransactionEffect::Committed)),
-            GuardOutcome::Pending,
-            "确认后轮到下一条连接"
-        );
-        assert_eq!(
-            model
-                .transaction_guard
-                .as_ref()
-                .map(|guard| guard.current.connection_id.as_str()),
-            Some("c")
-        );
-        assert!(
-            !model
-                .transaction_guard
-                .as_ref()
-                .unwrap()
-                .allows(GuardDecision::Commit),
-            "中止连接只能回滚后继续"
-        );
-
-        assert!(model.dispatch("tx-guard-rollback").is_some());
-        let request = model.transaction_request.take().expect("回滚请求");
-        assert_eq!(request.guard, Some(GuardDecision::Rollback));
-        assert_eq!(
-            model.guard_finished(Ok(TransactionEffect::RolledBack)),
-            GuardOutcome::Continue(GuardFollowup::Quit)
-        );
-        assert!(!model.guard_open());
-    }
-
-    #[test]
-    fn the_guard_does_not_close_when_the_control_outcome_is_unknown() {
-        use crate::app::shell::WorkbenchModel;
-        use crate::app::Shell;
-
-        let mut model = WorkbenchModel::new(Shell::default());
-        assert!(model.open_transaction_guard(
-            GuardCause::Disconnect,
-            vec![fact("a", TransactionState::Active)]
-        ));
-        assert!(model.dispatch("tx-guard-rollback").is_some());
-        let _request = model.transaction_request.take().expect("回滚请求");
-        assert_eq!(
-            model.guard_finished(Ok(TransactionEffect::Unknown)),
-            GuardOutcome::Stopped,
-            "结果未知不显示正常结束"
-        );
-        assert!(model.guard_open());
-        assert!(model.dispatch("tx-guard-cancel").is_some());
-        assert!(!model.guard_open(), "取消后保持原状");
-        assert!(model.transaction_request.is_none(), "取消不发任何事务命令");
-    }
-
-    #[test]
-    fn an_old_unresolved_transaction_blocks_closing_even_when_the_session_is_idle() {
-        use crate::app::shell::WorkbenchModel;
-        use crate::app::Shell;
-
-        let mut model = WorkbenchModel::new(Shell::default());
-        let blocked = model.open_transaction_guard(
-            GuardCause::Quit,
-            vec![unresolved_fact("a", TransactionState::Idle)],
-        );
-        assert!(blocked, "Idle + 旧事务未知也必须拦下关闭（R10、R11）");
-        assert!(
-            model.transaction_guard.is_none(),
-            "旧未知不能打开可绕过的提交/回滚对话框"
-        );
-        assert_eq!(model.notice_key, Some("transaction.guard.unknown"));
-        assert_eq!(model.notice_detail, "a");
-    }
-
-    #[test]
-    fn cancelling_during_an_in_flight_guard_commit_is_ignored() {
-        use crate::app::shell::WorkbenchModel;
-        use crate::app::Shell;
-
-        let mut model = WorkbenchModel::new(Shell::default());
-        assert!(model
-            .open_transaction_guard(GuardCause::Quit, vec![fact("a", TransactionState::Active)]));
-        assert!(model.dispatch("tx-guard-commit").is_some());
-        let request = model.transaction_request.take().expect("提交请求");
-        assert_eq!(request.guard, Some(GuardDecision::Commit));
-        assert!(model.guard_in_flight());
-
-        // 提交已经发出：取消与 Esc 都不能把保护层关掉，否则后台结果会被静默丢弃。
-        assert!(model.dispatch("tx-guard-cancel").is_some());
-        assert!(model.guard_open(), "在途提交期间取消不生效");
-        assert_eq!(model.dismiss(), crate::app::Effect::None);
-        assert!(model.guard_open(), "Esc 同样不能绕开在途提交");
-
-        assert_eq!(
-            model.guard_finished(Ok(TransactionEffect::Committed)),
-            GuardOutcome::Continue(GuardFollowup::Quit)
-        );
-        assert!(!model.guard_open());
-    }
-
-    #[test]
-    fn a_transaction_result_is_only_shown_on_the_connection_it_belongs_to() {
-        use crate::app::shell::WorkbenchModel;
-        use crate::app::Shell;
-
-        let mut model = WorkbenchModel::new(Shell::default());
-        model.open_bound_query(
-            String::new(),
-            Some("a".into()),
-            Some("A".into()),
-            Some("main".into()),
-            Some("postgres".into()),
-        );
-        let target = |id: &str| TransactionTarget {
-            connection_id: id.to_owned(),
-            connection_name: id.to_owned(),
-            engine: "postgres".to_owned(),
-            database: "main".to_owned(),
-        };
-        model.apply_transaction_result(
-            &target("b"),
-            &TransactionCommand::Begin,
-            &Ok(TransactionEffect::Began),
-        );
-        assert_eq!(
-            model.transactions.effect, None,
-            "别的连接的结果不能挂到当前事务条"
-        );
-        assert!(model.transactions.message_key.is_none());
-
-        model.apply_transaction_result(
-            &target("a"),
-            &TransactionCommand::Begin,
-            &Ok(TransactionEffect::Began),
-        );
-        assert_eq!(model.transactions.connection.as_deref(), Some("a"));
-        assert_eq!(model.transactions.effect, Some(TransactionEffect::Began));
-        assert_eq!(
-            model.transactions.message_key,
-            Some("transaction.effect.began")
-        );
-
-        model.apply_transaction_result(
-            &target("a"),
-            &TransactionCommand::Commit,
-            &Err("lost".into()),
-        );
-        assert_eq!(
-            model.transactions.message_key,
-            Some("transaction.command.failed")
-        );
-        assert_eq!(model.transactions.message_detail, "lost");
-    }
-
-    #[test]
-    fn guard_requests_only_continue_on_a_confirmed_outcome() {
-        assert_eq!(
-            GuardDecision::Commit.confirmed(),
-            TransactionEffect::Committed
-        );
-        assert_eq!(
-            GuardDecision::Rollback.confirmed(),
-            TransactionEffect::RolledBack
-        );
-        // 未知、仍活动、中止与隐式提交都不是“已按选择结束”：关闭保护必须中止。
-        for effect in [
-            TransactionEffect::Unknown,
-            TransactionEffect::StillActive,
-            TransactionEffect::Aborted,
-            TransactionEffect::ImplicitCommit,
-            TransactionEffect::Began,
-            TransactionEffect::Unchanged,
-        ] {
-            assert_ne!(effect, GuardDecision::Commit.confirmed(), "{effect:?}");
-            assert_ne!(effect, GuardDecision::Rollback.confirmed(), "{effect:?}");
+            let mut model = WorkbenchModel::new(Shell::default());
+            let blocked = model.open_transaction_guard(
+                GuardCause::Quit,
+                vec![unresolved_fact("a", TransactionState::Idle)],
+            );
+            assert!(blocked, "Idle + 旧事务未知也必须拦下关闭（R10、R11）");
+            assert!(
+                model.transaction_guard.is_none(),
+                "旧未知不能打开可绕过的提交/回滚对话框"
+            );
+            assert_eq!(model.notice_key, Some("transaction.guard.unknown"));
+            assert_eq!(model.notice_detail, "a");
         }
     }
 
@@ -1255,186 +862,58 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_walks_connections_one_by_one_and_only_continues_after_confirmation() {
-        let mut flow = guard(
-            GuardCause::Quit,
-            fact("a", TransactionState::Active),
-            vec![fact("b", TransactionState::Active)],
-        );
-        assert_eq!(flow.remaining(), 1);
-        flow.pending = Some(GuardDecision::Commit);
-        assert_eq!(
-            flow.accept(TransactionEffect::StillActive),
-            GuardStep::Mismatch,
-            "未结束的事务不能继续关闭"
-        );
-        flow.pending = Some(GuardDecision::Commit);
-        assert_eq!(
-            flow.accept(TransactionEffect::Unknown),
-            GuardStep::Mismatch,
-            "结果未知不显示正常结束"
-        );
-        flow.pending = Some(GuardDecision::Commit);
-        assert_eq!(
-            flow.accept(TransactionEffect::Committed),
-            GuardStep::Next,
-            "第一条连接确认后轮到下一条"
-        );
-        assert_eq!(flow.current.connection_id, "b");
-        flow.pending = Some(GuardDecision::Rollback);
-        assert_eq!(
-            flow.accept(TransactionEffect::RolledBack),
-            GuardStep::Complete(GuardFollowup::Quit)
-        );
+    fn closing_multiple_connections_respects_aborted_transactions() {
+        {
+            let mut flow = guard(
+                GuardCause::Quit,
+                fact("a", TransactionState::Active),
+                vec![fact("b", TransactionState::Active)],
+            );
+            assert_eq!(flow.remaining(), 1);
+            flow.pending = Some(GuardDecision::Commit);
+            assert_eq!(
+                flow.accept(TransactionEffect::StillActive),
+                GuardStep::Mismatch,
+                "未结束的事务不能继续关闭"
+            );
+            flow.pending = Some(GuardDecision::Commit);
+            assert_eq!(
+                flow.accept(TransactionEffect::Unknown),
+                GuardStep::Mismatch,
+                "结果未知不显示正常结束"
+            );
+            flow.pending = Some(GuardDecision::Commit);
+            assert_eq!(
+                flow.accept(TransactionEffect::Committed),
+                GuardStep::Next,
+                "第一条连接确认后轮到下一条"
+            );
+            assert_eq!(flow.current.connection_id, "b");
+            flow.pending = Some(GuardDecision::Rollback);
+            assert_eq!(
+                flow.accept(TransactionEffect::RolledBack),
+                GuardStep::Complete(GuardFollowup::Quit)
+            );
+        }
+        {
+            let flow = guard(
+                GuardCause::Disconnect,
+                fact("a", TransactionState::Aborted),
+                Vec::new(),
+            );
+            assert!(flow.allows(GuardDecision::Rollback));
+            assert!(
+                !flow.allows(GuardDecision::Commit),
+                "中止事务里提交与数据库规则矛盾"
+            );
+            assert_eq!(flow.remaining(), 0);
+            let mut flow = flow;
+            flow.pending = Some(GuardDecision::Rollback);
+            assert_eq!(
+                flow.accept(TransactionEffect::RolledBack),
+                GuardStep::Complete(GuardFollowup::Disconnect("a".to_owned()))
+            );
+        }
     }
 
-    #[test]
-    fn an_aborted_transaction_can_only_roll_back_out_of_the_guard() {
-        let flow = guard(
-            GuardCause::Disconnect,
-            fact("a", TransactionState::Aborted),
-            Vec::new(),
-        );
-        assert!(flow.allows(GuardDecision::Rollback));
-        assert!(
-            !flow.allows(GuardDecision::Commit),
-            "中止事务里提交与数据库规则矛盾"
-        );
-        assert_eq!(flow.remaining(), 0);
-        let mut flow = flow;
-        flow.pending = Some(GuardDecision::Rollback);
-        assert_eq!(
-            flow.accept(TransactionEffect::RolledBack),
-            GuardStep::Complete(GuardFollowup::Disconnect("a".to_owned()))
-        );
-    }
-
-    /// 真实 SQLite 文件：开始、保存点、回滚到保存点、提交都经控件入口执行并登记同一快照。
-    #[tokio::test]
-    async fn control_commands_execute_on_the_shared_business_session() {
-        let dir = std::env::temp_dir().join(format!("rillsql-tx-ui-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let database = dir.join("notes.sqlite");
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(&database)
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-        let service = Arc::new(Service::new_for_test(dir.join("connections.sqlite")));
-        service
-            .open_sqlite_for_test("notes", "笔记", &database)
-            .await
-            .unwrap();
-        let target = TransactionTarget {
-            connection_id: "notes".to_owned(),
-            connection_name: "笔记".to_owned(),
-            engine: "sqlite".to_owned(),
-            database: "main".to_owned(),
-        };
-
-        assert_eq!(
-            execute(&service, &target, &TransactionCommand::Begin)
-                .await
-                .unwrap(),
-            TransactionEffect::Began
-        );
-        let snapshot = service.transaction_snapshot("notes").unwrap();
-        assert_eq!(snapshot.state, TransactionState::Active);
-        assert_eq!(snapshot.generation, 1);
-
-        assert_eq!(
-            execute(
-                &service,
-                &target,
-                &TransactionCommand::Savepoint("sp1".to_owned())
-            )
-            .await
-            .unwrap(),
-            TransactionEffect::StillActive
-        );
-        assert_eq!(
-            service
-                .transaction_snapshot("notes")
-                .unwrap()
-                .savepoints
-                .len(),
-            1
-        );
-
-        assert_eq!(
-            execute(
-                &service,
-                &target,
-                &TransactionCommand::RollbackToSavepoint("sp1".to_owned())
-            )
-            .await
-            .unwrap(),
-            TransactionEffect::StillActive
-        );
-        assert_eq!(
-            execute(&service, &target, &TransactionCommand::Rollback)
-                .await
-                .unwrap(),
-            TransactionEffect::RolledBack
-        );
-        let snapshot = service.transaction_snapshot("notes").unwrap();
-        assert_eq!(snapshot.state, TransactionState::Idle);
-        assert!(snapshot.savepoints.is_empty());
-
-        // 事务模式设置：SQLite 的模式随下一次 BEGIN 生效，不发语句但登记到共享快照。
-        assert_eq!(
-            execute(
-                &service,
-                &target,
-                &TransactionCommand::Mode(Some("immediate".to_owned()))
-            )
-            .await
-            .unwrap(),
-            TransactionEffect::Unchanged
-        );
-        assert_eq!(
-            service
-                .transaction_snapshot("notes")
-                .unwrap()
-                .settings
-                .mode
-                .as_deref(),
-            Some("immediate")
-        );
-        assert_eq!(
-            execute(&service, &target, &TransactionCommand::Begin)
-                .await
-                .unwrap(),
-            TransactionEffect::Began
-        );
-        assert_eq!(
-            service
-                .transaction_snapshot("notes")
-                .unwrap()
-                .settings
-                .mode
-                .as_deref(),
-            Some("immediate")
-        );
-        let _ = execute(&service, &target, &TransactionCommand::Rollback).await;
-
-        // 没有活动事务时提交不得伪造成功；控件显示失败而快照保持 Idle。
-        let refused = execute(&service, &target, &TransactionCommand::Commit).await;
-        assert!(refused.is_err(), "无活动事务时提交必须失败：{refused:?}");
-        assert_eq!(
-            service.transaction_snapshot("notes").unwrap().state,
-            TransactionState::Idle
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

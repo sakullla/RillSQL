@@ -621,63 +621,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn english_keeps_names_and_passes_unknown_text_through() {
-        assert_eq!(english("删除 orders"), "Drop orders");
-        assert_eq!(
-            english("将把 sqlite / orders 改名为 orders_old。引用旧名的查询、视图、存储过程和应用代码可能失败。"),
-            "This renames sqlite / orders to orders_old. Queries, views, stored procedures and application code that use the old name may fail."
-        );
-        assert_eq!(
-            english("将永久删除 sqlite / orders 的结构和约 180 行。这不是备份。"),
-            "This permanently deletes the structure of sqlite / orders and about 180 rows. This is not a backup."
-        );
-        assert_eq!(
-            english("被这些外键引用：lines.fk_a、refunds.fk_b。不会添加 CASCADE。被引用时数据库会拒绝删除。"),
-            "Referenced by these foreign keys: lines.fk_a, refunds.fk_b. CASCADE is not added. The database refuses the drop while the table is referenced."
-        );
-        assert_eq!(english("no such table: orders"), "no such table: orders", "数据库原文不改");
-        assert_eq!(english("一句没有句型的话"), "一句没有句型的话");
-        assert_eq!(localize("删除 orders", crate::i18n::Locale::ZhCn), "删除 orders");
-    }
-
-    /// 对象名位置不做整句翻译、不换顿号：名为“未知”“全部”“a、b”的对象在英文句子里原样出现；只有已知短语位置换成英文。
-    #[test]
-    fn object_name_slots_keep_the_name_verbatim() {
-        assert_eq!(english("删除视图 未知"), "Drop view 未知");
-        assert_eq!(english("删除 a、b"), "Drop a、b");
-        assert_eq!(english("清空 全部"), "Empty 全部");
-        assert_eq!(
-            english("将把 未知 改名为 a、b。引用旧名的查询、视图、存储过程和应用代码可能失败。"),
-            "This renames 未知 to a、b. Queries, views, stored procedures and application code that use the old name may fail."
-        );
-        // 短语位置仍然换成英文，名字位置不动。
-        assert_eq!(
-            english("将永久删除 全部 里的全部数据，只保留表结构。这不是备份，也不能撤销。"),
-            "This permanently deletes all of the data in 全部 and keeps only the table structure. This is not a backup and can't be undone."
-        );
-        assert_eq!(
-            english("将永久删除 现有数据 的结构和现有数据。这不是备份。"),
-            "This permanently deletes the structure of 现有数据 and its existing data. This is not a backup."
-        );
-        assert_eq!(
-            english("当前连接 foreign_keys = 未知。不会为了让这次操作看起来成功而静默打开或关闭它。"),
-            "This connection has foreign_keys = unknown. It is never switched on or off silently to make this operation look successful."
-        );
-        // 短语不参与整句匹配。
-        assert_eq!(english("未知"), "未知");
-        // 经过计划生成：视图名“未知”、表名“a、b”在英文风险和步骤里原样。
-        let view = snapshot(Engine::Sqlite, "view", "未知");
-        let dropped = plan(&view, &Action::DropView { view: "未知".into() });
-        assert_eq!(english(&dropped.steps[0].label), "Drop view 未知");
-        let risk = english(&dropped.risks[0].text);
-        assert!(risk.starts_with("This permanently deletes the definition of view ") && risk.contains("未知") && !risk.contains("unknown"), "{risk}");
-        let table = snapshot(Engine::Sqlite, "table", "a、b");
-        let truncated = plan(&table, &Action::TruncateTable { table: "a、b".into() });
-        assert_eq!(english(&truncated.steps[0].label), "Empty a、b");
-        assert!(english(&truncated.risks[0].text).contains("a、b"), "{}", english(&truncated.risks[0].text));
-    }
-
     /// 读出源码里非测试部分的字符串字面量（跳过注释与字符字面量），只留含中文的。
     fn chinese_literals(source: &str) -> Vec<String> {
         let bytes = source.as_bytes();
@@ -790,33 +733,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extras_read_failures_have_an_english_form() {
-        for sample in [
-            "读取扩展失败：permission denied",
-            "读取序列失败：permission denied",
-            "读取事件失败：permission denied",
-            "读取分区失败：permission denied",
-            "读取事件与分区失败：permission denied",
-            "读取附加库失败：permission denied",
-            "读取journal_mode失败：没有返回值",
-            "读取枚举失败：permission denied",
-            "读取域失败：permission denied",
-        ] {
-            let en = english(sample);
-            assert!(!has_cjk(&en), "{sample} -> {en}");
-        }
-    }
-
     /// 确认层、对象定义查看器与结构页路径上（不含本文件与测试）的每个中文字面量都有英文：结构读取、执行与应用层
     /// 整个文件扫描；定义查看器扫描 `catalog/definition.rs` 与 `catalog/read.rs` 里定义读取用到的函数；外壳与结构页
     /// 扫描确认层/查看器的读取、显示函数与结构页源码。占位按样例值匹配。新加一句中文而没补英文，这个测试就失败。
     #[test]
     fn every_chinese_literal_on_ddl_paths_has_an_english_form() {
         const READ: &str = include_str!("../catalog/read.rs");
-        const VIEW: &str = include_str!("../app/shell/view.rs");
-        const CHROME: &str = include_str!("../app/shell/chrome.rs");
-        const MODEL: &str = include_str!("../app/shell/model.rs");
+        // 运行时读取桌面源码。改界面不必重新链接数据库引擎的测试程序。
+        let desktop_source = |file: &str| {
+            let path = std::path::Path::new(crate::SOURCE_ROOT).join("src").join(file);
+            std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        };
+        let view = desktop_source("app/shell/view.rs");
+        let chrome = desktop_source("app/shell/chrome.rs");
+        let model = desktop_source("app/shell/model.rs");
         let mut sources: Vec<(String, String)> = [
             ("ddl/commands.rs", include_str!("commands.rs")),
             ("ddl/exec.rs", include_str!("exec.rs")),
@@ -827,14 +757,13 @@ mod tests {
             ("ddl/sql.rs", include_str!("sql.rs")),
             ("application/ddl.rs", include_str!("../application/ddl.rs")),
             ("catalog/definition.rs", include_str!("../catalog/definition.rs")),
-            ("app/shell/danger.rs", include_str!("../app/shell/danger.rs")),
-            ("app/views/structure/mod.rs", include_str!("../app/views/structure/mod.rs")),
-            // 逐步回执的共用文案与原因在这里：结构页、管理页、对象编辑器和危险操作层都显示它。
-            ("app/views/structure/receipt.rs", include_str!("../app/views/structure/receipt.rs")),
         ]
         .into_iter()
         .map(|(file, source)| (file.to_owned(), non_test(source)))
         .collect();
+        for file in ["app/shell/danger.rs", "app/views/structure/mod.rs", "app/views/structure/receipt.rs"] {
+            sources.push((file.to_owned(), non_test(&desktop_source(file))));
+        }
         // A3 起各引擎的结构计划、内省与执行在适配器里：整个文件扫描。
         for (file, source) in [
             ("adapters/ddl.rs", include_str!("../adapters/ddl.rs")),
@@ -876,12 +805,12 @@ mod tests {
         }
         // 外壳：查看器与确认层的读取回调、状态更新和渲染。
         for (file, source, name) in [
-            ("app/shell/view.rs", VIEW, "spawn_definition"),
-            ("app/shell/view.rs", VIEW, "pump_danger"),
-            ("app/shell/model.rs", MODEL, "open_definition"),
-            ("app/shell/model.rs", MODEL, "definition_loaded"),
-            ("app/shell/chrome.rs", CHROME, "ddl_layer"),
-            ("app/shell/chrome.rs", CHROME, "danger_layer"),
+            ("app/shell/view.rs", view.as_str(), "spawn_definition"),
+            ("app/shell/view.rs", view.as_str(), "pump_danger"),
+            ("app/shell/model.rs", model.as_str(), "open_definition"),
+            ("app/shell/model.rs", model.as_str(), "definition_loaded"),
+            ("app/shell/chrome.rs", chrome.as_str(), "ddl_layer"),
+            ("app/shell/chrome.rs", chrome.as_str(), "danger_layer"),
         ] {
             sources.push((format!("{file}::{name}"), function_source(source, name)));
         }
@@ -914,13 +843,6 @@ mod tests {
         for (text, reason) in NOT_MESSAGES {
             assert!(seen.iter().any(|literal| literal == text), "白名单项已不在源码里，应删除：{text}（{reason}）");
         }
-    }
-
-    #[test]
-    fn literal_scan_skips_comments_and_reads_escapes() {
-        let source = "// 注释 \"不算\"\nlet a = '\"'; let b: &'static str = \"找不到 {name}\\\"x\\\"\"; /* \"块注释\" */ let c = \"plain\";";
-        assert_eq!(chinese_literals(source), vec!["找不到 {name}\\\"x\\\"".to_owned()]);
-        assert_eq!(fill_placeholders("读不到 {name}：{err} {{x}} {:?}"), "读不到 v0：v1 {x} v2");
     }
 
     /// 确认层会显示的程序自己的错误（预览过期、连接未打开、后续跳过、兜底）都有英文。

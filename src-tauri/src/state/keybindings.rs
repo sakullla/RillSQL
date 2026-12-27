@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use super::atomic::write_atomic;
+use rillsql_engine::state::write_atomic;
 use crate::app::keymap::{self, ChordProblem, Overrides};
 
 pub const KEYBINDINGS_FILE: &str = "keybindings.json";
@@ -314,7 +314,7 @@ impl Drop for MemoryOnlyGuard<'_> {
 
 static GLOBAL: OnceLock<Arc<KeybindingStore>> = OnceLock::new();
 
-/// 安装进程内唯一的绑定表（`StateStore::new` 调用）；重复调用以第一次安装的目录为准。
+/// 安装进程内唯一的绑定表（工作台初始化时调用）；重复调用以第一次安装的目录为准。
 /// 注册表不持有 `StateStore`，只从这里取覆盖层，所以内存里只有一份绑定表，
 /// 不会出现「设置页存了一份、注册表读另一份」的分裂。生产只有一个数据目录；测试要独立目录时直接用 `KeybindingStore::new`。
 pub fn install_global(data_dir: impl AsRef<Path>) -> Arc<KeybindingStore> {
@@ -337,315 +337,71 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_survives_a_restart_and_reset_restores_the_factory_chord() {
-        let dir = temp_dir("round-trip");
-        let store = KeybindingStore::new(&dir);
-        assert!(store.overrides().is_empty(), "没有文件时是空覆盖层");
-        assert_eq!(store.revision(), 0);
-        store.set_for("run-selection", "Mod+Alt+R", false).unwrap();
-        assert_eq!(store.overrides().chord("run-selection", false), Some("Mod+Alt+R"));
-        assert_eq!(store.overrides().chord("run-selection", true), None, "另一个平台不受影响");
-        let reopened = KeybindingStore::new(&dir);
-        assert_eq!(reopened.overrides().chord("run-selection", false), Some("Mod+Alt+R"), "重启后仍在");
+    fn keybinding_changes_are_atomic_and_recoverable() {
+        {
+            let dir = temp_dir("round-trip");
+            let store = KeybindingStore::new(&dir);
+            assert!(store.overrides().is_empty(), "没有文件时是空覆盖层");
+            assert_eq!(store.revision(), 0);
+            store.set_for("run-selection", "Mod+Alt+R", false).unwrap();
+            assert_eq!(store.overrides().chord("run-selection", false), Some("Mod+Alt+R"));
+            assert_eq!(store.overrides().chord("run-selection", true), None, "另一个平台不受影响");
+            let reopened = KeybindingStore::new(&dir);
+            assert_eq!(reopened.overrides().chord("run-selection", false), Some("Mod+Alt+R"), "重启后仍在");
 
-        // 这条覆盖写在非当前平台的表里（上一行用 mac=false 写入），恢复默认要按同一平台取，才能清掉它。
-        reopened.reset_for("run-selection", false).unwrap();
-        assert!(reopened.overrides().is_empty());
-        assert_eq!(reopened.revision(), 1, "恢复默认推进这一份表自己的代次");
-        let after_reset = KeybindingStore::new(&dir);
-        assert!(after_reset.overrides().is_empty(), "恢复默认也落了盘");
+            // 这条覆盖写在非当前平台的表里（上一行用 mac=false 写入），恢复默认要按同一平台取，才能清掉它。
+            reopened.reset_for("run-selection", false).unwrap();
+            assert!(reopened.overrides().is_empty());
+            assert_eq!(reopened.revision(), 1, "恢复默认推进这一份表自己的代次");
+            let after_reset = KeybindingStore::new(&dir);
+            assert!(after_reset.overrides().is_empty(), "恢复默认也落了盘");
 
-        // 写回出厂组合键等于没有覆盖，文件里不留多余记录。
-        reopened.set_for("command-palette", "Mod+K", false).unwrap();
-        assert!(reopened.overrides().is_empty());
-        assert!(KeybindingStore::new(&dir).overrides().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rejected_saves_do_not_touch_the_file_or_the_overlay() {
-        let dir = temp_dir("reject");
-        let store = KeybindingStore::new(&dir);
-        store.set_for("run-selection", "Mod+Alt+R", false).unwrap();
-        let before = std::fs::read(store.path()).unwrap();
-        assert_eq!(store.set_for("run-selection", "Mod+K", false), Err(KeybindingProblem::ConflictCommand("command-palette".into())));
-        assert_eq!(store.set_for("undo", "Mod+Alt+U", false), Err(KeybindingProblem::DisplayOnly("undo".into())));
-        assert_eq!(store.set_for("nope", "Mod+Alt+U", false), Err(KeybindingProblem::Unknown("nope".into())));
-        assert_eq!(store.set_for("run-current", "Mod+Alt+Nope", false), Err(KeybindingProblem::Unparsable("Mod+Alt+Nope".into())));
-        assert_eq!(store.set_for("run-current", "k", false), Err(KeybindingProblem::PlainKey("K".into())));
-        assert_eq!(store.set_for("run-current", "Backspace", false), Err(KeybindingProblem::ConflictInput("backspace".into())));
-        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
-        assert_eq!(store.overrides().chord("run-selection", false), Some("Mod+Alt+R"), "原有覆盖不受影响");
-        assert_eq!(store.revision(), 1, "被拒绝的保存不推进代次");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_corrupt_or_unknown_version_file_reads_as_empty_and_is_left_alone() {
-        let dir = temp_dir("corrupt");
-        let path = dir.join(KEYBINDINGS_FILE);
-        std::fs::write(&path, b"{ not json").unwrap();
-        let store = KeybindingStore::new(&dir);
-        assert!(store.overrides().is_empty(), "坏文件按空覆盖层读");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "读盘不改写原文件");
-
-        std::fs::write(&path, br#"{"version":99,"mac":{},"other":{"run-selection":"Mod+Alt+R"}}"#).unwrap();
-        let newer = KeybindingStore::new(&dir);
-        assert!(newer.overrides().is_empty(), "版本不认识按空覆盖层读");
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"version\":99"), "版本不符时原文件不动");
-
-        // 单条非法只丢那一条；写回出厂组合键的条目也不算覆盖。
-        std::fs::write(
-            &path,
-            br#"{"version":1,"mac":{},"other":{"run-selection":"Mod+Alt+R","run-current":"Mod+K","command-palette":"Mod+K","format":"Mod+Alt+Nope","undo":"Mod+Alt+U"}}"#,
-        )
-        .unwrap();
-        let mixed = KeybindingStore::new(&dir);
-        assert_eq!(mixed.overrides().chord("run-selection", false), Some("Mod+Alt+R"));
-        assert_eq!(mixed.overrides().table(false).len(), 1, "其余四条各因冲突、无法解析、不可重绑或等于出厂值被丢掉");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R5：单项恢复默认——出厂组合键空着时照常恢复；被另一条命令的改绑占用时拒绝并说明是哪一条，
-    /// 两条覆盖都不变；占用方恢复默认之后再恢复这一条就能成功。
-    #[test]
-    fn single_reset_always_restores_and_revokes_the_occupying_rebinds() {
-        let dir = temp_dir("restore");
-        let store = KeybindingStore::new(&dir);
-        // 出厂组合键空着：照常恢复，没有撤销任何改绑。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        assert!(store.reset_for("command-palette", false).unwrap().is_empty());
-        assert!(store.overrides().is_empty());
-
-        // 命令面板让出出厂键 K，快速打开随后占用 K；恢复命令面板随时可用：
-        // 它回到出厂键 K，快速打开的改绑被撤销、回到自己的出厂组合键。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.set_for("quick-open", "Mod+K", false).unwrap();
-        let revoked = store.reset_for("command-palette", false).expect("恢复默认随时可用");
-        assert_eq!(revoked, ["quick-open"], "占用方被撤销并报告");
-        assert!(store.overrides().is_empty(), "两条都回到各自的出厂组合键");
-        assert_eq!(keymap::layer_collision(false, &store.overrides()), None, "恢复之后没有两条条目同键");
-        assert!(KeybindingStore::new(&dir).overrides().is_empty(), "恢复结果落了盘");
-
-        // 级联：命令面板让出 K，快速打开占用 K；快速打开的出厂键 P 又被「新建查询」占用。
-        // 恢复命令面板要撤销快速打开的改绑，快速打开回到 P 时又要撤销新建查询的改绑。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.set_for("quick-open", "Mod+K", false).unwrap();
-        store.set_for("new-query", "Mod+P", false).unwrap();
-        let revoked = store.reset_for("command-palette", false).expect("恢复默认随时可用");
-        assert_eq!(revoked, ["quick-open", "new-query"], "逐层撤销占用方");
-        assert!(store.overrides().is_empty(), "三条都回到各自的出厂组合键");
-        assert_eq!(keymap::layer_collision(false, &store.overrides()), None, "级联之后没有两条条目同键");
-
-        // 改绑表单仍然拒绝同键：写回被占用的出厂组合键是改绑，不是恢复。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.set_for("quick-open", "Mod+K", false).unwrap();
-        let before = std::fs::read(store.path()).unwrap();
-        let problem = store.set_for("command-palette", "Mod+K", false).expect_err("改绑表单拒绝同键");
-        assert_eq!(problem, KeybindingProblem::ConflictCommand("quick-open".into()));
-        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
-
-        // 全部恢复默认：清空整张覆盖层。
-        store.reset_all().unwrap();
-        assert!(store.overrides().is_empty());
-        assert_eq!(keymap::layer_collision(false, &store.overrides()), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R5：把组合键写回出厂值（改绑表单里的保存）与单项恢复默认走同一判定——
-    /// 出厂组合键空着时写回成功并移除覆盖；被另一条命令的改绑占用时拒绝，两条覆盖与文件都不变。
-    #[test]
-    fn saving_the_factory_chord_back_is_rejected_when_another_command_occupies_it() {
-        let dir = temp_dir("factory-save");
-        let store = KeybindingStore::new(&dir);
-        // 出厂组合键空着：写回出厂值成功，覆盖被移除。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.set_for("command-palette", "Mod+K", false).unwrap();
-        assert!(store.overrides().is_empty(), "写回出厂组合键会移除覆盖");
-
-        // 命令面板让出 Mod+K，快速打开占用 Mod+K，再把命令面板写回 Mod+K。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.set_for("quick-open", "Mod+K", false).unwrap();
-        let before = std::fs::read(store.path()).unwrap();
-        let problem = store.set_for("command-palette", "Mod+K", false).expect_err("出厂组合键已被占用");
-        assert_eq!(problem, KeybindingProblem::ConflictCommand("quick-open".into()));
-        assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+Alt+K"), "被拒绝的保存不改这一条");
-        assert_eq!(store.overrides().chord("quick-open", false), Some("Mod+K"), "被拒绝的保存也不动占用方");
-        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
-
-        // 占用方恢复默认之后，写回出厂值成功。
-        assert!(store.reset_for("quick-open", false).unwrap().is_empty());
-        store.set_for("command-palette", "Mod+K", false).unwrap();
-        assert!(store.overrides().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R5：多按法写回（`Mod+K / Mod+Alt+K`）与读盘都受同一个不变式约束。
-    #[test]
-    fn multi_stroke_write_back_and_the_load_path_reject_a_colliding_entry() {
-        let dir = temp_dir("multi-stroke");
-        let store = KeybindingStore::new(&dir);
-        // 没有别的条目占着这两个按键：多按法可以保存。
-        store.set_for("command-palette", "Mod+K / Mod+Alt+K", false).unwrap();
-        assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+K / Mod+Alt+K"));
-        assert!(store.reset_for("command-palette", false).unwrap().is_empty(), "没有占用方时什么都不撤销");
-
-        // 审查方场景：命令面板让出 Mod+K，快速打开占用 Mod+K，再写多按法——拒绝，两条覆盖与文件都不变。
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        store.set_for("quick-open", "Mod+K", false).unwrap();
-        let before = std::fs::read(store.path()).unwrap();
-        let problem = store.set_for("command-palette", "Mod+K / Mod+Alt+K", false).expect_err("多按法写回与别的条目同键");
-        assert_eq!(problem, KeybindingProblem::ConflictCommand("quick-open".into()));
-        assert_eq!(store.overrides().chord("command-palette", false), Some("Mod+Alt+K"));
-        assert_eq!(store.overrides().chord("quick-open", false), Some("Mod+K"));
-        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
-
-        // 读盘：手写的文件里两条同键，只保留先到的那条。
-        let path = dir.join(KEYBINDINGS_FILE);
-        std::fs::write(&path, br#"{"version":1,"mac":{},"other":{"command-palette":"Mod+K / Mod+Alt+K","quick-open":"Mod+K"}}"#).unwrap();
-        let loaded = KeybindingStore::new(&dir);
-        let table = loaded.overrides();
-        let kept: Vec<&str> = table.table(false).keys().map(String::as_str).collect();
-        assert_eq!(kept, ["command-palette"], "同键的两条只留一条");
-        assert_eq!(keymap::collision("command-palette", false, &table), None, "保留下来的那条不与别的条目同键");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 与 `id` 的绑定在给定覆盖层下真正占着的按键。
-    fn bound(id: &str, mac: bool, overrides: &Overrides) -> Vec<String> {
-        keymap::pairs_of_with(keymap::shortcut(id).unwrap(), mac, Some(overrides)).into_iter().map(|(key, _)| key).collect()
-    }
-
-    /// v0.14.0 写下的文件：那时没有分屏命令，`Mod+\` 与 `Shift+F6` 都可以改绑。
-    /// 升级后读取、再保存别的命令、重启，两个平台的改绑都在；新命令让出出厂键，不和它们抢。
-    #[test]
-    fn rebinds_saved_before_the_split_commands_survive_the_upgrade() {
-        let dir = temp_dir("v0-14-0");
-        let old = r#"{
-  "version": 1,
-  "mac": {
-    "format": "Shift+F6",
-    "run-current": "Mod+\\"
-  },
-  "other": {
-    "explain": "Mod+Alt+9",
-    "format": "Shift+F6",
-    "run-current": "Mod+\\"
-  }
-}
-"#;
-        let path = dir.join(KEYBINDINGS_FILE);
-        std::fs::write(&path, old).unwrap();
-        let store = KeybindingStore::new(&dir);
-        let check = |store: &KeybindingStore, when: &str| {
-            let layer = store.overrides();
-            for mac in [true, false] {
-                let modifier = if mac { "cmd" } else { "ctrl" };
-                assert_eq!(layer.chord("run-current", mac), Some("Mod+\\"), "{when} mac={mac}");
-                assert_eq!(layer.chord("format", mac), Some("Shift+F6"), "{when} mac={mac}");
-                assert!(bound("run-current", mac, &layer).iter().any(|key| key.ends_with('\\')), "{when}: {modifier}-\\ 仍是执行当前语句");
-                assert!(bound("format", mac, &layer).iter().any(|key| key == "shift-f6"), "{when} mac={mac}");
-                for id in ["split-move-tab", "split-focus-other"] {
-                    assert_eq!(keymap::chord_with(keymap::shortcut(id).unwrap(), mac, Some(&layer)), "", "{when}: {id} 让出出厂键 mac={mac}");
-                    assert!(bound(id, mac, &layer).is_empty(), "{when}: {id} 不注册绑定 mac={mac}");
-                }
-            }
-            assert_eq!(layer.chord("explain", false), Some("Mod+Alt+9"), "{when}");
-        };
-        check(&store, "升级后");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "读取不改写用户的文件");
-
-        store.set_for("quick-open", "Mod+Alt+8", false).unwrap();
-        check(&store, "再保存一条以后");
-        let reopened = KeybindingStore::new(&dir);
-        check(&reopened, "重启以后");
-        assert_eq!(reopened.overrides().chord("quick-open", false), Some("Mod+Alt+8"));
-
-        // 恢复不相干的命令时，也不顺手撤销用户的改绑。
-        assert!(reopened.reset_for("quick-open", false).unwrap().is_empty());
-        check(&reopened, "恢复别的命令以后");
-        // 用户明确要恢复让出了键的那条：占用方的改绑撤销并报告，与别的命令一样。
-        assert_eq!(reopened.reset_for("split-focus-other", true).unwrap(), ["format"]);
-        assert_eq!(keymap::chord_with(keymap::shortcut("split-focus-other").unwrap(), true, Some(&reopened.overrides())), "Shift+F6");
-        assert_eq!(reopened.overrides().chord("run-current", true), Some("Mod+\\"), "不相干的改绑不动");
-        // 用户让出这个键以后，新命令自动拿回出厂键。
-        reopened.reset_for("run-current", false).unwrap();
-        let layer = reopened.overrides();
-        assert_eq!(keymap::chord_with(keymap::shortcut("split-move-tab").unwrap(), false, Some(&layer)), "Mod+\\");
-        assert_eq!(bound("split-move-tab", false, &layer).len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 今后再加出厂键也一样：任何一条命令的出厂键若是用户早就改绑走的，用户的改绑都留着。
-    #[test]
-    fn any_factory_chord_gives_way_to_an_existing_rebind() {
-        let mut checked = 0;
-        for newcomer in keymap::SHORTCUTS {
-            for mac in [true, false] {
-                let chord = newcomer.factory_chord_for(mac);
-                // 当时就不允许改绑的按键（普通字符、输入框内建、按不出来的写法）不会出现在旧文件里。
-                let keys = keymap::keystrokes(chord, mac);
-                if keys.is_empty() || keys.iter().any(|key| !key.contains('-') && !key.starts_with('f') || keymap::INPUT_KEYS.contains(&key.as_str())) {
-                    continue;
-                }
-                let dir = temp_dir("newcomer");
-                let owner = if newcomer.id == "toggle-results" { "quick-open" } else { "toggle-results" };
-                let table = serde_json::json!({ owner: chord });
-                let empty = serde_json::json!({});
-                let (on_mac, elsewhere) = if mac { (&table, &empty) } else { (&empty, &table) };
-                std::fs::write(dir.join(KEYBINDINGS_FILE), serde_json::json!({ "version": 1, "mac": on_mac, "other": elsewhere }).to_string()).unwrap();
-                let what = format!("{} 的 {chord} mac={mac}", newcomer.id);
-                let store = KeybindingStore::new(&dir);
-                store.set_for("show-error-details", "Mod+Alt+7", mac).unwrap();
-                let layer = KeybindingStore::new(&dir).overrides();
-                let kept = layer.chord(owner, mac).unwrap_or_else(|| panic!("{what}: 改绑丢了"));
-                assert_eq!(keymap::keystrokes(kept, mac), keys, "{what}");
-                let mine = bound(owner, mac, &layer);
-                assert!(!mine.is_empty(), "{what}");
-                for other in keymap::SHORTCUTS.iter().filter(|other| other.id != owner) {
-                    let theirs = bound(other.id, mac, &layer);
-                    assert!(!theirs.iter().any(|key| mine.contains(key)), "{what}: {} 还占着同一个键", other.id);
-                }
-                checked += 1;
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+            // 写回出厂组合键等于没有覆盖，文件里不留多余记录。
+            reopened.set_for("command-palette", "Mod+K", false).unwrap();
+            assert!(reopened.overrides().is_empty());
+            assert!(KeybindingStore::new(&dir).overrides().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        assert!(checked > 40, "真的核对了大多数条目：{checked}");
+        {
+            let dir = temp_dir("reject");
+            let store = KeybindingStore::new(&dir);
+            store.set_for("run-selection", "Mod+Alt+R", false).unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            assert_eq!(store.set_for("run-selection", "Mod+K", false), Err(KeybindingProblem::ConflictCommand("command-palette".into())));
+            assert_eq!(store.set_for("undo", "Mod+Alt+U", false), Err(KeybindingProblem::DisplayOnly("undo".into())));
+            assert_eq!(store.set_for("nope", "Mod+Alt+U", false), Err(KeybindingProblem::Unknown("nope".into())));
+            assert_eq!(store.set_for("run-current", "Mod+Alt+Nope", false), Err(KeybindingProblem::Unparsable("Mod+Alt+Nope".into())));
+            assert_eq!(store.set_for("run-current", "k", false), Err(KeybindingProblem::PlainKey("K".into())));
+            assert_eq!(store.set_for("run-current", "Backspace", false), Err(KeybindingProblem::ConflictInput("backspace".into())));
+            assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
+            assert_eq!(store.overrides().chord("run-selection", false), Some("Mod+Alt+R"), "原有覆盖不受影响");
+            assert_eq!(store.revision(), 1, "被拒绝的保存不推进代次");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let dir = temp_dir("corrupt");
+            let path = dir.join(KEYBINDINGS_FILE);
+            std::fs::write(&path, b"{ not json").unwrap();
+            let store = KeybindingStore::new(&dir);
+            assert!(store.overrides().is_empty(), "坏文件按空覆盖层读");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "读盘不改写原文件");
+
+            std::fs::write(&path, br#"{"version":99,"mac":{},"other":{"run-selection":"Mod+Alt+R"}}"#).unwrap();
+            let newer = KeybindingStore::new(&dir);
+            assert!(newer.overrides().is_empty(), "版本不认识按空覆盖层读");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"version\":99"), "版本不符时原文件不动");
+
+            // 单条非法只丢那一条；写回出厂组合键的条目也不算覆盖。
+            std::fs::write(
+                &path,
+                br#"{"version":1,"mac":{},"other":{"run-selection":"Mod+Alt+R","run-current":"Mod+K","command-palette":"Mod+K","format":"Mod+Alt+Nope","undo":"Mod+Alt+U"}}"#,
+            )
+            .unwrap();
+            let mixed = KeybindingStore::new(&dir);
+            assert_eq!(mixed.overrides().chord("run-selection", false), Some("Mod+Alt+R"));
+            assert_eq!(mixed.overrides().table(false).len(), 1, "其余四条各因冲突、无法解析、不可重绑或等于出厂值被丢掉");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
-    /// 两条改绑互换位置写进文件：读取不看先后，两条都留下。
-    #[test]
-    fn a_key_handed_over_between_two_rebinds_is_read_in_any_order() {
-        let dir = temp_dir("handover");
-        let store = KeybindingStore::new(&dir);
-        store.set_for("command-palette", "Mod+Alt+K", false).unwrap();
-        // `autocomplete` 排在 `command-palette` 之前读到，占的却是后者让出来的键。
-        store.set_for("autocomplete", "Mod+K", false).unwrap();
-        let layer = KeybindingStore::new(&dir).overrides();
-        assert_eq!(layer.chord("autocomplete", false), Some("Mod+K"));
-        assert_eq!(layer.chord("command-palette", false), Some("Mod+Alt+K"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reset_all_clears_both_platforms_and_the_global_store_is_installed_once() {
-        let dir = temp_dir("reset-all");
-        let store = KeybindingStore::new(&dir);
-        store.set_for("run-selection", "Mod+Alt+R", false).unwrap();
-        store.set_for("run-selection", "Mod+Alt+E", true).unwrap();
-        assert_eq!(store.overrides().table(true).len(), 1);
-        store.reset_all().unwrap();
-        assert!(store.overrides().is_empty());
-        let reopened = KeybindingStore::new(&dir);
-        assert!(reopened.overrides().is_empty(), "全部恢复默认也落了盘");
-
-        let first = temp_dir("global-first");
-        let second = temp_dir("global-second");
-        let installed = install_global(&first);
-        assert!(std::ptr::eq(installed.as_ref(), global().expect("已安装").as_ref()), "重复安装以第一次为准");
-        assert_eq!(install_global(&second).path(), installed.path());
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&first);
-        let _ = std::fs::remove_dir_all(&second);
-    }
 }

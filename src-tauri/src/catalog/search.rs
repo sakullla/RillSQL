@@ -714,186 +714,73 @@ mod tests {
     }
 
     #[test]
-    fn decode_hit_row_maps_object_and_column_hits_with_scope_and_type() {
-        let object = ["0", "shop", "public", "map_region", "view", "", "", "", ""].map(str::to_owned);
-        let hit = decode_hit_row(&object).expect("object hit");
-        let hit = hit.into_search_hit("c1", "Demo");
-        assert_eq!(hit.object_name(), "map_region");
-        assert_eq!(hit.kind(), ObjectKind::View);
-        assert_eq!(hit.name(), "map_region");
-        assert_eq!(hit.column(), None);
-        assert_eq!(hit.scope().connection_id, "c1");
-        assert_eq!(hit.path(), "Demo / shop / public / map_region");
-        assert_eq!(hit.scope().path(), "Demo / shop / public");
+    fn incomplete_search_reports_scoped_failures() {
+        {
+            // 有命中但同时有未搜连接：部分结果，不能当作覆盖完整。
+            let partial = assemble_search_report(
+                "map",
+                vec![
+                    ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, object_result()),
+                    ConnectionSearchPart::not_searched("c2", "Closed", Engine::Postgres, UnsearchedReason::NotConnected),
+                ],
+            );
+            assert_eq!(partial.status, SearchStatus::Partial);
+            assert!(!partial.coverage.complete);
+            assert_eq!(partial.coverage.unsearched_connections.len(), 1);
+            assert_eq!(partial.coverage.unsearched_connections[0].reason, UnsearchedReason::NotConnected);
+            assert!(!partial.connections[1].searched);
+            assert!(partial.connections[1].unsearched[0].reason.blocks_no_match());
 
-        let column = ["1", "shop", "public", "map_region", "view", "", "", "map_id", "integer"].map(str::to_owned);
-        let hit = decode_hit_row(&column).expect("column hit");
-        let hit = hit.into_search_hit("c1", "Demo");
-        assert_eq!(hit.object_name(), "map_region");
-        assert_eq!(hit.kind(), ObjectKind::View);
-        assert_eq!(hit.column(), Some("map_id"));
-        assert_eq!(hit.name(), "map_id");
-        assert_eq!(hit.path(), "Demo / shop / public / map_region / map_id");
-        match hit {
-            SearchHit::Column { data_type, .. } => assert_eq!(data_type, "integer"),
-            SearchHit::Object { .. } => panic!("列命中不该成为对象命中"),
+            // 没有命中但有未搜连接：未覆盖，不是无匹配。
+            let uncovered = assemble_search_report(
+                "map",
+                vec![ConnectionSearchPart::not_searched("c2", "Closed", Engine::Postgres, UnsearchedReason::NotConnected)],
+            );
+            assert_eq!(uncovered.status, SearchStatus::Incomplete);
+            assert!(!uncovered.no_match());
+
+            // Redis/Mongo 不在对象搜索范围：即使调用方给了“已搜索”，也按未搜索报告。
+            let outside = assemble_search_report(
+                "map",
+                vec![ConnectionSearchPart::searched("c3", "Cache", Engine::Redis, EngineSearchResult::default())],
+            );
+            assert_eq!(outside.status, SearchStatus::Incomplete);
+            assert!(outside.hits.is_empty());
+            assert_eq!(outside.coverage.unsearched_connections[0].reason, UnsearchedReason::UnsupportedEngine);
+            assert!(!outside.connections[0].searched);
+
+            // 没有连接时也没有无匹配可言。
+            let none = assemble_search_report("map", Vec::new());
+            assert_eq!(none.status, SearchStatus::Incomplete);
+            assert!(!none.coverage.complete);
+        }
+        {
+            let mut result = object_result();
+            result.truncated.push(TruncatedScope {
+                database: "shop".to_owned(),
+                fetched: 1,
+                remaining: Some(4),
+            });
+            result.failures.push(SearchFailure::new(
+                "shop_archive",
+                SearchFailureKind::Permission,
+                Some("SELECT command denied".to_owned()),
+            ));
+            result.unsearched.push(UnsearchedScope::system_database("mysql"));
+            let report = assemble_search_report(
+                "map",
+                vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, result)],
+            );
+            assert_eq!(report.status, SearchStatus::Partial);
+            assert!(!report.coverage.complete);
+            assert_eq!(report.coverage.truncated, 1);
+            assert_eq!(report.coverage.failures, 1);
+            let connection = &report.connections[0];
+            assert_eq!(connection.truncated[0].fetched, 1);
+            assert_eq!(connection.truncated[0].remaining, Some(4));
+            assert_eq!(connection.failures[0].kind, SearchFailureKind::Permission);
+            assert_eq!(connection.failures[0].raw.as_deref(), Some("SELECT command denied"));
         }
     }
 
-    #[test]
-    fn decode_hit_row_drops_rows_without_identity() {
-        let no_object = ["0", "shop", "", "", "table", "", "", "", ""].map(str::to_owned);
-        assert!(decode_hit_row(&no_object).is_none());
-        let no_kind = ["0", "shop", "", "map_a", "", "", "", "", ""].map(str::to_owned);
-        assert!(decode_hit_row(&no_kind).is_none());
-        let column_without_name = ["1", "shop", "", "map_a", "table", "", "", "", ""].map(str::to_owned);
-        assert!(decode_hit_row(&column_without_name).is_none(), "列命中必须有列名");
-        assert!(decode_hit_row(&["0".to_owned()]).is_none(), "格数不对的行还原不出命中");
-    }
-
-    #[test]
-    fn hit_scope_path_skips_empty_segments() {
-        let scope = HitScope::new("c1", "Demo", "main", "");
-        assert_eq!(scope.path(), "Demo / main");
-    }
-
-    #[test]
-    fn complete_coverage_with_hits_and_empty_result_are_distinguished() {
-        let hit = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, object_result())],
-        );
-        assert_eq!(hit.status, SearchStatus::Complete);
-        assert!(hit.coverage.complete);
-        assert!(!hit.no_match());
-        assert_eq!(hit.hits.len(), 1);
-        assert_eq!(hit.coverage.searched_connections, vec!["c1".to_owned()]);
-        assert_eq!(hit.coverage.kinds, vec![ObjectKind::Table, ObjectKind::View]);
-        assert_eq!(hit.connections[0].hits, 1);
-        assert_eq!(hit.connections[0].databases, vec!["shop".to_owned()]);
-
-        let empty = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, EngineSearchResult::default())],
-        );
-        assert_eq!(empty.status, SearchStatus::NoMatch);
-        assert!(empty.no_match());
-        assert!(empty.coverage.complete);
-    }
-
-    #[test]
-    fn gaps_in_coverage_never_become_no_match() {
-        // 有命中但同时有未搜连接：部分结果，不能当作覆盖完整。
-        let partial = assemble_search_report(
-            "map",
-            vec![
-                ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, object_result()),
-                ConnectionSearchPart::not_searched("c2", "Closed", Engine::Postgres, UnsearchedReason::NotConnected),
-            ],
-        );
-        assert_eq!(partial.status, SearchStatus::Partial);
-        assert!(!partial.coverage.complete);
-        assert_eq!(partial.coverage.unsearched_connections.len(), 1);
-        assert_eq!(partial.coverage.unsearched_connections[0].reason, UnsearchedReason::NotConnected);
-        assert!(!partial.connections[1].searched);
-        assert!(partial.connections[1].unsearched[0].reason.blocks_no_match());
-
-        // 没有命中但有未搜连接：未覆盖，不是无匹配。
-        let uncovered = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::not_searched("c2", "Closed", Engine::Postgres, UnsearchedReason::NotConnected)],
-        );
-        assert_eq!(uncovered.status, SearchStatus::Incomplete);
-        assert!(!uncovered.no_match());
-
-        // Redis/Mongo 不在对象搜索范围：即使调用方给了“已搜索”，也按未搜索报告。
-        let outside = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::searched("c3", "Cache", Engine::Redis, EngineSearchResult::default())],
-        );
-        assert_eq!(outside.status, SearchStatus::Incomplete);
-        assert!(outside.hits.is_empty());
-        assert_eq!(outside.coverage.unsearched_connections[0].reason, UnsearchedReason::UnsupportedEngine);
-        assert!(!outside.connections[0].searched);
-
-        // 没有连接时也没有无匹配可言。
-        let none = assemble_search_report("map", Vec::new());
-        assert_eq!(none.status, SearchStatus::Incomplete);
-        assert!(!none.coverage.complete);
-    }
-
-    #[test]
-    fn truncation_and_failures_mark_partial_and_keep_scopes() {
-        let mut result = object_result();
-        result.truncated.push(TruncatedScope {
-            database: "shop".to_owned(),
-            fetched: 1,
-            remaining: Some(4),
-        });
-        result.failures.push(SearchFailure::new(
-            "shop_archive",
-            SearchFailureKind::Permission,
-            Some("SELECT command denied".to_owned()),
-        ));
-        result.unsearched.push(UnsearchedScope::system_database("mysql"));
-        let report = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, result)],
-        );
-        assert_eq!(report.status, SearchStatus::Partial);
-        assert!(!report.coverage.complete);
-        assert_eq!(report.coverage.truncated, 1);
-        assert_eq!(report.coverage.failures, 1);
-        let connection = &report.connections[0];
-        assert_eq!(connection.truncated[0].fetched, 1);
-        assert_eq!(connection.truncated[0].remaining, Some(4));
-        assert_eq!(connection.failures[0].kind, SearchFailureKind::Permission);
-        assert_eq!(connection.failures[0].raw.as_deref(), Some("SELECT command denied"));
-    }
-
-    #[test]
-    fn system_scopes_are_reported_but_do_not_block_no_match() {
-        let mut result = EngineSearchResult::default();
-        result.unsearched.push(UnsearchedScope::system_database("mysql"));
-        result.unsearched.push(UnsearchedScope::system_scope("main", "pg_catalog"));
-        let report = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, result)],
-        );
-        assert_eq!(report.connections[0].unsearched.len(), 2);
-        assert!(report.coverage.complete);
-        assert_eq!(report.status, SearchStatus::NoMatch, "系统范围按设计排除，不阻止确实的无匹配");
-
-        // 但跨库未搜是缺口：同一库结构换成因跨库边界未搜，就不再是完整覆盖。
-        let mut result = EngineSearchResult::default();
-        result.unsearched.push(UnsearchedScope::cross_database("other"));
-        let report = assemble_search_report(
-            "map",
-            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Postgres, result)],
-        );
-        assert!(!report.coverage.complete);
-        assert_eq!(report.status, SearchStatus::Incomplete);
-    }
-
-    #[test]
-    fn empty_query_is_idle_not_no_match() {
-        let report = assemble_search_report(
-            "   ",
-            vec![ConnectionSearchPart::searched("c1", "Demo", Engine::Mysql, EngineSearchResult::default())],
-        );
-        assert_eq!(report.status, SearchStatus::Idle);
-        assert!(!report.no_match());
-        assert!(report.query.is_empty());
-    }
-
-    #[test]
-    fn failure_kinds_keep_raw_text_separate_from_program_text() {
-        let failure = SearchFailure::new("shop", SearchFailureKind::Unrecognized, Some("relation does not exist".to_owned()));
-        assert_eq!(failure.database, "shop");
-        assert_eq!(failure.raw.as_deref(), Some("relation does not exist"));
-        let skipped = SearchFailure::undecodable("shop", 3);
-        assert_eq!(skipped.kind, SearchFailureKind::Undecodable);
-        assert_eq!(skipped.skipped, 3);
-        assert!(skipped.raw.is_none());
-    }
 }

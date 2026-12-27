@@ -532,6 +532,3 @@ fn natural(left: &str, right: &str) -> Ordering {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

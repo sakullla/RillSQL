@@ -8203,33 +8203,57 @@ dependencies = [
 name = "rillsql"
 version = "0.14.0"
 dependencies = [
- "argon2 0.5.3",
- "async-trait",
  "base64 0.22.1",
- "calamine",
  "cargo-packager",
  "cargo-packager-updater",
- "chacha20poly1305",
  "chrono",
- "csv",
  "directories",
  "embed-resource",
  "futures",
- "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-macros",
  "gpui-pre-platform",
- "keyring",
  "lsp-types",
  "minisign",
  "minisign-verify 0.3.0",
  "mongodb",
  "mysql_async",
  "redis",
+ "rillsql-engine",
+ "rustls 0.23.45",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
+name = "rillsql-engine"
+version = "0.1.0"
+dependencies = [
+ "argon2 0.5.3",
+ "async-trait",
+ "base64 0.22.1",
+ "calamine",
+ "chacha20poly1305",
+ "chrono",
+ "csv",
+ "directories",
+ "futures",
+ "getrandom 0.3.4",
+ "keyring",
+ "mongodb",
+ "mysql_async",
+ "redis",
+ "rillsql-formats",
+ "rillsql-i18n",
+ "rillsql-transaction",
  "roxmltree 0.21.2",
  "russh",
- "rust_xlsxwriter",
  "rustls 0.23.45",
  "rustls-native-certs 0.8.5",
  "serde",
@@ -8241,9 +8265,30 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-util",
- "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "rillsql-formats"
+version = "0.1.0"
+dependencies = [
+ "calamine",
+ "rillsql-i18n",
+ "rust_xlsxwriter",
+ "serde_json",
+]
+
+[[package]]
+name = "rillsql-i18n"
+version = "0.1.0"
+
+[[package]]
+name = "rillsql-transaction"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

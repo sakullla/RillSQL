@@ -366,7 +366,7 @@ impl GridPane {
                     .gap(px(Space::XS))
                     .border_t_1()
                     .border_color(p.line_soft)
-                    .child(kit::pill(count, p.accent_text, p.accent_soft))
+                    .child(kit::inline_label(count, p.accent_text))
                     .child(kit::tool_button("grid-selection-set", Some(IconName::Pencil), t("grid.write.setValue"), pane_command(entity, "grid-selection-set")))
                     .child(kit::tool_button("grid-selection-null", Some(IconName::X), t("grid.write.setNull"), pane_command(entity, "grid-selection-null")))
                     .child(kit::icon_button("grid-record-copy", IconName::Copy, t("grid.record.copySelection"), pane_command(entity, "copy-region"))),
@@ -465,7 +465,7 @@ impl GridPane {
                                         .debug_selector(move || format!("grid-record-preview-{column}"))
                                         .flex_none()
                                         .tooltip_text(self.record_text("grid.value.previewTag"))
-                                        .child(kit::pill(self.record_text("grid.record.preview"), p.accent_text, p.accent_soft)),
+                                        .child(kit::inline_label(self.record_text("grid.record.preview"), p.accent_text)),
                                 )
                             })
                             .on_click(focus)
@@ -617,80 +617,5 @@ impl GridPane {
             })
             .children(editor.picker)
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::views::grid::session::{column_of, schema_from_parts, GridColumn, GridRow};
-
-    fn grid(rows: usize) -> SharedGrid {
-        let schema = schema_from_parts("sqlite", "", "people", "table", vec![column_of("id", "integer", true), column_of("name", "text", false), column_of("note", "text", false)], vec!["id".to_owned()]).unwrap();
-        let columns = crate::app::views::grid::session::columns_from_schema(&schema, true);
-        let rows = (0..rows)
-            .map(|index| GridRow {
-                id: (index + 1).to_string(),
-                values: vec![Some((index + 1).to_string()), Some(format!("名{index}")), if index == 0 { None } else { Some("备注".into()) }],
-                located: true,
-                locator: vec![("id".to_owned(), Some((index + 1).to_string()))],
-                inserted: false,
-            })
-            .collect::<Vec<_>>();
-        let mut grid = SharedGrid::new();
-        let count = rows.len() as i64;
-        grid.load_local(columns, rows, Some(count), Some(schema));
-        grid
-    }
-
-    /// 当前行的全部字段；没有已加载的行时为空。
-    fn fields(grid: &SharedGrid) -> Vec<RecordField> {
-        let row = record_row(grid).expect("有行");
-        record_columns(grid, "").into_iter().map(|column| record_field(grid, row, column)).collect()
-    }
-
-    #[test]
-    fn record_view_lists_every_column_and_steps_until_the_ends() {
-        let mut grid = grid(3);
-        assert_eq!(record_row(&grid), Some(0), "没有焦点时显示第一行");
-        assert_eq!(fields(&grid).iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), vec!["id", "name", "note"]);
-        assert!(fields(&grid)[2].null);
-        assert!(!record_step(&mut grid, false), "第一行没有上一行");
-        assert!(record_step(&mut grid, true));
-        assert_eq!(record_row(&grid), Some(1));
-        assert_eq!(fields(&grid)[1].label, "名1");
-        assert!(record_step(&mut grid, true));
-        assert_eq!(record_row(&grid), Some(2));
-        assert!(!record_step(&mut grid, true), "最后一行没有下一行");
-        assert_eq!(record_row(&grid), Some(2));
-        assert!(record_step(&mut grid, false));
-        assert_eq!(record_row(&grid), Some(1));
-    }
-
-    #[test]
-    fn record_view_follows_the_focused_row_and_falls_back_after_a_reload() {
-        let mut grid = grid(3);
-        grid.select(2, 1, false);
-        assert_eq!(fields(&grid)[0].label, "3");
-        // 隐藏列仍在记录视图里，只是被标出来。
-        assert!(grid.hide_column(2));
-        assert_eq!(fields(&grid).len(), 3);
-        assert!(fields(&grid)[2].hidden);
-        // 重新读取：焦点行还在，就按行 id 跟过去（即便位置变了）。
-        let columns: Vec<GridColumn> = crate::app::views::grid::session::columns_from_schema(grid.schema().unwrap(), true);
-        let reordered = vec![
-            GridRow { id: "3".into(), values: vec![Some("3".into()), Some("名2".into()), None], located: true, locator: vec![("id".into(), Some("3".into()))], inserted: false },
-            GridRow { id: "1".into(), values: vec![Some("1".into()), Some("名0".into()), None], located: true, locator: vec![("id".into(), Some("1".into()))], inserted: false },
-        ];
-        let schema = grid.schema().cloned();
-        grid.replace_fetched(columns.clone(), reordered, 0, Some(2), false, schema.clone());
-        assert_eq!(record_row(&grid), Some(0));
-        assert_eq!(fields(&grid)[0].label, "3", "跟着原来的焦点行");
-        // 焦点行不在新结果里：回到第一行。
-        let without = vec![GridRow { id: "1".into(), values: vec![Some("1".into()), Some("名0".into()), None], located: true, locator: vec![("id".into(), Some("1".into()))], inserted: false }];
-        grid.replace_fetched(columns, without, 0, Some(1), false, schema);
-        assert_eq!(record_row(&grid), Some(0));
-        assert_eq!(fields(&grid)[0].label, "1");
-        assert!(!record_step(&mut grid, true) && !record_step(&mut grid, false), "只有一行");
     }
 }

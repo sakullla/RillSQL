@@ -203,30 +203,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn localhost_certificate_fails_for_the_database_name_and_is_not_retried() {
-        let mut session = TlsSession::default();
-        let error = session
-            .perform(TlsMode::Verify, "db.example.test", "127.0.0.1", CertFixture::LocalhostOnly)
-            .expect_err("只签给 localhost 的证书必须失败");
-        assert!(
-            error.to_lowercase().contains("cert") || error.contains("Certificate") || error.contains("证书") || !error.is_empty(),
-            "{error}"
-        );
-        assert_eq!(session.attempts.len(), 1);
-        assert_eq!(session.attempts[0].server_name, "db.example.test");
-        assert_eq!(session.attempts[0].mode, TlsMode::Verify);
-        assert_ne!(session.attempts[0].server_name, session.attempts[0].transport_host);
-        assert!(matches!(route::on_tls_failure(TlsMode::Verify), Retry::Stop { .. }));
+    fn database_certificate_identity_survives_forwarding() {
+        {
+            let mut session = TlsSession::default();
+            let error = session
+                .perform(TlsMode::Verify, "db.example.test", "127.0.0.1", CertFixture::LocalhostOnly)
+                .expect_err("只签给 localhost 的证书必须失败");
+            assert!(
+                error.to_lowercase().contains("cert") || error.contains("Certificate") || error.contains("证书") || !error.is_empty(),
+                "{error}"
+            );
+            assert_eq!(session.attempts.len(), 1);
+            assert_eq!(session.attempts[0].server_name, "db.example.test");
+            assert_eq!(session.attempts[0].mode, TlsMode::Verify);
+            assert_ne!(session.attempts[0].server_name, session.attempts[0].transport_host);
+            assert!(matches!(route::on_tls_failure(TlsMode::Verify), Retry::Stop { .. }));
+        }
+        {
+            let mut session = TlsSession::default();
+            session
+                .perform(TlsMode::Verify, "db.example.test", "127.0.0.1", CertFixture::DatabaseHost)
+                .expect("证书签发给数据库主机名时，经转发器地址也应成功");
+            assert_eq!(session.attempts.len(), 1);
+            let wrong_name = handshake("127.0.0.1", CertFixture::DatabaseHost);
+            assert!(wrong_name.is_err(), "同一张证书不能改用转发器地址校验");
+        }
     }
 
-    #[test]
-    fn database_certificate_succeeds_when_the_transport_is_loopback() {
-        let mut session = TlsSession::default();
-        session
-            .perform(TlsMode::Verify, "db.example.test", "127.0.0.1", CertFixture::DatabaseHost)
-            .expect("证书签发给数据库主机名时，经转发器地址也应成功");
-        assert_eq!(session.attempts.len(), 1);
-        let wrong_name = handshake("127.0.0.1", CertFixture::DatabaseHost);
-        assert!(wrong_name.is_err(), "同一张证书不能改用转发器地址校验");
-    }
 }

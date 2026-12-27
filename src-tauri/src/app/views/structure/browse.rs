@@ -675,7 +675,7 @@ impl StructurePane {
                     })
                     .when(marks.auto || marks.generated, |this| {
                         let key = if generated { "structure.field.badgeGen" } else { "structure.field.badgeAuto" };
-                        this.child(kit::pill(t(key), p.text_muted, p.hover))
+                        this.child(kit::inline_label(t(key), p.text_muted))
                     })
                     .when(marks.indexed, |this| {
                         this.child(
@@ -684,7 +684,7 @@ impl StructurePane {
                                 .test_support()
                                 .flex_none()
                                 .tooltip_text(SharedString::from(indexes.join(", ")))
-                                .child(kit::pill(t("structure.field.badgeIndex"), p.accent_text, p.accent_soft)),
+                                .child(kit::inline_label(t("structure.field.badgeIndex"), p.accent_text)),
                         )
                     })
                     .into_any_element(),

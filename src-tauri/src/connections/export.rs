@@ -91,7 +91,7 @@ fn envelope(connections: &[SavedConnection], groups: &[ExportGroup]) -> ExportEn
 }
 
 /// 只导连接、不带分组（测试与旧调用的形状）。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_export(connections: &[SavedConnection], passphrase: Option<&str>) -> Result<Vec<u8>, String> {
     encode_export_with_groups(connections, &[], passphrase)
 }
@@ -301,157 +301,102 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_roundtrip_restores_non_secret_config_without_credentials() {
-        let restored = decrypted_export(&sample(), "口令-正确");
-        assert_eq!(restored.len(), 2);
-        let pg = &restored[0];
-        assert_eq!(pg.id, "pg-1");
-        assert_eq!(pg.engine, Engine::Postgres);
-        assert_eq!(pg.env, "prod");
-        assert_eq!(pg.host.as_deref(), Some("db.example.test"));
-        assert_eq!(pg.port, Some(5432));
-        assert_eq!(pg.database.as_deref(), Some("analytics"));
-        assert_eq!(pg.username.as_deref(), Some("analyst"));
-        let tls = pg.tls.as_ref().unwrap();
-        assert_eq!(tls.mode, TlsMode::Verify);
-        assert_eq!(tls.ca_mode, CaMode::File);
-        assert_eq!(tls.ca_file.as_deref(), Some("C:/certs/ca.pem"));
-        assert_eq!(tls.client_cert.as_deref(), Some("C:/certs/client.pem"));
-        assert_eq!(tls.client_key.as_deref(), Some("C:/certs/client.key"));
-        let ssh = pg.ssh.as_ref().unwrap();
-        assert_eq!(ssh.host, "bastion.example.test");
-        assert_eq!(ssh.port, 22);
-        assert_eq!(ssh.username, "jump");
-        assert_eq!(ssh.auth, SshAuthKind::Key);
-        assert_eq!(ssh.key_path.as_deref(), Some("C:/ssh/id_ed25519"));
-        assert!(!pg.password_saved);
-        assert!(!pg.ssh_password_saved);
-        assert_eq!(restored[1].file_path.as_deref(), Some("C:/data/notes.sqlite"));
-        assert_eq!(restored[1].engine, Engine::Sqlite);
-    }
-
-    #[test]
-    fn wrong_passphrase_is_rejected_wholesale() {
-        let file = encode_export(&sample(), Some("正确口令")).unwrap();
-        let error = parse_import(&file, Some("错误口令")).unwrap_err();
-        assert!(error.contains("口令不正确"), "{error}");
-        // 篡改密文同样整体拒绝，不会部分导入。
-        let mut tampered = file.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0xff;
-        let tampered_error = parse_import(&tampered, Some("正确口令")).unwrap_err();
-        assert!(tampered_error.contains("已整体拒绝"), "{tampered_error}");
-    }
-
-    #[test]
-    fn magic_is_recognized_and_requires_a_passphrase() {
-        let file = encode_export(&sample(), Some("秘密")).unwrap();
-        assert!(file.starts_with(MAGIC));
-        let error = parse_import(&file, None).unwrap_err();
-        assert!(error.contains("带口令加密"), "{error}");
-        assert!(error.contains("口令"), "{error}");
-        // 空口令视同未提供。
-        let blank = parse_import(&file, Some("   ")).unwrap_err();
-        assert!(blank.contains("带口令加密"), "{blank}");
-    }
-
-    #[test]
-    fn plain_export_is_readable_json_without_secrets() {
-        let file = encode_export(&sample(), None).unwrap();
-        assert!(!file.starts_with(MAGIC));
-        let text = String::from_utf8(file.clone()).unwrap();
-        // 明文导出是可读 JSON：格式与版本可直读。
-        assert!(text.contains("\"format\": \"rillsql-connections\""));
-        assert!(text.contains("\"version\": 1"));
-        // 结构上就没有密码/私钥内容字段；saved 标志也清零。
-        assert!(!text.contains("\"password\""));
-        assert!(!text.contains("\"sshPassword\""));
-        assert!(!text.contains("\"passphrase\""));
-        assert!(!text.contains("\"passwordSaved\": true"));
-        assert!(!text.contains("\"sshPasswordSaved\": true"));
-        // 往返：明文导入同样恢复配置且不带凭据。
-        let restored = parse_import(&file, None).unwrap().connections;
-        assert_eq!(restored.len(), 2);
-        assert!(!restored[0].password_saved);
-        assert!(!restored[0].ssh_password_saved);
-    }
-
-    #[test]
-    fn unsupported_engine_rows_are_skipped_not_fatal() {
-        let foreign = format!(
-            "{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"connections\":[{},{{\"id\":\"x2\",\"name\":\"报表库\",\"engine\":\"clickhouse\",\"env\":\"none\",\"passwordSaved\":false,\"sshPasswordSaved\":false}}]}}",
-            serde_json::to_string(&postgres_row("x1")).unwrap()
-        );
-        let parsed = parse_import(foreign.as_bytes(), None).unwrap();
-        assert_eq!(parsed.connections.len(), 1);
-        assert_eq!(parsed.connections[0].id, "x1");
-        assert_eq!(parsed.skipped.len(), 1);
-        assert_eq!(parsed.skipped[0].name, "报表库");
-        assert!(parsed.skipped[0].reason.contains("clickhouse"), "{}", parsed.skipped[0].reason);
-    }
-
-    #[test]
-    fn groups_and_order_survive_a_round_trip_and_old_files_still_import() {
-        let rows = vec![sqlite_row("lite-1"), postgres_row("pg-1")];
-        let groups = vec![ExportGroup { id: "g1".into(), name: "demo-uat".into(), position: 0, collapsed: true, members: vec!["pg-1".into()] }];
-        for passphrase in [None, Some("fixture-unlock")] {
-            let file = encode_export_with_groups(&rows, &groups, passphrase).unwrap();
-            let parsed = parse_import(&file, passphrase).unwrap();
-            let ids: Vec<&str> = parsed.connections.iter().map(|row| row.id.as_str()).collect();
-            assert_eq!(ids, ["lite-1", "pg-1"], "文件里保留手动顺序");
-            assert_eq!(parsed.groups, groups);
+    fn encrypted_profiles_round_trip_and_reject_invalid_credentials() {
+        {
+            let restored = decrypted_export(&sample(), "口令-正确");
+            assert_eq!(restored.len(), 2);
+            let pg = &restored[0];
+            assert_eq!(pg.id, "pg-1");
+            assert_eq!(pg.engine, Engine::Postgres);
+            assert_eq!(pg.env, "prod");
+            assert_eq!(pg.host.as_deref(), Some("db.example.test"));
+            assert_eq!(pg.port, Some(5432));
+            assert_eq!(pg.database.as_deref(), Some("analytics"));
+            assert_eq!(pg.username.as_deref(), Some("analyst"));
+            let tls = pg.tls.as_ref().unwrap();
+            assert_eq!(tls.mode, TlsMode::Verify);
+            assert_eq!(tls.ca_mode, CaMode::File);
+            assert_eq!(tls.ca_file.as_deref(), Some("C:/certs/ca.pem"));
+            assert_eq!(tls.client_cert.as_deref(), Some("C:/certs/client.pem"));
+            assert_eq!(tls.client_key.as_deref(), Some("C:/certs/client.key"));
+            let ssh = pg.ssh.as_ref().unwrap();
+            assert_eq!(ssh.host, "bastion.example.test");
+            assert_eq!(ssh.port, 22);
+            assert_eq!(ssh.username, "jump");
+            assert_eq!(ssh.auth, SshAuthKind::Key);
+            assert_eq!(ssh.key_path.as_deref(), Some("C:/ssh/id_ed25519"));
+            assert!(!pg.password_saved);
+            assert!(!pg.ssh_password_saved);
+            assert_eq!(restored[1].file_path.as_deref(), Some("C:/data/notes.sqlite"));
+            assert_eq!(restored[1].engine, Engine::Sqlite);
         }
-        // 旧格式（没有 groups 字段）照常导入，分组为空。
-        let old = format!("{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"connections\":[{}]}}", serde_json::to_string(&sqlite_row("lite-1")).unwrap());
-        let parsed = parse_import(old.as_bytes(), None).unwrap();
-        assert_eq!(parsed.connections.len(), 1);
-        assert!(parsed.groups.is_empty());
-        // 没有分组时不写这个字段：旧版本读到的仍是原来的形状。
-        let plain = String::from_utf8(encode_export(&rows, None).unwrap()).unwrap();
-        assert!(!plain.contains("\"groups\""));
-        // 分组字段损坏不挡连接导入。
-        let broken = format!("{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"connections\":[{}],\"groups\":42}}", serde_json::to_string(&sqlite_row("lite-1")).unwrap());
-        let parsed = parse_import(broken.as_bytes(), None).unwrap();
-        assert_eq!((parsed.connections.len(), parsed.groups.len()), (1, 0));
-    }
-
-    #[test]
-    fn foreign_formats_are_rejected_wholesale() {
-        // DBeaver 文件没有 format 字段：整体拒绝，不落到逐条报告。
-        let dbeaver = "{\"connections\":{\"pg-1\":{\"provider\":\"postgresql\",\"name\":\"生产库\",\"configuration\":{\"host\":\"h\",\"user\":\"u\"}}}}";
-        let error = parse_import(dbeaver.as_bytes(), None).unwrap_err();
-        assert!(error.contains("整体拒绝"), "{error}");
-        // 版本不认识：整体拒绝。
-        let future = format!("{{\"format\":\"{EXPORT_FORMAT}\",\"version\":2,\"connections\":[]}}");
-        let version_error = parse_import(future.as_bytes(), None).unwrap_err();
-        assert!(version_error.contains("版本"), "{version_error}");
-        // 非 UTF-8 也不是加密导出：整体拒绝。
-        let binary = parse_import(&[0xff, 0xfe, 0x00, 0x01], None).unwrap_err();
-        assert!(binary.contains("无法识别"), "{binary}");
-    }
-
-    #[test]
-    fn read_only_survives_a_round_trip_and_old_files_without_it_import_as_writable() {
-        let mut rows = sample();
-        rows[0].read_only = true;
-        for passphrase in [None, Some("fixture-unlock")] {
-            let file = encode_export(&rows, passphrase).unwrap();
-            let parsed = parse_import(&file, passphrase).unwrap();
-            assert!(parsed.skipped.is_empty(), "只读开关不改变行的可导入性");
-            assert_eq!(parsed.connections.len(), 2);
-            assert!(parsed.connections[0].read_only, "只读开关随连接一起导出");
-            assert!(!parsed.connections[1].read_only);
+        {
+            let file = encode_export(&sample(), Some("正确口令")).unwrap();
+            let error = parse_import(&file, Some("错误口令")).unwrap_err();
+            assert!(error.contains("口令不正确"), "{error}");
+            // 篡改密文同样整体拒绝，不会部分导入。
+            let mut tampered = file.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xff;
+            let tampered_error = parse_import(&tampered, Some("正确口令")).unwrap_err();
+            assert!(tampered_error.contains("已整体拒绝"), "{tampered_error}");
         }
-        // 本轮之前导出的文件没有 readOnly 字段：整行照常导入，连接默认可写，不落进 skipped。
-        let mut object = serde_json::to_value(sqlite_row("lite-1")).unwrap().as_object().unwrap().clone();
-        object.remove("readOnly");
-        let old = format!(
-            "{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"connections\":[{}]}}",
-            serde_json::to_string(&serde_json::Value::Object(object)).unwrap()
-        );
-        let parsed = parse_import(old.as_bytes(), None).unwrap();
-        assert!(parsed.skipped.is_empty(), "缺 readOnly 的旧行不能被跳过：{:?}", parsed.skipped);
-        assert_eq!(parsed.connections.len(), 1);
-        assert!(!parsed.connections[0].read_only, "旧文件里的连接默认可写");
+        {
+            let file = encode_export(&sample(), Some("秘密")).unwrap();
+            assert!(file.starts_with(MAGIC));
+            let error = parse_import(&file, None).unwrap_err();
+            assert!(error.contains("带口令加密"), "{error}");
+            assert!(error.contains("口令"), "{error}");
+            // 空口令视同未提供。
+            let blank = parse_import(&file, Some("   ")).unwrap_err();
+            assert!(blank.contains("带口令加密"), "{blank}");
+        }
     }
+
+    #[test]
+    fn plain_profiles_preserve_read_only_and_omit_secrets() {
+        {
+            let file = encode_export(&sample(), None).unwrap();
+            assert!(!file.starts_with(MAGIC));
+            let text = String::from_utf8(file.clone()).unwrap();
+            // 明文导出是可读 JSON：格式与版本可直读。
+            assert!(text.contains("\"format\": \"rillsql-connections\""));
+            assert!(text.contains("\"version\": 1"));
+            // 结构上就没有密码/私钥内容字段；saved 标志也清零。
+            assert!(!text.contains("\"password\""));
+            assert!(!text.contains("\"sshPassword\""));
+            assert!(!text.contains("\"passphrase\""));
+            assert!(!text.contains("\"passwordSaved\": true"));
+            assert!(!text.contains("\"sshPasswordSaved\": true"));
+            // 往返：明文导入同样恢复配置且不带凭据。
+            let restored = parse_import(&file, None).unwrap().connections;
+            assert_eq!(restored.len(), 2);
+            assert!(!restored[0].password_saved);
+            assert!(!restored[0].ssh_password_saved);
+        }
+        {
+            let mut rows = sample();
+            rows[0].read_only = true;
+            for passphrase in [None, Some("fixture-unlock")] {
+                let file = encode_export(&rows, passphrase).unwrap();
+                let parsed = parse_import(&file, passphrase).unwrap();
+                assert!(parsed.skipped.is_empty(), "只读开关不改变行的可导入性");
+                assert_eq!(parsed.connections.len(), 2);
+                assert!(parsed.connections[0].read_only, "只读开关随连接一起导出");
+                assert!(!parsed.connections[1].read_only);
+            }
+            // 本轮之前导出的文件没有 readOnly 字段：整行照常导入，连接默认可写，不落进 skipped。
+            let mut object = serde_json::to_value(sqlite_row("lite-1")).unwrap().as_object().unwrap().clone();
+            object.remove("readOnly");
+            let old = format!(
+                "{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"connections\":[{}]}}",
+                serde_json::to_string(&serde_json::Value::Object(object)).unwrap()
+            );
+            let parsed = parse_import(old.as_bytes(), None).unwrap();
+            assert!(parsed.skipped.is_empty(), "缺 readOnly 的旧行不能被跳过：{:?}", parsed.skipped);
+            assert_eq!(parsed.connections.len(), 1);
+            assert!(!parsed.connections[0].read_only, "旧文件里的连接默认可写");
+        }
+    }
+
 }

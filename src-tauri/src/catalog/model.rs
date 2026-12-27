@@ -123,7 +123,7 @@ impl ObjectRow {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn table(name: impl Into<String>, estimated_rows: Option<i64>) -> Self {
         Self {
             estimated_rows,
@@ -131,7 +131,7 @@ impl ObjectRow {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn view(name: impl Into<String>) -> Self {
         Self::fresh(name, ObjectKind::View)
     }

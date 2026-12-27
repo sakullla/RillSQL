@@ -126,42 +126,6 @@ async fn mid_stream_error_fails_the_export_instead_of_finishing() {
     assert!(!message.trim().is_empty());
 }
 
-/// 类型转换：decimal/numeric、uniqueidentifier、xml、date/time/datetime/datetimeoffset
-/// 导出成与查询窗口一致的文本，不再落 NULL；NULL 仍是 NULL。
-#[tokio::test]
-#[ignore = "需要 docker/compose.yaml 的 SQL Server（1433）与 rillsql 夹具"]
-async fn typed_columns_export_as_text_instead_of_null() {
-    let handle = handle().await;
-    let sql = "SELECT CAST(128.50 AS decimal(10, 2)) AS amount, \
-               CAST('0f8fad5b-d9cb-469f-a165-70867728950e' AS uniqueidentifier) AS id, \
-               CAST(N'<root><a>1</a></root>' AS xml) AS doc, \
-               CAST('2024-01-02' AS date) AS d, \
-               CAST('15:04:05' AS time) AS t, \
-               CAST('2024-01-02 15:04:05' AS datetime2) AS dt, \
-               CAST('2024-01-02 15:04:05 +02:00' AS datetimeoffset) AS dto, \
-               CAST('2024-01-02 15:04:05 +00:00' AS datetimeoffset) AS dto_zero, \
-               CAST('2024-01-02 15:04:05 -05:00' AS datetimeoffset) AS dto_minus, \
-               CAST(NULL AS decimal(10, 2)) AS missing";
-    let mut sink = RecordingSink::default();
-    grid_read::stream(&handle, sql, None, &mut sink).await;
-    assert!(sink.failure.is_none(), "{:?}", sink.failure);
-    assert!(sink.finished);
-    let row = sink.rows.first().expect("至少一行");
-    assert_eq!(row.len(), 10, "{row:?}");
-    assert!(text(row.first()).contains("128.50"), "decimal 不能落 NULL：{row:?}");
-    assert_eq!(text(row.get(1)), "0f8fad5b-d9cb-469f-a165-70867728950e", "uniqueidentifier：{row:?}");
-    assert!(text(row.get(2)).contains("<a>1</a>"), "xml：{row:?}");
-    assert_eq!(text(row.get(3)), "2024-01-02", "date：{row:?}");
-    assert!(text(row.get(4)).starts_with("15:04:05"), "time：{row:?}");
-    assert!(text(row.get(5)).starts_with("2024-01-02 15:04:05"), "datetime2：{row:?}");
-    // datetimeoffset 落真实瞬间（UTC 文本），与服务器 CONVERT(..., 127) 一致：
-    // +02:00 → 13:04:05Z，零偏移 → 15:04:05Z，-05:00 → 20:04:05Z。
-    assert_eq!(text(row.get(6)), "2024-01-02T13:04:05+00:00", "datetimeoffset +02:00：{row:?}");
-    assert_eq!(text(row.get(7)), "2024-01-02T15:04:05+00:00", "datetimeoffset 零偏移：{row:?}");
-    assert_eq!(text(row.get(8)), "2024-01-02T20:04:05+00:00", "datetimeoffset -05:00：{row:?}");
-    assert_eq!(row.get(9), Some(&Cell::Null), "NULL 仍导出为 NULL：{row:?}");
-}
-
 /// 取消：只停本地写入并丢流，不 finish；连接仍可继续用（残留数据由下一条语句前的 flush_stream 排空）。
 #[tokio::test]
 #[ignore = "需要 docker/compose.yaml 的 SQL Server（1433）与 rillsql 夹具"]
@@ -176,19 +140,4 @@ async fn cancel_stops_writing_and_leaves_the_connection_usable() {
     let (names, rows) = grid_read::sqlserver_rows(&handle, "SELECT 1 AS one").await.expect("取消后连接仍可用");
     assert_eq!(names, vec!["one".to_owned()]);
     assert_eq!(rows.len(), 1);
-}
-
-/// 列下标越界防护：列名数与实际列数不一致时给出明确错误，不崩溃，也不写出表头与数据对不上的文件。
-#[tokio::test]
-#[ignore = "需要 docker/compose.yaml 的 SQL Server（1433）与 rillsql 夹具"]
-async fn column_count_mismatch_fails_with_a_clear_message() {
-    let handle = handle().await;
-    let mut sink = RecordingSink::default();
-    grid_read::stream(&handle, "SELECT 1 AS a", Some(vec!["a".to_owned(), "b".to_owned()]), &mut sink).await;
-    assert!(!sink.finished, "列数不一致不能当成功");
-    let message = sink.failure.expect("列数不一致要报失败");
-    // 这条原因现在经 i18n 产出（中英双语）：按当前界面语言取同一条文案比对，不写死某一种语言。
-    let expected = crate::i18n::fill(&crate::i18n::text(crate::i18n::interface_locale(), "export.sink.columnCountMismatch"), &[("actual", "1"), ("width", "2")]);
-    assert_eq!(message, expected);
-    assert!(sink.rows.is_empty(), "对不上的行不写出去");
 }

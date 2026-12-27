@@ -1,0 +1,53 @@
+[package]
+name = "rillsql-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "../../src/engine.rs"
+
+[features]
+test-support = ["rillsql-i18n/test-support"]
+
+[dependencies]
+rillsql-transaction = { path = "../transaction" }
+rillsql-i18n = { path = "../i18n" }
+rillsql-formats = { path = "../formats" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+roxmltree = "0.21.2"
+tokio = { workspace = true }
+sqlx = { workspace = true }
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["native-certs", "ring"] }
+mysql_async = { workspace = true }
+tiberius = { version = "0.12.3", default-features = false, features = ["chrono", "rustls", "tds73"] }
+redis.workspace = true
+# MongoDB（R12）：官方驱动，tokio + rustls TLS；SCRAM-SHA-1/256 内置协商。
+# compat-3-0-0 = bson 2.x 与既有依赖形态一致；dns-resolver 供 mongodb+srv:// 连接串。
+mongodb = { workspace = true }
+tokio-util = { version = "0.7.16", default-features = false, features = ["compat"] }
+russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa"] }
+keyring = "4.2.0"
+rustls = { workspace = true }
+rustls-native-certs = "0.8.5"
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+csv = "1.4.0"
+tracing = "0.1.44"
+async-trait = "0.1.92"
+futures = { workspace = true }
+directories = { workspace = true }
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+# 本地保险库的主密钥与 nonce 直接取系统 CSPRNG（0.3.4 已在依赖树里）。
+getrandom = "0.3"
+base64 = { workspace = true }
+
+[dev-dependencies]
+calamine = "=0.38.0"
+rillsql-i18n = { path = "../i18n", features = ["test-support"] }

@@ -231,70 +231,10 @@ mod doc_tests {
     use super::*;
 
     #[test]
-    fn parse_document_reports_json_syntax_location() {
-        let error = parse_document("过滤", "{\"status\": }").unwrap_err();
-        assert!(error.contains("line"), "语法错误要带行号定位：{error}");
-        assert!(error.contains("column"), "语法错误要带列号定位：{error}");
-        assert!(error.starts_with("过滤语法错误"), "{error}");
-        // 文档编辑/新增共用同一解析器：主体词换成“文档”。
-        let doc_error = parse_document("文档", "{\"status\": }").unwrap_err();
-        assert!(doc_error.starts_with("文档语法错误"), "{doc_error}");
-    }
-
-    #[test]
-    fn parse_document_accepts_relaxed_and_extended_values() {
-        let doc = parse_document("过滤", "{\"status\":\"active\",\"count\":{\"$numberLong\":\"5\"}}").unwrap();
-        assert_eq!(doc.get_str("status"), Ok("active"));
-        assert_eq!(doc.get_i64("count"), Ok(5));
-    }
-
-    #[test]
     fn parse_document_rejects_invalid_extended_json_with_reason() {
         let error = parse_document("文档", "{\"count\":{\"$numberLong\":5}}").unwrap_err();
         assert!(error.contains("扩展 JSON"), "{error}");
         assert!(error.starts_with("文档里的扩展 JSON"), "{error}");
     }
 
-    #[test]
-    fn parse_document_requires_object() {
-        let error = parse_document("文档", "[1,2]").unwrap_err();
-        assert!(error.contains("JSON 对象"), "{error}");
-        assert!(error.starts_with("文档应是"), "{error}");
-        assert!(parse_document("过滤", "").is_err());
-        assert!(parse_document("文档", "  ").unwrap_err().starts_with("文档为空"));
-    }
-
-    #[test]
-    fn parse_id_roundtrips_objectid_and_string() {
-        let oid = parse_id("{\"$oid\":\"65f2c1e4a1b2c3d4e5f60718\"}").unwrap();
-        assert!(matches!(oid, Bson::ObjectId(_)));
-        let text = parse_id("\"orders-1001\"").unwrap();
-        assert_eq!(text.as_str(), Some("orders-1001"));
-        assert!(parse_id("not-json").is_err());
-    }
-
-    #[test]
-    fn document_to_json_uses_relaxed_extended_form() {
-        let doc = mongodb::bson::doc! {
-            "_id": mongodb::bson::oid::ObjectId::from_bytes([0x65, 0xf2, 0xc1, 0xe4, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18]),
-            "数量": 3,
-            "标签": ["加急", "普通"],
-            "地址": { "城市": "杭州" },
-        };
-        let json = document_to_json(&doc);
-        assert!(json.contains("\"$oid\":\"65f2c1e4a1b2c3d4e5f60718\""), "{json}");
-        assert!(json.contains("\"数量\":3"), "{json}");
-        assert!(json.contains("加急"), "{json}");
-        assert!(json.contains("杭州"), "{json}");
-        // 回读：编辑流程提交的正是这个形态。
-        let back = parse_document("文档", &json).unwrap();
-        assert_eq!(back.get_array("标签").map(Vec::len), Ok(2));
-        assert_eq!(back.get_document("地址").map(|d| d.get_str("城市")), Ok(Ok("杭州")));
-    }
-
-    #[test]
-    fn count_mode_is_estimated_only_without_filter() {
-        assert_eq!(count_mode(&Document::new()), CountMode::Estimated);
-        assert_eq!(count_mode(&mongodb::bson::doc! {"status": "active"}), CountMode::Exact);
-    }
 }

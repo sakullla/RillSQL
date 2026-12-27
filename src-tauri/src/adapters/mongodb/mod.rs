@@ -7,7 +7,7 @@
 pub(crate) mod catalog;
 pub mod commands;
 pub(crate) mod connect;
-pub(crate) mod docs;
+pub mod docs;
 mod english;
 
 use crate::adapters::{Capabilities, CatalogDialect, Connector, EngineAdapter, EngineMeta, FieldHint, FormField, UrlScheme, UrlStyle, Workbench};

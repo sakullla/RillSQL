@@ -12,18 +12,18 @@ pub mod catalog;
 pub mod ddl;
 pub mod exec;
 pub mod grid;
-pub(crate) mod profile_import;
+pub mod profile_import;
 pub mod query;
 pub mod registry;
 pub mod session;
 pub mod transfer;
 mod mariadb;
-pub(crate) mod mongodb;
-pub(crate) mod mysql;
+pub mod mongodb;
+pub mod mysql;
 pub(crate) mod postgres;
-pub(crate) mod redis;
+pub mod redis;
 pub(crate) mod sqlite;
-pub(crate) mod sqlserver;
+pub mod sqlserver;
 
 #[cfg(test)]
 mod boundary_tests;

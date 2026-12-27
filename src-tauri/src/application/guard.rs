@@ -12,7 +12,7 @@ use crate::i18n::{fill, interface_locale, text, Locale};
 
 /// 被守卫拦下的操作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Operation {
+pub enum Operation {
     /// 查询窗口执行 SQL（含批量脚本与执行计划）。
     Query,
     /// 表数据网格提交与数据导入。
@@ -45,7 +45,7 @@ impl Operation {
 
 /// 拦截的具体原因。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Reason {
+pub enum Reason {
     /// 连接配置里开了只读。
     ConnectionReadOnly,
     /// 判定不出：配置库打不开，或配置库里没有这条连接。
@@ -58,18 +58,18 @@ pub(crate) enum Reason {
 
 /// 一次拦截：哪个操作、因为什么。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReadOnly {
+pub struct ReadOnly {
     pub operation: Operation,
     pub reason: Reason,
 }
 
 impl ReadOnly {
     /// 给界面看的原因，按当前界面语言。
-    pub(crate) fn message(&self) -> String {
+    pub fn message(&self) -> String {
         self.message_in(interface_locale())
     }
 
-    pub(crate) fn message_in(&self, locale: Locale) -> String {
+    pub fn message_in(&self, locale: Locale) -> String {
         let operation = text(locale, self.operation.key());
         match &self.reason {
             Reason::ConnectionReadOnly => fill(&text(locale, "guard.readOnly.connection"), &[("op", &operation)]),
@@ -88,7 +88,7 @@ impl std::fmt::Display for ReadOnly {
 
 /// 这条连接在配置库里的只读状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum State {
+pub enum State {
     /// 配置库里确有这条连接，且没有开只读。
     Writable,
     /// 配置库里开了只读。
@@ -249,7 +249,7 @@ async fn state_at(path: &std::path::Path, connection_id: &str) -> State {
 ///
 /// 查询窗口在界面线程上、发起执行任务之前调用它（正常约 1 毫秒，配置库被占用时最多 2 秒）：
 /// 把这次判定挪进执行任务会让查询视图这批用例偶发崩溃，所以刻意保留同步等待。
-pub(crate) fn state_sync(service: &Service, connection_id: &str) -> State {
+pub fn state_sync(service: &Service, connection_id: &str) -> State {
     let (tx, rx) = std::sync::mpsc::channel();
     let path = service.config_path().to_path_buf();
     let id = connection_id.to_owned();
@@ -264,7 +264,7 @@ pub(crate) fn state_sync(service: &Service, connection_id: &str) -> State {
 ///
 /// 查询窗口在视图里做这次判定（先看连接只读快照，快照没显示只读时再按配置库同步判定一次），
 /// 拒绝时不弹风险确认、不发起执行。界面语言由调用方带进来（查询视图的界面语言可能与全局界面语言不同）。
-pub(crate) fn analyze_refusal(current: State, locale: Locale) -> Option<String> {
+pub fn analyze_refusal(current: State, locale: Locale) -> Option<String> {
     match current {
         State::Writable => None,
         State::ReadOnly => Some(text(locale, "query.plan.analyzeReadOnly")),
@@ -274,7 +274,7 @@ pub(crate) fn analyze_refusal(current: State, locale: Locale) -> Option<String> 
 
 /// 按已知状态预检一批语句：整批都是只读语句时放行；含一条不可放行的语句就整批拒绝，
 /// 并指出第一条被拦语句的序号（从 1 起）。Redis 查询台按命令白名单逐行看。
-pub(crate) fn run_refusal(current: State, engine: &str, sql: &str) -> Option<ReadOnly> {
+pub fn run_refusal(current: State, engine: &str, sql: &str) -> Option<ReadOnly> {
     if current == State::Writable {
         return None;
     }
@@ -397,115 +397,61 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_config_store_is_reopened_and_the_new_config_decides() {
-        let path = temp_config("replaced");
-        std::fs::write(&path, config_bytes(false)).unwrap();
-        let service = Service::new_for_test(path.clone());
-        assert_eq!(state_sync(&service, "c1"), State::Writable, "替换前按旧配置放行");
-        let opened = store_opens();
+    fn read_guard_blocks_missing_unreadable_or_replaced_configuration() {
+        {
+            let path = temp_config("replaced");
+            std::fs::write(&path, config_bytes(false)).unwrap();
+            let service = Service::new_for_test(path.clone());
+            assert_eq!(state_sync(&service, "c1"), State::Writable, "替换前按旧配置放行");
+            let opened = store_opens();
 
-        replace_file(&path, &config_bytes(true));
-        assert_eq!(state_sync(&service, "c1"), State::ReadOnly, "配置库被替换后要读到新配置，不要求重启进程");
-        assert!(store_opens() > opened, "指纹变了必须丢弃缓存并重新打开句柄");
+            replace_file(&path, &config_bytes(true));
+            assert_eq!(state_sync(&service, "c1"), State::ReadOnly, "配置库被替换后要读到新配置，不要求重启进程");
+            assert!(store_opens() > opened, "指纹变了必须丢弃缓存并重新打开句柄");
 
-        // 再换回可写：同一个进程里同一个路径，判定跟着新文件走。
-        replace_file(&path, &config_bytes(false));
-        assert_eq!(state_sync(&service, "c1"), State::Writable);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
+            // 再换回可写：同一个进程里同一个路径，判定跟着新文件走。
+            replace_file(&path, &config_bytes(false));
+            assert_eq!(state_sync(&service, "c1"), State::Writable);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+        {
+            let path = temp_config("reopen-fails");
+            std::fs::write(&path, config_bytes(false)).unwrap();
+            let service = Service::new_for_test(path.clone());
+            assert_eq!(state_sync(&service, "c1"), State::Writable);
 
-    #[test]
-    fn a_config_store_that_cannot_be_reopened_still_blocks() {
-        let path = temp_config("reopen-fails");
-        std::fs::write(&path, config_bytes(false)).unwrap();
-        let service = Service::new_for_test(path.clone());
-        assert_eq!(state_sync(&service, "c1"), State::Writable);
+            // 换上去的不是配置库：缓存句柄作废后重开读不出配置，按「无法判定」拦截。
+            replace_file(&path, b"not a database");
+            assert_eq!(state_sync(&service, "c1"), State::Undetermined);
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let refusal = runtime.block_on(ensure_writable(&service, "c1", Operation::GridCommit)).expect_err("重开失败必须拦截");
+            assert_eq!(refusal.reason, Reason::Undetermined);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+        {
+            // 配置库打不开（这个路径是个目录）。
+            let directory = temp_config("directory");
+            std::fs::create_dir_all(&directory).unwrap();
+            let blocked = Service::new_for_test(directory.clone());
+            assert_eq!(state_sync(&blocked, "c1"), State::Undetermined);
 
-        // 换上去的不是配置库：缓存句柄作废后重开读不出配置，按「无法判定」拦截。
-        replace_file(&path, b"not a database");
-        assert_eq!(state_sync(&service, "c1"), State::Undetermined);
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let refusal = runtime.block_on(ensure_writable(&service, "c1", Operation::GridCommit)).expect_err("重开失败必须拦截");
-        assert_eq!(refusal.reason, Reason::Undetermined);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
+            // 配置库打得开、但里面没有这条连接。
+            let path = temp_config("unknown-id");
+            std::fs::write(&path, config_bytes(false)).unwrap();
+            let service = Service::new_for_test(path.clone());
+            assert_eq!(state_sync(&service, "nobody"), State::Undetermined);
+            assert_eq!(state_sync(&service, "c1"), State::Writable, "存在的可写连接照常放行");
 
-    #[test]
-    fn an_unreadable_store_and_an_unknown_id_still_block() {
-        // 配置库打不开（这个路径是个目录）。
-        let directory = temp_config("directory");
-        std::fs::create_dir_all(&directory).unwrap();
-        let blocked = Service::new_for_test(directory.clone());
-        assert_eq!(state_sync(&blocked, "c1"), State::Undetermined);
-
-        // 配置库打得开、但里面没有这条连接。
-        let path = temp_config("unknown-id");
-        std::fs::write(&path, config_bytes(false)).unwrap();
-        let service = Service::new_for_test(path.clone());
-        assert_eq!(state_sync(&service, "nobody"), State::Undetermined);
-        assert_eq!(state_sync(&service, "c1"), State::Writable, "存在的可写连接照常放行");
-
-        let _ = std::fs::remove_dir_all(&directory);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn a_missing_config_store_is_not_created_and_blocks() {
-        let path = temp_config("missing");
-        let service = Service::new_for_test(path.clone());
-        assert_eq!(state_sync(&service, "c1"), State::Undetermined, "配置库不存在按无法判定拦截");
-        assert!(!path.exists(), "守卫的只读判定不得在磁盘上新建配置库");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn reopening_while_the_app_writes_needs_no_write_lock() {
-        let path = temp_config("busy");
-        std::fs::write(&path, config_bytes(false)).unwrap();
-        let service = Service::new_for_test(path.clone());
-        assert_eq!(state_sync(&service, "c1"), State::Writable);
-
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        runtime.block_on(async {
-            // 应用自己正持有写事务（导入逐行保存、每次写后的 checkpoint 都在这条路上）。
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(false))
-                .await
-                .unwrap();
-            let mut conn = pool.acquire().await.unwrap();
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.unwrap();
-            sqlx::query("INSERT INTO connections (id, name, engine, env, read_only) VALUES ('busy', 'demo', 'sqlite', 'none', 0)")
-                .execute(&mut *conn)
-                .await
-                .unwrap();
-
-            // 缓存作废后重开：只读连接、不跑迁移，判定留在时间预算内，本可放行的操作不被拦。
-            forget_store(&path);
-            let started = std::time::Instant::now();
-            let state = state_sync(&service, "c1");
-            let elapsed = started.elapsed();
-            assert_eq!(state, State::Writable, "重开不得去取写锁");
-            assert!(elapsed < GUARD_BUDGET, "判定要留在守卫的时间预算内，实际 {elapsed:?}");
-
-            sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
-            drop(conn);
-            pool.close().await;
-        });
-
-        // 重开没有跑迁移：表结构与守卫读之前一样（迁移会补出 position 列）。
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true))
-                .await
-                .unwrap();
-            let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('connections')").fetch_all(&pool).await.unwrap();
-            assert!(!columns.iter().any(|name| name == "position"), "守卫重开不得对配置库执行迁移：{columns:?}");
-            pool.close().await;
-        });
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let _ = std::fs::remove_dir_all(&directory);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+        {
+            let path = temp_config("missing");
+            let service = Service::new_for_test(path.clone());
+            assert_eq!(state_sync(&service, "c1"), State::Undetermined, "配置库不存在按无法判定拦截");
+            assert!(!path.exists(), "守卫的只读判定不得在磁盘上新建配置库");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     /// 「实际执行分析」的前置判定只看连接状态：可写放行，只读与无法判定各自给出原因，中英文都有。
@@ -533,14 +479,4 @@ mod tests {
         assert!(!crate::ddl::english::has_cjk(&en), "{en}");
     }
 
-    #[test]
-    fn an_unreadable_file_head_does_not_invalidate_the_cached_handle() {
-        let base = FileStamp { identity: Some((1, 2)), len: 10, modified: None, head: Some(vec![1, 2, 3]) };
-        let unreadable = FileStamp { head: None, ..base.clone() };
-        assert!(unchanged(&base, &unreadable), "读不到文件头时保留旧句柄，不重开");
-        assert!(unchanged(&base, &base), "同一个文件不重开");
-        assert!(!unchanged(&base, &FileStamp { len: 11, ..base.clone() }), "长度变了：确认被改写");
-        assert!(!unchanged(&base, &FileStamp { identity: Some((1, 3)), ..base.clone() }), "身份变了：确认被替换");
-        assert!(!unchanged(&base, &FileStamp { head: Some(vec![9, 9, 9]), ..base.clone() }), "文件头变了：确认被改写");
-    }
 }

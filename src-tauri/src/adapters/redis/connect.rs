@@ -113,11 +113,11 @@ pub(crate) fn settle_cluster<T>(cluster_enabled: bool, tunneled: bool, attempt: 
 }
 
 /// 测试用：这些连接 id 建集群连接时把节点公告的地址换成不可达的本机端口，模拟 NAT / 容器内地址。
-#[cfg(test)]
-pub(crate) static UNREACHABLE_ANNOUNCE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+pub static UNREACHABLE_ANNOUNCE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn announced(config: &SavedConnection, node: &cluster::ClusterNode) -> (String, u16) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if UNREACHABLE_ANNOUNCE.lock().map(|ids| ids.contains(&config.id)).unwrap_or(false) {
         return ("127.0.0.1".to_owned(), 1);
     }

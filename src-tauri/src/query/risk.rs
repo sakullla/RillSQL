@@ -620,258 +620,172 @@ mod tests {
     }
 
     #[test]
-    fn read_only_queries_pass_through_on_every_sql_engine() {
-        let cases: &[(&str, &[&str])] = &[
-            ("postgres", &["SELECT 1", "EXPLAIN SELECT 1", "SHOW server_version", "VALUES (1)", "TABLE t", "BEGIN", "SET search_path = public"]),
-            ("mysql", &["SELECT 1", "SHOW TABLES", "DESCRIBE t", "EXPLAIN SELECT 1", "VALUES ROW(1)", "SET @x = 1", "SET SESSION sql_mode = ''"]),
-            ("mariadb", &["SELECT 1", "SHOW CREATE TABLE t", "DESC t", "SET @x = 1"]),
-            ("sqlite", &["SELECT 1", "EXPLAIN QUERY PLAN SELECT 1", "PRAGMA table_info(t)", "PRAGMA integrity_check"]),
-            ("sqlserver", &["SELECT 1", "SET NOCOUNT ON", "EXEC sp_help"]),
-        ];
-        for (engine, statements) in cases {
-            for sql in *statements {
-                let report = assess(engine, sql);
-                assert!(!report.needs_confirmation(), "{engine} / {sql}: {:?}", report.statements);
-                assert_eq!(report.passthrough, 1, "{engine} / {sql}");
+    fn classify_read_only_and_destructive_batches() {
+        {
+            let cases: &[(&str, &[&str])] = &[
+                ("postgres", &["SELECT 1", "EXPLAIN SELECT 1", "SHOW server_version", "VALUES (1)", "TABLE t", "BEGIN", "SET search_path = public"]),
+                ("mysql", &["SELECT 1", "SHOW TABLES", "DESCRIBE t", "EXPLAIN SELECT 1", "VALUES ROW(1)", "SET @x = 1", "SET SESSION sql_mode = ''"]),
+                ("mariadb", &["SELECT 1", "SHOW CREATE TABLE t", "DESC t", "SET @x = 1"]),
+                ("sqlite", &["SELECT 1", "EXPLAIN QUERY PLAN SELECT 1", "PRAGMA table_info(t)", "PRAGMA integrity_check"]),
+                ("sqlserver", &["SELECT 1", "SET NOCOUNT ON", "EXEC sp_help"]),
+            ];
+            for (engine, statements) in cases {
+                for sql in *statements {
+                    let report = assess(engine, sql);
+                    assert!(!report.needs_confirmation(), "{engine} / {sql}: {:?}", report.statements);
+                    assert_eq!(report.passthrough, 1, "{engine} / {sql}");
+                }
             }
         }
-    }
-
-    #[test]
-    fn data_loss_carries_implicit_commit_only_where_the_dialect_commits() {
-        assert_eq!(kinds("mysql", "DROP TABLE orders"), vec![RiskKind::DataLoss, RiskKind::ImplicitCommit]);
-        assert_eq!(kinds("mariadb", "TRUNCATE TABLE orders"), vec![RiskKind::DataLoss, RiskKind::ImplicitCommit]);
-        assert_eq!(kinds("postgres", "DROP TABLE orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(kinds("postgres", "TRUNCATE orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(kinds("sqlite", "DROP TABLE orders"), vec![RiskKind::DataLoss]);
-        // 可以回滚的 DDL 方言没有隐式提交这一项。
-        assert_eq!(kinds("sqlserver", "TRUNCATE TABLE orders"), vec![RiskKind::DataLoss]);
-        // 删索引不改数据，只影响服务端状态。
-        assert_eq!(kinds("postgres", "DROP INDEX ix_orders"), vec![RiskKind::ServerState]);
-    }
-
-    #[test]
-    fn delete_and_update_without_where_are_flagged_but_row_scoped_ones_pass() {
-        assert_eq!(kinds("postgres", "DELETE FROM orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(kinds("mysql", "DELETE FROM orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(kinds("postgres", "UPDATE orders SET total = 0"), vec![RiskKind::MassRewrite]);
-        assert_eq!(risky("postgres", "DELETE FROM orders WHERE id = 1"), 0);
-        assert_eq!(risky("mysql", "UPDATE orders SET total = 0 WHERE id = 1"), 0);
-        assert_eq!(risky("postgres", "INSERT INTO orders (id) VALUES (1)"), 0);
-    }
-
-    #[test]
-    fn object_replacement_covers_replace_or_replace_and_drop_create_pairs() {
-        assert_eq!(kinds("mysql", "REPLACE INTO orders (id) VALUES (1)"), vec![RiskKind::ObjectReplace]);
-        assert_eq!(kinds("postgres", "CREATE OR REPLACE VIEW v AS SELECT 1"), vec![RiskKind::ObjectReplace]);
-        assert_eq!(kinds("sqlserver", "CREATE OR ALTER VIEW v AS SELECT 1"), vec![RiskKind::ObjectReplace]);
-        // 先删后建同名对象：删表那一条同时是数据丢失与对象替换。
-        let report = assess("postgres", "DROP TABLE orders;\nCREATE TABLE orders (id int)");
-        assert_eq!(report.statements.len(), 1, "{:?}", report.statements);
-        let found: Vec<RiskKind> = report.statements[0].consequences.iter().map(|item| item.kind).collect();
-        assert_eq!(found, vec![RiskKind::DataLoss, RiskKind::ObjectReplace]);
-        assert_eq!(report.passthrough, 1);
-        // 换了名字就不是替换。
-        assert_eq!(kinds("postgres", "DROP TABLE old_orders;\nCREATE TABLE orders (id int)"), vec![RiskKind::DataLoss]);
-    }
-
-    #[test]
-    fn mass_rewrite_covers_alter_rewrites_and_whole_table_scans() {
-        assert_eq!(
-            kinds("mysql", "ALTER TABLE orders MODIFY COLUMN total BIGINT"),
-            vec![RiskKind::MassRewrite, RiskKind::ImplicitCommit]
-        );
-        // 明确 INSTANT 的原地变更不按重建整表提醒：没有后果就不拦。
-        assert_eq!(risky("mysql", "ALTER TABLE orders ADD COLUMN note TEXT, ALGORITHM=INSTANT"), 0);
-        assert_eq!(risky("postgres", "ALTER TABLE orders ADD COLUMN note TEXT"), 0);
-        assert_eq!(kinds("postgres", "VACUUM FULL orders"), vec![RiskKind::MassRewrite]);
-        assert_eq!(kinds("sqlite", "VACUUM"), vec![RiskKind::MassRewrite]);
-        assert_eq!(
-            kinds("sqlserver", "MERGE orders AS t USING src AS s ON t.id = s.id WHEN MATCHED THEN DELETE;"),
-            vec![RiskKind::MassRewrite]
-        );
-        assert_eq!(kinds("mysql", "ALTER TABLE orders DROP COLUMN note"), vec![RiskKind::DataLoss, RiskKind::ImplicitCommit]);
-    }
-
-    #[test]
-    fn external_schedule_state_covers_events_and_the_scheduler_switch() {
-        assert_eq!(kinds("mysql", "SET GLOBAL event_scheduler = ON"), vec![RiskKind::ExternalSchedule]);
-        assert_eq!(kinds("mariadb", "SET @@GLOBAL.event_scheduler = OFF"), vec![RiskKind::ExternalSchedule]);
-        assert_eq!(
-            kinds("mysql", "ALTER EVENT nightly DISABLE"),
-            vec![RiskKind::ExternalSchedule, RiskKind::ImplicitCommit]
-        );
-        assert_eq!(
-            kinds("mysql", "CREATE EVENT nightly ON SCHEDULE EVERY 1 HOUR DO DELETE FROM orders"),
-            vec![RiskKind::ExternalSchedule]
-        );
-        // 服务端变量不是调度：只算服务端状态。
-        assert_eq!(kinds("mysql", "SET GLOBAL max_connections = 50"), vec![RiskKind::ServerState]);
-    }
-
-    #[test]
-    fn server_state_covers_privileges_and_sessions() {
-        assert_eq!(kinds("postgres", "GRANT SELECT ON orders TO analyst"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("postgres", "ALTER SYSTEM SET work_mem = '8MB'"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("sqlserver", "EXEC sp_configure 'max degree', 4"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("sqlserver", "KILL 57"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("sqlite", "ATTACH DATABASE 'other.db' AS other"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("mysql", "RENAME TABLE a TO b"), vec![RiskKind::ServerState, RiskKind::ImplicitCommit]);
-        assert_eq!(kinds("mysql", "CALL refresh_rollups()"), vec![RiskKind::ServerState]);
-    }
-
-    #[test]
-    fn a_mixed_script_only_lists_the_statements_with_consequences() {
-        let report = assess("mysql", "SELECT 1;\nDROP TABLE orders;\nSELECT 2");
-        assert_eq!(total(&report), 3);
-        assert_eq!(report.passthrough, 2);
-        assert_eq!(report.statements.len(), 1);
-        assert_eq!(report.statements[0].index, 1);
-        assert_eq!(report.statements[0].sql.trim().trim_end_matches(';'), "DROP TABLE orders");
-        assert!(report.notices.iter().any(|notice| notice.contains("隐式提交")), "{:?}", report.notices);
-        // 只读脚本没有阻断。
-        assert!(!assess("mysql", "SELECT 1; SELECT 2").needs_confirmation());
-    }
-
-    #[test]
-    fn explain_analyze_and_cte_writes_are_judged_by_the_inner_statement() {
-        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE DELETE FROM orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(
-            kinds("postgres", "WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone"),
-            vec![RiskKind::DataLoss]
-        );
-        assert_eq!(risky("postgres", "EXPLAIN SELECT 1"), 0);
-    }
-
-    /// 实际执行分析的两种写法（选项在括号里的 EXPLAIN、MariaDB 的 ANALYZE 开头）之前都直通：
-    /// 它们会真的执行内层写语句，必须按内层语句的后果确认。
-    #[test]
-    fn actual_analysis_of_dml_needs_confirmation_in_every_spelling() {
-        assert_eq!(
-            kinds("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0"),
-            vec![RiskKind::MassRewrite]
-        );
-        assert_eq!(kinds("postgres", "EXPLAIN (ANALYZE) DELETE FROM orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(kinds("mariadb", "ANALYZE FORMAT=JSON DELETE FROM orders"), vec![RiskKind::DataLoss]);
-        assert_eq!(kinds("mariadb", "ANALYZE UPDATE orders SET total = 0"), vec![RiskKind::MassRewrite]);
-        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE DELETE FROM orders"), vec![RiskKind::DataLoss]);
-        // 不带 ANALYZE 的 EXPLAIN 不执行内层语句；只读的实际执行分析也没有后果。
-        assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) UPDATE orders SET total = 0"), 0);
-        assert_eq!(risky("postgres", "EXPLAIN SELECT 1"), 0);
-        assert_eq!(risky("mariadb", "ANALYZE FORMAT=JSON SELECT 1"), 0);
-        // 统计信息维护不是实际执行分析：行为与本轮之前一致，不产生后果。
-        assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
-        assert_eq!(risky("postgres", "ANALYZE orders"), 0);
-    }
-
-    /// 实际执行分析会真的执行内层语句：建表并写入（CTAS）、把结果写进新表或文件（SELECT … INTO）
-    /// 与存储过程（EXECUTE）同样要按后果确认；内层只读查询仍然直通。
-    #[test]
-    fn actual_analysis_of_creating_and_select_into_statements_needs_confirmation() {
-        assert_eq!(
-            kinds("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"),
-            vec![RiskKind::MassRewrite]
-        );
-        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE SELECT * INTO archive FROM orders"), vec![RiskKind::MassRewrite]);
-        assert_eq!(kinds("postgres", "EXPLAIN ANALYZE EXECUTE refresh_orders()"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("mariadb", "ANALYZE FORMAT=JSON SELECT * INTO OUTFILE '/tmp/orders.csv' FROM orders"), vec![RiskKind::MassRewrite]);
-        // 内层只读查询没有后果。
-        assert_eq!(risky("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"), 0);
-        assert_eq!(risky("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"), 0);
-        // 不带 ANALYZE 的 EXPLAIN 不执行内层语句，行为与本轮之前一致。
-        assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"), 0);
-    }
-
-    /// 实际执行分析会真实执行内层语句：内层不是只读查询时一律先确认（含带 WHERE 的 UPDATE / DELETE），
-    /// 并给出「会真实执行并可能修改数据」的说明；只读查询的实际分析不确认；正常执行路径的确认语义不变。
-    #[test]
-    fn actual_analysis_of_any_non_read_only_statement_needs_confirmation() {
-        for (engine, sql) in [
-            ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0 WHERE id = 1"),
-            ("postgres", "EXPLAIN ANALYZE DELETE FROM orders WHERE id = 1"),
-            ("postgres", "EXPLAIN ANALYZE INSERT INTO orders (id) VALUES (1)"),
-            ("mariadb", "ANALYZE FORMAT=JSON UPDATE orders SET total = 0 WHERE id = 1"),
-            ("mariadb", "ANALYZE DELETE FROM orders WHERE id = 1"),
-        ] {
-            let report = assess(engine, sql);
-            assert!(report.needs_confirmation(), "{engine} / {sql}: {:?}", report.statements);
-            assert_eq!(report.statements.len(), 1, "{engine} / {sql}");
-            assert_eq!(report.passthrough, 0, "{engine} / {sql}");
-            let expected = analyze_notice_text(crate::i18n::interface_locale());
-            assert!(report.notices.contains(&expected), "{engine} / {sql}: {:?}", report.notices);
+        {
+            assert_eq!(kinds("mysql", "DROP TABLE orders"), vec![RiskKind::DataLoss, RiskKind::ImplicitCommit]);
+            assert_eq!(kinds("mariadb", "TRUNCATE TABLE orders"), vec![RiskKind::DataLoss, RiskKind::ImplicitCommit]);
+            assert_eq!(kinds("postgres", "DROP TABLE orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(kinds("postgres", "TRUNCATE orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(kinds("sqlite", "DROP TABLE orders"), vec![RiskKind::DataLoss]);
+            // 可以回滚的 DDL 方言没有隐式提交这一项。
+            assert_eq!(kinds("sqlserver", "TRUNCATE TABLE orders"), vec![RiskKind::DataLoss]);
+            // 删索引不改数据，只影响服务端状态。
+            assert_eq!(kinds("postgres", "DROP INDEX ix_orders"), vec![RiskKind::ServerState]);
         }
-        // 说明按界面语言给出，中英成对；英文界面下不留中文。
-        let zh = analyze_notice_text(crate::i18n::Locale::ZhCn);
-        let en = analyze_notice_text(crate::i18n::Locale::En);
-        assert_eq!(zh, "实际执行分析会真实执行这条语句并可能修改数据。");
-        assert_eq!(en, "Analyzing by executing really runs this statement and may change data.");
-        assert!(!en.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)), "{en}");
-        assert_ne!(zh, en);
-        // 只读查询的实际分析不出现确认。
-        for (engine, sql) in [
-            ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"),
-            ("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"),
-            ("mariadb", "ANALYZE FORMAT=JSON SELECT * FROM orders"),
-        ] {
-            assert!(!assess(engine, sql).needs_confirmation(), "{engine} / {sql}");
+        {
+            assert_eq!(kinds("postgres", "DELETE FROM orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(kinds("mysql", "DELETE FROM orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(kinds("postgres", "UPDATE orders SET total = 0"), vec![RiskKind::MassRewrite]);
+            assert_eq!(risky("postgres", "DELETE FROM orders WHERE id = 1"), 0);
+            assert_eq!(risky("mysql", "UPDATE orders SET total = 0 WHERE id = 1"), 0);
+            assert_eq!(risky("postgres", "INSERT INTO orders (id) VALUES (1)"), 0);
         }
-        // 正常执行路径的确认语义不变：带 WHERE 的增删改仍然直通。
-        assert_eq!(risky("postgres", "UPDATE orders SET total = 0 WHERE id = 1"), 0);
-        assert_eq!(risky("postgres", "DELETE FROM orders WHERE id = 1"), 0);
-        assert_eq!(risky("postgres", "INSERT INTO orders (id) VALUES (1)"), 0);
-        // 统计信息维护不是实际执行分析。
-        assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
-        assert_eq!(risky("postgres", "ANALYZE orders"), 0);
-        assert_eq!(risky("postgres", "ANALYZE VERBOSE orders"), 0);
-    }
-
-    /// 控制/会话语句后面还接着别的语句（T-SQL 批次首尾相接）、复制启停与服务端级设置之前都直通：
-    /// 这些形态要按后面那条语句的后果确认，认不出具体后果也按服务端状态确认。
-    #[test]
-    fn control_statements_carrying_another_statement_need_confirmation() {
-        assert_eq!(
-            kinds("sqlserver", "BEGIN\nDBCC CHECKIDENT ('orders', RESEED, 0)\nEND"),
-            vec![RiskKind::ServerState]
-        );
-        assert_eq!(
-            kinds("sqlserver", "BEGIN\nRESTORE DATABASE shop FROM DISK='/tmp/shop.bak'\nEND"),
-            vec![RiskKind::ServerState]
-        );
-        assert_eq!(kinds("sqlserver", "BEGIN\nUPDATETEXT orders.note 0 0 'x'\nEND"), vec![RiskKind::ServerState]);
-        assert_eq!(
-            kinds("sqlserver", "SET NOCOUNT ON\nDBCC CHECKIDENT ('orders', RESEED, 0)"),
-            vec![RiskKind::ServerState]
-        );
-        assert_eq!(kinds("sqlserver", "BEGIN\nUPDATE orders SET total = 0\nEND"), vec![RiskKind::MassRewrite]);
-        assert_eq!(kinds("mysql", "START SLAVE"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("mysql", "START REPLICA"), vec![RiskKind::ServerState]);
-        assert_eq!(kinds("mariadb", "START GROUP_REPLICATION"), vec![RiskKind::ServerState]);
-        // 纯控制与会话语句仍然直通。
-        assert_eq!(risky("sqlserver", "BEGIN TRANSACTION"), 0);
-        assert_eq!(risky("sqlserver", "COMMIT TRANSACTION"), 0);
-        assert_eq!(risky("sqlserver", "SET NOCOUNT ON"), 0);
-        assert_eq!(risky("sqlserver", "SET SHOWPLAN_ALL ON"), 0);
-        assert_eq!(risky("postgres", "ROLLBACK TO SAVEPOINT before_import"), 0);
-        assert_eq!(risky("postgres", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"), 0);
-        assert_eq!(risky("mysql", "START TRANSACTION"), 0);
-        assert_eq!(risky("mysql", "USE shop"), 0);
+        {
+            let report = assess("mysql", "SELECT 1;\nDROP TABLE orders;\nSELECT 2");
+            assert_eq!(total(&report), 3);
+            assert_eq!(report.passthrough, 2);
+            assert_eq!(report.statements.len(), 1);
+            assert_eq!(report.statements[0].index, 1);
+            assert_eq!(report.statements[0].sql.trim().trim_end_matches(';'), "DROP TABLE orders");
+            assert!(report.notices.iter().any(|notice| notice.contains("隐式提交")), "{:?}", report.notices);
+            // 只读脚本没有阻断。
+            assert!(!assess("mysql", "SELECT 1; SELECT 2").needs_confirmation());
+        }
     }
 
     #[test]
-    fn objects_are_named_for_the_confirmation_panel() {
-        let report = assess("mysql", "DROP TABLE IF EXISTS sales.orders");
-        assert_eq!(report.statements[0].consequences[0].object.as_deref(), Some("sales.orders"));
-        let report = assess("sqlite", "DELETE FROM main.orders");
-        assert_eq!(report.statements[0].consequences[0].object.as_deref(), Some("main.orders"));
-        // 引号形式保持原样，不猜用户想删的是哪个标识符。
-        let report = assess("postgres", "DROP TABLE \"Orders\"");
-        assert_eq!(report.statements[0].consequences[0].object.as_deref(), Some("\"Orders\""));
+    fn explain_analyze_checks_the_underlying_write() {
+        {
+            assert_eq!(kinds("postgres", "EXPLAIN ANALYZE DELETE FROM orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(
+                kinds("postgres", "WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone"),
+                vec![RiskKind::DataLoss]
+            );
+            assert_eq!(risky("postgres", "EXPLAIN SELECT 1"), 0);
+        }
+        {
+            assert_eq!(
+                kinds("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0"),
+                vec![RiskKind::MassRewrite]
+            );
+            assert_eq!(kinds("postgres", "EXPLAIN (ANALYZE) DELETE FROM orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(kinds("mariadb", "ANALYZE FORMAT=JSON DELETE FROM orders"), vec![RiskKind::DataLoss]);
+            assert_eq!(kinds("mariadb", "ANALYZE UPDATE orders SET total = 0"), vec![RiskKind::MassRewrite]);
+            assert_eq!(kinds("postgres", "EXPLAIN ANALYZE DELETE FROM orders"), vec![RiskKind::DataLoss]);
+            // 不带 ANALYZE 的 EXPLAIN 不执行内层语句；只读的实际执行分析也没有后果。
+            assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) UPDATE orders SET total = 0"), 0);
+            assert_eq!(risky("postgres", "EXPLAIN SELECT 1"), 0);
+            assert_eq!(risky("mariadb", "ANALYZE FORMAT=JSON SELECT 1"), 0);
+            // 统计信息维护不是实际执行分析：行为与本轮之前一致，不产生后果。
+            assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
+            assert_eq!(risky("postgres", "ANALYZE orders"), 0);
+        }
+        {
+            assert_eq!(
+                kinds("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"),
+                vec![RiskKind::MassRewrite]
+            );
+            assert_eq!(kinds("postgres", "EXPLAIN ANALYZE SELECT * INTO archive FROM orders"), vec![RiskKind::MassRewrite]);
+            assert_eq!(kinds("postgres", "EXPLAIN ANALYZE EXECUTE refresh_orders()"), vec![RiskKind::ServerState]);
+            assert_eq!(kinds("mariadb", "ANALYZE FORMAT=JSON SELECT * INTO OUTFILE '/tmp/orders.csv' FROM orders"), vec![RiskKind::MassRewrite]);
+            // 内层只读查询没有后果。
+            assert_eq!(risky("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"), 0);
+            assert_eq!(risky("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"), 0);
+            // 不带 ANALYZE 的 EXPLAIN 不执行内层语句，行为与本轮之前一致。
+            assert_eq!(risky("postgres", "EXPLAIN (FORMAT JSON) CREATE TABLE archive AS SELECT * FROM orders"), 0);
+        }
+        {
+            for (engine, sql) in [
+                ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0 WHERE id = 1"),
+                ("postgres", "EXPLAIN ANALYZE DELETE FROM orders WHERE id = 1"),
+                ("postgres", "EXPLAIN ANALYZE INSERT INTO orders (id) VALUES (1)"),
+                ("mariadb", "ANALYZE FORMAT=JSON UPDATE orders SET total = 0 WHERE id = 1"),
+                ("mariadb", "ANALYZE DELETE FROM orders WHERE id = 1"),
+            ] {
+                let report = assess(engine, sql);
+                assert!(report.needs_confirmation(), "{engine} / {sql}: {:?}", report.statements);
+                assert_eq!(report.statements.len(), 1, "{engine} / {sql}");
+                assert_eq!(report.passthrough, 0, "{engine} / {sql}");
+                let expected = analyze_notice_text(crate::i18n::interface_locale());
+                assert!(report.notices.contains(&expected), "{engine} / {sql}: {:?}", report.notices);
+            }
+            // 说明按界面语言给出，中英成对；英文界面下不留中文。
+            let zh = analyze_notice_text(crate::i18n::Locale::ZhCn);
+            let en = analyze_notice_text(crate::i18n::Locale::En);
+            assert_eq!(zh, "实际执行分析会真实执行这条语句并可能修改数据。");
+            assert_eq!(en, "Analyzing by executing really runs this statement and may change data.");
+            assert!(!en.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)), "{en}");
+            assert_ne!(zh, en);
+            // 只读查询的实际分析不出现确认。
+            for (engine, sql) in [
+                ("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"),
+                ("postgres", "EXPLAIN ANALYZE SELECT * FROM orders"),
+                ("mariadb", "ANALYZE FORMAT=JSON SELECT * FROM orders"),
+            ] {
+                assert!(!assess(engine, sql).needs_confirmation(), "{engine} / {sql}");
+            }
+            // 正常执行路径的确认语义不变：带 WHERE 的增删改仍然直通。
+            assert_eq!(risky("postgres", "UPDATE orders SET total = 0 WHERE id = 1"), 0);
+            assert_eq!(risky("postgres", "DELETE FROM orders WHERE id = 1"), 0);
+            assert_eq!(risky("postgres", "INSERT INTO orders (id) VALUES (1)"), 0);
+            // 统计信息维护不是实际执行分析。
+            assert_eq!(risky("mariadb", "ANALYZE TABLE orders"), 0);
+            assert_eq!(risky("postgres", "ANALYZE orders"), 0);
+            assert_eq!(risky("postgres", "ANALYZE VERBOSE orders"), 0);
+        }
     }
 
     #[test]
-    fn refusal_is_assessed_as_one_statement_instead_of_being_skipped() {
-        let report = assess("mysql", "DROP TABLE orders WHERE");
-        assert_eq!(total(&report), 1);
-        assert_eq!(report.passthrough, 0);
+    fn embedded_or_refused_statements_cannot_skip_confirmation() {
+        {
+            assert_eq!(
+                kinds("sqlserver", "BEGIN\nDBCC CHECKIDENT ('orders', RESEED, 0)\nEND"),
+                vec![RiskKind::ServerState]
+            );
+            assert_eq!(
+                kinds("sqlserver", "BEGIN\nRESTORE DATABASE shop FROM DISK='/tmp/shop.bak'\nEND"),
+                vec![RiskKind::ServerState]
+            );
+            assert_eq!(kinds("sqlserver", "BEGIN\nUPDATETEXT orders.note 0 0 'x'\nEND"), vec![RiskKind::ServerState]);
+            assert_eq!(
+                kinds("sqlserver", "SET NOCOUNT ON\nDBCC CHECKIDENT ('orders', RESEED, 0)"),
+                vec![RiskKind::ServerState]
+            );
+            assert_eq!(kinds("sqlserver", "BEGIN\nUPDATE orders SET total = 0\nEND"), vec![RiskKind::MassRewrite]);
+            assert_eq!(kinds("mysql", "START SLAVE"), vec![RiskKind::ServerState]);
+            assert_eq!(kinds("mysql", "START REPLICA"), vec![RiskKind::ServerState]);
+            assert_eq!(kinds("mariadb", "START GROUP_REPLICATION"), vec![RiskKind::ServerState]);
+            // 纯控制与会话语句仍然直通。
+            assert_eq!(risky("sqlserver", "BEGIN TRANSACTION"), 0);
+            assert_eq!(risky("sqlserver", "COMMIT TRANSACTION"), 0);
+            assert_eq!(risky("sqlserver", "SET NOCOUNT ON"), 0);
+            assert_eq!(risky("sqlserver", "SET SHOWPLAN_ALL ON"), 0);
+            assert_eq!(risky("postgres", "ROLLBACK TO SAVEPOINT before_import"), 0);
+            assert_eq!(risky("postgres", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"), 0);
+            assert_eq!(risky("mysql", "START TRANSACTION"), 0);
+            assert_eq!(risky("mysql", "USE shop"), 0);
+        }
+        {
+            let report = assess("mysql", "DROP TABLE orders WHERE");
+            assert_eq!(total(&report), 1);
+            assert_eq!(report.passthrough, 0);
+        }
     }
+
 }

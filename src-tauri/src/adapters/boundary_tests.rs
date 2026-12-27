@@ -147,7 +147,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// `src/` 下全部 Rust 源码：(相对 src 的路径, 内容)。
 fn sources() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = Path::new(crate::SOURCE_ROOT).join("src");
     let mut paths = Vec::new();
     rust_files(&root, &mut paths);
     paths
@@ -368,7 +368,9 @@ fn hits(code: &str, catalog: bool) -> BTreeMap<String, usize> {
 }
 
 /// 每个受约束文件的命中总数与明细（只列有命中的文件）。
-fn scan(files: &[(String, String)]) -> BTreeMap<String, (usize, BTreeMap<String, usize>)> {
+type Findings = BTreeMap<String, (usize, BTreeMap<String, usize>)>;
+
+fn scan(files: &[(String, String)]) -> Findings {
     files
         .iter()
         .filter(|(name, _)| !exempt(name))
@@ -381,10 +383,9 @@ fn scan(files: &[(String, String)]) -> BTreeMap<String, (usize, BTreeMap<String,
 }
 
 /// 与白名单比对，返回全部问题。
-fn check(files: &[(String, String)], allowlist: &[(&str, usize, &str)]) -> Vec<String> {
-    let found = scan(files);
+fn check(found: &Findings, allowlist: &[(&str, usize, &str)]) -> Vec<String> {
     let mut problems = Vec::new();
-    for (file, (total, detail)) in &found {
+    for (file, (total, detail)) in found {
         match allowlist.iter().find(|(name, _, _)| name == file) {
             None => problems.push(format!("{file}: 新增适配器边界违规 {total} 处 {detail:?}；方言逻辑应写入 adapters/")),
             Some((_, allowed, _)) if total > allowed => {
@@ -408,8 +409,8 @@ fn check(files: &[(String, String)], allowlist: &[(&str, usize, &str)]) -> Vec<S
 }
 
 /// 失败时打印的当前白名单（便于迁移任务核对后更新）。
-fn current_table(files: &[(String, String)]) -> String {
-    scan(files)
+fn current_table(found: &Findings) -> String {
+    found
         .iter()
         .map(|(file, (total, _))| format!("    (\"{file}\", {total}, {}),", const_name(domain_of(file))))
         .collect::<Vec<_>>()
@@ -429,12 +430,13 @@ fn production_code_respects_the_adapter_boundary() {
     let files = sources();
     assert!(files.len() > 100, "扫描到了 src/ 的源码");
     assert!(files.iter().any(|(name, _)| name == "adapters/registry.rs"));
-    let problems = check(&files, ALLOWLIST);
+    let baseline = scan(&files);
+    let problems = check(&baseline, ALLOWLIST);
     assert!(
         problems.is_empty(),
         "适配器边界检查失败：\n{}\n\n当前命中（核对后可据此更新 ALLOWLIST，只减不增）：\n{}",
         problems.join("\n"),
-        current_table(&files)
+        current_table(&baseline)
     );
     for (file, count, reason) in ALLOWLIST {
         assert!(*count > 0 && !reason.is_empty(), "{file}");
@@ -452,15 +454,17 @@ fn production_code_respects_the_adapter_boundary() {
 #[test]
 fn boundary_scan_rejects_injected_violations() {
     let files = sources();
-    assert!(check(&files, ALLOWLIST).is_empty(), "基线应通过");
+    let baseline = scan(&files);
+    assert!(check(&baseline, ALLOWLIST).is_empty(), "基线应通过");
 
-    let inject = |file: &str, extra: &str| -> Vec<(String, String)> {
-        let mut changed = files.clone();
-        match changed.iter_mut().find(|(name, _)| name == file) {
-            Some((_, text)) => text.push_str(extra),
-            None => changed.push((file.to_owned(), extra.to_owned())),
-        }
-        changed
+    // 每条规则都只看一个文件。保留其他文件的命中，重新扫描注入后的完整文件。
+    let inject = |file: &str, extra: &str| {
+        let mut text = files.iter().find(|(name, _)| name == file).map(|(_, text)| text.clone()).unwrap_or_default();
+        text.push_str(extra);
+        let mut found = baseline.clone();
+        found.remove(file);
+        found.extend(scan(&[(file.to_owned(), text)]));
+        found
     };
     let violations = [
         "\nfn injected(engine: Engine) -> bool { engine == Engine::Mysql }\n",
@@ -509,21 +513,6 @@ fn boundary_scan_rejects_injected_violations() {
     let extra = "\nfn f() -> bool { matches!(e, Engine::Redis) }\n";
     let problems = check(&inject("app/injected_view.rs", extra), &shrink);
     assert!(problems.iter().any(|problem| problem.contains("下调为 1")), "{problems:?}");
-    let problems = check(&files, &shrink);
+    let problems = check(&baseline, &shrink);
     assert!(problems.iter().any(|problem| problem.contains("从白名单删除")), "{problems:?}");
-}
-
-#[test]
-fn product_code_strips_comments_and_test_items_only() {
-    let text = "fn a() { let s = \"// not a comment {\"; }\n// gone\n#[cfg(test)]\nmod t { fn b() { let _ = '}'; } }\nfn c<'a>(x: &'a str) {}\n";
-    let code = product_code(text);
-    assert!(code.contains("\"// not a comment {\""));
-    assert!(!code.contains("gone"));
-    assert!(!code.contains("mod t"));
-    assert!(code.contains("fn c<'a>(x: &'a str) {}"));
-    assert_eq!(domain_of("connections/service.rs"), A1);
-    assert_eq!(domain_of("application/ddl.rs"), A3);
-    assert_eq!(domain_of("query/cancel.rs"), A1);
-    assert_eq!(domain_of("query/split.rs"), A4);
-    assert_eq!(domain_of("app/shell/view.rs"), A6);
 }

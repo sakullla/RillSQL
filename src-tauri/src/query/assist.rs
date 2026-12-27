@@ -1724,310 +1724,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_keeps_strings_comments_and_rejects_open_quotes() {
-        let sample = "select   status , 'O pen'  -- keep me\nfrom   orders\nwhere status='open' and note = 'it''s'";
-        let formatted = format_sql(sample);
-        assert!(formatted.ok, "{formatted:?}");
-        assert!(formatted.sql.contains("'O pen'"));
-        assert!(formatted.sql.contains("-- keep me"));
-        assert!(formatted.sql.contains("'it''s'"));
-        assert!(formatted.sql.starts_with("SELECT\n"));
-        assert_eq!(format_sql(&formatted.sql).sql, formatted.sql);
-        for sql in ["select 'abc", "select 1 /* hi", "select $tag$ hi"] {
-            let result = format_sql(sql);
-            assert!(!result.ok);
-            assert_eq!(result.sql, sql);
-        }
-    }
-
-    /// 码里只留记号本身（去掉空白），用来确认格式化前后语义不变。
-    fn token_texts(sql: &str) -> Vec<String> {
-        tokenize(sql).iter().map(render_tok).collect()
-    }
-
-    /// 附图类脚本：多行 -- 注释开头、INSERT INTO t(a,b,...) SELECT ...、无空格逗号、中文字符串。
-    #[test]
-    fn scripts_with_glued_commas_comments_and_chinese_strings_format_without_changing_tokens() {
-        let script = "-- 每日轨迹汇总\n-- 作者：运营组\n-- 注意：只统计有效点\nINSERT INTO track_daily(vehicle_id,begin_time,end_time,mileage,remark)\nSELECT vehicle_id,min(gps_time),max(gps_time),sum(mileage),'自动汇总,不含停车'\nFROM track_point WHERE status='有效' GROUP BY vehicle_id;";
-        let formatted = format_sql(script);
-        assert!(formatted.ok, "{formatted:?}");
-        assert_eq!(formatted.position, None);
-        assert_eq!(token_texts(&formatted.sql), token_texts(script), "记号序列不变");
-        assert!(formatted.sql.starts_with("-- 每日轨迹汇总\n-- 作者：运营组\n-- 注意：只统计有效点\nINSERT INTO"), "{}", formatted.sql);
-        assert!(formatted.sql.contains("'自动汇总,不含停车'"), "字符串里的逗号不动");
-        assert!(formatted.sql.contains("(vehicle_id,begin_time,end_time,mileage,remark)"), "括号里的列清单保持原样");
-        assert!(formatted.sql.contains("\n  min(gps_time),"), "顶层逗号后换行：{}", formatted.sql);
-        assert_eq!(format_sql(&formatted.sql).sql, formatted.sql, "再格式化一次不变");
-
-        // 源间隔为空但两侧是独立记号：逗号后、关键字边界、括号后关键字。
-        for sql in ["SELECT a,b FROM t", "INSERT INTO t VALUES (1,2),(3,4)", "SELECT 1;SELECT 2", "SELECT *FROM t", "INSERT INTO t VALUES(1)", "SELECT 1 FROM t WHERE(a=1)", "/*hint*/SELECT 1"] {
-            let formatted = format_sql(sql);
-            assert!(formatted.ok, "{sql}: {formatted:?}");
-            assert_eq!(token_texts(&formatted.sql), token_texts(sql), "{sql}");
-        }
-    }
-
-    #[test]
-    fn format_failures_report_line_and_column_and_leave_the_text_alone() {
-        let open = "SELECT 1;\nSELECT '未闭合";
-        let result = format_sql(open);
-        assert!(!result.ok);
-        assert_eq!(result.sql, open, "编辑器内容不变");
-        assert_eq!(result.reason_key, Some("query.format.quote"));
-        let at = result.position.expect("带位置");
-        assert_eq!(line_col(open, at), (2, 8));
-
-        // 限定名里的 `.` 不能拆开：需要换行的地方没有安全间隔时拒绝，并指出位置。
-        let glued = "SELECT a\nFROM s.\nt WHERE x.FROM = 1";
-        let result = format_sql(glued);
-        assert!(!result.ok, "{result:?}");
-        assert_eq!(result.sql, glued);
-        assert_eq!(result.reason_key, Some("query.format.adjacent"));
-        assert_eq!(line_col(glued, result.position.expect("带位置")), (3, 11));
-
-        // 选区格式化失败时位置换算回整篇文档。
-        let doc = "SELECT 1;\nSELECT 'x";
-        let from = doc.find("SELECT 'x").unwrap();
-        let result = format_document(doc, from, doc.len());
-        assert!(!result.ok);
-        assert_eq!(result.sql, doc);
-        assert_eq!(result.position, Some(from + 7));
-        assert_eq!(line_col("中文\n表名", "中文\n表".len()), (2, 2), "列按字符计");
-
-        // 选区格式化的安全检查拒绝时也带位置：会断开行注释时指向被断开的注释处。
-        let doc = "SELECT 1 -- a, b c\nFROM t";
-        let from = doc.find(", b").unwrap();
-        let to = doc.find("\nFROM").unwrap();
-        let result = format_document(doc, from, to);
-        assert!(!result.ok, "{result:?}");
-        assert_eq!(result.sql, doc, "编辑器内容不变");
-        assert_eq!(result.reason_key, Some("query.format.commentBreak"));
-        let at = result.position.expect("注释断开处带位置");
-        assert!((from..=to).contains(&at), "位置落在选区内的注释上：{at}");
-        assert_eq!(line_col(doc, at).0, 1);
-        // 去掉选区边缘空白会让两侧粘连时指向选区边缘。
-        let doc = "SELECT a FROM t";
-        let from = doc.find(" FROM").unwrap();
-        let result = format_document(doc, from, doc.len());
-        assert!(!result.ok, "{result:?}");
-        assert_eq!(result.sql, doc);
-        assert_eq!(result.reason_key, Some("query.format.edgeGlue"));
-        assert_eq!(result.position, Some(from));
-        assert_eq!(line_col(doc, from), (1, 9));
-    }
-
-    #[test]
-    fn selection_is_exact_and_unclosed_sql_is_not_rewritten() {
-        let sql = "SELECT 1;\nSELECT 2;";
-        let from = sql.find("ELECT 2").unwrap();
-        let pick = sql_to_run(sql, from, from + "ELECT 2".len(), from, RunScope::Auto, "sqlite");
-        assert_eq!(pick.mode, "selection");
-        assert_eq!(pick.sql, "ELECT 2");
-        let current = sql_to_run(sql, 0, 0, 0, RunScope::Current, "sqlite");
-        assert_eq!(current.sql.trim(), "SELECT 1;");
-        let open = "SELECT 'abc";
-        assert!(!format_sql(open).ok);
-        assert_eq!(format_sql(open).sql, open);
-        assert!(prepare_send(open, &sql_to_run(open, 0, 0, 0, RunScope::Script, "sqlite"), "sqlite").is_err());
-        assert_eq!(expand_star("nope", "SELECT * FROM t", &[], true).sql, "SELECT * FROM t");
-        let unknown = CompletionScope { engine: "nope".to_owned(), provider: true, ..Default::default() };
-        assert!(unknown.complete("sel", crate::i18n::Locale::ZhCn).is_empty());
-    }
-
-    #[test]
-    fn variables_outline_star_and_plan_keep_the_documented_shape() {
-        let inputs = find_variables("select :name, :name, ?, 'not :here'");
-        assert_eq!(inputs.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(), vec!["name", "?1"]);
-        let mut values = HashMap::new();
-        values.insert("name".to_owned(), "O'Hare".to_owned());
-        values.insert("?1".to_owned(), String::new());
-        assert_eq!(substitute_variables("select :name, ?", &values), "select 'O''Hare', NULL");
-        // 键名里的命名空间冒号、时间字面量、冒号后接数字都不是命名参数，不能弹出「填写变量」。
-        assert!(find_variables("hget areaStats1001:1269820826354053120").is_empty());
-        assert!(find_variables("select * from t where at = 12:30 or v = :1").is_empty());
-        assert_eq!(find_variables("select a from t where id=:id").len(), 1);
-        assert_eq!(
-            substitute_variables("get user:1001", &HashMap::new()),
-            "get user:1001",
-            "没有参数时原样保留"
-        );
-        let outline = outline_statements("select 1;\nselect 2;", "sqlite");
-        assert_eq!(outline.len(), 2);
-        let merged = merge_outline(outline, &[("select 1;".to_owned(), "ok".to_owned(), 1, None)]);
-        assert_eq!(merged[0].status, "ok");
-        assert_eq!(merged[1].status, "none");
-        let sources = vec![CompletionSource { alias: String::new(), label: "t".to_owned(), columns: vec![ColumnMeta::named("id"), ColumnMeta::named("name")] }];
-        let expanded = expand_star("sqlite", "SELECT * FROM t", &sources, true);
-        assert_eq!(expanded.sql, "SELECT id, name FROM t");
-        assert_eq!(expand_star("sqlite", "SELECT *, COUNT(*) FROM t", &sources, true).sql, "SELECT id, name, COUNT(*) FROM t");
-        assert_eq!(expand_star("sqlite", "SELECT COUNT(*) FROM t", &sources, true).sql, "SELECT COUNT(*) FROM t");
-        assert_eq!(expand_star("sqlite", "SELECT * FROM t", &[], true).sql, "SELECT * FROM t");
-        let plan = explain_sql_for("sqlite", "SELECT * FROM t", None, ExplainMode::Estimate).unwrap();
-        assert!(plan.starts_with("EXPLAIN QUERY PLAN"));
-        assert!(explain_sql_for("sqlite", "EXPLAIN ANALYZE SELECT 1", None, ExplainMode::Estimate).is_err());
-        let lint = lint_sql("select 'abc", "sqlite");
-        assert_eq!(lint[0].message_key, "query.split.quoteUnclosed");
-    }
-
-    #[test]
-    fn explain_rejects_statements_without_a_plan_locally() {
-        for sql in [
-            "CREATE TABLE t (id int)",
-            "alter table t add column x int",
-            "DROP TABLE t",
-            "truncate t",
-            "GRANT SELECT ON db.* TO 'u'@'%'",
-            "SET @a = 1",
-            "/* c */ create index i on t(a)",
-        ] {
-            let reason = plan_statement(sql, 0, sql.len(), 0, "mysql").expect_err(sql);
-            assert!(reason.contains(&split::first_keyword(sql)), "{sql}: {reason}");
-            assert!(explain_sql_for("mysql", sql, Some("8.0.36"), ExplainMode::Estimate).is_err(), "{sql}");
-        }
-        for sql in ["SELECT 1", "with x as (select 1) select * from x", "update t set a = 1", "delete from t", "insert into t values (1)"] {
-            assert!(plan_statement(sql, 0, 0, 0, "mysql").is_ok(), "{sql}");
-        }
-    }
-
-    /// 计划入口实际生成的 SQL：MySQL 家族的 DESC/DESCRIBE 不再被包成 `EXPLAIN … DESC …`，
-    /// CTAS 和 DECLARE 在所有引擎都本地拒绝，DESC 只在把它当 EXPLAIN 同义词的方言里放行。
-    #[test]
-    fn explain_sql_is_engine_aware_for_describe_ctas_and_declare() {
-        for (engine, version) in [("mysql", Some("8.0.36")), ("mysql", Some("5.7.44-log")), ("mysql", None), ("mariadb", Some("10.11.6-MariaDB"))] {
-            assert_eq!(explain_sql_for(engine, "DESC SELECT * FROM t", version, ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT * FROM t", "{engine} {version:?}");
-            assert_eq!(explain_sql_for(engine, "describe update t set a = 1;", version, ExplainMode::Estimate).unwrap(), "EXPLAIN update t set a = 1");
-            assert_eq!(explain_sql_for(engine, "/* c */ DESC FORMAT=JSON SELECT 1", version, ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
-            assert_eq!(explain_sql_for(engine, "DESC (SELECT 1) UNION (SELECT 2)", version, ExplainMode::Estimate).unwrap(), "EXPLAIN (SELECT 1) UNION (SELECT 2)");
-            for sql in ["DESC orders", "describe shop.orders", "DESC orders id"] {
-                let reason = explain_sql_for(engine, sql, version, ExplainMode::Estimate).expect_err(sql);
-                assert!(reason.contains("SELECT"), "{engine} {sql}: {reason}");
-                assert!(plan_statement(sql, 0, 0, 0, engine).is_err(), "{engine} {sql}");
-            }
-            assert!(explain_sql_for(engine, "DESC ANALYZE SELECT 1", version, ExplainMode::Estimate).is_err());
-            for sql in ["CREATE TABLE t2 AS SELECT * FROM t", "CREATE TABLE t2 SELECT * FROM t", "DECLARE c CURSOR FOR SELECT 1"] {
-                assert!(explain_sql_for(engine, sql, version, ExplainMode::Estimate).is_err(), "{engine} {sql}");
+    fn formatting_preserves_literals_and_selection() {
+        {
+            let sample = "select   status , 'O pen'  -- keep me\nfrom   orders\nwhere status='open' and note = 'it''s'";
+            let formatted = format_sql(sample);
+            assert!(formatted.ok, "{formatted:?}");
+            assert!(formatted.sql.contains("'O pen'"));
+            assert!(formatted.sql.contains("-- keep me"));
+            assert!(formatted.sql.contains("'it''s'"));
+            assert!(formatted.sql.starts_with("SELECT\n"));
+            assert_eq!(format_sql(&formatted.sql).sql, formatted.sql);
+            for sql in ["select 'abc", "select 1 /* hi", "select $tag$ hi"] {
+                let result = format_sql(sql);
+                assert!(!result.ok);
+                assert_eq!(result.sql, sql);
             }
         }
-        for sql in [
-            "CREATE TABLE t2 AS SELECT * FROM t",
-            "CREATE MATERIALIZED VIEW mv AS SELECT 1",
-            "DECLARE c CURSOR FOR SELECT 1",
-            "DESC SELECT 1",
-            "DESC t",
-        ] {
-            assert!(explain_sql_for("postgres", sql, None, ExplainMode::Estimate).is_err(), "postgres {sql}");
-            assert!(plan_statement(sql, 0, 0, 0, "postgres").is_err(), "postgres {sql}");
+        {
+            let sql = "SELECT 1;\nSELECT 2;";
+            let from = sql.find("ELECT 2").unwrap();
+            let pick = sql_to_run(sql, from, from + "ELECT 2".len(), from, RunScope::Auto, "sqlite");
+            assert_eq!(pick.mode, "selection");
+            assert_eq!(pick.sql, "ELECT 2");
+            let current = sql_to_run(sql, 0, 0, 0, RunScope::Current, "sqlite");
+            assert_eq!(current.sql.trim(), "SELECT 1;");
+            let open = "SELECT 'abc";
+            assert!(!format_sql(open).ok);
+            assert_eq!(format_sql(open).sql, open);
+            assert!(prepare_send(open, &sql_to_run(open, 0, 0, 0, RunScope::Script, "sqlite"), "sqlite").is_err());
+            assert_eq!(expand_star("nope", "SELECT * FROM t", &[], true).sql, "SELECT * FROM t");
+            let unknown = CompletionScope { engine: "nope".to_owned(), provider: true, ..Default::default() };
+            assert!(unknown.complete("sel", crate::i18n::Locale::ZhCn).is_empty());
         }
-        assert_eq!(explain_sql_for("postgres", "SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN (FORMAT JSON) SELECT 1");
-        assert!(explain_sql_for("sqlite", "DESC SELECT 1", None, ExplainMode::Estimate).is_err());
-    }
-
-    #[test]
-    fn mysql_explain_format_follows_server_version() {
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.16"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.4.3"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("9.1.0"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=TREE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1;", Some("8.0.15"), ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("5.7.44-log"), ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("未知版本"), ExplainMode::Estimate).unwrap(), "EXPLAIN SELECT 1");
-        assert_eq!(
-            explain_sql_for("mysql", "SELECT 1", Some("8.0.36 · 服务器横幅是 MariaDB，这条连接仍保持为 MySQL"), ExplainMode::Estimate).unwrap(),
-            "EXPLAIN FORMAT=TREE SELECT 1"
-        );
-        assert_eq!(explain_sql_for("mariadb", "SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
-        assert_eq!(explain_sql_for("mariadb", "SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN FORMAT=JSON SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.18"), ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.4.3"), ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.17"), ExplainMode::Estimate).is_err());
-        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("5.7.44"), ExplainMode::Estimate).is_err());
-        assert_eq!(explain_sql_for("mariadb", "ANALYZE FORMAT=JSON SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Estimate).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
-        assert!(explain_sql_for("mariadb", "ANALYZE TABLE orders", Some("10.11.6-MariaDB"), ExplainMode::Estimate).is_err());
-        assert!(explain_sql_for("sqlite", "SELECT 1", Some("3.45"), ExplainMode::Estimate).unwrap().starts_with("EXPLAIN QUERY PLAN"));
-    }
-
-    /// 实际执行分析：语句由适配器给出；不支持的引擎、版本与未知版本在本地拒绝，不发送任何语句；
-    /// 不可看计划的语句（DDL 等）的既有拒绝仍然先于实际分析判定生效。
-    #[test]
-    fn analyze_mode_uses_the_dialect_statement_and_refuses_unsupported_engines() {
-        assert_eq!(
-            explain_sql_for("postgres", "SELECT * FROM orders", None, ExplainMode::Analyze).unwrap(),
-            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM orders"
-        );
-        assert_eq!(
-            explain_sql_for("postgres", "UPDATE orders SET total = 0 WHERE id = 1", None, ExplainMode::Analyze).unwrap(),
-            "EXPLAIN (ANALYZE, FORMAT JSON) UPDATE orders SET total = 0 WHERE id = 1"
-        );
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.18"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.4.3"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert_eq!(explain_sql_for("mariadb", "SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Analyze).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
-        assert_eq!(explain_sql_for("mariadb", "SELECT 1", None, ExplainMode::Analyze).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
-        // MySQL < 8.0.18 与版本未知：明确提示，不发送。
-        for version in [Some("8.0.17"), Some("5.7.44"), None, Some("未知版本")] {
-            let reason = explain_sql_for("mysql", "SELECT 1", version, ExplainMode::Analyze).expect_err("不支持的版本");
-            assert!(!reason.is_empty(), "{version:?}");
-        }
-        // SQL Server 与 SQLite 不支持实际执行分析。
-        assert!(explain_sql_for("sqlserver", "SELECT 1", Some("16.0"), ExplainMode::Analyze).is_err());
-        assert!(explain_sql_for("sqlite", "SELECT 1", Some("3.45"), ExplainMode::Analyze).is_err());
-        // DDL 等不可看计划的语句：既有拒绝先于实际分析判定。
-        for sql in ["CREATE TABLE t2 AS SELECT * FROM t", "DROP TABLE orders", "SET @a = 1"] {
-            assert!(explain_sql_for("postgres", sql, None, ExplainMode::Analyze).is_err(), "{sql}");
-            assert!(explain_sql_for("mysql", sql, Some("8.0.36"), ExplainMode::Analyze).is_err(), "{sql}");
-        }
-        // 手写的实际执行分析语句原样发送；手写的不带 ANALYZE 的 EXPLAIN 不改写、本地拒绝。
-        assert_eq!(explain_sql_for("postgres", "EXPLAIN ANALYZE SELECT 1", None, ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert_eq!(
-            explain_sql_for("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", None, ExplainMode::Analyze).unwrap(),
-            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"
-        );
-        assert!(explain_sql_for("postgres", "EXPLAIN SELECT 1", None, ExplainMode::Analyze).is_err());
-        // EXPLAIN 同义词（DESC SELECT …）对内层语句做实际执行分析。
-        assert_eq!(explain_sql_for("mysql", "DESC SELECT 1", Some("8.0.36"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-    }
-
-    /// 手写语句的放行只在形态确实是该方言的实际分析写法时成立：MariaDB 没有 `EXPLAIN ANALYZE`，
-    /// 保持本轮之前的本地拒绝；MySQL 只放行 `EXPLAIN ANALYZE …` 这一种形态。两种模式都不发送引擎不支持的语句。
-    #[test]
-    fn handwritten_explain_analyze_is_only_allowed_in_the_dialect_shape() {
-        // MariaDB：手写 EXPLAIN ANALYZE 不是它的实际分析写法（它用 ANALYZE FORMAT=JSON …），本地拒绝。
-        for mode in [ExplainMode::Estimate, ExplainMode::Analyze] {
-            assert!(explain_sql_for("mariadb", "EXPLAIN ANALYZE SELECT 1", Some("10.11.6-MariaDB"), mode).is_err(), "{mode:?}");
-            assert!(explain_sql_for("mariadb", "EXPLAIN ANALYZE DELETE FROM orders", Some("10.11.6-MariaDB"), mode).is_err(), "{mode:?}");
-        }
-        // MariaDB 自己的实际分析写法照常放行。
-        assert_eq!(
-            explain_sql_for("mariadb", "ANALYZE FORMAT=JSON SELECT 1", Some("10.11.6-MariaDB"), ExplainMode::Estimate).unwrap(),
-            "ANALYZE FORMAT=JSON SELECT 1"
-        );
-        // MySQL：只有 EXPLAIN ANALYZE … 这一种形态放行；其它带 ANALYZE 的写法保持本轮之前的本地拒绝。
-        assert_eq!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", Some("8.0.18"), ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert!(explain_sql_for("mysql", "EXPLAIN FORMAT=JSON ANALYZE SELECT 1", Some("8.0.36"), ExplainMode::Estimate).is_err());
-        assert!(explain_sql_for("mysql", "EXPLAIN FORMAT=JSON ANALYZE SELECT 1", Some("8.0.36"), ExplainMode::Analyze).is_err());
-        // 括号里的选项顶层词取不到，本轮之前就不拦（预估模式行为不变）；实际分析模式下不发送这种引擎不支持的写法。
-        assert_eq!(explain_sql_for("mysql", "EXPLAIN (ANALYZE) SELECT 1", Some("8.0.36"), ExplainMode::Estimate).unwrap(), "EXPLAIN (ANALYZE) SELECT 1");
-        assert!(explain_sql_for("mysql", "EXPLAIN (ANALYZE) SELECT 1", Some("8.0.36"), ExplainMode::Analyze).is_err());
-        // PostgreSQL：EXPLAIN ANALYZE 与括号选项里的 ANALYZE 都是它的实际分析写法。
-        assert_eq!(explain_sql_for("postgres", "EXPLAIN ANALYZE SELECT 1", None, ExplainMode::Estimate).unwrap(), "EXPLAIN ANALYZE SELECT 1");
-        assert_eq!(
-            explain_sql_for("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", None, ExplainMode::Analyze).unwrap(),
-            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"
-        );
-    }
-
-    /// 引擎登记为 MySQL、服务器横幅却是 MariaDB 时按 MariaDB 处理：实际分析生成 MariaDB 的写法，
-    /// 手写的 `EXPLAIN ANALYZE` 保持本地拒绝，不发送 MySQL 语法。
-    #[test]
-    fn a_mysql_connection_serving_mariadb_uses_the_mariadb_form() {
-        let banner = Some("10.11.6-MariaDB");
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", banner, ExplainMode::Analyze).unwrap(), "ANALYZE FORMAT=JSON SELECT 1");
-        assert_eq!(
-            explain_sql_for("mysql", "UPDATE orders SET total = 0 WHERE id = 1", banner, ExplainMode::Analyze).unwrap(),
-            "ANALYZE FORMAT=JSON UPDATE orders SET total = 0 WHERE id = 1"
-        );
-        assert!(explain_sql_for("mysql", "EXPLAIN ANALYZE SELECT 1", banner, ExplainMode::Estimate).is_err());
-        // 服务器确实是 MySQL 时行为不变。
-        assert_eq!(explain_sql_for("mysql", "SELECT 1", Some("8.0.36"), ExplainMode::Analyze).unwrap(), "EXPLAIN ANALYZE SELECT 1");
     }
 
     #[test]

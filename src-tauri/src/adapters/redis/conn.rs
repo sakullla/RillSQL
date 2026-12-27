@@ -222,7 +222,7 @@ pub struct NodeTarget {
 }
 
 /// 最多同时留着几个库的连接；再要新的就放掉最久没用的。
-pub(crate) const MAX_DB_CONNS: usize = 8;
+pub const MAX_DB_CONNS: usize = 8;
 
 type DbCell = Arc<tokio::sync::OnceCell<MultiplexedConnection>>;
 
@@ -395,7 +395,7 @@ impl RedisHandle {
         pool.server = None;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_dbs(&self) -> Vec<u8> {
         let mut dbs: Vec<u8> = self.pool().shared.keys().copied().collect();
         dbs.sort_unstable();

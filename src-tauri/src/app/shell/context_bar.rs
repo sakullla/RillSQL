@@ -344,11 +344,8 @@ impl Workbench {
         } else {
             (if compact { "ui.query.run" } else { "query.run.current" }, "query.editor.menu.runCurrent")
         };
-        let mut run = kit::primary_button("context-act-run", Some(IconName::Play), self.t(label_key), act("execute-query", cx))
+        let run = kit::primary_button("context-act-run", Some(IconName::Play), self.t(label_key), act("execute-query", cx))
             .tooltip(with_chord(tip_key, "execute-query"));
-        if let Some(chord) = crate::app::keymap::command_chord("execute-query").filter(|_| !compact) {
-            run = run.hint(kit::shortcut(chord));
-        }
         // 两段共用一块底色，中间一条细线：看起来是一个控件，点击范围各自独立。
         div()
             .id("context-run-control")

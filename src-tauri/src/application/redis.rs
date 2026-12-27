@@ -816,7 +816,7 @@ pub async fn subscribe(
 
 #[cfg(test)]
 mod receipt_tests {
-    use super::{exec_receipt, waits_on};
+    use super::exec_receipt;
     use std::time::Duration;
 
     fn on_runtime<T>(work: impl std::future::Future<Output = T>) -> T {
@@ -824,43 +824,23 @@ mod receipt_tests {
     }
 
     #[test]
-    fn a_receipt_that_never_comes_ends_as_a_dropped_connection() {
-        let gone = tokio::sync::Notify::new();
-        gone.notify_one();
-        let silent = std::future::pending::<redis::RedisResult<()>>();
-        let err = on_runtime(exec_receipt(silent, &gone, Duration::from_millis(1))).unwrap_err();
-        assert!(err.is_io_error(), "按断线处理，才会标成结果未知：{err}");
-    }
-
-    #[test]
-    fn a_receipt_still_counts_after_the_session_is_gone() {
-        let gone = tokio::sync::Notify::new();
-        gone.notify_one();
-        let late = async {
-            tokio::task::yield_now().await;
-            Ok(7)
-        };
-        assert_eq!(on_runtime(exec_receipt(late, &gone, Duration::from_secs(30))).unwrap(), 7);
-    }
-
-    #[test]
-    fn only_commands_that_wait_get_their_own_connection() {
-        for (line, key) in [
-            ("BLPOP a b 0", Some("a")),
-            ("BRPOPLPUSH a b 0", Some("a")),
-            ("BLMPOP 0 2 a b LEFT", Some("a")),
-            ("XREAD COUNT 1 BLOCK 0 STREAMS a 0", Some("a")),
-            ("XREADGROUP GROUP streams me BLOCK 0 streams a >", Some("a")),
-            ("XREAD STREAMS a 0", None),
-            ("XREADGROUP GROUP block streams STREAMS a >", None),
-            ("XREAD BLOCK 0", None),
-            ("BLPOP", None),
-            ("LPOP a", None),
-        ] {
-            let mut words = line.split(' ').map(str::to_owned);
-            let head = words.next().unwrap();
-            let args: Vec<String> = words.collect();
-            assert_eq!(waits_on(&head, &args), key, "{line}");
+    fn redis_disconnects_preserve_final_receipts() {
+        {
+            let gone = tokio::sync::Notify::new();
+            gone.notify_one();
+            let silent = std::future::pending::<redis::RedisResult<()>>();
+            let err = on_runtime(exec_receipt(silent, &gone, Duration::from_millis(1))).unwrap_err();
+            assert!(err.is_io_error(), "按断线处理，才会标成结果未知：{err}");
+        }
+        {
+            let gone = tokio::sync::Notify::new();
+            gone.notify_one();
+            let late = async {
+                tokio::task::yield_now().await;
+                Ok(7)
+            };
+            assert_eq!(on_runtime(exec_receipt(late, &gone, Duration::from_secs(30))).unwrap(), 7);
         }
     }
+
 }

@@ -571,424 +571,131 @@ mod tests {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn pairs(sql: &str) -> Vec<(String, String)> {
-        alias_map(sql)
-    }
-
-    fn pair(alias: &str, table: &str) -> (String, String) {
-        (alias.to_owned(), table.to_owned())
-    }
-
-    /// 逗号结束一个表引用项：不带别名的逗号连接不改名，带别名的逗号连接逐项配对；JOIN 写法不变。
     #[test]
-    fn alias_map_never_pairs_across_a_comma() {
-        assert!(pairs("EXPLAIN select * from orders, customers where orders.customer_id = customers.id").is_empty(), "逗号连接的两张表各用自己的名字");
-        assert!(pairs("EXPLAIN select * from orders,customers").is_empty());
-        assert_eq!(pairs("EXPLAIN select * from orders o, customers c where c.id = o.customer_id"), vec![pair("o", "orders"), pair("c", "customers")]);
-        assert_eq!(pairs("EXPLAIN select * from shop.orders AS o,shop.customers AS c"), vec![pair("o", "orders"), pair("c", "customers")]);
-        assert_eq!(pairs("EXPLAIN select * from orders o, customers where c.id = 1"), vec![pair("o", "orders")], "无别名的项不借用下一项");
-        assert_eq!(
-            pairs("EXPLAIN select c.name, o.total from shop.orders o join shop.customers c on c.id = o.customer_id join shop.order_lines AS l on l.order_id = o.id"),
-            vec![pair("o", "orders"), pair("c", "customers"), pair("l", "order_lines")]
-        );
-        assert!(pairs("EXPLAIN select a, b from orders join customers on f(a, b) = 1 where x in (1, 2)").is_empty(), "ON / WHERE 之后的逗号不是表引用项");
-        // SELECT 列表里的标量子查询：它的 FROM 只在括号里有效，外层后面的逗号不是表引用项。
-        assert!(pairs("SELECT (SELECT max(x) FROM u), name AS customers FROM customers").is_empty(), "列别名不会让表节点改名");
-        assert_eq!(
-            pairs("EXPLAIN select (select max(l.qty) from order_lines l where l.order_id = o.id), o.total AS orders from orders o"),
-            vec![pair("l", "order_lines"), pair("o", "orders")]
-        );
-        assert_eq!(pairs("EXPLAIN select * from (select id from orders) s, customers c"), vec![pair("c", "customers")], "派生表之后的逗号仍分隔表引用项");
-        let cols = columns(&["id", "select_type", "table", "type", "key", "rows", "filtered", "Extra"]);
-        let data = rows(&[&["1", "PRIMARY", "customers", "ALL", "", "3", "100", ""], &["2", "SUBQUERY", "u", "ALL", "", "5", "100", ""]]);
-        let plan = parse("mysql", "EXPLAIN SELECT (SELECT max(x) FROM u), name AS customers FROM customers", &cols, &data).expect("plan");
-        let titles: Vec<String> = plan.lines().iter().filter(|line| line.node.node_kind() == NodeKind::Table).map(|line| line.node.title()).collect();
-        assert!(titles.contains(&"customers".to_owned()) && !titles.iter().any(|title| title.contains("name")), "{titles:?}");
-        let cols = columns(&["id", "select_type", "table", "type", "key", "rows", "filtered", "Extra"]);
-        let data = rows(&[&["1", "SIMPLE", "orders", "ALL", "", "5", "100", ""], &["1", "SIMPLE", "customers", "ALL", "", "3", "100", ""]]);
-        let plan = parse("mysql", "EXPLAIN select * from orders, customers", &cols, &data).expect("plan");
-        let titles: Vec<String> = plan.lines().iter().filter(|line| line.node.node_kind() == NodeKind::Table).map(|line| line.node.title()).collect();
-        assert_eq!(titles, vec!["orders", "customers"]);
-    }
+    fn plans_parse_sqlite_sqlserver_and_mysql_metrics() {
+        {
+            let cols = columns(&["id", "parent", "notused", "detail"]);
+            let data = rows(&[
+                &["8", "0", "0", "SCAN o"],
+                &["10", "0", "0", "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)"],
+                &["13", "0", "0", "USE TEMP B-TREE FOR GROUP BY"],
+                &["55", "0", "0", "USE TEMP B-TREE FOR ORDER BY"],
+            ]);
+            let plan = parse("sqlite", "EXPLAIN QUERY PLAN select c.city from orders o join customers AS c on c.id = o.customer_id group by c.city", &cols, &data).expect("plan");
+            assert_eq!(plan.roots.len(), 4);
+            assert_eq!(plan.roots[0].op, "SCAN");
+            assert_eq!(plan.roots[0].object.as_deref(), Some("o（orders）"), "别名对回表名");
+            assert_eq!(plan.roots[1].object.as_deref(), Some("c（customers）"));
+            assert_eq!(plan.roots[0].issues, vec![Issue::FullScan]);
+            assert_eq!(plan.roots[1].op, "SEARCH");
+            assert!(plan.roots[1].issues.is_empty(), "按主键查找不是问题");
+            assert_eq!(plan.roots[1].detail, "USING INTEGER PRIMARY KEY (rowid=?)");
+            assert_eq!(plan.roots[2].issues, vec![Issue::TempSort]);
+            assert_eq!(plan.findings().len(), 2, "同一问题同一对象只列一次：{:?}", plan.findings());
 
-    /// 真实的 SQLite 3.4x 输出：别名、整数主键查找、临时 B 树、子查询挂在父节点下。
-    #[test]
-    fn sqlite_rows_become_a_tree_with_issues() {
-        let cols = columns(&["id", "parent", "notused", "detail"]);
-        let data = rows(&[
-            &["8", "0", "0", "SCAN o"],
-            &["10", "0", "0", "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)"],
-            &["13", "0", "0", "USE TEMP B-TREE FOR GROUP BY"],
-            &["55", "0", "0", "USE TEMP B-TREE FOR ORDER BY"],
-        ]);
-        let plan = parse("sqlite", "EXPLAIN QUERY PLAN select c.city from orders o join customers AS c on c.id = o.customer_id group by c.city", &cols, &data).expect("plan");
-        assert_eq!(plan.roots.len(), 4);
-        assert_eq!(plan.roots[0].op, "SCAN");
-        assert_eq!(plan.roots[0].object.as_deref(), Some("o（orders）"), "别名对回表名");
-        assert_eq!(plan.roots[1].object.as_deref(), Some("c（customers）"));
-        assert_eq!(plan.roots[0].issues, vec![Issue::FullScan]);
-        assert_eq!(plan.roots[1].op, "SEARCH");
-        assert!(plan.roots[1].issues.is_empty(), "按主键查找不是问题");
-        assert_eq!(plan.roots[1].detail, "USING INTEGER PRIMARY KEY (rowid=?)");
-        assert_eq!(plan.roots[2].issues, vec![Issue::TempSort]);
-        assert_eq!(plan.findings().len(), 2, "同一问题同一对象只列一次：{:?}", plan.findings());
+            let nested = rows(&[&["2", "0", "0", "SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)"], &["6", "0", "0", "LIST SUBQUERY 1"], &["8", "6", "0", "SCAN orders"]]);
+            let plan = parse("sqlite", "EXPLAIN QUERY PLAN select", &cols, &nested).unwrap();
+            assert_eq!(plan.roots.len(), 2);
+            assert_eq!(plan.roots[1].children[0].object.as_deref(), Some("orders"), "子查询里的扫描挂在 LIST SUBQUERY 下");
+            let depths: Vec<usize> = plan.lines().iter().map(|line| line.depth).collect();
+            assert_eq!(depths, vec![0, 0, 1]);
 
-        let nested = rows(&[&["2", "0", "0", "SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)"], &["6", "0", "0", "LIST SUBQUERY 1"], &["8", "6", "0", "SCAN orders"]]);
-        let plan = parse("sqlite", "EXPLAIN QUERY PLAN select", &cols, &nested).unwrap();
-        assert_eq!(plan.roots.len(), 2);
-        assert_eq!(plan.roots[1].children[0].object.as_deref(), Some("orders"), "子查询里的扫描挂在 LIST SUBQUERY 下");
-        let depths: Vec<usize> = plan.lines().iter().map(|line| line.depth).collect();
-        assert_eq!(depths, vec![0, 0, 1]);
-
-        // 用了覆盖索引的扫描不报全表扫描；旧版 “SCAN TABLE t” 也认。
-        let covered = rows(&[&["3", "0", "0", "SCAN orders USING COVERING INDEX idx_orders_customer"], &["4", "0", "0", "SCAN TABLE legacy"]]);
-        let plan = parse("sqlite", "EXPLAIN QUERY PLAN x", &cols, &covered).unwrap();
-        assert!(plan.roots[0].issues.is_empty());
-        assert_eq!(plan.roots[1].object.as_deref(), Some("legacy"));
-        assert_eq!(plan.roots[1].issues, vec![Issue::FullScan]);
-    }
-
-    #[test]
-    fn postgres_json_plan_keeps_costs_rows_and_conditions() {
-        let json = r#"[{"Plan": {"Node Type": "Sort", "Startup Cost": 120.5, "Total Cost": 125.0, "Plan Rows": 1800, "Plan Width": 40, "Sort Key": ["o.total DESC"],
-            "Plans": [{"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 98.0, "Plan Rows": 1800, "Hash Cond": "(o.customer_id = c.id)",
-              "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "o", "Total Cost": 80.0, "Plan Rows": 5000, "Filter": "(total > '100'::numeric)"},
-                        {"Node Type": "Hash", "Total Cost": 15.0, "Plan Rows": 1200, "Plans": [{"Node Type": "Index Only Scan", "Relation Name": "customers", "Alias": "customers", "Index Name": "customers_pkey", "Total Cost": 12.0, "Plan Rows": 1200}]}]}]}}]"#;
-        let plan = parse("postgres", "EXPLAIN (FORMAT JSON) select", &columns(&["QUERY PLAN"]), &rows(&[&[json]])).expect("plan");
-        assert_eq!(plan.total_cost(), Some(125.0));
-        assert_eq!(plan.result_rows(), Some(1800.));
-        let lines = plan.lines();
-        assert_eq!(lines.len(), 5);
-        assert_eq!(lines[1].node.op, "Hash Join (Inner)");
-        assert_eq!(lines[1].node.kind(), OpKind::Join);
-        assert_eq!(lines[2].node.object.as_deref(), Some("orders o"));
-        assert_eq!(lines[2].node.issues, vec![Issue::FullScan], "带过滤条件的顺序扫描要提醒");
-        assert!(lines[2].node.detail.contains("Filter"));
-        assert_eq!(lines[4].node.object.as_deref(), Some("customers"));
-        assert!(lines[4].node.detail.contains("customers_pkey"));
-        assert_eq!(lines[4].node.kind(), OpKind::Seek);
-        assert!(lines[0].node.props.iter().any(|(key, _)| key == "Sort Key"));
-    }
-
-    #[test]
-    fn postgres_text_plan_uses_indentation() {
-        let lines = [
-            "Hash Join  (cost=30.50..90.00 rows=1800 width=40)",
-            "  Hash Cond: (o.customer_id = c.id)",
-            "  ->  Seq Scan on orders o  (cost=0.00..55.00 rows=5000 width=20)",
-            "        Filter: (total > '100'::numeric)",
-            "  ->  Hash  (cost=15.00..15.00 rows=1200 width=20)",
-            "        ->  Index Scan using customers_pkey on customers c  (cost=0.28..12.00 rows=1200 width=20)",
-        ];
-        let data: Vec<Vec<Option<String>>> = lines.iter().map(|line| vec![Some((*line).to_owned())]).collect();
-        let plan = parse("postgres", "EXPLAIN select", &columns(&["QUERY PLAN"]), &data).expect("plan");
-        assert_eq!(plan.roots.len(), 1);
-        assert_eq!(plan.roots[0].cost, Some(90.0));
-        assert_eq!(plan.roots[0].children.len(), 2);
-        let scan = &plan.roots[0].children[0];
-        assert_eq!(scan.op, "Seq Scan");
-        assert_eq!(scan.object.as_deref(), Some("orders o"));
-        assert_eq!(scan.issues, vec![Issue::FullScan]);
-        assert_eq!(plan.roots[0].children[1].children[0].rows, Some(1200.));
-    }
-
-    /// PostgreSQL 实际执行分析：JSON 映射 Actual Total Time / Actual Rows / Actual Loops；
-    /// 文本格式把代价组与实际组分开取（行尾两组括号），不再把实际组当成预估。
-    #[test]
-    fn postgres_analyze_parses_actual_metrics_next_to_estimates() {
-        let json = r#"[{"Plan": {"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1800,
-            "Actual Total Time": 12.5, "Actual Rows": 1700, "Actual Loops": 3,
-            "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 55.0, "Plan Rows": 5000,
-                       "Actual Total Time": 4.25, "Actual Rows": 4990, "Actual Loops": 1}]}}]"#;
-        let plan = parse("postgres", "EXPLAIN (ANALYZE, FORMAT JSON) select", &columns(&["QUERY PLAN"]), &rows(&[&[json]])).expect("plan");
-        assert_eq!(plan.total_cost(), Some(90.0));
-        assert_eq!(plan.total_actual_time_ms(), Some(12.5));
-        assert_eq!(plan.result_rows(), Some(1800.));
-        assert_eq!(plan.result_actual_rows(), Some(1700.));
-        let lines = plan.lines();
-        assert_eq!(lines[0].node.loops, Some(3));
-        let scan = lines[1].node;
-        assert_eq!(scan.cost, Some(55.0));
-        assert_eq!(scan.rows, Some(5000.));
-        assert_eq!(scan.actual_time_ms, Some(4.25));
-        assert_eq!(scan.actual_rows, Some(4990.));
-        assert_eq!(scan.loops, Some(1));
-
-        let text = [
-            "Hash Join  (cost=30.50..90.00 rows=1800 width=40) (actual time=0.110..12.500 rows=1700 loops=1)",
-            "  ->  Seq Scan on orders  (cost=0.00..55.00 rows=5000 width=20) (actual time=0.010..4.250 rows=4990 loops=1)",
-        ];
-        let data: Vec<Vec<Option<String>>> = text.iter().map(|line| vec![Some((*line).to_owned())]).collect();
-        let plan = parse("postgres", "EXPLAIN (ANALYZE) select", &columns(&["QUERY PLAN"]), &data).expect("plan");
-        let root = &plan.roots[0];
-        assert_eq!(root.cost, Some(90.0), "代价取自预估组");
-        assert_eq!(root.rows, Some(1800.), "预估行数取自预估组");
-        assert_eq!(root.actual_time_ms, Some(12.5));
-        assert_eq!(root.actual_rows, Some(1700.));
-        assert_eq!(root.loops, Some(1));
-        assert!(root.props.iter().any(|(key, _)| key == "estimate") && root.props.iter().any(|(key, _)| key == "actual"));
-        let scan = &root.children[0];
-        assert_eq!(scan.cost, Some(55.0));
-        assert_eq!(scan.rows, Some(5000.));
-        assert_eq!(scan.actual_time_ms, Some(4.25));
-        assert_eq!(scan.actual_rows, Some(4990.));
-        assert_eq!(scan.loops, Some(1));
-    }
-
-    #[test]
-    fn mysql_tree_and_table_formats() {
-        let tree = "-> Sort: n DESC  (actual time=0.1..0.1 rows=7)\n    -> Table scan on <temporary>\n        -> Aggregate using temporary table\n            -> Nested loop inner join  (cost=2250.25 rows=5000)\n                -> Table scan on o  (cost=500.25 rows=5000)\n                -> Single-row index lookup on c using PRIMARY (id=o.customer_id)  (cost=0.25 rows=1)";
-        let plan = parse("mysql", "EXPLAIN FORMAT=TREE select", &columns(&["EXPLAIN"]), &rows(&[&[tree]])).expect("plan");
-        let lines = plan.lines();
-        assert_eq!(lines.len(), 6);
-        assert_eq!(lines[0].node.issues, vec![Issue::TempSort]);
-        assert_eq!(lines[3].node.cost, Some(2250.25));
-        assert_eq!(lines[4].node.op, "Table scan");
-        assert_eq!(lines[4].node.object.as_deref(), Some("o"));
-        assert_eq!(lines[4].node.issues, vec![Issue::FullScan]);
-        assert_eq!(lines[5].depth, 4);
-        assert_eq!(lines[5].node.object.as_deref(), Some("c"));
-
-        let cols = columns(&["id", "select_type", "table", "type", "possible_keys", "key", "rows", "filtered", "Extra"]);
-        let data = vec![
-            vec![Some("1".into()), Some("SIMPLE".into()), Some("o".into()), Some("ALL".into()), None, None, Some("5000".into()), Some("100.00".into()), Some("Using temporary; Using filesort".into())],
-            vec![Some("1".into()), Some("SIMPLE".into()), Some("c".into()), Some("eq_ref".into()), Some("PRIMARY".into()), Some("PRIMARY".into()), Some("1".into()), Some("100.00".into()), None],
-        ];
-        let plan = parse("mysql", "EXPLAIN select", &cols, &data).unwrap();
-        assert_eq!(plan.roots.len(), 1, "同一块的两张表连成一个 JOIN");
-        assert_eq!(plan.roots[0].node_kind(), NodeKind::Join);
-        let join = &plan.roots[0].children;
-        assert_eq!(join[0].issues, vec![Issue::FullScan, Issue::TempSort, Issue::TempTable]);
-        assert!(join[1].issues.is_empty());
-        assert_eq!(join[1].detail, "key PRIMARY");
-    }
-
-    #[test]
-    fn mariadb_json_walks_query_blocks() {
-        let json = r#"{"query_block": {"select_id": 1, "filesort": {"sort_key": "count(0) desc", "temporary_table": {"nested_loop": [
-            {"table": {"table_name": "o", "access_type": "ALL", "rows": 5000, "filtered": 100}},
-            {"table": {"table_name": "c", "access_type": "eq_ref", "key": "PRIMARY", "used_key_parts": ["id"], "rows": 1}}]}}}}"#;
-        let plan = parse("mariadb", "EXPLAIN FORMAT=JSON select", &columns(&["EXPLAIN"]), &rows(&[&[json]])).expect("plan");
-        let lines = plan.lines();
-        let ops: Vec<&str> = lines.iter().map(|line| line.node.op.as_str()).collect();
-        assert_eq!(ops, vec!["Query block #1", "filesort", "temporary table", "Nested loop", "ALL", "eq_ref"]);
-        assert_eq!(lines[3].node.node_kind(), NodeKind::Join, "nested_loop 保留为 JOIN 节点");
-        assert_eq!(lines[4].node.issues, vec![Issue::FullScan]);
-        assert_eq!(lines[5].node.detail, "key PRIMARY");
-        assert_eq!((lines[4].depth, lines[5].depth), (4, 4), "两张表是 JOIN 的左右输入");
-        assert_eq!(lines[4].node.title(), "o");
-    }
-
-    #[test]
-    fn sqlserver_showplan_all_rows() {
-        let cols = columns(&["StmtText", "StmtId", "NodeId", "Parent", "PhysicalOp", "LogicalOp", "Argument", "EstimateRows", "TotalSubtreeCost", "Warnings", "Type"]);
-        let data = vec![
-            vec![Some("SELECT * FROM orders WHERE total > 100".into()), Some("1".into()), Some("1".into()), Some("0".into()), None, None, None, Some("1800".into()), Some("0.42".into()), None, Some("SELECT".into())],
-            vec![Some("|--Clustered Index Scan".into()), Some("1".into()), Some("2".into()), Some("1".into()), Some("Clustered Index Scan".into()), Some("Clustered Index Scan".into()),
-                 Some("OBJECT:([shop].[dbo].[orders].[PK_orders] AS [o]), WHERE:([o].[total]>(100))".into()), Some("1800".into()), Some("0.42".into()), None, Some("PLAN_ROW".into())],
-        ];
-        let plan = parse("sqlserver", "SET SHOWPLAN_ALL ON", &cols, &data).expect("plan");
-        assert_eq!(plan.roots.len(), 1, "语句行不是计划节点");
-        let scan = &plan.roots[0];
-        assert_eq!(scan.op, "Clustered Index Scan");
-        assert_eq!(scan.object.as_deref(), Some("orders.PK_orders"));
-        assert_eq!(scan.cost, Some(0.42));
-        assert_eq!(scan.issues, vec![Issue::FullScan]);
-    }
-
-    /// 普通查询结果不是计划：不误认成计划视图。
-    #[test]
-    fn ordinary_results_are_not_plans() {
-        assert!(parse("postgres", "SELECT 1", &columns(&["?column?"]), &rows(&[&["1"]])).is_none());
-        assert!(parse("mysql", "SELECT 'x'", &columns(&["EXPLAIN"]), &rows(&[&["-> Table scan on t"]])).is_none());
-        assert!(parse("sqlite", "SELECT 1", &columns(&["a"]), &rows(&[&["1"]])).is_none());
-        assert!(parse("postgres", "EXPLAIN select", &columns(&["QUERY PLAN"]), &rows(&[&["{not json"]])).is_none());
-    }
-
-    #[test]
-    fn mysql8_json_plan_extracts_cost_info_without_spurious_child_nodes() {
-        let json = r#"{
-          "query_block": {
-            "select_id": 1,
-            "cost_info": { "query_cost": "125.50" },
-            "ordering_operation": {
-              "using_temporary_table": true,
-              "using_filesort": true,
-              "cost_info": { "sort_cost": "12.00" },
-              "nested_loop": [
-                {
-                  "table": {
-                    "table_name": "orders",
-                    "access_type": "range",
-                    "possible_keys": ["idx_created"],
-                    "key": "idx_created",
-                    "used_key_parts": ["created_at"],
-                    "rows_examined_per_scan": 400,
-                    "rows_produced_per_join": 200,
-                    "filtered": "50.00",
-                    "using_index": true,
-                    "attached_condition": "(orders.status = 'paid')",
-                    "cost_info": { "read_cost": "40.25", "eval_cost": "20.00", "prefix_cost": "60.25" },
-                    "used_columns": ["id", "customer_id", "status"]
-                  }
-                },
-                {
-                  "table": {
-                    "table_name": "customers",
-                    "access_type": "eq_ref",
-                    "key": "PRIMARY",
-                    "used_key_parts": ["id"],
-                    "rows_examined_per_scan": 1,
-                    "filtered": "100.00",
-                    "cost_info": { "read_cost": "50.00", "eval_cost": "15.25", "prefix_cost": "125.50" }
-                  }
-                }
-              ]
-            }
-          }
-        }"#;
-        let plan = parse("mysql", "EXPLAIN FORMAT=JSON SELECT * FROM orders JOIN customers", &columns(&["EXPLAIN"]), &rows(&[&[json]])).expect("plan");
-        let lines = plan.lines();
-        assert!(!lines.iter().any(|line| line.node.op == "cost_info"), "cost_info 不能作为子节点出现");
-        assert!(!lines.iter().any(|line| line.node.op == "used_columns"), "used_columns 不能作为子节点出现");
-        assert_eq!(plan.total_cost(), Some(125.50));
-        assert_eq!(lines[0].node.op, "Query block #1");
-        assert_eq!(lines[0].node.cost, Some(125.50));
-        assert!(lines[0].node.props.iter().any(|(k, v)| k == "cost_info.query_cost" && v == "125.50"));
-
-        assert_eq!(lines[1].node.op, "ordering operation");
-        assert_eq!(lines[1].node.cost, Some(12.0));
-        assert_eq!(lines[1].node.issues, vec![Issue::TempSort, Issue::TempTable]);
-
-        let join = lines[2].node;
-        assert_eq!(join.op, "Nested loop");
-        assert_eq!(join.cost, Some(125.50), "JOIN 的代价是右表的累计 prefix_cost");
-        let orders = lines[3].node;
-        assert_eq!(orders.object.as_deref(), Some("orders"));
-        assert_eq!(orders.access_type.as_deref(), Some("range"));
-        assert_eq!(orders.key_used.as_deref(), Some("idx_created"));
-        assert!(orders.covering_index);
-        assert_eq!(orders.rows, Some(400.0));
-        assert_eq!(orders.filtered, Some(50.0));
-        assert_eq!(orders.cost, Some(60.25));
-        assert_eq!(orders.title(), "orders");
-
-        let customers = lines[4].node;
-        assert_eq!(customers.object.as_deref(), Some("customers"));
-        assert_eq!(customers.access_type.as_deref(), Some("eq_ref"));
-        assert_eq!(customers.key_used.as_deref(), Some("PRIMARY"));
-        assert!(!customers.covering_index);
-        assert_eq!(customers.cost, Some(65.25), "表自身的代价是 read_cost + eval_cost");
-    }
-
-    #[test]
-    fn mysql8_explain_analyze_parses_actual_metrics_and_never_executed() {
-        let tree = "\
--> Nested loop inner join  (cost=2250.25 rows=5000) (actual time=0.120..18.450 rows=420 loops=1)
-    -> Table scan on o  (cost=500.25 rows=5000) (actual time=0.032..4.567 rows=5000 loops=1)
-    -> Covering index lookup on c using idx_cust (id=o.customer_id)  (cost=0.25 rows=1) (actual time=0.002..0.003 rows=1 loops=420)
-    -> Index lookup on d using idx_dead (id=o.id)  (cost=1.10 rows=2) (never executed)";
-        let plan = parse("mysql", "EXPLAIN ANALYZE SELECT * FROM o JOIN c", &columns(&["EXPLAIN"]), &rows(&[&[tree]])).expect("plan");
-        assert_eq!(plan.total_cost(), Some(2250.25));
-        assert_eq!(plan.total_actual_time_ms(), Some(18.45));
-        assert_eq!(plan.max_actual_time_ms(), Some(18.45));
-        assert_eq!(plan.result_actual_rows(), Some(420.0));
-
-        let lines = plan.lines();
-        assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].node.loops, Some(1));
-
-        let scan = lines[1].node;
-        assert_eq!(scan.access_type.as_deref(), Some("ALL"));
-        assert_eq!(scan.actual_time_ms, Some(4.567));
-        assert_eq!(scan.actual_rows, Some(5000.0));
-        assert_eq!(scan.loops, Some(1));
-        assert_eq!(scan.issues, vec![Issue::FullScan]);
-
-        let cov = lines[2].node;
-        assert_eq!(cov.access_type.as_deref(), Some("ref"));
-        assert_eq!(cov.key_used.as_deref(), Some("idx_cust"));
-        assert!(cov.covering_index);
-        assert_eq!(cov.actual_time_ms, Some(0.003));
-        assert_eq!(cov.actual_rows, Some(1.0));
-        assert_eq!(cov.loops, Some(420));
-
-        let dead = lines[3].node;
-        assert_eq!(dead.cost, Some(1.10));
-        assert_eq!(dead.rows, Some(2.0));
-        assert_eq!(dead.loops, Some(0));
-        assert_eq!(dead.actual_rows, Some(0.0));
-        assert_eq!(dead.actual_time_ms, Some(0.0));
-    }
-
-    #[test]
-    fn mariadb_analyze_json_parses_runtime_metrics() {
-        let json = r#"{
-          "query_block": {
-            "select_id": 1,
-            "r_loops": 1,
-            "r_total_time_ms": 9.82,
-            "nested_loop": [
-              {
-                "table": {
-                  "table_name": "orders",
-                  "access_type": "index",
-                  "key": "idx_status",
-                  "rows": 1200,
-                  "r_loops": 1,
-                  "r_rows": 980,
-                  "r_total_time_ms": 6.45,
-                  "filtered": 100,
-                  "r_filtered": 42.5,
-                  "using_index": true,
-                  "attached_condition": "orders.status = 'open'"
+            // 用了覆盖索引的扫描不报全表扫描；旧版 “SCAN TABLE t” 也认。
+            let covered = rows(&[&["3", "0", "0", "SCAN orders USING COVERING INDEX idx_orders_customer"], &["4", "0", "0", "SCAN TABLE legacy"]]);
+            let plan = parse("sqlite", "EXPLAIN QUERY PLAN x", &cols, &covered).unwrap();
+            assert!(plan.roots[0].issues.is_empty());
+            assert_eq!(plan.roots[1].object.as_deref(), Some("legacy"));
+            assert_eq!(plan.roots[1].issues, vec![Issue::FullScan]);
+        }
+        {
+            let cols = columns(&["StmtText", "StmtId", "NodeId", "Parent", "PhysicalOp", "LogicalOp", "Argument", "EstimateRows", "TotalSubtreeCost", "Warnings", "Type"]);
+            let data = vec![
+                vec![Some("SELECT * FROM orders WHERE total > 100".into()), Some("1".into()), Some("1".into()), Some("0".into()), None, None, None, Some("1800".into()), Some("0.42".into()), None, Some("SELECT".into())],
+                vec![Some("|--Clustered Index Scan".into()), Some("1".into()), Some("2".into()), Some("1".into()), Some("Clustered Index Scan".into()), Some("Clustered Index Scan".into()),
+                     Some("OBJECT:([shop].[dbo].[orders].[PK_orders] AS [o]), WHERE:([o].[total]>(100))".into()), Some("1800".into()), Some("0.42".into()), None, Some("PLAN_ROW".into())],
+            ];
+            let plan = parse("sqlserver", "SET SHOWPLAN_ALL ON", &cols, &data).expect("plan");
+            assert_eq!(plan.roots.len(), 1, "语句行不是计划节点");
+            let scan = &plan.roots[0];
+            assert_eq!(scan.op, "Clustered Index Scan");
+            assert_eq!(scan.object.as_deref(), Some("orders.PK_orders"));
+            assert_eq!(scan.cost, Some(0.42));
+            assert_eq!(scan.issues, vec![Issue::FullScan]);
+        }
+        {
+            let json = r#"{
+              "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "125.50" },
+                "ordering_operation": {
+                  "using_temporary_table": true,
+                  "using_filesort": true,
+                  "cost_info": { "sort_cost": "12.00" },
+                  "nested_loop": [
+                    {
+                      "table": {
+                        "table_name": "orders",
+                        "access_type": "range",
+                        "possible_keys": ["idx_created"],
+                        "key": "idx_created",
+                        "used_key_parts": ["created_at"],
+                        "rows_examined_per_scan": 400,
+                        "rows_produced_per_join": 200,
+                        "filtered": "50.00",
+                        "using_index": true,
+                        "attached_condition": "(orders.status = 'paid')",
+                        "cost_info": { "read_cost": "40.25", "eval_cost": "20.00", "prefix_cost": "60.25" },
+                        "used_columns": ["id", "customer_id", "status"]
+                      }
+                    },
+                    {
+                      "table": {
+                        "table_name": "customers",
+                        "access_type": "eq_ref",
+                        "key": "PRIMARY",
+                        "used_key_parts": ["id"],
+                        "rows_examined_per_scan": 1,
+                        "filtered": "100.00",
+                        "cost_info": { "read_cost": "50.00", "eval_cost": "15.25", "prefix_cost": "125.50" }
+                      }
+                    }
+                  ]
                 }
               }
-            ]
-          }
-        }"#;
-        let plan = parse("mariadb", "ANALYZE FORMAT=JSON SELECT * FROM orders", &columns(&["ANALYZE"]), &rows(&[&[json]])).expect("plan");
-        assert_eq!(plan.total_actual_time_ms(), Some(9.82));
-        let lines = plan.lines();
-        assert_eq!(lines.len(), 2);
-        let tbl = lines[1].node;
-        assert_eq!(tbl.object.as_deref(), Some("orders"));
-        assert_eq!(tbl.access_type.as_deref(), Some("index"));
-        assert_eq!(tbl.key_used.as_deref(), Some("idx_status"));
-        assert!(tbl.covering_index);
-        assert_eq!(tbl.rows, Some(1200.0));
-        assert_eq!(tbl.actual_rows, Some(980.0));
-        assert_eq!(tbl.loops, Some(1));
-        assert_eq!(tbl.actual_time_ms, Some(6.45));
-        assert_eq!(tbl.filtered, Some(42.5));
+            }"#;
+            let plan = parse("mysql", "EXPLAIN FORMAT=JSON SELECT * FROM orders JOIN customers", &columns(&["EXPLAIN"]), &rows(&[&[json]])).expect("plan");
+            let lines = plan.lines();
+            assert!(!lines.iter().any(|line| line.node.op == "cost_info"), "cost_info 不能作为子节点出现");
+            assert!(!lines.iter().any(|line| line.node.op == "used_columns"), "used_columns 不能作为子节点出现");
+            assert_eq!(plan.total_cost(), Some(125.50));
+            assert_eq!(lines[0].node.op, "Query block #1");
+            assert_eq!(lines[0].node.cost, Some(125.50));
+            assert!(lines[0].node.props.iter().any(|(k, v)| k == "cost_info.query_cost" && v == "125.50"));
+
+            assert_eq!(lines[1].node.op, "ordering operation");
+            assert_eq!(lines[1].node.cost, Some(12.0));
+            assert_eq!(lines[1].node.issues, vec![Issue::TempSort, Issue::TempTable]);
+
+            let join = lines[2].node;
+            assert_eq!(join.op, "Nested loop");
+            assert_eq!(join.cost, Some(125.50), "JOIN 的代价是右表的累计 prefix_cost");
+            let orders = lines[3].node;
+            assert_eq!(orders.object.as_deref(), Some("orders"));
+            assert_eq!(orders.access_type.as_deref(), Some("range"));
+            assert_eq!(orders.key_used.as_deref(), Some("idx_created"));
+            assert!(orders.covering_index);
+            assert_eq!(orders.rows, Some(400.0));
+            assert_eq!(orders.filtered, Some(50.0));
+            assert_eq!(orders.cost, Some(60.25));
+            assert_eq!(orders.title(), "orders");
+
+            let customers = lines[4].node;
+            assert_eq!(customers.object.as_deref(), Some("customers"));
+            assert_eq!(customers.access_type.as_deref(), Some("eq_ref"));
+            assert_eq!(customers.key_used.as_deref(), Some("PRIMARY"));
+            assert!(!customers.covering_index);
+            assert_eq!(customers.cost, Some(65.25), "表自身的代价是 read_cost + eval_cost");
+        }
     }
 
-    #[test]
-    fn mysql_traditional_multiblock_explain_builds_hierarchy() {
-        let cols = columns(&["id", "select_type", "table", "type", "possible_keys", "key", "rows", "filtered", "Extra"]);
-        let data = vec![
-            vec![Some("1".into()), Some("PRIMARY".into()), Some("<derived2>".into()), Some("ALL".into()), None, None, Some("100".into()), Some("100.00".into()), None],
-            vec![Some("1".into()), Some("PRIMARY".into()), Some("c".into()), Some("eq_ref".into()), Some("PRIMARY".into()), Some("PRIMARY".into()), Some("1".into()), Some("100.00".into()), Some("Using index".into())],
-            vec![Some("2".into()), Some("DERIVED".into()), Some("orders".into()), Some("range".into()), Some("idx_dt".into()), Some("idx_dt".into()), Some("100".into()), Some("25.00".into()), Some("Using index condition".into())],
-            vec![Some("3".into()), Some("SUBQUERY".into()), Some("vip".into()), Some("ref".into()), Some("idx_vip".into()), Some("idx_vip".into()), Some("10".into()), Some("50.00".into()), Some("Using index".into())],
-        ];
-        let plan = parse("mysql", "DESC SELECT * FROM (SELECT * FROM orders) d JOIN c", &cols, &data).expect("plan");
-        assert_eq!(plan.roots.len(), 1);
-        assert_eq!(plan.roots[0].op, "PRIMARY #1");
-        let lines = plan.lines();
-        // PRIMARY #1 -> Nested loop -> (<derived2> -> DERIVED #2 -> orders; c); SUBQUERY #3 -> vip
-        assert_eq!(lines[1].node.op, "Nested loop");
-        assert_eq!(lines[2].node.object.as_deref(), Some("<derived2>"));
-        assert_eq!(lines[3].node.op, "DERIVED #2");
-        assert_eq!(lines[3].node.node_kind(), NodeKind::Subquery);
-        assert_eq!(lines[3].depth, 3);
-        assert_eq!(lines[4].node.object.as_deref(), Some("orders"));
-        assert_eq!(lines[4].node.filtered, Some(25.0));
-        assert!(!lines[4].node.covering_index, "Using index condition 不是覆盖索引");
-        let c_node = lines.iter().find(|l| l.node.object.as_deref() == Some("c")).unwrap().node;
-        assert!(c_node.covering_index, "Using index 是覆盖索引");
-        assert_eq!(c_node.key_used.as_deref(), Some("PRIMARY"));
-        assert_eq!(c_node.access_type.as_deref(), Some("eq_ref"));
-        assert!(lines.iter().any(|l| l.node.op == "SUBQUERY #3" && l.depth == 1));
-    }
 }

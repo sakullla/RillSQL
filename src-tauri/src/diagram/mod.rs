@@ -4,7 +4,7 @@ pub(crate) mod model;
 pub(crate) mod read;
 
 pub use commands::diagram_read;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub use model::DiagramColumn;
 pub use model::{Diagram, DiagramEdge, DiagramTable};
 pub(crate) use read::read_diagram;

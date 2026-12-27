@@ -4,7 +4,7 @@
 
 pub mod commands;
 #[allow(clippy::module_inception)]
-pub(crate) mod migrate;
+pub mod migrate;
 
 pub fn module_id() -> &'static str {
     let _linked = (

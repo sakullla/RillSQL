@@ -43,6 +43,13 @@ enum ExchangeStamp {
 /// 等新开的表标签建好网格再读：标签、引用键的列与值、来处。
 type PendingReference = (String, Vec<(String, String)>, crate::app::views::grid::JumpOrigin);
 
+pub(super) struct HistoryEditor {
+    pub section: crate::app::views::history::HistorySection,
+    pub id: String,
+    pub sql: String,
+    pub editor: Entity<gpui_kit::component::input::EditorState>,
+}
+
 pub struct Workbench {
     pub model: WorkbenchModel,
     /// 两侧各一套视图宿主；没有分屏时只用一套。取当前侧的用 `query()` 等方法。
@@ -187,7 +194,7 @@ pub struct Workbench {
     pub(super) palette_virtual_scroll: gpui_kit::UniformListScrollHandle,
     pub(super) palette_scroll_seen: Option<(usize, String, super::model::PaletteScope)>,
     /// 历史/保存查询列表滚动：方向键移动时跟随选中卡片。
-    pub(super) history_scroll: gpui_kit::ScrollHandle,
+    pub(super) history_scroll: gpui_kit::UniformListScrollHandle,
     /// 连接启动台“全部连接”列表滚动：方向键移动时跟随选中行。
     pub(super) launcher_scroll: gpui_kit::ScrollHandle,
     pub(super) danger_focused_epoch: Option<u64>,
@@ -197,7 +204,7 @@ pub struct Workbench {
     pub(super) restore_pending: bool,
     pub(super) seen_page: AppPage,
     /// 历史预览的只读 SQL 编辑器，按条目 id 与原文重建。
-    pub(super) history_editor: Option<(String, Entity<gpui_kit::component::input::EditorState>)>,
+    pub(super) history_editor: Option<HistoryEditor>,
     /// 设置页片段表单的多行 SQL 正文编辑器（R4）：实体与订阅常驻外壳，输入时把正文逐字写回模型。
     pub(super) snippet_body_editor: Option<(Entity<gpui_kit::component::input::EditorState>, gpui_kit::Subscription)>,
     /// 上次把模型里的片段正文推给编辑器时的值；只有模型自己变了才回推，免得冲掉刚打的字。
@@ -292,6 +299,9 @@ impl Workbench {
     }
 
     fn build(window: &mut Window, cx: &mut Context<Self>, services: Arc<AppServices>, boot: bool) -> Self {
+        if let Some(directory) = services.state.path().parent() {
+            crate::state::keybindings::install_global(directory);
+        }
         let metadata_gate = Arc::clone(&services.metadata_gate);
         // 单元格右键：表格组件截住了右键，外层的 table-host / editor-host 收不到；
         // 网格把指针位置交过来，这里弹出同一个网格菜单（表数据页与查询结果共用）。
@@ -480,7 +490,7 @@ impl Workbench {
             palette_scroll: gpui_kit::ScrollHandle::new(),
             palette_virtual_scroll: gpui_kit::UniformListScrollHandle::new(),
             palette_scroll_seen: None,
-            history_scroll: gpui_kit::ScrollHandle::new(),
+            history_scroll: gpui_kit::UniformListScrollHandle::new(),
             launcher_scroll: gpui_kit::ScrollHandle::new(),
             danger_focused_epoch: None,
             password_focused_epoch: None,
@@ -3965,12 +3975,6 @@ impl Workbench {
             // 通道被丢弃说明这次写入已经作废：保持原状态，不假装成功。
             Err(_) => {}
         }
-    }
-
-    /// 当前写盘代次：设置页的用例要把"最新"和"被接管"两种结果分开验。
-    #[cfg(test)]
-    pub(super) fn publish_generation(&self) -> u64 {
-        self.revision.load(Ordering::SeqCst)
     }
 
     fn prompt_dir(&self) -> std::path::PathBuf {

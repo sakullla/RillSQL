@@ -233,18 +233,3 @@ fn decision_error(decision: crate::connections::hostkey::HostKeyDecision) -> Tun
         }
     }
 }
-
-#[cfg(test)]
-mod tls_hint_tests {
-    use super::*;
-
-    #[test]
-    fn an_untrusted_certificate_says_how_to_get_through() {
-        let stage = db_stage(TlsMode::Verify, "Input/output error: invalid peer certificate: UnknownIssuer".into());
-        let StageError::Fail { hint, .. } = stage else { panic!("证书失败应当是失败阶段") };
-        assert!(hint.contains("CA 文件") && hint.contains("不核对证书"), "{hint}");
-        let other = db_stage(TlsMode::Verify, "TLS handshake eof".into());
-        let StageError::Fail { hint, .. } = other else { panic!() };
-        assert!(!hint.contains("CA 文件"), "其他 TLS 失败保持原说明：{hint}");
-    }
-}

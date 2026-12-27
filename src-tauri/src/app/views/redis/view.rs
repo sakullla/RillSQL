@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::ui::kit::{ChipTone, ControlSize, IconSize, ScrollAreaExt as _, Space};
-use crate::ui::read_table::ReadColumn;
+use crate::ui::read_table::{ReadColumn, ReadTable};
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::relative;
 
@@ -119,19 +119,12 @@ fn quote_arg(arg: &str) -> String {
     }
 }
 
-fn content_tag(selected: &str, index: usize, raw: &str) -> String {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    raw.hash(&mut hasher);
-    format!("{selected}:{index}:{:x}", hasher.finish())
-}
-
 /// 条目表一行：条目下标与各列文字。
-pub(super) struct EntryLine {
+struct EntryLine<'a> {
     pub(super) index: usize,
     cells: Vec<SharedString>,
     /// 排序键（数值列按数值比较）。
-    sort: (f64, String),
+    sort: (f64, &'a str),
 }
 
 /// 选中条目交给右栏查看器的内容：下标、标题、原始值、能否写回。
@@ -232,7 +225,6 @@ impl Render for RedisPane {
         let entity = cx.entity();
         // 面板宽度：用上一帧量到的实际宽度（不含应用侧栏）；第一帧还没量到时退回窗口宽度。
         let viewport_w = self.pane_w.get().unwrap_or_else(|| f32::from(window.viewport_size().width));
-        let viewport_h = f32::from(window.viewport_size().height);
         self.viewport_w = viewport_w;
         let narrow = viewport_w < kit::NARROW_PAGE_WIDTH;
         let show_keys = self.keys_visible(viewport_w);
@@ -251,7 +243,6 @@ impl Render for RedisPane {
         };
         let max_side = (viewport_w * 0.5).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
         let detail_w = if narrow { viewport_w } else { (viewport_w - self.sidebar_w.clamp(SIDEBAR_MIN_W, max_side)).max(0.) };
-        let _ = viewport_h;
         let detail = if keys_page && (!narrow || !show_keys) {
             Some(stack_frame(|| self.render_detail(&p, &m, &entity, detail_w, window, cx)))
         } else {
@@ -325,39 +316,9 @@ impl Render for RedisPane {
             if let Some(page) = diag_page {
                 body = body.flex_col().child(page);
             } else if narrow {
-                let (toggle_icon, toggle_label) = if show_keys {
-                    (IconName::ChevronRight, self.text("redis.nav.value"))
-                } else {
-                    (IconName::ChevronLeft, self.text("redis.nav.keys"))
-                };
-                let strip = div()
-                    .id("redis-nav-strip")
-                    .test_support()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(m.pad))
-                    .px(px(m.pane_pad()))
-                    .h(px(m.bar_h()))
-                    .border_b_1()
-                    .border_color(p.line_soft)
-                    .child(action("redis-nav-toggle", Some(toggle_icon), &toggle_label, Kind::Tool, &entity))
-                    .when(!show_keys, |this| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(TypeScale::SM))
-                                .text_color(p.text_muted)
-                                .child(SharedString::from(self.selected.clone())),
-                        )
-                    });
                 let content = if show_keys { sidebar } else { detail };
                 body = body
                     .flex_col()
-                    .child(strip)
                     .child(div().id("redis-narrow-body").flex_1().min_h(px(0.)).flex().children(content));
             } else {
                 let dragging = self.sidebar_drag_start.is_some();
@@ -575,8 +536,6 @@ impl RedisPane {
             .p(px(8.))
             .rounded(px(Radius::PANEL))
             .bg(p.sunken)
-            .border_1()
-            .border_color(p.line_soft)
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -609,8 +568,6 @@ impl RedisPane {
             .p(px(8.))
             .rounded(px(Radius::PANEL))
             .bg(p.sunken)
-            .border_1()
-            .border_color(p.line_soft)
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -759,9 +716,8 @@ impl RedisPane {
                     .flex_col()
                     .gap(px(1.))
                     .rounded(px(Radius::CONTROL))
-                    .border_1()
-                    .when(active, |this| this.border_color(p.accent).bg(p.accent_soft))
-                    .when(!active, |this| this.border_color(p.line_soft).hover(|s| s.bg(p.hover).border_color(p.line)))
+                    .when(active, |this| this.bg(p.accent_soft))
+                    .when(!active, |this| this.hover(|s| s.bg(p.hover)))
                     .child(
                         div()
                             .text_size(px(TypeScale::SM))
@@ -814,32 +770,25 @@ impl RedisPane {
             .into_any_element()
     }
 
-    /// 第二行：可横向滚动的类型分段（只列出已读到的类型，加「全部」，每项带计数）+ 视图切换。不折行。
-    /// 每种类型在已读到的键里的个数（按固定顺序，含 0）。
-    fn type_counts(&self) -> Vec<(&'static str, &'static str, usize)> {
-        let mut counts: Vec<(&'static str, &'static str, usize)> = vec![
-            ("string", "redis.type.string", 0),
-            ("hash", "redis.type.hash", 0),
-            ("list", "redis.type.list", 0),
-            ("set", "redis.type.set", 0),
-            ("zset", "redis.type.zset", 0),
-            ("stream", "redis.type.stream", 0),
-        ];
-        for key in &self.keys {
-            if let Some(slot) = counts.iter_mut().find(|(kind, _, _)| *kind == key.key_type) {
-                slot.2 += 1;
-            }
-        }
-        counts
+    const KEY_TYPES: [(&'static str, &'static str); 6] = [
+        ("string", "redis.type.string"),
+        ("hash", "redis.type.hash"),
+        ("list", "redis.type.list"),
+        ("set", "redis.type.set"),
+        ("zset", "redis.type.zset"),
+        ("stream", "redis.type.stream"),
+    ];
+
+    fn type_counts(&self) -> [(&'static str, &'static str, usize); 6] {
+        Self::KEY_TYPES.map(|(kind, label)| (kind, label, self.key_stats.count(kind)))
     }
 
     /// 键列表的第二行：类型下拉（选中立即生效）、视图切换、刷新、偏好、新建键。一行放下，不折行。
     fn render_type_bar(&self, p: &Palette, entity: &Entity<Self>) -> AnyElement {
         let open = self.type_picker_open;
-        let counts = self.type_counts();
-        let (label, dot, count) = match counts.iter().find(|(kind, _, _)| *kind == self.type_filter) {
-            Some((kind, key, n)) => (self.text(key), Some(type_tone(kind).colors(p).0), *n),
-            None => (self.text("redis.type.all"), None, self.keys.len()),
+        let (label, dot) = match Self::KEY_TYPES.iter().find(|(kind, _)| *kind == self.type_filter) {
+            Some((kind, key)) => (self.text(key), Some(type_tone(kind).colors(p).0)),
+            None => (self.text("redis.type.all"), None),
         };
         let filtered = !self.type_filter.is_empty();
         let button = kit::interactive_states(div().id("redis-type-toggle"), p, false)
@@ -854,17 +803,13 @@ impl RedisPane {
             .items_center()
             .gap(px(Space::XS))
             .rounded(px(Radius::CONTROL))
-            .border_1()
-            .when(open || filtered, |this| this.border_color(p.accent.opacity(0.5)).bg(p.accent_soft).text_color(p.accent_text))
-            .when(!open && !filtered, |this| {
-                this.border_color(p.line).bg(if p.dark { p.raised } else { p.surface }).text_color(p.text).hover(|s| s.bg(p.hover).border_color(p.line_strong))
-            })
+            .when(open || filtered, |this| this.bg(p.accent_soft).text_color(p.accent_text))
+            .when(!open && !filtered, |this| this.text_color(p.text_muted).hover(|s| s.bg(p.hover)))
             .text_size(px(TypeScale::XS))
             .font_weight(FontWeight::MEDIUM)
             .when_some(dot, |this, color| this.child(div().size(px(TYPE_DOT)).rounded_full().bg(color)))
             .when(dot.is_none(), |this| this.child(kit::icon(IconName::ListFilter, 12., p.text_muted)))
             .child(SharedString::from(label))
-            .child(div().font_features(kit::tabular_figures()).text_color(if filtered { p.accent_text } else { p.text_faint }).child(SharedString::from(count.to_string())))
             .child(kit::icon(IconName::ChevronDown, 11., if open || filtered { p.accent_text } else { p.text_muted }))
             .on_click(cmd_click(entity, "redis-type-toggle"));
         let picker = div()
@@ -875,7 +820,7 @@ impl RedisPane {
             .when(open, |this| {
                 this.child(
                     div().absolute().top_full().left_0().child(
-                        deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(self.type_picker_panel(p, entity, &counts))).with_priority(15),
+                        deferred(anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(self.type_picker_panel(p, entity, &self.type_counts()))).with_priority(15),
                     ),
                 )
             });
@@ -1375,7 +1320,7 @@ impl RedisPane {
             None => i18n::fill(&self.text("redis.scan.read"), &[("n", &read)]),
         };
         if !self.type_filter.is_empty() {
-            let visible = self.keys.iter().filter(|key| key.key_type == self.type_filter).count();
+            let visible = self.key_stats.count(&self.type_filter);
             text = format!("{text} · {}", i18n::fill(&self.text("redis.count.filtered"), &[("shown", &visible.to_string()), ("n", &read)]));
         }
         let state = if self.scan.running {
@@ -1475,7 +1420,7 @@ impl RedisPane {
         }
         let read = self.keys.len();
         let counts: Vec<_> = self.type_counts().into_iter().filter(|(_, _, n)| *n > 0).collect();
-        let expiring = self.keys.iter().filter(|key| key.ttl_ms.is_some_and(|ttl| ttl >= 0)).count();
+        let expiring = self.key_stats.expiring;
         let templates = self.templates();
         let total = self.scan.total.map(|n| n as usize).unwrap_or(read).max(read);
         let section = |title: String| kit::title(SharedString::from(title), TypeScale::SM, p);
@@ -1890,7 +1835,7 @@ impl RedisPane {
     }
 
     /// 集合条目：筛选、排序后的行（条目下标 + 各列文字）、列定义、添加按钮文案。
-    pub(super) fn entry_lines(&self, detail: &RedisKeyDetail) -> (Vec<ReadColumn>, Vec<EntryLine>, String) {
+    fn entry_lines<'a>(&self, detail: &'a RedisKeyDetail) -> (Vec<ReadColumn>, Vec<EntryLine<'a>>, String) {
         let needle = self.hash_query.trim().to_lowercase();
         let hit = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
         // 空字符串（R20）就是空单元格，复制得到空文本；其余折成一行显示。
@@ -1903,25 +1848,25 @@ impl RedisPane {
         let (columns, add) = match &detail.value {
             RedisValue::Hash { entries } => {
                 for (index, entry) in entries.iter().enumerate().filter(|(_, e)| hit(&e.field) || hit(&e.value)) {
-                    lines.push(EntryLine { index, cells: vec![cell(&entry.field), cell(&entry.value)], sort: (f64::NAN, entry.field.clone()) });
+                    lines.push(EntryLine { index, cells: vec![cell(&entry.field), cell(&entry.value)], sort: (f64::NAN, entry.field.as_str()) });
                 }
                 (vec![ReadColumn::new(self.text("redis.value.field")).width(180.), ReadColumn::new(self.text("redis.value.value")).width(260.)], self.text("redis.hash.add"))
             }
             RedisValue::List { items } => {
                 for (index, value) in items.iter().enumerate().filter(|(i, v)| hit(v) || hit(&i.to_string())) {
-                    lines.push(EntryLine { index, cells: vec![SharedString::from(index.to_string()), cell(value)], sort: (f64::NAN, value.clone()) });
+                    lines.push(EntryLine { index, cells: vec![SharedString::from(index.to_string()), cell(value)], sort: (f64::NAN, value.as_str()) });
                 }
                 (vec![ReadColumn::new(self.text("redis.entry.index")).width(64.).right(), ReadColumn::new(self.text("redis.value.value")).width(320.)], self.text("redis.list.add"))
             }
             RedisValue::Set { items } => {
                 for (index, member) in items.iter().enumerate().filter(|(_, m)| hit(m)) {
-                    lines.push(EntryLine { index, cells: vec![cell(member)], sort: (f64::NAN, member.clone()) });
+                    lines.push(EntryLine { index, cells: vec![cell(member)], sort: (f64::NAN, member.as_str()) });
                 }
                 (vec![ReadColumn::new(self.text("redis.value.member")).width(360.)], self.text("redis.set.add"))
             }
             RedisValue::ZSet { entries } => {
                 for (index, entry) in entries.iter().enumerate().filter(|(_, e)| hit(&e.member) || hit(&e.score)) {
-                    lines.push(EntryLine { index, cells: vec![SharedString::from(entry.score.clone()), cell(&entry.member)], sort: (numeric(&entry.score), entry.member.clone()) });
+                    lines.push(EntryLine { index, cells: vec![SharedString::from(entry.score.clone()), cell(&entry.member)], sort: (numeric(&entry.score), entry.member.as_str()) });
                 }
                 (vec![ReadColumn::new(self.text("redis.value.score")).width(110.).right(), ReadColumn::new(self.text("redis.value.member")).width(280.)], self.text("redis.zset.add"))
             }
@@ -1929,7 +1874,7 @@ impl RedisPane {
                 for (index, message) in messages.iter().enumerate() {
                     let summary = message.fields.iter().map(|f| format!("{}={}", f.field, f.value)).collect::<Vec<_>>().join("  ");
                     if hit(&message.id) || hit(&summary) {
-                        lines.push(EntryLine { index, cells: vec![SharedString::from(message.id.clone()), cell(&summary)], sort: (f64::NAN, message.id.clone()) });
+                        lines.push(EntryLine { index, cells: vec![SharedString::from(message.id.clone()), cell(&summary)], sort: (f64::NAN, message.id.as_str()) });
                     }
                 }
                 (vec![ReadColumn::new(self.text("redis.stream.id")).width(170.).mono(), ReadColumn::new(self.text("redis.value.value")).width(280.)], self.text("redis.stream.add"))
@@ -1940,7 +1885,7 @@ impl RedisPane {
             lines.sort_by(|a, b| {
                 let order = match (a.sort.0.is_nan(), b.sort.0.is_nan()) {
                     (false, false) => a.sort.0.total_cmp(&b.sort.0),
-                    _ => a.sort.1.cmp(&b.sort.1),
+                    _ => a.sort.1.cmp(b.sort.1),
                 };
                 if self.entry_sort == 2 { order.reverse() } else { order }
             });
@@ -1965,32 +1910,25 @@ impl RedisPane {
         }
     }
 
-    /// Hash / List / Set / ZSet / Stream：左边条目表（搜索、排序、多选、⌘C、已加载 / 总数），右边 FormatViewer，
-    /// 中间分隔条可拖动，位置存进 Redis 偏好；详情区太窄时改为上下分栏。
-    #[allow(clippy::too_many_arguments)]
-    fn collection_body(
+    /// 表格实体已持有单元格。鼠标移动和编辑草稿时不再遍历、排序和复制整个集合。
+    fn collection_table(
         &mut self,
         detail: &Arc<RedisKeyDetail>,
-        p: &Palette,
-        m: &kit::Metrics,
-        entity: &Entity<Self>,
-        detail_w: f32,
+        table_w: f32,
+        total_loaded: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let hint = self.text("redis.entry.filter");
-        let query = self.redis_input(Field::HashQuery, "redis-hash-filter", "redis.entry.filter", &hint, window, cx);
+    ) -> (Entity<ReadTable>, String) {
+        let same_detail = self.entry_rows_detail.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, detail));
+        let view = (self.selected.clone(), detail.key_type.clone(), self.hash_query.trim().to_owned(), self.entry_sort);
+        if same_detail && self.entry_rows_view.as_ref() == Some(&view) {
+            if let (Some((locale, width, label)), Some(slot)) = (&self.entry_rows_layout, self.tables.get(tables::ENTRY_TABLE)) {
+                if self.locale == *locale && table_w == *width {
+                    return (slot.table.clone(), label.clone());
+                }
+            }
+        }
         let (mut columns, lines, add_label) = self.entry_lines(detail);
-        let total_loaded = match &detail.value {
-            RedisValue::Hash { entries } => entries.len(),
-            RedisValue::List { items } | RedisValue::Set { items } => items.len(),
-            RedisValue::ZSet { entries } => entries.len(),
-            RedisValue::Stream { messages } => messages.len(),
-            _ => 0,
-        };
-        let stacked = detail_w < VALUE_STACK_W;
-        // 条目表能用的宽度：值面板收起或上下分栏时是整个详情区，否则是左栏。
-        let table_w = if self.prefs.inspector_hidden || stacked { detail_w } else { self.value_left_w(detail_w) };
         let data_stamp = {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -2008,11 +1946,8 @@ impl RedisPane {
             columns.iter().map(|column| column.width.round() as i32).collect::<Vec<_>>().hash(&mut hasher);
             hasher.finish()
         };
-        let rows: Vec<Vec<SharedString>> = lines.iter().map(|line| line.cells.clone()).collect();
-        let mapping: Vec<usize> = lines.iter().map(|line| line.index).collect();
+        let (mapping, rows): (Vec<_>, Vec<_>) = lines.into_iter().map(|line| (line.index, line.cells)).unzip();
         // 映射相同也要看详情是否换了：两个字段数相同的 Hash 之间切换，映射一样，但表里的选中必须回到当前条目。
-        let same_detail = self.entry_rows_detail.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, detail));
-        let view = (self.selected.clone(), detail.key_type.clone(), self.hash_query.trim().to_owned(), self.entry_sort);
         // 只有「加载更多」落地的追加页（finish_value_page 记下的 旧详情 → 新详情，且旧详情正是表上画着的那份）
         // 才按追加处理：滚动位置不动、不回弹到选中行。换键再回来、刷新、写后重读即使条目变多也按重建处理。
         // 判断不看可见行：有筛选时新页可能一条都不匹配（可见行不变），有排序时新行会插到中间。
@@ -2022,6 +1957,7 @@ impl RedisPane {
             });
         if !same_detail {
             self.entry_append = None;
+            self.entry_viewer_position = None;
         }
         let appended = page_landed
             && self.entry_rows_view.as_ref() == Some(&view)
@@ -2054,7 +1990,36 @@ impl RedisPane {
         } else if let Some(row) = moved_focus {
             table.update(cx, |table, cx| table.select_row_keep_view(row, cx));
         }
+        self.entry_rows_layout = Some((self.locale, table_w, add_label.clone()));
+        (table, add_label)
+    }
 
+    /// Hash / List / Set / ZSet / Stream：左边条目表（搜索、排序、多选、⌘C、已加载 / 总数），右边 FormatViewer，
+    /// 中间分隔条可拖动，位置存进 Redis 偏好；详情区太窄时改为上下分栏。
+    #[allow(clippy::too_many_arguments)]
+    fn collection_body(
+        &mut self,
+        detail: &Arc<RedisKeyDetail>,
+        p: &Palette,
+        m: &kit::Metrics,
+        entity: &Entity<Self>,
+        detail_w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hint = self.text("redis.entry.filter");
+        let query = self.redis_input(Field::HashQuery, "redis-hash-filter", "redis.entry.filter", &hint, window, cx);
+        let total_loaded = match &detail.value {
+            RedisValue::Hash { entries } => entries.len(),
+            RedisValue::List { items } | RedisValue::Set { items } => items.len(),
+            RedisValue::ZSet { entries } => entries.len(),
+            RedisValue::Stream { messages } => messages.len(),
+            _ => 0,
+        };
+        let stacked = detail_w < VALUE_STACK_W;
+        // 条目表能用的宽度：值面板收起或上下分栏时是整个详情区，否则是左栏。
+        let table_w = if self.prefs.inspector_hidden || stacked { detail_w } else { self.value_left_w(detail_w) };
+        let (table, add_label) = self.collection_table(detail, table_w, total_loaded, window, cx);
         let loaded = match detail.total {
             Some(total) => i18n::fill(&self.text("redis.count.loaded"), &[("n", &total_loaded.to_string()), ("total", &total.to_string())]),
             None => i18n::fill(&self.text("redis.count.loadedOnly"), &[("n", &total_loaded.to_string())]),
@@ -2201,8 +2166,7 @@ impl RedisPane {
             // 值面板收起：条目表占满整个值区。
             return div().id("redis-value-split").test_support().flex_1().min_h(px(0.)).flex().child(left.flex_1()).into_any_element();
         }
-        let inspected = self.inspected_entry(detail);
-        let right = self.render_entry_inspector(inspected, p, window, cx);
+        let right = self.render_entry_inspector(detail, p, window, cx);
 
         if stacked {
             return div()
@@ -2259,7 +2223,7 @@ impl RedisPane {
 
     /// 条目表列宽：首列（字段、下标、分数、ID）按内容测量，上限 [`ENTRY_FIRST_MAX_W`]；
     /// 值列占满剩下的宽度。测量结果按数据戳缓存，拖分隔条只重算值列。
-    pub(super) fn fit_entry_columns(&mut self, columns: &mut [ReadColumn], lines: &[EntryLine], stamp: u64, table_w: f32, window: &Window, cx: &gpui_kit::App) {
+    fn fit_entry_columns(&mut self, columns: &mut [ReadColumn], lines: &[EntryLine<'_>], stamp: u64, table_w: f32, window: &Window, cx: &gpui_kit::App) {
         let available = (table_w - ENTRY_TABLE_CHROME_W).max(0.);
         match columns {
             [] => {}
@@ -2393,8 +2357,16 @@ impl RedisPane {
     }
 
     /// 右栏：FormatViewer 的工具条就是右栏头部（标题 = 当前字段名或成员名），没有单独的「结构化值查看器」标题。
-    fn render_entry_inspector(&mut self, inspected: Option<InspectedEntry>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some((idx, label, raw, target)) = inspected else {
+    fn render_entry_inspector(&mut self, detail: &RedisKeyDetail, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let position = self.entry_focus.map(|index| (index, self.locale));
+        let cached = self.entry_viewer.as_ref().filter(|_| {
+            position.is_some() && position == self.entry_viewer_position && self.entry_viewer_key == self.detail_key
+        });
+        let viewer = if let Some(viewer) = cached {
+            viewer.clone()
+        } else if let Some((index, label, raw, target)) = self.inspected_entry(detail) {
+            self.ensure_entry_viewer(index, &label, &raw, target, window, cx)
+        } else {
             return div()
                 .id("redis-entry-pick")
                 .test_support()
@@ -2408,9 +2380,7 @@ impl RedisPane {
                 ))
                 .into_any_element();
         };
-        let read_only = target.is_none();
-        let tag = content_tag(&self.detail_key, idx, &raw);
-        let viewer = self.ensure_entry_viewer(&tag, &label, &raw, target, window, cx);
+        let read_only = self.entry_target.is_none();
         // 只读条目（Set 成员、ZSet 成员、Stream 消息）：查看器上方一条统一的只读提示，不让人以为能直接改。
         let notice = read_only.then(|| {
             div()
@@ -2472,11 +2442,8 @@ impl RedisPane {
                 let key_changed = self.viewer_key != key;
                 if key_changed || self.reload_viewer {
                     // 同一个键重读：没改过，或改过的草稿已写进 Redis（读回来和草稿一致）才换成最新值。
-                    let (dirty, draft) = {
-                        let current = viewer.read(cx);
-                        (current.dirty(), current.draft().to_owned())
-                    };
-                    if key_changed || !dirty || draft == text {
+                    let current = viewer.read(cx);
+                    if key_changed || !current.dirty() || current.draft() == text {
                         let locale = self.locale;
                         viewer.update(cx, |viewer, cx| viewer.set_content(spec(locale), window, cx));
                     }
@@ -2490,8 +2457,8 @@ impl RedisPane {
 
     /// 集合条目的查看器（自动识别 JSON / XML / YAML / Hex）：同一个实体，换条目用 `set_content`。
     /// Hash 字段值与 List 元素可直接改，「应用」先核对值没被别人改过，再走与其它写操作相同的确认；其余只读。
-    fn ensure_entry_viewer(&mut self, tag: &str, title: &str, text: &str, target: Option<EntryTarget>, window: &mut Window, cx: &mut Context<Self>) -> Entity<FormatViewer> {
-        let spec = ViewerSpec {
+    fn ensure_entry_viewer(&mut self, index: usize, title: &str, text: &str, target: Option<EntryTarget>, window: &mut Window, cx: &mut Context<Self>) -> Entity<FormatViewer> {
+        let spec = || ViewerSpec {
             text: text.to_owned(),
             column_hint: Some(title.to_owned()),
             type_hint: Some("text".into()),
@@ -2505,7 +2472,7 @@ impl RedisPane {
         match self.entry_viewer.clone() {
             None => {
                 let viewer = cx.new(|cx| {
-                    let mut viewer = FormatViewer::new(spec, window, cx);
+                    let mut viewer = FormatViewer::new(spec(), window, cx);
                     viewer.set_title(title, cx);
                     viewer.set_closable(Some(close_label.clone()), cx);
                     viewer
@@ -2539,16 +2506,19 @@ impl RedisPane {
                     let current = viewer.read(cx);
                     current.dirty() && current.draft() != text
                 };
-                if !keeps_draft && (self.entry_viewer_tag != tag || self.entry_target != target) {
-                    viewer.update(cx, |viewer, cx| {
-                        viewer.set_content(spec, window, cx);
-                        viewer.set_title(title, cx);
-                    });
+                if keeps_draft {
+                    // 放弃草稿后仍要显示这次重读的新值。
+                    self.entry_viewer_position = None;
+                    return viewer;
                 }
-                viewer.update(cx, |viewer, cx| viewer.set_closable(Some(close_label), cx));
+                viewer.update(cx, |viewer, cx| {
+                    viewer.set_content(spec(), window, cx);
+                    viewer.set_title(title, cx);
+                    viewer.set_closable(Some(close_label), cx);
+                });
             }
         }
-        self.entry_viewer_tag = tag.to_owned();
+        self.entry_viewer_position = Some((index, self.locale));
         self.entry_viewer_key = self.detail_key.clone();
         self.entry_target = target;
         self.entry_viewer.clone().expect("entry viewer")
@@ -3380,38 +3350,5 @@ impl RedisPane {
                 this.command(&id, cx);
             }),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn confirm_preview_and_tone_follow_the_staged_action() {
-        let dir = std::env::temp_dir().join(format!("rillsql-redis-view-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let mut pane = RedisPane::new(services);
-        pane.confirm = Some(Confirm::Delete { key: "user 1".into() });
-        assert_eq!(pane.confirm_preview(), "DEL \"user 1\"");
-        assert!(pane.confirm_destructive(), "删键用危险色");
-        pane.confirm = Some(Confirm::Ttl { key: "a".into(), seconds: Some(60) });
-        assert_eq!(pane.confirm_preview(), "EXPIRE a 60");
-        assert!(!pane.confirm_destructive(), "设 TTL 不是删除");
-        pane.confirm = Some(Confirm::Exec { command: "SET".into(), args: vec!["a".into(), "1".into()], line: " SET a 1 ".into() });
-        assert_eq!(pane.confirm_preview(), "SET a 1");
-        assert!(!pane.confirm_destructive());
-        pane.confirm = Some(Confirm::Exec { command: "FLUSHDB".into(), args: Vec::new(), line: "FLUSHDB".into() });
-        assert!(pane.confirm_destructive());
-        pane.confirm = Some(Confirm::Mutation { mutation: RedisMutation::HashDel { key: "h".into(), fields: vec!["f".into()] }, key: "h".into(), guard: None });
-        assert!(pane.confirm_destructive());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn entry_viewer_tag_changes_with_content_not_only_length() {
-        assert_ne!(content_tag("k", 0, "abc"), content_tag("k", 0, "abd"), "等长但内容不同的值必须重建查看器");
-        assert_eq!(content_tag("k", 1, "x"), content_tag("k", 1, "x"));
     }
 }

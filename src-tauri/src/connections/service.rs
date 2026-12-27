@@ -232,7 +232,7 @@ impl SessionHealth {
         self.probing.store(false, Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rewind_idle(&self, elapsed: Duration) {
         let mut last_ok = self.last_ok.lock().expect("last_ok");
         *last_ok = last_ok.checked_sub(elapsed).unwrap_or(*last_ok);
@@ -262,7 +262,7 @@ impl Drop for EphemeralRead {
 pub struct Service {
     path: PathBuf,
     secrets: Arc<dyn SecretStore>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     logs: Mutex<Vec<String>>,
     cell: tokio::sync::OnceCell<Store>,
     sessions: Mutex<HashMap<String, LiveEntry>>,
@@ -292,7 +292,7 @@ impl Service {
         Self {
             path,
             secrets,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             logs: Mutex::new(Vec::new()),
             cell: tokio::sync::OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
@@ -315,18 +315,18 @@ impl Service {
         &self.path
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn logs(&self) -> Vec<String> {
         self.logs.lock().expect("logs").clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_connected(&self, id: &str) -> bool {
         self.sessions.lock().expect("sessions").contains_key(id)
     }
 
     /// 测试访问器：直接拿到会话健康句柄，模拟空闲超时或执行路径的断线报告。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn session_health(&self, id: &str) -> Option<std::sync::Arc<SessionHealth>> {
         self.sessions.lock().expect("sessions").get(id).map(|session| std::sync::Arc::clone(&session.health))
     }
@@ -1323,9 +1323,9 @@ impl Service {
     }
 
     fn log(&self, message: String) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.logs.lock().expect("logs").push(message);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let _ = message;
     }
 
@@ -1677,36 +1677,6 @@ impl Service {
         };
         session.foreign_keys = value;
         true
-    }
-
-    #[cfg(test)]
-    pub fn new_for_test(path: PathBuf) -> Self {
-        Self::new(path, Arc::new(super::secrets::MemoryStore::default()))
-    }
-
-    #[cfg(test)]
-    pub async fn open_sqlite_for_test(&self, id: &str, name: &str, path: &Path) -> Result<(), String> {
-        let mut draft = ConnectionDraft::blank(crate::connections::model::Engine::Sqlite);
-        draft.id = Some(id.to_owned());
-        draft.name = name.to_owned();
-        draft.file_path = path.display().to_string();
-        self.save(draft, SecretInput::default()).await.map_err(|err| err.message())?;
-        let outcome = self.open(id, SecretInput::default()).await?;
-        if !outcome.connected {
-            let detail = outcome
-                .report
-                .stages
-                .iter()
-                .map(|stage| format!("{}:{:?}:{}", stage.label, stage.status, stage.message))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            return Err(format!(
-                "测试连接没有打开：{} {}",
-                outcome.report.summary.unwrap_or_default(),
-                detail
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -2359,123 +2329,4 @@ pub(crate) async fn report_canned_remote(config: SavedConnection, canned: Canned
         foreign_keys: None,
     };
     stages::execute_stages(&stages::planned_stages(&config), &mut attempt).await
-}
-
-#[cfg(test)]
-mod health_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use super::{
-        classify_reconnect_failure, reconnect_backoff, report_failure_text, CancelTransport, RetryDecision, SessionHealth,
-        IDLE_PROBE_AFTER, MAX_RECONNECT_ATTEMPTS,
-    };
-    use crate::connections::stages::{StageKind, StageStatus, StageView, TestReport, TestStatus};
-
-    fn report(failed: Option<StageKind>, wait: bool) -> TestReport {
-        let mut stages = Vec::new();
-        for kind in [StageKind::SshHostIdentity, StageKind::Network, StageKind::Tls, StageKind::DatabaseAuthentication] {
-            let status = if failed == Some(kind) {
-                if wait { StageStatus::Wait } else { StageStatus::Err }
-            } else if failed.is_some() {
-                StageStatus::Skipped
-            } else {
-                StageStatus::Ok
-            };
-            stages.push(StageView {
-                kind,
-                label: kind.label_zh().to_owned(),
-                status,
-                message: if status == StageStatus::Err { "Access denied for user".to_owned() } else { String::new() },
-                code: None,
-            });
-        }
-        TestReport {
-            status: if wait { TestStatus::Wait } else if failed.is_some() { TestStatus::Err } else { TestStatus::Ok },
-            fail_stage: failed.map(|kind| kind.label_zh().to_owned()),
-            hint: None,
-            summary: None,
-            fingerprint: None,
-            algorithm: None,
-            stages,
-            code: None,
-        }
-    }
-
-    #[test]
-    fn probe_triggers_on_suspect_or_idle_but_never_for_sqlite() {
-        let health = SessionHealth::default();
-        assert!(!health.needs_probe(false));
-        health.note_disconnect();
-        assert!(health.needs_probe(false));
-        assert!(!health.needs_probe(true), "SQLite 免探活");
-        health.clear_suspect();
-        assert!(!health.needs_probe(false));
-        health.rewind_idle(Duration::from_secs(31));
-        assert!(health.idle_for() >= IDLE_PROBE_AFTER);
-        assert!(health.needs_probe(false));
-    }
-
-    #[test]
-    fn busy_sessions_are_not_probed() {
-        let health = SessionHealth::default();
-        health.note_disconnect();
-        health.note_busy();
-        // busy 只是轮询侧的跳过条件，这里确认计数语义
-        assert_eq!(health.busy(), 1);
-        health.note_idle();
-        assert_eq!(health.busy(), 0);
-    }
-
-    #[test]
-    fn transport_notes_disconnect_on_the_shared_health_handle() {
-        let shared = Arc::new(SessionHealth::default());
-        let placeholder = Arc::new(SessionHealth::default());
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut transport = CancelTransport::new(Arc::new(crate::adapters::sqlite::connect::InterruptFlag(flag)), Arc::clone(&placeholder));
-        transport.note_disconnect();
-        assert!(placeholder.is_suspect(), "断线报告落在当前挂着的句柄上");
-        transport.attach_health(Arc::clone(&shared));
-        assert!(!shared.is_suspect(), "替换句柄时旧状态不带入");
-        transport.note_disconnect();
-        assert!(shared.is_suspect());
-        transport.note_activity();
-        shared.clear_suspect();
-        assert!(!shared.is_suspect());
-        // lost 之后执行路径的断线报告不会再把状态改回去
-        shared.mark_lost("探活失败：connection reset".to_owned());
-        assert!(shared.is_lost());
-        assert_eq!(shared.lost_reason().as_deref(), Some("探活失败：connection reset"));
-        transport.note_disconnect();
-        assert!(shared.is_lost());
-    }
-
-    #[test]
-    fn deterministic_failures_stop_reconnect_and_network_failures_retry() {
-        let auth = classify_reconnect_failure(&report(Some(StageKind::DatabaseAuthentication), false));
-        let RetryDecision::Stop { reason } = &auth else {
-            panic!("认证失败必须停止重试");
-        };
-        assert!(reason.contains("Access denied"));
-        assert!(reason.contains("不会再自动重试"));
-        assert!(matches!(classify_reconnect_failure(&report(Some(StageKind::Tls), false)), RetryDecision::Stop { .. }));
-        assert!(matches!(
-            classify_reconnect_failure(&report(Some(StageKind::SshHostIdentity), false)),
-            RetryDecision::Stop { .. }
-        ));
-        // 等待确认主机密钥也直接停：需要人工介入
-        assert!(matches!(classify_reconnect_failure(&report(Some(StageKind::SshHostIdentity), true)), RetryDecision::Stop { .. }));
-        assert!(matches!(classify_reconnect_failure(&report(Some(StageKind::Network), false)), RetryDecision::Retry));
-        // 完全成功的报告没有失败原因可读
-        assert_eq!(report_failure_text(&report(None, false)), "重连没有成功");
-    }
-
-    #[test]
-    fn backoff_is_bounded_and_limited() {
-        assert_eq!(reconnect_backoff(1), Duration::from_secs(1));
-        assert_eq!(reconnect_backoff(2), Duration::from_secs(5));
-        assert_eq!(reconnect_backoff(3), Duration::from_secs(15));
-        assert_eq!(reconnect_backoff(9), Duration::from_secs(15));
-        assert_eq!(MAX_RECONNECT_ATTEMPTS, 3);
-    }
 }

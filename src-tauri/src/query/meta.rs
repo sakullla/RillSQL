@@ -38,23 +38,3 @@ pub async fn read_table_keys(
         })
         .collect())
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::adapters::sqlserver::grid_read::foreign_key_sql as sqlserver_keys_sql;
-
-    #[test]
-    fn sqlserver_query_reads_the_sys_catalog_without_user_tables() {
-        let sql = sqlserver_keys_sql("dbo", "orders");
-        assert!(sql.contains("sys.foreign_key_columns"), "{sql}");
-        assert!(sql.contains("pt.name = N'orders'"), "{sql}");
-        assert!(sql.contains("ps.name = N'dbo'"), "{sql}");
-        assert!(sql.contains("referenced_column_id"), "{sql}");
-        // 引号不能跑出字面量。
-        let quoted = sqlserver_keys_sql("db'o", "o'rders");
-        assert!(quoted.contains("N'db''o'"), "{quoted}");
-        assert!(quoted.contains("N'o''rders'"), "{quoted}");
-        // 没有模式时只按表名过滤。
-        assert!(!sqlserver_keys_sql("", "orders").contains("ps.name = "));
-    }
-}

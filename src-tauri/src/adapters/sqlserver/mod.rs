@@ -9,7 +9,7 @@ pub(crate) mod ddl_read;
 mod english;
 pub(crate) mod exec;
 mod functions;
-pub(crate) mod grid_read;
+pub mod grid_read;
 #[cfg(test)]
 mod grid_read_live_tests;
 mod plan;

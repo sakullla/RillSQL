@@ -1111,456 +1111,84 @@ fn _field_error_is_domain(error: FieldError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::TaskBoard;
     use crate::connections::model::normalize;
 
     #[test]
-    fn validation_and_url_fill_cover_each_engine() {
-        for engine in engines() {
-            let draft = sample_draft(engine);
-            assert!(validate_draft(&draft).is_empty(), "{engine:?}");
-            assert!(normalize(&draft, "id".into()).is_ok(), "{engine:?}");
-        }
-        let mut page = ConnectionPage::default();
-        page.start_new(Engine::Postgres);
-        page.apply_url("postgres://app:s3cret@db.example.test:5432/app?sslmode=verify-full").unwrap();
-        let draft = page.editor.clone().unwrap();
-        assert_eq!(draft.engine, Engine::Postgres);
-        assert_eq!(draft.tls_mode, TlsMode::Verify);
-        assert_eq!(page.secrets.password, "s3cret");
-        assert!(!format!("{draft:?}").contains("s3cret"));
-        page.apply_url("rediss://:secret@cache.example.test/0").unwrap();
-        assert_eq!(page.editor.as_ref().unwrap().engine, Engine::Redis);
-        assert_eq!(page.editor.as_ref().unwrap().tls_mode, TlsMode::Require);
-        page.apply_url("mongodb+srv://cluster.example.test/shop").unwrap();
-        assert!(!page.editor.as_ref().unwrap().ssh_on);
-        assert_eq!(page.editor.as_ref().unwrap().tls_mode, TlsMode::Require);
-        let mut mongo = page.editor.clone().unwrap();
-        mongo.ssh_on = true;
-        assert!(validate_draft(&mongo).iter().any(|issue| issue.key == "connections.validate.mongoUriSsh"));
-        let mut remote = sample_draft(Engine::Mysql);
-        remote.tls_mode = TlsMode::Verify;
-        remote.ca_mode = CaMode::File;
-        assert!(validate_draft(&remote).iter().any(|issue| issue.key == "connections.validate.caFileRequired"));
-        let secured = with_tls_ssh(Engine::Postgres);
-        assert!(validate_draft(&secured).is_empty());
-        let saved = normalize(&secured, "pg".into()).unwrap();
-        assert!(saved.tls.is_some());
-        assert!(saved.ssh.is_some());
-        assert!(!serde_json::to_string(&saved).unwrap().contains("s3cret"));
-    }
-
-    #[test]
-    fn filter_duplicate_and_stale_lists_do_not_execute_sql() {
-        let mut page = ConnectionPage::default();
-        page.start_new(Engine::Mysql);
-        page.editor.as_mut().unwrap().name = "Atlas".into();
-        page.editor.as_mut().unwrap().host = "db.example.test".into();
-        page.editor.as_mut().unwrap().username = "app".into();
-        let tasks = TaskBoard::new();
-        let first = page.begin(&tasks);
-        let second = page.begin(&tasks);
-        let older = vec![record("old", "Old", Engine::Postgres)];
-        let newer = vec![record("new", "Atlas", Engine::Mysql), record("redis", "Cache", Engine::Redis)];
-        assert!(!page.accept_list(&tasks, first, older));
-        assert!(page.rows.is_empty());
-        assert!(page.accept_list(&tasks, second, newer));
-        page.filter_text = "atlas".into();
-        assert_eq!(page.filtered().len(), 1);
-        page.filter_text.clear();
-        page.filter_engine = Some(Engine::Redis);
-        assert_eq!(page.filtered()[0].saved.engine, Engine::Redis);
-        page.filter_engine = None;
-        page.selected = Some("new".into());
-        page.duplicate_selected();
-        let copy = page.editor.unwrap();
-        assert!(copy.id.is_none());
-        assert!(!copy.save_password);
-        assert!(copy.name.contains("copy"));
-        assert!(!page.executed_sql);
-    }
-
-    #[test]
-    fn an_open_failure_is_remembered_per_connection_until_it_connects() {
-        let tasks = TaskBoard::new();
-        let mut page = ConnectionPage { rows: vec![record("pg", "Atlas", Engine::Postgres)], selected: Some("pg".into()), ..Default::default() };
-        assert!(!page.loaded, "清单还没被接受过");
-        let token = tasks.begin(&open_owner("pg"));
-        assert!(page.note_open(&tasks, "pg", token, Err("connection refused".into())));
-        assert_eq!(page.status.get("pg"), Some(&LinkStatus::Failed));
-        assert_eq!(page.failures.get("pg").map(String::as_str), Some("connection refused"));
-        // 状态栏消息被别的提示覆盖了也没关系：原因按连接留着。
-        page.message_detail.clear();
-        assert_eq!(page.failures.get("pg").map(String::as_str), Some("connection refused"));
-    }
-
-    /// 几条连接同时在连：回执各归各的，不看当前选中哪条，也不互相顶掉。
-    #[test]
-    fn open_receipts_belong_to_the_connection_that_asked() {
-        let tasks = TaskBoard::new();
-        let mut page = ConnectionPage {
-            rows: vec![record("pg", "Atlas", Engine::Postgres), record("my", "Shop", Engine::Mysql)],
-            selected: Some("pg".into()),
-            ..Default::default()
-        };
-        let first = tasks.begin(&open_owner("pg"));
-        page.selected = Some("my".into());
-        let second = tasks.begin(&open_owner("my"));
-        page.begin(&tasks);
-        assert!(page.note_open(&tasks, "pg", first, Err("refused\npostgres://demo:s3cret@db.local:5432/app".into())));
-        assert!(page.note_open(&tasks, "my", second, Err("access denied".into())));
-        assert_eq!(page.failures["pg"], "refused\npostgres://demo:***@db.local:5432/app", "多行保留，密码不外露");
-        assert_eq!(page.failures["my"], "access denied");
-        assert_eq!((page.row_status("pg"), page.row_status("my")), (LinkStatus::Failed, LinkStatus::Failed));
-    }
-
-    fn record(id: &str, name: &str, engine: Engine) -> ConnectionRecord {
-        let mut draft = sample_draft(engine);
-        draft.name = name.into();
-        let saved = normalize(&draft, id.into()).unwrap();
-        ConnectionRecord { saved, ssh_host_key: None }
-    }
-
-    /// 启动台的“最近连接”只按持久化顺序取行：不认识的 id 跳过，绝不用列表前几条冒充。
-    #[test]
-    fn recent_rows_follow_the_persisted_order_and_skip_unknown_ids() {
-        let page = ConnectionPage {
-            rows: vec![
-                record("a", "A", Engine::Postgres),
-                record("b", "B", Engine::Mysql),
-                record("c", "C", Engine::Sqlite),
-            ],
-            ..ConnectionPage::default()
-        };
-        let order = vec!["c".to_owned(), "deleted".to_owned(), "a".to_owned()];
-        let rows = page.recent(&order, 5);
-        assert_eq!(
-            rows.iter().map(|row| row.saved.id.as_str()).collect::<Vec<_>>(),
-            vec!["c", "a"]
-        );
-        assert_eq!(page.recent(&order, 1).len(), 1, "上限只截断，不改顺序");
-        assert!(page.recent(&[], 3).is_empty(), "从未使用过就没有最近连接");
-    }
-
-    fn stage(kind: StageKind, status: StageStatus, message: &str) -> crate::connections::stages::StageView {
-        crate::connections::stages::StageView {
-            kind,
-            label: kind.label_zh().to_owned(),
-            status,
-            message: message.to_owned(),
-            code: None,
-        }
-    }
-
-    fn failed_report(code: Option<&str>, stages: Vec<crate::connections::stages::StageView>) -> TestReport {
-        TestReport {
-            status: TestStatus::Err,
-            fail_stage: None,
-            hint: None,
-            summary: None,
-            fingerprint: None,
-            algorithm: None,
-            stages,
-            code: code.map(str::to_owned),
-        }
-    }
-
-    /// 失败要落到用户下一步该改的字段上，原文留在 detail 里。
-    #[test]
-    fn failure_maps_to_the_field_the_user_should_fix() {
-        let sqlite = sample_draft(Engine::Sqlite);
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_SQLITE_FILE_MISSING),
-            vec![stage(StageKind::OpenFile, StageStatus::Err, "打不开数据库文件 /tmp/x")],
-        );
-        let issue = field_issue_for_failure(&report, &sqlite).expect("file_path 错误");
-        assert_eq!(issue.field, "file_path");
-        assert_eq!(issue.key, "connections.status.error");
-        assert!(issue.detail.contains("/tmp/x"));
-
-        let remote = sample_draft(Engine::Postgres);
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_NETWORK_FAILED),
-            vec![stage(StageKind::Network, StageStatus::Err, "连不上 db.example.test:5432")],
-        );
-        assert_eq!(field_issue_for_failure(&report, &remote).unwrap().field, "host");
-
-        let mut with_ca = sample_draft(Engine::Postgres);
-        with_ca.ca_mode = CaMode::File;
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_TLS_CA_MISSING),
-            vec![stage(StageKind::Tls, StageStatus::Err, "CA 文件不存在")],
-        );
-        assert_eq!(field_issue_for_failure(&report, &with_ca).unwrap().field, "ca_file");
-
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_PASSWORD_REQUIRED),
-            vec![stage(StageKind::DatabaseAuthentication, StageStatus::Err, "请填写数据库密码")],
-        );
-        assert_eq!(field_issue_for_failure(&report, &remote).unwrap().field, "password");
-
-        // 服务端拒绝凭据时分不清用户名还是密码：落在凭据组，不一律怪用户名（P3）。
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_AUTH_FAILED),
-            vec![stage(StageKind::DatabaseAuthentication, StageStatus::Err, "Access denied")],
-        );
-        assert_eq!(field_issue_for_failure(&report, &remote).unwrap().field, "credentials");
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_REDIS_AUTH_FAILED),
-            vec![stage(StageKind::DatabaseAuthentication, StageStatus::Err, "WRONGPASS")],
-        );
-        assert_eq!(field_issue_for_failure(&report, &remote).unwrap().field, "credentials");
-
-        let mut with_ssh = sample_draft(Engine::Postgres);
-        with_ssh.ssh_on = true;
-        with_ssh.ssh_auth = SshAuthKind::Password;
-        let report = failed_report(
-            Some(crate::connections::error_codes::CONN_SSH_AUTH_FAILED),
-            vec![stage(StageKind::SshAuthentication, StageStatus::Err, "SSH 密码被拒绝")],
-        );
-        assert_eq!(field_issue_for_failure(&report, &with_ssh).unwrap().field, "ssh_password");
-
-        let report = TestReport {
-            status: TestStatus::Ok,
-            fail_stage: None,
-            hint: None,
-            summary: Some("连接正常".into()),
-            fingerprint: None,
-            algorithm: None,
-            stages: vec![stage(StageKind::Network, StageStatus::Ok, "已连接")],
-            code: None,
-        };
-        assert!(field_issue_for_failure(&report, &remote).is_none(), "成功没有字段错误");
-    }
-
-    fn ok_report() -> TestReport {
-        TestReport {
-            status: TestStatus::Ok,
-            fail_stage: None,
-            hint: None,
-            summary: Some("连接正常".into()),
-            fingerprint: None,
-            algorithm: None,
-            stages: vec![stage(StageKind::Network, StageStatus::Ok, "已连接")],
-            code: None,
-        }
-    }
-
-    fn editing_page(engine: Engine) -> ConnectionPage {
-        let mut page = ConnectionPage::default();
-        page.start_new(engine);
-        let draft = page.editor.as_mut().unwrap();
-        draft.host = "db.example.test".into();
-        draft.username = "app".into();
-        page
-    }
-
-    /// P3：更早一代的测试结果迟到时，连“正在测试”都不许碰——新那一次还在跑。
-    #[test]
-    fn a_late_result_never_clears_the_newer_running_indicator() {
-        let tasks = TaskBoard::new();
-        let mut page = editing_page(Engine::Postgres);
-        let first = page.begin(&tasks);
-        page.expect_test(1);
-        let first_fingerprint = draft_fingerprint(&page.editor, &page.secrets);
-        let second = page.begin(&tasks);
-        page.expect_test(2);
-        assert!(page.test_running());
-        assert!(!page.note_test(&tasks, first, 1, first_fingerprint, Ok(ok_report())));
-        assert!(page.test_running(), "更新的测试还在跑，指示不能被旧结果收走");
-        assert_eq!(page.message_key, Some("connections.editor.test.running"));
-        let second_fingerprint = draft_fingerprint(&page.editor, &page.secrets);
-        assert!(page.note_test(&tasks, second, 2, second_fingerprint, Ok(ok_report())));
-        assert!(!page.test_running());
-        assert_eq!(page.message_key, Some("connections.editor.test.ok"));
-    }
-
-    /// 同一代里草稿已经改了：结果丢弃，指示收起，但不写消息或字段错误。
-    #[test]
-    fn an_edited_draft_drops_its_own_result_and_only_stops_the_indicator() {
-        let tasks = TaskBoard::new();
-        let mut page = editing_page(Engine::Postgres);
-        let token = page.begin(&tasks);
-        page.expect_test(7);
-        let fingerprint = draft_fingerprint(&page.editor, &page.secrets);
-        page.editor.as_mut().unwrap().host = "other.example.test".into();
-        assert!(!page.note_test(&tasks, token, 7, fingerprint, Err("boom".into())));
-        assert!(!page.test_running());
-        assert_eq!(page.message_key, None);
-        assert!(page.issues.is_empty());
-    }
-
-    /// 换数据库类型不清空表单：联网引擎之间沿用地址、用户、TLS 与 SSH；
-    /// 端口等只在用户改过时才沿用；文件型与联网引擎之间只留名称和环境。
-    #[test]
-    fn switching_engine_keeps_what_still_applies() {
-        let mut draft = blank_draft(Engine::Mysql);
-        draft.name = "订单库".into();
-        draft.host = "db.example.test".into();
-        draft.username = "app".into();
-        draft.database = "shop".into();
-        draft.ssh_on = true;
-        draft.ssh_host = "bastion.example.test".into();
-        draft.ssh_user = "jump".into();
-        draft.save_password = false;
-
-        let maria = switch_engine(&draft, Engine::Mariadb);
-        assert_eq!(maria.engine, Engine::Mariadb);
-        assert_eq!((maria.name.as_str(), maria.host.as_str(), maria.username.as_str(), maria.database.as_str()), ("订单库", "db.example.test", "app", "shop"));
-        assert!(maria.ssh_on && maria.ssh_host == "bastion.example.test" && maria.ssh_user == "jump");
-        assert!(!maria.save_password, "是否保存密码是用户的选择，跟着走");
-
-        // 没改过的端口换成新引擎的默认值；改过的端口留着。
-        let pg = switch_engine(&draft, Engine::Postgres);
-        assert_eq!(pg.port, default_port(Engine::Postgres));
-        draft.port = "13306".into();
-        assert_eq!(switch_engine(&draft, Engine::Postgres).port, "13306");
-
-        // 没动过的环境与 TLS 模式跟新引擎的默认值走；改过的留着。
-        let redis = switch_engine(&draft, Engine::Redis);
-        assert_eq!((redis.env.as_str(), redis.tls_mode), ("local", TlsMode::Off));
-        assert_eq!(redis.database, "0", "库名不是 Redis 的库索引");
-        draft.env = "prod".into();
-        draft.tls_mode = TlsMode::Require;
-        let redis = switch_engine(&draft, Engine::Redis);
-        assert_eq!((redis.env.as_str(), redis.tls_mode), ("prod", TlsMode::Require));
-
-        // 文件型没有地址可沿用；换回来也不会带出一个文件路径当主机。
-        let sqlite = switch_engine(&draft, Engine::Sqlite);
-        assert_eq!((sqlite.name.as_str(), sqlite.env.as_str()), ("订单库", "prod"));
-        assert!(sqlite.host.is_empty() && !sqlite.ssh_on && !sqlite.save_password);
-        let mut file = blank_draft(Engine::Sqlite);
-        file.file_path = "/tmp/notes.db".into();
-        let back = switch_engine(&file, Engine::Postgres);
-        assert!(back.host.is_empty() && back.file_path.is_empty());
-
-        // 整串 MongoDB URI 不是别的引擎的主机名。
-        let mut mongo = blank_draft(Engine::Mongodb);
-        mongo.host = "mongodb+srv://cluster.example.test/shop".into();
-        assert!(switch_engine(&mongo, Engine::Postgres).host.is_empty());
-
-        // 编辑已有连接时换类型，仍是同一条连接。
-        draft.id = Some("c1".into());
-        assert_eq!(switch_engine(&draft, Engine::Postgres).id.as_deref(), Some("c1"));
-        assert_eq!(switch_engine(&draft, Engine::Mysql), draft, "同一类型原样返回");
-    }
-
-    /// R1：只读是连接的配置，不是引擎的默认值。编辑连接时换数据库类型（含跨文件型来回切）只读不变；
-    /// 表单里的开关是唯一的修改入口。
-    #[test]
-    fn switching_engine_never_downgrades_read_only() {
-        for engine in engines() {
-            let mut draft = sample_draft(engine);
-            draft.read_only = true;
-            for target in engines() {
-                assert!(switch_engine(&draft, target).read_only, "{engine:?} → {target:?}");
+    fn connection_editing_preserves_safety_and_target_metadata() {
+        {
+            for engine in engines() {
+                let mut draft = sample_draft(engine);
+                draft.read_only = true;
+                for target in engines() {
+                    assert!(switch_engine(&draft, target).read_only, "{engine:?} → {target:?}");
+                }
+                draft.read_only = false;
+                for target in engines() {
+                    assert!(!switch_engine(&draft, target).read_only, "{engine:?} → {target:?}");
+                }
             }
-            draft.read_only = false;
-            for target in engines() {
-                assert!(!switch_engine(&draft, target).read_only, "{engine:?} → {target:?}");
-            }
+
+            // 表单里换类型（含 SQLite 来回切，走暂存草稿恢复）同样沿用屏幕上的只读状态。
+            let mut page = ConnectionPage::default();
+            page.start_new(Engine::Mysql);
+            page.editor.as_mut().unwrap().host = "db.example.test".into();
+            page.editor.as_mut().unwrap().username = "app".into();
+            assert!(page.toggle_read_only());
+            page.change_engine(Engine::Mariadb);
+            assert!(page.editor.as_ref().unwrap().read_only, "联网引擎之间换类型");
+            page.change_engine(Engine::Sqlite);
+            assert!(page.editor.as_ref().unwrap().read_only, "切到文件型");
+            page.change_engine(Engine::Mysql);
+            assert!(page.editor.as_ref().unwrap().read_only, "从暂存草稿恢复也不降级");
+            // 开关本身可来回切，关闭后写入恢复。
+            assert!(page.toggle_read_only());
+            assert!(!page.editor.as_ref().unwrap().read_only);
+            page.change_engine(Engine::Postgres);
+            assert!(!page.editor.as_ref().unwrap().read_only);
         }
+        {
+            let draft = sample_draft(Engine::Postgres);
+            let secrets = Secrets::default();
+            let base = draft_fingerprint(&Some(draft.clone()), &secrets);
+            assert_eq!(base, draft_fingerprint(&Some(draft.clone()), &secrets));
+            let mut edited = draft.clone();
+            edited.host = "other.example.test".into();
+            assert_ne!(base, draft_fingerprint(&Some(edited), &secrets));
+            let typed = Secrets { password: "s3cret".into(), ..Secrets::default() };
+            assert_ne!(base, draft_fingerprint(&Some(draft.clone()), &typed));
+            assert_ne!(base, draft_fingerprint(&None, &secrets));
+        }
+        {
+            let mut draft = blank_draft(Engine::Mysql);
+            draft.name = "demo-uat".into();
+            draft.env = "test".into();
+            draft.host = "192.0.2.10".into();
+            draft.port = "3306".into();
+            draft.username = "demo_user".into();
+            draft.tls_mode = TlsMode::Off;
+            let mut saved = normalize(&draft, "uat".into()).unwrap();
+            saved.password_saved = true;
 
-        // 表单里换类型（含 SQLite 来回切，走暂存草稿恢复）同样沿用屏幕上的只读状态。
-        let mut page = ConnectionPage::default();
-        page.start_new(Engine::Mysql);
-        page.editor.as_mut().unwrap().host = "db.example.test".into();
-        page.editor.as_mut().unwrap().username = "app".into();
-        assert!(page.toggle_read_only());
-        page.change_engine(Engine::Mariadb);
-        assert!(page.editor.as_ref().unwrap().read_only, "联网引擎之间换类型");
-        page.change_engine(Engine::Sqlite);
-        assert!(page.editor.as_ref().unwrap().read_only, "切到文件型");
-        page.change_engine(Engine::Mysql);
-        assert!(page.editor.as_ref().unwrap().read_only, "从暂存草稿恢复也不降级");
-        // 开关本身可来回切，关闭后写入恢复。
-        assert!(page.toggle_read_only());
-        assert!(!page.editor.as_ref().unwrap().read_only);
-        page.change_engine(Engine::Postgres);
-        assert!(!page.editor.as_ref().unwrap().read_only);
+            let mut page = ConnectionPage {
+                rows: vec![ConnectionRecord { saved, ssh_host_key: None }],
+                selected: Some("uat".into()),
+                ..ConnectionPage::default()
+            };
+            page.edit_selected();
+            assert_eq!(page.editor.as_ref().unwrap().tls_mode, TlsMode::Off);
+
+            // 误点 SQLite 再点回 MySQL：不丢失主机、用户名、端口或未加密设置。
+            page.change_engine(Engine::Sqlite);
+            assert_eq!(page.editor.as_ref().unwrap().engine, Engine::Sqlite);
+            page.change_engine(Engine::Mysql);
+            let restored = page.editor.as_ref().unwrap();
+            assert_eq!(restored.host, "192.0.2.10");
+            assert_eq!(restored.port, "3306");
+            assert_eq!(restored.username, "demo_user");
+            assert_eq!(restored.env, "test");
+            assert_eq!(restored.tls_mode, TlsMode::Off);
+            assert!(restored.save_password);
+        }
     }
 
-    /// 只选了类型或环境的新草稿不算“填过”；填了任何字段或密码就算。
-    #[test]
-    fn an_untouched_new_draft_is_recognised() {
-        let mut draft = blank_draft(Engine::Mysql);
-        let secrets = Secrets::default();
-        assert!(draft_is_untouched(&draft, &secrets));
-        draft.env = "prod".into();
-        assert!(draft_is_untouched(&draft, &secrets));
-        assert!(!draft_is_untouched(&draft, &Secrets { password: "x".into(), ..Secrets::default() }));
-        draft.host = "db".into();
-        assert!(!draft_is_untouched(&draft, &secrets));
-        let mut saved = blank_draft(Engine::Mysql);
-        saved.id = Some("c1".into());
-        assert!(!draft_is_untouched(&saved, &secrets), "已保存的连接走基线比较，不走这里");
-    }
-
-    /// 测试结论只属于被测的那份草稿：改了草稿就收起，正在跑的测试不受影响。
-    #[test]
-    fn touching_the_draft_retires_the_last_test_verdict() {
-        let tasks = TaskBoard::new();
-        let mut page = editing_page(Engine::Postgres);
-        let token = page.begin(&tasks);
-        page.expect_test(1);
-        let fingerprint = draft_fingerprint(&page.editor, &page.secrets);
-        assert!(page.note_test(&tasks, token, 1, fingerprint, Ok(ok_report())));
-        assert!(page.test_report.is_some());
-        assert_eq!(page.message_key, Some("connections.editor.test.ok"));
-        page.draft_touched();
-        assert!(page.test_report.is_none());
-        assert_eq!(page.message_key, None);
-
-        page.expect_test(2);
-        page.draft_touched();
-        assert_eq!(page.message_key, Some("connections.editor.test.running"), "指示由结果回来时收起");
-    }
-
-    /// 指纹只看内容：改字段、改机密、关表单都会得到不同的值。
-    #[test]
-    fn draft_fingerprint_tracks_edits_and_secrets() {
-        let draft = sample_draft(Engine::Postgres);
-        let secrets = Secrets::default();
-        let base = draft_fingerprint(&Some(draft.clone()), &secrets);
-        assert_eq!(base, draft_fingerprint(&Some(draft.clone()), &secrets));
-        let mut edited = draft.clone();
-        edited.host = "other.example.test".into();
-        assert_ne!(base, draft_fingerprint(&Some(edited), &secrets));
-        let typed = Secrets { password: "s3cret".into(), ..Secrets::default() };
-        assert_ne!(base, draft_fingerprint(&Some(draft.clone()), &typed));
-        assert_ne!(base, draft_fingerprint(&None, &secrets));
-    }
-
-    #[test]
-    fn round_tripping_through_sqlite_preserves_network_fields_and_unencrypted_tls() {
-        let mut draft = blank_draft(Engine::Mysql);
-        draft.name = "demo-uat".into();
-        draft.env = "test".into();
-        draft.host = "192.168.92.210".into();
-        draft.port = "3306".into();
-        draft.username = "demo_user".into();
-        draft.tls_mode = TlsMode::Off;
-        let mut saved = normalize(&draft, "uat".into()).unwrap();
-        saved.password_saved = true;
-
-        let mut page = ConnectionPage {
-            rows: vec![ConnectionRecord { saved, ssh_host_key: None }],
-            selected: Some("uat".into()),
-            ..ConnectionPage::default()
-        };
-        page.edit_selected();
-        assert_eq!(page.editor.as_ref().unwrap().tls_mode, TlsMode::Off);
-
-        // 误点 SQLite 再点回 MySQL：不丢失主机、用户名、端口或未加密设置。
-        page.change_engine(Engine::Sqlite);
-        assert_eq!(page.editor.as_ref().unwrap().engine, Engine::Sqlite);
-        page.change_engine(Engine::Mysql);
-        let restored = page.editor.as_ref().unwrap();
-        assert_eq!(restored.host, "192.168.92.210");
-        assert_eq!(restored.port, "3306");
-        assert_eq!(restored.username, "demo_user");
-        assert_eq!(restored.env, "test");
-        assert_eq!(restored.tls_mode, TlsMode::Off);
-        assert!(restored.save_password);
-    }
 }

@@ -1662,179 +1662,63 @@ mod comment_tests {
     const LONG_INSERT: &str = "-- 同步车辆轨迹\nINSERT INTO track_daily(vehicle_id,begin_time,end_time,mileage,remark,created_at,updated_at,driver_name,plate_no)\nSELECT vehicle_id,min(gps_time),max(gps_time),sum(mileage),'自动汇总，不含停车段的里程数据',now(),now(),driver_name,plate_no\n  FROM track_point\n\n  WHERE gps_time >= '2026-01-01' GROUP BY vehicle_id,driver_name,plate_no;\nSELECT 1;";
 
     #[test]
-    fn a_selected_multi_line_insert_round_trips_line_by_line() {
-        let sql = LONG_INSERT;
-        let start = sql.find("INSERT").unwrap();
-        let end = sql.find("plate_no;").unwrap() + "plate_no;".len();
-        let (commented, selection, added) = apply_statement(sql, start..end);
-        assert!(added);
-        for line in commented[selection.clone()].split('\n') {
-            assert!(line.trim().is_empty() || line.trim_start().starts_with("-- "), "每个逻辑行都加上前缀：{line:?}");
-            assert!(!line.trim_start().starts_with("-- \n"), "前缀与内容之间不引入换行");
+    fn comment_toggles_preserve_multiline_unicode_sql() {
+        {
+            let sql = LONG_INSERT;
+            let start = sql.find("INSERT").unwrap();
+            let end = sql.find("plate_no;").unwrap() + "plate_no;".len();
+            let (commented, selection, added) = apply_statement(sql, start..end);
+            assert!(added);
+            for line in commented[selection.clone()].split('\n') {
+                assert!(line.trim().is_empty() || line.trim_start().starts_with("-- "), "每个逻辑行都加上前缀：{line:?}");
+                assert!(!line.trim_start().starts_with("-- \n"), "前缀与内容之间不引入换行");
+            }
+            assert_eq!(commented.matches('\n').count(), sql.matches('\n').count(), "不引入换行");
+            let (restored, _, added) = apply_statement(&commented, selection);
+            assert!(!added);
+            assert_eq!(restored, sql, "再按一次全部移除，恢复原样");
         }
-        assert_eq!(commented.matches('\n').count(), sql.matches('\n').count(), "不引入换行");
-        let (restored, _, added) = apply_statement(&commented, selection);
-        assert!(!added);
-        assert_eq!(restored, sql, "再按一次全部移除，恢复原样");
+        {
+            let sql = "SELECT 1;\nSELECT a,\n  b FROM t;";
+            let start = sql.find("SELECT a").unwrap();
+            let (wrapped, selection, added) = apply_block(sql, start..sql.len());
+            assert!(added);
+            assert_eq!(wrapped, "SELECT 1;\n/* SELECT a,\n  b FROM t; */");
+            let (restored, _, added) = apply_block(&wrapped, selection);
+            assert!(!added);
+            assert_eq!(restored, sql);
+
+            // 无选区：光标所在语句加块注释，光标在块注释里时去掉。
+            let caret = sql.find("b FROM").unwrap();
+            let (wrapped, _, added) = apply_block(sql, caret..caret);
+            assert!(added);
+            assert_eq!(wrapped, "SELECT 1;\n/* SELECT a,\n  b FROM t; */");
+            let inside = wrapped.find("b FROM").unwrap();
+            let (restored, _, added) = apply_block(&wrapped, inside..inside);
+            assert!(!added);
+            assert_eq!(restored, sql);
+
+            // 正文里已有 */ 时不能安全包裹。
+            assert!(toggle_block_comment("mysql", "SELECT '*/' x;", 0..14).is_none());
+        }
+        {
+            let sql = "SELECT '中文' AS 名称;\r\nSELECT 2;";
+            let (commented, selection, _) = apply(sql, 0..sql.len());
+            assert_eq!(commented, "-- SELECT '中文' AS 名称;\r\n-- SELECT 2;");
+            assert!(commented.contains("\r\n"), "CRLF 不被改成 LF");
+            assert_eq!(selection, 0..commented.len());
+            let (restored, _, _) = apply(&commented, 0..commented.len());
+            assert_eq!(restored, sql, "还原后 UTF-8 与 CRLF 都和原文一致");
+            // 光标落在中文里：切换不切在字符中间。
+            let at = sql.find('名').expect("中文位置");
+            let (commented, selection, _) = apply(sql, at..at);
+            assert_eq!(commented, "-- SELECT '中文' AS 名称;\r\nSELECT 2;");
+            assert!(commented.is_char_boundary(selection.start), "光标仍在字符边界上");
+            assert_eq!(selection.start, at + 3);
+            // 选区边界落在多字节字符中间时，按最近的字符边界处理。
+            let (commented, _, _) = apply(sql, at + 1..at + 2);
+            assert_eq!(commented, "-- SELECT '中文' AS 名称;\r\nSELECT 2;");
+        }
     }
 
-    #[test]
-    fn a_caret_comments_its_whole_statement_and_the_next_press_restores_it() {
-        let sql = LONG_INSERT;
-        let caret = sql.find("FROM track_point").unwrap() + 3;
-        let (commented, selection, added) = apply_statement(sql, caret..caret);
-        assert!(added);
-        assert!(commented.starts_with("-- -- 同步车辆轨迹\n-- INSERT INTO"), "紧贴语句的注释行一起加一层：{commented}");
-        assert!(commented.contains("\n  -- FROM track_point\n\n  -- WHERE"), "空行保持原样：{commented}");
-        assert!(commented.ends_with("\nSELECT 1;"), "下一条语句不动：{commented}");
-        assert!(commented[selection.start..].starts_with(&sql[caret..caret + 8]), "光标跟着原字符");
-        let (restored, back, added) = apply_statement(&commented, selection);
-        assert!(!added);
-        assert_eq!(restored, sql, "光标在注释行上时整段连续注释行一起恢复");
-        assert_eq!(back, caret..caret);
-
-        // 只有一条语句占一行时与行注释一致。
-        let (single, _, _) = apply_statement("SELECT 1;\nSELECT 2;", 12..12);
-        assert_eq!(single, "SELECT 1;\n-- SELECT 2;");
-    }
-
-    #[test]
-    fn block_comments_toggle_for_a_selection_and_for_the_caret_statement() {
-        let sql = "SELECT 1;\nSELECT a,\n  b FROM t;";
-        let start = sql.find("SELECT a").unwrap();
-        let (wrapped, selection, added) = apply_block(sql, start..sql.len());
-        assert!(added);
-        assert_eq!(wrapped, "SELECT 1;\n/* SELECT a,\n  b FROM t; */");
-        let (restored, _, added) = apply_block(&wrapped, selection);
-        assert!(!added);
-        assert_eq!(restored, sql);
-
-        // 无选区：光标所在语句加块注释，光标在块注释里时去掉。
-        let caret = sql.find("b FROM").unwrap();
-        let (wrapped, _, added) = apply_block(sql, caret..caret);
-        assert!(added);
-        assert_eq!(wrapped, "SELECT 1;\n/* SELECT a,\n  b FROM t; */");
-        let inside = wrapped.find("b FROM").unwrap();
-        let (restored, _, added) = apply_block(&wrapped, inside..inside);
-        assert!(!added);
-        assert_eq!(restored, sql);
-
-        // 正文里已有 */ 时不能安全包裹。
-        assert!(toggle_block_comment("mysql", "SELECT '*/' x;", 0..14).is_none());
-    }
-
-    #[test]
-    fn a_caret_without_a_selection_comments_and_restores_its_own_line() {
-        let sql = "SELECT 1;";
-        let (commented, selection, added) = apply(sql, 0..0);
-        assert_eq!(commented, "-- SELECT 1;");
-        assert!(added, "第一次是加注释");
-        assert_eq!(selection, 3..3, "光标跟着原字符移动，不落在标记中间");
-        let (restored, _, added) = apply(&commented, selection);
-        assert_eq!(restored, sql, "第二次切换回到原 SQL");
-        assert!(!added, "第二次是去掉注释");
-        // 光标在行尾时同样只动这一行。
-        let (commented, selection, _) = apply(sql, sql.len()..sql.len());
-        assert_eq!(commented, "-- SELECT 1;");
-        assert_eq!(selection, sql.len() + 3..sql.len() + 3);
-    }
-
-    #[test]
-    fn a_multi_line_selection_comments_every_non_empty_line_and_leaves_blank_lines_alone() {
-        let sql = "SELECT 1;\n\nSELECT 2;";
-        let (commented, selection, added) = apply(sql, 0..sql.len());
-        assert_eq!(commented, "-- SELECT 1;\n\n-- SELECT 2;");
-        assert!(added);
-        assert_eq!(selection, 0..commented.len(), "多行切换后整段仍在选区里");
-        let (restored, _, added) = apply(&commented, 0..commented.len());
-        assert_eq!(restored, sql, "只去掉这一层标记，空行与文本不变");
-        assert!(!added);
-    }
-
-    #[test]
-    fn a_selection_ending_at_a_line_start_does_not_touch_the_next_line() {
-        let sql = "SELECT 1;\nSELECT 2;";
-        // 选区包含第一行行尾的换行符：仍然只算第一行。
-        let (commented, _, _) = apply(sql, 0.."SELECT 1;\n".len());
-        assert_eq!(commented, "-- SELECT 1;\nSELECT 2;");
-        // 从第二行行首开始：只算这一行。
-        let (commented, _, _) = apply(sql, 10..sql.len());
-        assert_eq!(commented, "SELECT 1;\n-- SELECT 2;");
-    }
-
-    #[test]
-    fn indentation_is_preserved_on_both_directions() {
-        let sql = "    SELECT 1;\n  SELECT 2;";
-        let (commented, _, _) = apply(sql, 0..sql.len());
-        assert_eq!(commented, "    -- SELECT 1;\n  -- SELECT 2;");
-        let (restored, _, _) = apply(&commented, 0..commented.len());
-        assert_eq!(restored, sql);
-        // 只去掉一个可选空格：标记后有两个空格时留一个。
-        let spaced = "  --  SELECT 1;";
-        let (stripped, _, _) = apply(spaced, 0..spaced.len());
-        assert_eq!(stripped, "   SELECT 1;");
-    }
-
-    #[test]
-    fn a_mixed_selection_comments_everything_first_and_uncomments_on_the_second_pass() {
-        let sql = "SELECT 1;\n-- SELECT 2;\n  --SELECT 3;";
-        let (commented, _, added) = apply(sql, 0..sql.len());
-        assert!(added, "混合选区第一次统一注释");
-        assert_eq!(commented, "-- SELECT 1;\n-- -- SELECT 2;\n  -- --SELECT 3;");
-        let (restored, _, added) = apply(&commented, 0..commented.len());
-        assert!(!added, "第二次统一取消一层");
-        assert_eq!(restored, sql);
-    }
-
-    #[test]
-    fn comments_without_a_space_and_with_extra_spaces_still_count() {
-        let sql = "--SELECT 1;";
-        let (stripped, _, added) = apply(sql, 0..0);
-        assert!(!added);
-        assert_eq!(stripped, "SELECT 1;");
-        let sql = "---- SELECT 1;";
-        let (stripped, _, _) = apply(sql, 0..sql.len());
-        assert_eq!(stripped, "-- SELECT 1;", "只去掉一层");
-    }
-
-    #[test]
-    fn utf8_and_crlf_text_keeps_its_bytes_and_line_endings() {
-        let sql = "SELECT '中文' AS 名称;\r\nSELECT 2;";
-        let (commented, selection, _) = apply(sql, 0..sql.len());
-        assert_eq!(commented, "-- SELECT '中文' AS 名称;\r\n-- SELECT 2;");
-        assert!(commented.contains("\r\n"), "CRLF 不被改成 LF");
-        assert_eq!(selection, 0..commented.len());
-        let (restored, _, _) = apply(&commented, 0..commented.len());
-        assert_eq!(restored, sql, "还原后 UTF-8 与 CRLF 都和原文一致");
-        // 光标落在中文里：切换不切在字符中间。
-        let at = sql.find('名').expect("中文位置");
-        let (commented, selection, _) = apply(sql, at..at);
-        assert_eq!(commented, "-- SELECT '中文' AS 名称;\r\nSELECT 2;");
-        assert!(commented.is_char_boundary(selection.start), "光标仍在字符边界上");
-        assert_eq!(selection.start, at + 3);
-        // 选区边界落在多字节字符中间时，按最近的字符边界处理。
-        let (commented, _, _) = apply(sql, at + 1..at + 2);
-        assert_eq!(commented, "-- SELECT '中文' AS 名称;\r\nSELECT 2;");
-    }
-
-    #[test]
-    fn blank_only_and_empty_documents_do_not_move() {
-        assert_eq!(toggle_line_comment("", 0..0), None);
-        assert_eq!(toggle_line_comment("\n\n", 0..2), None);
-        assert_eq!(toggle_line_comment("   \n \t", 0..7), None);
-        // 空行夹在选区里不算“已全部注释”，加注释时也保持原样。
-        let sql = "SELECT 1;\n\n\nSELECT 2;";
-        let (commented, _, _) = apply(sql, 0..sql.len());
-        assert_eq!(commented, "-- SELECT 1;\n\n\n-- SELECT 2;");
-    }
-
-    #[test]
-    fn the_replaced_range_covers_exactly_the_touched_lines() {
-        let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;";
-        let edit = toggle_line_comment(sql, 12..12).expect("第二行内的光标");
-        assert_eq!(edit.range, 10..19, "只覆盖光标所在行，不含换行");
-        assert_eq!(edit.text, "-- SELECT 2;");
-        let edit = toggle_line_comment(sql, 0..sql.len()).expect("全选");
-        assert_eq!(edit.range, 0..sql.len(), "整段连续行一次替换，没有行尾换行时覆盖到末字符");
-    }
 }

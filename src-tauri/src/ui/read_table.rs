@@ -307,6 +307,15 @@ impl RowMarks {
         }
     }
 
+    /// 只在调用方已经从可见行中取到该 id 时使用，避免为每一行重复扫描可见列表。
+    pub(crate) fn contains_visible(&self, focus: Option<&str>, id: &str) -> bool {
+        match focus {
+            Some(focus) if focus == id => true,
+            Some(focus) => self.ids.iter().any(|item| item == focus) && self.ids.iter().any(|item| item == id),
+            None => false,
+        }
+    }
+
     pub fn is_selected(&self, visible: &[String], focus: Option<&str>, id: &str) -> bool {
         match focus {
             Some(focus) if self.ids.iter().any(|item| item == focus) => self.ids.iter().any(|item| item == id) && visible.iter().any(|item| item == id),
@@ -902,7 +911,7 @@ impl Render for ReadTable {
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{size, Bounds, Modifiers, TestAppContext, WindowBounds, WindowOptions};
+    use gpui_kit::{size, Bounds, TestAppContext, WindowBounds, WindowOptions};
     use std::cell::RefCell;
 
     fn columns() -> Vec<ReadColumn> {
@@ -918,73 +927,8 @@ mod tests {
         Some(ReadSelection { anchor, focus, mode: SelectionMode::Cells })
     }
 
-    #[test]
-    fn copy_text_builds_each_format_for_the_selected_block() {
-        let (cols, rows) = (columns(), rows());
-        // 从右下往左上 Shift 扩展：矩形由锚点和焦点张成，与方向无关。
-        let sel = block((1, 2), (0, 1));
-        assert_eq!(copy_text(&cols, &rows, sel, CopyKind::Value).as_deref(), Some("甲"), "值取焦点格");
-        assert_eq!(copy_text(&cols, &rows, sel, CopyKind::Row).as_deref(), Some("1\t甲\t\"a\tb\"\n2\t乙\t\"say \"\"hi\"\"\""));
-        assert_eq!(copy_text(&cols, &rows, sel, CopyKind::Column).as_deref(), Some("甲\n乙"));
-        assert_eq!(copy_text(&cols, &rows, sel, CopyKind::Tsv).as_deref(), Some("name\tnote\n甲\t\"a\tb\"\n乙\t\"say \"\"hi\"\"\""));
-        assert_eq!(copy_text(&cols, &rows, sel, CopyKind::Csv).as_deref(), Some("\"name\",\"note\"\r\n\"甲\",\"a\tb\"\r\n\"乙\",\"say \"\"hi\"\"\""));
-        assert_eq!(
-            copy_text(&cols, &rows, sel, CopyKind::Json).as_deref(),
-            Some("[{\"name\":\"甲\",\"note\":\"a\\tb\"},{\"name\":\"乙\",\"note\":\"say \\\"hi\\\"\"}]")
-        );
-    }
-
     fn ids(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
-    }
-
-    #[test]
-    fn row_marks_extend_toggle_and_fall_back_to_the_focus_row() {
-        let visible = ids(&["a", "b", "c", "d"]);
-        let mut marks = RowMarks::default();
-        let focus = marks.pick(&visible, None, "b", RowPick::Replace);
-        assert_eq!(marks.selected(&visible, focus.as_deref()), vec![1]);
-        // Shift 扩展：锚点留在 b，向下到 d；再向上到 a 时仍以 b 为锚点。
-        let focus = marks.pick(&visible, focus.as_deref(), "d", RowPick::Extend);
-        assert_eq!(marks.selected(&visible, focus.as_deref()), vec![1, 2, 3]);
-        let focus = marks.pick(&visible, focus.as_deref(), "a", RowPick::Extend);
-        assert_eq!(marks.selected(&visible, focus.as_deref()), vec![0, 1]);
-        // ⌘ 切换：加上 d，再去掉 a，焦点落到剩下的行。
-        let focus = marks.pick(&visible, focus.as_deref(), "d", RowPick::Toggle);
-        assert_eq!(marks.selected(&visible, focus.as_deref()), vec![0, 1, 3]);
-        let focus = marks.pick(&visible, focus.as_deref(), "a", RowPick::Toggle);
-        assert_eq!(marks.selected(&visible, focus.as_deref()), vec![1, 3]);
-        assert!(focus.as_deref() == Some("b") || focus.as_deref() == Some("d"));
-        assert!(marks.is_selected(&visible, focus.as_deref(), "d"));
-        assert!(!marks.is_selected(&visible, focus.as_deref(), "c"));
-        // 焦点被外部移到集合外（键盘上下）：只算焦点一行。
-        assert_eq!(marks.selected(&visible, Some("c")), vec![2]);
-        assert!(!marks.is_selected(&visible, Some("c"), "d"));
-        // Shift+方向键从外部焦点开始扩展。
-        let focus = marks.extend_step(&visible, Some("c"), 1);
-        assert_eq!(marks.selected(&visible, focus.as_deref()), vec![2, 3]);
-        // 最后一行不能被 ⌘ 取消。
-        let mut single = RowMarks::default();
-        let focus = single.pick(&visible, None, "a", RowPick::Toggle);
-        let focus = single.pick(&visible, focus.as_deref(), "a", RowPick::Toggle);
-        assert_eq!(single.selected(&visible, focus.as_deref()), vec![0]);
-        assert_eq!(single.selected(&visible, None), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn row_list_copy_covers_value_row_column_and_formats() {
-        let cols = columns();
-        let text = |cells: [&str; 3]| cells.iter().map(|c| SharedString::from(c.to_string())).collect::<Vec<_>>();
-        let picked = ReadRows::Static(vec![text(["1", "甲", "x"]), text(["3", "丙", ""])]);
-        assert_eq!(row_list_copy_text(&cols, &picked, 1, 1, CopyKind::Value).as_deref(), Some("丙"));
-        assert_eq!(row_list_copy_text(&cols, &picked, 1, 1, CopyKind::Row).as_deref(), Some("1\t甲\tx\n3\t丙\t"));
-        assert_eq!(row_list_copy_text(&cols, &picked, 1, 1, CopyKind::Column).as_deref(), Some("甲\n丙"));
-        assert_eq!(row_list_copy_text(&cols, &picked, 0, 0, CopyKind::Tsv).as_deref(), Some("id\tname\tnote\n1\t甲\tx\n3\t丙\t"));
-        assert_eq!(row_list_copy_text(&cols, &picked, 0, 0, CopyKind::Json).as_deref(), Some("[{\"id\":\"1\",\"name\":\"甲\",\"note\":\"x\"},{\"id\":\"3\",\"name\":\"丙\",\"note\":\"\"}]"));
-        assert_eq!(row_list_clipboard_text(&cols, &picked).as_deref(), Some("id\tname\tnote\n1\t甲\tx\n3\t丙\t"));
-        let one = ReadRows::Static(vec![text(["1", "甲", "x"])]);
-        assert_eq!(row_list_clipboard_text(&cols, &one).as_deref(), Some("1\t甲\tx"), "一行不带表头");
-        assert_eq!(row_list_copy_text(&cols, &ReadRows::default(), 0, 0, CopyKind::Tsv), None);
     }
 
     #[test]
@@ -999,22 +943,6 @@ mod tests {
         assert_eq!(copy_text(&cols, &rows, column, CopyKind::Column).as_deref(), Some("甲\n乙\n丙"));
         // 选区超出数据（刷新后行变少）按表收边，不越界。
         assert_eq!(copy_text(&cols, &rows, block((9, 9), (9, 9)), CopyKind::Value).as_deref(), Some(""));
-    }
-
-    #[test]
-    fn empty_table_or_no_selection_disables_every_copy_item() {
-        let cols = columns();
-        let empty = ReadRows::default();
-        assert_eq!(copy_text(&cols, &empty, block((0, 0), (0, 0)), CopyKind::Tsv), None);
-        assert_eq!(clipboard_text(&cols, &empty, block((0, 0), (0, 0))), None);
-        let entries = menu_entries(0, cols.len(), block((0, 0), (0, 0)));
-        assert_eq!(entries.len(), CopyKind::MENU.len());
-        assert!(entries.iter().all(|(_, disabled)| *disabled), "空表时复制项全部禁用");
-        assert!(menu_entries(3, 3, None).iter().all(|(_, disabled)| *disabled), "没有选区时禁用");
-        assert!(menu_entries(3, 3, block((0, 0), (0, 0))).iter().all(|(_, disabled)| !*disabled));
-        let lazy = ReadRows::Lazy { count: 2, cell: Rc::new(|row, col| format!("r{row}c{col}").into()) };
-        assert_eq!(copy_text(&cols, &lazy, block((0, 0), (1, 1)), CopyKind::Row).as_deref(), Some("r0c0\tr0c1\tr0c2\nr1c0\tr1c1\tr1c2"));
-        assert_eq!(lazy.cell(5, 0), SharedString::default());
     }
 
     fn open(cx: &mut TestAppContext, rows: ReadRows) -> (gpui_kit::AnyWindowHandle, Entity<ReadTable>, Rc<RefCell<Vec<ReadTableEvent>>>) {
@@ -1046,191 +974,8 @@ mod tests {
         cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
     }
 
-    #[gpui_kit::test]
-    fn click_shift_click_and_shortcut_copy_the_block(cx: &mut TestAppContext) {
-        let (window, table, events) = open(cx, rows());
-        step(cx, window, |window, cx| window.click("table-cell-0:0", cx));
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((0, 0), (0, 0)));
-        step(cx, window, |window, cx| window.click_with_modifiers("table-cell-1:1", Modifiers::shift(), cx));
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((0, 0), (1, 1)), "Shift 点击扩展选区");
-        step(cx, window, |window, cx| {
-            let focus = table.read(cx).focus_handle(cx);
-            focus.focus(window, cx);
-        });
-        let copy = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" };
-        step(cx, window, |window, cx| window.press(copy, cx));
-        assert_eq!(clipboard(cx).as_deref(), Some("id\tname\n1\t甲\n2\t乙"));
-        step(cx, window, |window, cx| window.press("shift-down", cx));
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((0, 0), (2, 1)), "Shift+方向键扩展");
-        step(cx, window, |window, cx| window.click("table-cell-2:1", cx));
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((2, 1), (2, 1)), "普通点击重新开始选区");
-        step(cx, window, |window, cx| window.press(copy, cx));
-        assert_eq!(clipboard(cx).as_deref(), Some("丙"), "单格复制值本身");
-        step(cx, window, |window, cx| window.press("left", cx));
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((2, 0), (2, 0)), "方向键移动并重新开始选区");
-        assert!(events.borrow().contains(&ReadTableEvent::Copied(CopyKind::Tsv)));
-        assert!(events.borrow().contains(&ReadTableEvent::Copied(CopyKind::Value)), "单格复制发出 CopyKind::Value");
-    }
-
-    #[gpui_kit::test]
-    fn shift_select_column_extends_columns_and_clip_detects_long_cells(cx: &mut TestAppContext) {
-        assert!(!read_cell_may_clip("", 60.));
-        assert!(!read_cell_may_clip("id", 60.));
-        assert!(read_cell_may_clip("a very long description that overflows column width", 60.));
-        assert!(read_cell_may_clip("line1\nline2", 200.));
-
-        let (window, table, events) = open(cx, rows());
-        step(cx, window, |window, cx| {
-            table.update(cx, |this, cx| {
-                this.on_table_event(&TableEvent::SelectColumn(0), window, cx);
-                this.extend_next = true;
-                this.on_table_event(&TableEvent::SelectColumn(2), window, cx);
-            });
-        });
-        assert_eq!(
-            cx.update(|cx| table.read(cx).selection(cx)),
-            Some(ReadSelection { anchor: (0, 0), focus: (0, 2), mode: SelectionMode::Column }),
-            "Shift 选列应扩展多列选区"
-        );
-        step(cx, window, |_, cx| {
-            let copied = table.update(cx, |this, cx| this.copy_selection(cx));
-            assert_eq!(copied.as_deref(), Some("id\tname\tnote\n1\t甲\t\"a\tb\"\n2\t乙\t\"say \"\"hi\"\"\"\n3\t丙\t"));
-        });
-        assert_eq!(events.borrow().last(), Some(&ReadTableEvent::Copied(CopyKind::Tsv)));
-        // 单格复制只发 Value
-        step(cx, window, |_, cx| {
-            table.update(cx, |this, cx| {
-                this.select(0, 1, false, cx);
-                let copied = this.copy_selection(cx);
-                assert_eq!(copied.as_deref(), Some("甲"));
-            });
-        });
-        assert_eq!(events.borrow().last(), Some(&ReadTableEvent::Copied(CopyKind::Value)));
-    }
-
-    #[gpui_kit::test]
-    fn clicking_a_column_wider_than_the_view_does_not_scroll_sideways(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        // 值列比 800 宽的窗口还宽：点它不该把视图横向跳到列尾，点回别的列也不该跳回来。
-        let wide = vec![ReadColumn::new("id").width(60.), ReadColumn::new("value").width(1200.), ReadColumn::new("note").width(200.)];
-        let (window, table) = cx.update(|cx| {
-            let bounds = Bounds { origin: Point::default(), size: size(px(800.), px(400.)) };
-            gpui_kit::open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, cx, |window, cx| {
-                cx.new(|cx| ReadTable::new(wide, rows(), Locale::ZhCn, window, cx))
-            })
-            .expect("read table window")
-        });
-        let scroll_x = |cx: &mut TestAppContext| cx.update(|cx| table.read(cx).table().read(cx).horizontal_scroll_handle.offset().x);
-        step(cx, window, |_, _| {});
-        let start = scroll_x(cx);
-        step(cx, window, |window, cx| window.click("table-cell-0:1", cx));
-        step(cx, window, |_, _| {});
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((0, 1), (0, 1)));
-        assert_eq!(scroll_x(cx), start, "点击宽列不横向滚动");
-        step(cx, window, |window, cx| window.click("table-cell-1:0", cx));
-        step(cx, window, |_, _| {});
-        assert_eq!(scroll_x(cx), start, "点回左边的列也不滚动");
-        // 键盘移到屏外的列仍然自动滚到可见。
-        step(cx, window, |window, cx| {
-            let focus = table.read(cx).focus_handle(cx);
-            focus.focus(window, cx);
-        });
-        step(cx, window, |window, cx| window.press("right", cx));
-        step(cx, window, |window, cx| window.press("right", cx));
-        step(cx, window, |_, _| {});
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((1, 2), (1, 2)));
-        assert!(scroll_x(cx) < start, "键盘移到屏外的列时仍然滚到可见");
-    }
-
-    #[gpui_kit::test]
-    fn double_click_and_enter_activate_the_row(cx: &mut TestAppContext) {
-        let (window, table, events) = open(cx, rows());
-        step(cx, window, |window, cx| window.double_click("table-cell-1:0", cx));
-        step(cx, window, |window, cx| window.click("table-cell-2:1", cx));
-        step(cx, window, |window, cx| {
-            let focus = table.read(cx).focus_handle(cx);
-            focus.focus(window, cx);
-        });
-        step(cx, window, |window, cx| window.press("enter", cx));
-        let activated: Vec<_> = events.borrow().iter().filter_map(|e| if let ReadTableEvent::Activate(row) = e { Some(*row) } else { None }).collect();
-        assert_eq!(activated, vec![1, 2]);
-    }
-
-    #[gpui_kit::test]
-    fn right_click_opens_the_copy_menu_and_copies(cx: &mut TestAppContext) {
-        let (window, table, _) = open(cx, rows());
-        step(cx, window, |window, cx| window.right_click("table-cell-2:1", cx));
-        step(cx, window, |window, cx| {
-            assert!(table.read(cx).menu_open(), "右键打开复制菜单");
-            assert!(window.try_find("read-table-menu").is_some(), "菜单画在指针处");
-            assert_eq!(table.read(cx).selection(cx), block((2, 1), (2, 1)), "右键选区外的格子先选中它");
-            assert!(table.read(cx).menu_entries(cx).iter().all(|(_, disabled)| !*disabled));
-            let copied = table.update(cx, |table, cx| table.copy(CopyKind::Row, cx));
-            assert_eq!(copied.as_deref(), Some("3\t丙\t"));
-            table.update(cx, |table, cx| table.close_menu(cx));
-            assert!(!table.read(cx).menu_open());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn empty_table_keeps_the_clipboard_and_disables_copy(cx: &mut TestAppContext) {
-        let (window, table, events) = open(cx, ReadRows::default());
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("read-table-empty").is_some(), "空表显示空态");
-            cx.write_to_clipboard(ClipboardItem::new_string("原内容".to_owned()));
-            assert_eq!(table.update(cx, |table, cx| table.copy(CopyKind::Tsv, cx)), None);
-            assert_eq!(table.update(cx, |table, cx| table.copy_selection(cx)), None);
-            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("原内容"));
-            assert!(table.read(cx).menu_entries(cx).iter().all(|(_, disabled)| *disabled));
-            // 换成有数据后可复制；再换回空表，旧选区被清掉。
-            table.update(cx, |table, cx| {
-                table.set_data(columns(), rows(), cx);
-                table.select(1, 1, false, cx);
-            });
-            assert_eq!(table.update(cx, |table, cx| table.copy_selection(cx)).as_deref(), Some("乙"));
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), block((1, 1), (1, 1)), "表格回发的同一选中事件不改选区");
-        step(cx, window, |_, cx| table.update(cx, |table, cx| table.set_data(columns(), ReadRows::default(), cx)));
-        assert_eq!(cx.update(|cx| table.read(cx).selection(cx)), None);
-        assert!(!events.borrow().iter().any(|e| matches!(e, ReadTableEvent::Activate(_))));
-    }
-
     fn numbered(from: usize, to: usize) -> Vec<Vec<SharedString>> {
         (from..to).map(|i| vec![SharedString::from(i.to_string()), SharedString::from(format!("n{i}")), SharedString::default()]).collect()
     }
 
-    /// 加载更多：追加后条目变多，选中行与纵向滚动偏移都不变（不回弹到顶部，也不滚回选中行）。
-    #[gpui_kit::test]
-    fn appending_rows_keeps_selection_and_scroll_offset(cx: &mut TestAppContext) {
-        let (window, table, _) = open(cx, ReadRows::Static(numbered(0, 120)));
-        step(cx, window, |_, cx| table.update(cx, |table, cx| table.select_row(2, false, cx)));
-        step(cx, window, |_, _| {});
-        // 用户滚到列表底部去点「加载更多」：选中行已经不在视口里。
-        let scrolled = Point { x: px(0.), y: px(-1500.) };
-        step(cx, window, |_, cx| table.update(cx, |table, cx| table.set_vertical_offset(scrolled, cx)));
-        step(cx, window, |_, _| {});
-        let before = cx.update(|cx| table.read(cx).scroll_offsets(cx).0);
-        assert!(before.y < px(-1000.), "已滚动到下面：{before:?}");
-        step(cx, window, |_, cx| table.update(cx, |table, cx| table.append_rows(numbered(120, 240), cx)));
-        step(cx, window, |_, _| {});
-        step(cx, window, |_, _| {});
-        let (rows, selection, after) = cx.update(|cx| {
-            let table = table.read(cx);
-            (table.rows_len(cx), table.selection(cx), table.scroll_offsets(cx).0)
-        });
-        assert_eq!(rows, 240, "条目数增加");
-        assert_eq!(selection, Some(ReadSelection { anchor: (2, 0), focus: (2, 0), mode: SelectionMode::Rows }), "选中行不变");
-        assert_eq!(after, before, "滚动偏移不变");
-        // 整体替换数据的保持视图版本同样不动滚动与选中。
-        step(cx, window, |_, cx| table.update(cx, |table, cx| table.set_data_keep_view(columns(), ReadRows::Static(numbered(0, 300)), cx)));
-        step(cx, window, |_, _| {});
-        let (rows, selection, again) = cx.update(|cx| {
-            let table = table.read(cx);
-            (table.rows_len(cx), table.selection(cx).map(|s| s.focus), table.scroll_offsets(cx).0)
-        });
-        assert_eq!((rows, selection, again), (300, Some((2, 0)), before));
-    }
 }

@@ -8,7 +8,7 @@ use crate::connections::model::{
 
 type Object = Map<String, Value>;
 
-pub(crate) fn parse_dbeaver(bytes: &[u8]) -> Result<Vec<ProfileRow>, String> {
+pub fn parse_dbeaver(bytes: &[u8]) -> Result<Vec<ProfileRow>, String> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     let root: Value =
         serde_json::from_slice(bytes).map_err(|_| "DBeaver 文件不是有效的 UTF-8 JSON")?;

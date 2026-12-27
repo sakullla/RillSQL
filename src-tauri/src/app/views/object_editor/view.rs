@@ -687,18 +687,16 @@ impl ObjectEditorPane {
     fn body_field(&mut self, label: SharedString, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let locale = self.session.locale;
-        let value = self.session.body.clone();
         let editor = self.ensure_body_editor(window, cx);
         // 模型改过主体（读回、换种类、换目标）就推给编辑器；模型没变时不碰输入框，免得冲掉刚打的字。
-        kit::sync_editor(&editor, &mut self.body_sync, &value, window, cx);
+        kit::sync_editor(&editor, &mut self.body_sync, &self.session.body, window, cx);
         kit::form_row(
             label,
             div()
                 .id("object-editor-body")
                 .test_support()
                 .h(px(Space::XXL * 8.))
-                .border_1()
-                .border_color(p.line)
+                .bg(p.sunken)
                 .rounded(px(Radius::CONTROL))
                 .overflow_hidden()
                 .child(

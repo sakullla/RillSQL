@@ -2,16 +2,15 @@
 
 mod desk;
 mod infer;
-mod parse;
+use rillsql_formats::{parse, xlsx};
 mod tasks;
 mod write;
-mod xlsx;
 
 pub use desk::{
     commit_import_guarded, create_table_and_import, export_full, open_import, preview_create_table, watch_dump, watch_migrate, CancelPoint, CreateTablePlan,
     ImportEntry, ImportPreview, ImportReport,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub use desk::export_loaded;
 pub use infer::{column_name_problem, create_columns, CreateColumn};
 pub use parse::{suggest_mapping, TableField};

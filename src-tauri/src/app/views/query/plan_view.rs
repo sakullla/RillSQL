@@ -233,12 +233,11 @@ fn click(entity: &Entity<QueryPane>, id: String) -> impl Fn(&gpui_kit::ClickEven
 }
 
 impl PlanView<'_> {
-    /// 计划视图的顶部条：标题与指标摘要胶囊，右侧“计划 / 原始结果”切换。原始结果模式下网格由调用方画在下面。
+    /// 计划视图的顶部条：标题与指标摘要，右侧“计划 / 原始结果”切换。原始结果模式下网格由调用方画在下面。
     pub fn header(&self, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let findings = self.plan.findings();
-        let chip = |label: String, fg, bg| kit::pill(SharedString::from(label), fg, bg);
         let mut summary = div().flex().flex_wrap().items_center().gap(px(Space::MD)).min_w_0()
             .font_features(kit::tabular_figures()).text_size(px(TypeScale::SM));
         let metric = |label: String, color| div().text_color(color).child(SharedString::from(label));
@@ -255,9 +254,9 @@ impl PlanView<'_> {
             summary = summary.child(metric(i18n::fill(&i18n::text(locale, "query.plan.actualRowsSummary"), &[("rows", &rows_text(actual_rows))]), p.accent_text));
         }
         summary = summary.child(if findings.is_empty() {
-            chip(i18n::text(locale, "query.plan.noIssues"), p.ok, p.ok_soft)
+            kit::inline_label(i18n::text(locale, "query.plan.noIssues"), p.ok)
         } else {
-            chip(i18n::fill(&i18n::text(locale, "query.plan.issues"), &[("count", &findings.len().to_string())]), p.warn, p.warn_soft)
+            kit::pill(i18n::fill(&i18n::text(locale, "query.plan.issues"), &[("count", &findings.len().to_string())]), p.warn, p.warn_soft)
         });
         let segment = |mode: PlanMode, id: &str, key: &str| {
             (SharedString::from(format!("plan-view-{id}")), t(key), self.mode == mode, kit::click(click(entity, format!("plan-view:{id}"))))
@@ -479,7 +478,7 @@ impl PlanView<'_> {
             }
             if node.node_kind() == NodeKind::Table && node.access_type.is_none() {
                 // 没有访问类型的引擎（PostgreSQL、SQLite…）：操作名作为辅助标签。
-                head = head.child(kit::pill(SharedString::from(node.op.clone()), p.text_muted, p.badge));
+                head = head.child(kit::inline_label(SharedString::from(node.op.clone()), p.text_muted));
             }
             if let Some(access) = &node.access_type {
                 // 若 op 本身与 access_type 不同（例如 TREE 格式 `Table scan` + `ALL`），显示彩色访问类型徽标；
@@ -488,7 +487,7 @@ impl PlanView<'_> {
                 head = head.child(kit::pill(SharedString::from(access.clone()), fg, bg));
             }
             if node.covering_index {
-                head = head.child(kit::pill(t("query.plan.coveringIndex"), p.ok, p.ok_soft));
+                head = head.child(kit::inline_label(t("query.plan.coveringIndex"), p.ok));
             }
             for issue in &node.issues {
                 head = head.child(kit::pill(SharedString::from(i18n::text(locale, issue.label_key())), p.warn, p.warn_soft));
@@ -664,7 +663,7 @@ impl PlanView<'_> {
                             pills = pills.child(kit::pill(SharedString::from(access.clone()), fg, bg));
                         }
                         if node.covering_index {
-                            pills = pills.child(kit::pill(t("query.plan.coveringIndex"), p.ok, p.ok_soft));
+                            pills = pills.child(kit::inline_label(t("query.plan.coveringIndex"), p.ok));
                         }
                         for issue in &node.issues {
                             pills = pills.child(kit::pill(SharedString::from(i18n::text(locale, issue.label_key())), p.warn, p.warn_soft));

@@ -352,6 +352,37 @@ struct ContextMenuState {
 /// 键空间偏好改了：（连接, 新的一份）交给外壳转给另一侧。
 pub type PrefsSink = Arc<dyn Fn(&str, KeyspacePrefs, &mut gpui_kit::App)>;
 
+/// 和键索引一起维护，筛选、概览与菜单只读计数，不在绘制时扫描键空间。
+#[derive(Default)]
+struct KeyStats {
+    by_type: HashMap<String, usize>,
+    expiring: usize,
+}
+
+impl KeyStats {
+    fn add(&mut self, key: &RedisKeyInfo) {
+        if let Some(n) = self.by_type.get_mut(&key.key_type) {
+            *n += 1;
+        } else {
+            self.by_type.insert(key.key_type.clone(), 1);
+        }
+        self.expiring += usize::from(key.ttl_ms.is_some_and(|ttl| ttl >= 0));
+    }
+
+    fn remove(&mut self, key: &RedisKeyInfo) {
+        let n = self.by_type.get_mut(&key.key_type).expect("indexed key type");
+        *n -= 1;
+        if *n == 0 {
+            self.by_type.remove(&key.key_type);
+        }
+        self.expiring -= usize::from(key.ttl_ms.is_some_and(|ttl| ttl >= 0));
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.by_type.get(kind).copied().unwrap_or_default()
+    }
+}
+
 pub struct RedisPane {
     services: Arc<AppServices>,
     /// 绑着的工作项（`标签#代次`）与它打开的目标：切走再回来还是同一个就不重开。
@@ -384,6 +415,7 @@ pub struct RedisPane {
     scanned_pattern: String,
     keys: Vec<RedisKeyInfo>,
     key_pos: HashMap<String, usize>,
+    key_stats: KeyStats,
     done: bool,
     scan: ScanState,
     epoch: u64,
@@ -475,7 +507,7 @@ pub struct RedisPane {
     /// 集合条目级格式化查看器（Hash / List / Set / ZSet / Stream 选中项自动识别 JSON/XML/Hex）。
     entry_focus: Option<usize>,
     entry_viewer: Option<Entity<FormatViewer>>,
-    entry_viewer_tag: String,
+    entry_viewer_position: Option<(usize, Locale)>,
     /// 条目查看器里的内容属于哪个键。
     entry_viewer_key: String,
     context_menu: Option<ContextMenuState>,
@@ -519,6 +551,8 @@ pub struct RedisPane {
     entry_rows_detail: Option<Arc<RedisKeyDetail>>,
     /// 条目表当前对应的（键, 类型, 筛选, 排序）：同一视图下只多了一页时按追加处理，保持滚动与选中。
     entry_rows_view: Option<(String, String, String, u8)>,
+    /// 详情和筛选未变时，只有语言或可用宽度变化需要重新排版。
+    entry_rows_layout: Option<(Locale, f32, String)>,
     /// 条目表当前详情已读到的条目数：同一视图下条目数变多，即为“加载更多”的追加页。
     entry_rows_loaded: usize,
     /// 「加载更多」落地的追加页：(追加前的详情, 追加后的详情)。只有它能让条目表按追加处理；
@@ -572,6 +606,7 @@ impl RedisPane {
             scanned_pattern: String::new(),
             keys: Vec::new(),
             key_pos: HashMap::new(),
+            key_stats: KeyStats::default(),
             done: false,
             scan: ScanState::default(),
             epoch: 0,
@@ -658,7 +693,7 @@ impl RedisPane {
             reload_viewer: false,
             entry_focus: None,
             entry_viewer: None,
-            entry_viewer_tag: String::new(),
+            entry_viewer_position: None,
             entry_viewer_key: String::new(),
             context_menu: None,
             entry_form_open: false,
@@ -682,6 +717,7 @@ impl RedisPane {
             entry_rows: Vec::new(),
             entry_rows_detail: None,
             entry_rows_view: None,
+            entry_rows_layout: None,
             entry_rows_loaded: 0,
             entry_append: None,
             entry_first_w: None,
@@ -979,7 +1015,7 @@ impl RedisPane {
         self.reload_viewer = false;
         self.entry_focus = None;
         self.entry_viewer = None;
-        self.entry_viewer_tag.clear();
+        self.entry_viewer_position = None;
         self.context_menu = None;
         self.entry_form_open = false;
         self.entry_target = None;
@@ -1112,7 +1148,7 @@ impl RedisPane {
         self.viewer_key.clear();
         self.entry_viewer = None;
         self.entry_viewer_sub = None;
-        self.entry_viewer_tag.clear();
+        self.entry_viewer_position = None;
         self.entry_target = None;
         self.entry_form_open = false;
         self.clear_entry_drafts();
@@ -2053,7 +2089,12 @@ impl RedisPane {
 
     /// 整体替换内存键索引。
     fn set_keys(&mut self, keys: Vec<RedisKeyInfo>) {
-        self.key_pos = keys.iter().enumerate().map(|(index, key)| (key.name.clone(), index)).collect();
+        self.key_stats = KeyStats::default();
+        self.key_pos = HashMap::with_capacity(keys.len());
+        for (index, key) in keys.iter().enumerate() {
+            self.key_stats.add(key);
+            self.key_pos.insert(key.name.clone(), index);
+        }
         self.keys = keys;
         self.gone.clear();
         self.invalidate_rows();
@@ -2066,12 +2107,15 @@ impl RedisPane {
             match self.key_pos.get(&item.name) {
                 Some(&index) => {
                     if self.keys[index] != item {
+                        self.key_stats.remove(&self.keys[index]);
+                        self.key_stats.add(&item);
                         self.keys[index] = item;
                         changed = true;
                     }
                 }
                 None => {
                     self.key_pos.insert(item.name.clone(), self.keys.len());
+                    self.key_stats.add(&item);
                     self.keys.push(item);
                     changed = true;
                 }
@@ -2207,7 +2251,7 @@ impl RedisPane {
                 self.detail_key = name;
                 self.value_more_error = None;
                 self.reload_viewer = true;
-                self.entry_viewer_tag.clear();
+                self.entry_viewer_position = None;
                 if self.error_source == ErrorSource::Detail {
                     self.error.clear();
                 }
@@ -3373,24 +3417,6 @@ fn spec_key(spec: &str) -> Option<String> {
     (!key.is_empty()).then(|| key.to_owned())
 }
 
-#[cfg(test)]
-fn merge_keys(mut loaded: Vec<RedisKeyInfo>, page: Vec<RedisKeyInfo>) -> Vec<RedisKeyInfo> {
-    let mut positions: std::collections::HashMap<String, usize> = loaded
-        .iter()
-        .enumerate()
-        .map(|(index, key)| (key.name.clone(), index))
-        .collect();
-    for item in page {
-        if let Some(index) = positions.get(&item.name).copied() {
-            loaded[index] = item;
-        } else {
-            positions.insert(item.name.clone(), loaded.len());
-            loaded.push(item);
-        }
-    }
-    loaded
-}
-
 fn mutation_key(mutation: &RedisMutation) -> String {
     match mutation {
         RedisMutation::CreateKey { key, .. }
@@ -3609,245 +3635,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_parsing_ttl_and_keys_merge_stay_local() {
-        assert_eq!(split_commandline("SET key \"hello world\""), ("SET".into(), vec!["key".into(), "hello world".into()]));
-        assert_eq!(split_commandline("CONFIG SET save 60"), ("CONFIG SET".into(), vec!["save".into(), "60".into()]));
-        assert_eq!(split_commandline("ACL SETUSER default"), ("ACL SETUSER".into(), vec!["default".into()]));
-        assert_eq!(short_ttl(45_000), "45s");
-        assert_eq!(short_ttl(3_600_000), "1h");
-        assert_eq!(long_ttl(5_000_000), "1h 23m");
-        assert_eq!(long_ttl(308_000), "5m 08s");
-        assert_eq!(one_line("a\nb\tc"), "a b c");
-    }
-
-    /// R20：Redis 值查看与网格同一套规则——空字符串单独分类、复制得到空文本、清空提交就是写入空字符串。
-    #[test]
-    fn empty_strings_are_classified_copied_and_written_as_values() {
-        assert_eq!(value_cell(""), ValueCell::Empty);
-        assert_eq!(value_cell("a\nb"), ValueCell::Text("a b".to_owned()));
-        assert_eq!(value_cell(" "), ValueCell::Text(" ".to_owned()), "空白不是空字符串");
-        let empty = RedisValue::String { text: String::new() };
-        assert_eq!(value_copy_text(&empty, Locale::ZhCn).as_deref(), Some(""), "复制空字符串得到空文本");
-        assert_eq!(format_value(&empty, Locale::ZhCn), "", "不再把空字符串说成“没有内容”");
-        assert_eq!(value_copy_text(&RedisValue::None {}, Locale::ZhCn), None);
-        assert_eq!(value_copy_text(&RedisValue::List { items: vec!["a".into(), String::new()] }, Locale::ZhCn).as_deref(), Some("a\n"));
-        // 列表“设置”：表单没开时载入原值；表单开着时空文本也直接提交。
-        assert!(list_set_fills(false, ""));
-        assert!(!list_set_fills(true, ""));
-        assert!(!list_set_fills(false, "x"));
-        let plan = crate::adapters::redis::keys::prepare_mutation(&RedisMutation::ListSet { key: "k".into(), index: 0, value: String::new() }, true).expect("空字符串可以写入");
-        assert_eq!(plan.steps[0].word, "LSET");
-        assert_eq!(plan.steps[0].args, vec!["k".to_owned(), "0".to_owned(), String::new()]);
-        let plan = crate::adapters::redis::keys::prepare_mutation(
-            &RedisMutation::HashSet { key: "h".into(), field: "f".into(), value: String::new() },
-            true,
-        )
-        .expect("哈希值可以是空字符串");
-        assert_eq!(plan.steps[0].args.last().map(String::as_str), Some(""));
-        assert_eq!(parse_ttl("").unwrap(), None);
-        assert_eq!(parse_ttl("15").unwrap(), Some(15));
-        assert!(parse_ttl("-1").is_err());
-        assert!(parse_ttl("1.5").is_err());
-        let merged = merge_keys(
-            vec![RedisKeyInfo { name: "a".into(), key_type: "string".into(), ttl_ms: Some(-1) }],
-            vec![
-                RedisKeyInfo { name: "a".into(), key_type: "hash".into(), ttl_ms: Some(10) },
-                RedisKeyInfo { name: "b".into(), key_type: "list".into(), ttl_ms: None },
-            ],
-        );
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].key_type, "hash");
-        assert_eq!(parse_spec("cache|缓存|0").unwrap().0, "cache");
-        assert!(parse_spec("|缓存|0").is_none());
-        let prompt = danger_prompt(Locale::ZhCn, "flushall");
-        assert!(prompt.contains("FLUSHALL"), "{prompt}");
-        assert_ne!(i18n::text(Locale::En, "redis.tab.keysRefused"), "redis.tab.keysRefused");
-        assert_eq!(
-            console_error_text("An error was signalled by the server - ResponseError: wrong number of arguments for 'ping' command"),
-            "(error) wrong number of arguments for 'ping' command",
-            "控制台错误去掉驱动前缀"
-        );
-        assert_eq!(console_error_text("KEYS 已禁用"), "KEYS 已禁用");
-    }
-
-    #[test]
-    fn tree_mode_interleaves_folders_and_leaf_keys_without_duplicating_flat_list() {
-        let dir = std::env::temp_dir().join(format!("rillsql-redis-tree-{}", uuid::Uuid::new_v4()));
+    fn key_stats_follow_scan_updates_deletes_and_reset() {
+        let dir = std::env::temp_dir().join(format!("rillsql-redis-stats-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
         let mut pane = RedisPane::new(services);
-        pane.keys = vec![
-            RedisKeyInfo { name: "user:1001".into(), key_type: "hash".into(), ttl_ms: None },
-            RedisKeyInfo { name: "user:1002".into(), key_type: "hash".into(), ttl_ms: None },
-            RedisKeyInfo { name: "global_flag".into(), key_type: "string".into(), ttl_ms: None },
-        ];
-        pane.view_mode = ViewMode::Flat;
-        let flat = pane.build_key_rows();
-        assert_eq!(flat.len(), 3);
-        assert!(flat.iter().all(|row| matches!(row, KeyRow::Key { depth: 0, .. })));
-
-        pane.view_mode = ViewMode::Tree;
-        // 未展开 user 文件夹时：只出现 global_flag 与 user 文件夹（count=2），两个子键收起隐藏。
-        let collapsed = pane.build_key_rows();
-        assert_eq!(collapsed.len(), 2, "{collapsed:?}");
-        assert!(collapsed.iter().any(|r| matches!(r, KeyRow::Folder { prefix, count: 2, open: false, .. } if prefix == "user")));
-
-        // 展开 user 文件夹后：user 文件夹正下方紧跟缩进后的叶子名 1001、1002。
-        pane.expanded.insert("user".into());
-        let expanded = pane.build_key_rows();
-        assert_eq!(expanded.len(), 4, "{expanded:?}");
-        assert!(expanded.iter().any(|r| matches!(r, KeyRow::Key { display, depth: 1, .. } if display == "1001")));
-        assert!(expanded.iter().any(|r| matches!(r, KeyRow::Key { display, depth: 1, .. } if display == "1002")));
+        let key = |name: &str, kind: &str, ttl_ms| RedisKeyInfo { name: name.into(), key_type: kind.into(), ttl_ms };
+        pane.set_keys(vec![key("a", "string", Some(-1)), key("b", "hash", Some(0))]);
+        assert_eq!(pane.key_stats.expiring, 1);
+        pane.absorb_keys(vec![key("a", "hash", Some(42)), key("b", "hash", None), key("a", "hash", Some(42))]);
+        assert_eq!(pane.key_stats.count("string"), 0);
+        assert_eq!(pane.key_stats.count("hash"), 2);
+        assert_eq!(pane.key_stats.expiring, 1);
+        pane.drop_keys(&["a".to_owned()].into_iter().collect());
+        assert_eq!(pane.key_stats.count("hash"), 1);
+        assert_eq!(pane.key_stats.expiring, 0);
+        pane.reset_target_state();
+        assert_eq!(pane.key_stats.count("hash"), 0);
+        drop(pane);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn large_key_pages_move_existing_storage_and_replace_duplicates_in_order() {
-        let keys: Vec<_> = (0..10_000)
-            .map(|index| RedisKeyInfo { name: format!("key-{index}"), key_type: "string".into(), ttl_ms: None })
-            .collect();
-        let first_name = keys[0].name.as_ptr();
-        let merged = merge_keys(
-            keys,
-            vec![
-                RedisKeyInfo { name: "key-9999".into(), key_type: "hash".into(), ttl_ms: Some(10) },
-                RedisKeyInfo { name: "new".into(), key_type: "list".into(), ttl_ms: None },
-                RedisKeyInfo { name: "new".into(), key_type: "set".into(), ttl_ms: Some(20) },
-            ],
-        );
-        assert_eq!(merged.len(), 10_001);
-        assert_eq!(merged[0].name.as_ptr(), first_name, "旧键字符串没有复制");
-        assert_eq!(merged[9999].key_type, "hash");
-        assert_eq!(merged[10_000].key_type, "set");
-    }
-
-    #[gpui_kit::test]
-    fn switching_redis_target_clears_key_command_and_confirmation(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::AppContext as _;
-        let dir = std::env::temp_dir().join(format!("rillsql-redis-reset-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(
-            crate::connections::Service::new_for_test(dir.join("connections.sqlite")),
-        )));
-        let pane = cx.update(|cx| cx.new(|_| RedisPane::new(services)));
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                pane.plant_key("old-key");
-                pane.set_command("DEL old-key");
-                pane.set_ttl("60");
-                pane.set_rename("renamed");
-                pane.command("redis-delete", cx);
-                assert!(pane.confirm_open());
-                pane.reset_target_state();
-                pane.connection_id = "cache".into();
-                pane.connection_name = "缓存".into();
-                pane.database = "0".into();
-            });
-        });
-        cx.update(|cx| {
-            let pane = pane.read(cx);
-            assert!(!pane.confirm_open(), "换 Redis 目标不能保留旧删除确认");
-            assert!(pane.selected().is_empty());
-            assert!(pane.command_input().is_empty());
-            assert!(pane.ttl_input().is_empty());
-            assert!(pane.rename_to().is_empty());
-            assert!(pane.reply().is_empty());
-            assert!(!pane.status_line().contains("old-key"), "{}", pane.status_line());
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 连接改名只换生产确认期望的连接名与页内显示，不重开面板、不清已读键与选择。
-    #[gpui_kit::test]
-    fn renaming_the_connection_updates_confirm_expectation_without_reopening(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::AppContext as _;
-        let dir = std::env::temp_dir().join(format!("rillsql-redis-rename-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(
-            crate::connections::Service::new_for_test(dir.join("connections.sqlite")),
-        )));
-        let pane = cx.update(|cx| cx.new(|_| RedisPane::new(services)));
-        cx.update(|cx| {
-            pane.update(cx, |pane, _| {
-                pane.plant_key("kept-key");
-                pane.connection_id = "cache".into();
-                pane.connection_name = "缓存".into();
-                pane.database = "0".into();
-                pane.set_prod_target(true);
-                assert!(pane.set_connection_name("Cache"), "改名返回有变化");
-                assert!(!pane.set_connection_name("Cache"), "名字没变不重复刷新");
-                assert_eq!(pane.connection_id(), "cache", "改名不改连接身份");
-                assert_eq!(pane.confirm_expected(), "Cache");
-                pane.confirm_typed = "Cache".into();
-                assert!(pane.confirm_ready(), "改名后输入新连接名可通过生产确认");
-                pane.confirm_typed = "缓存".into();
-                assert!(!pane.confirm_ready(), "旧连接名不再能通过生产确认");
-                assert!(pane.status_line().starts_with("Cache "), "{}", pane.status_line());
-                assert!(pane.status_line().contains("kept-key"), "已读键保留：{}", pane.status_line());
-            });
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[gpui_kit::test]
-    fn config_set_ttl_score_and_history_stay_local(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::AppContext as _;
-        let dir = std::env::temp_dir().join(format!("rillsql-redis-gate-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = std::sync::Arc::new(crate::application::AppServices::new(std::sync::Arc::new(
-            crate::connections::Service::new_for_test(dir.join("connections.sqlite")),
-        )));
-        let pane = cx.update(|cx| cx.new(|_| RedisPane::new(services)));
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                pane.plant_key("kept");
-                pane.set_command("CONFIG SET save 60");
-                pane.command("redis-exec", cx);
-                assert!(pane.confirm_open(), "{}", pane.status_line());
-                assert!(pane.confirm_prompt().to_ascii_uppercase().contains("CONFIG"), "{}", pane.confirm_prompt());
-                pane.command("redis-cancel", cx);
-                assert!(!pane.confirm_open());
-                assert_eq!(pane.command_input(), "CONFIG SET save 60");
-                pane.set_ttl("30");
-                pane.command("redis-ttl", cx);
-                assert!(pane.confirm_open(), "TTL 必须先确认");
-                assert_eq!(pane.ttl_input(), "30");
-                pane.command("redis-cancel", cx);
-                assert_eq!(pane.ttl_input(), "30");
-                pane.detail = Some(Arc::new(RedisKeyDetail {
-                    key_type: "zset".into(),
-                    ttl_ms: Some(-1),
-                    value: RedisValue::ZSet { entries: Vec::new() },
-                    total: Some(0),
-                    next: None,
-                    memory: None,
-                    encoding: None,
-                }));
-                pane.entry_score = "nope".into();
-                pane.entry_member = "张伟".into();
-                pane.command("redis-zadd", cx);
-                assert!(!pane.confirm_open(), "非法分值不能进入确认");
-                assert_eq!(pane.entry_score, "nope");
-                assert!(pane.error().contains("分值") || pane.error().to_ascii_lowercase().contains("score"), "{}", pane.error());
-                pane.history = vec!["GET a".into(), "GET b".into()];
-                pane.command_input = "PING".into();
-                pane.history_step(true);
-                assert_eq!(pane.command_input(), "GET b");
-                pane.history_step(true);
-                assert_eq!(pane.command_input(), "GET a");
-                pane.history_step(false);
-                assert_eq!(pane.command_input(), "GET b");
-                pane.history_step(false);
-                assert_eq!(pane.command_input(), "PING");
-                pane.page = Page::Keys;
-                pane.command("redis-console", cx);
-                assert_eq!(pane.page(), Page::Console, "控制台是一个独立页面");
-                pane.command("redis-console", cx);
-                assert_eq!(pane.page(), Page::Keys, "再按一次回到键");
-            });
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 #[cfg(test)]

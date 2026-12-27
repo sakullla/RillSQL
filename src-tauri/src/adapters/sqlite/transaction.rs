@@ -156,63 +156,8 @@ impl TransactionDialect for SqliteTransaction {
 mod tests {
     use super::*;
     use crate::transaction::{
-        classify_control, ControlMatch, ControlStatement, TransactionDialect, TransactionError,
+ControlStatement, TransactionDialect, TransactionError,
     };
-
-    #[test]
-    fn control_sql_uses_sqlite_native_forms() {
-        let dialect = SqliteTransaction;
-        assert_eq!(dialect.begin_sql(None), "BEGIN");
-        assert_eq!(dialect.begin_sql(Some("immediate")), "BEGIN IMMEDIATE");
-        assert_eq!(dialect.begin_sql(Some("exclusive")), "BEGIN EXCLUSIVE");
-        assert_eq!(dialect.commit_sql(false), "COMMIT");
-        let name = SavepointName::parse("sp").unwrap();
-        assert_eq!(dialect.savepoint_sql(&name), "SAVEPOINT \"sp\"");
-        assert_eq!(
-            dialect.rollback_to_savepoint_sql(&name),
-            "ROLLBACK TO SAVEPOINT \"sp\""
-        );
-        assert_eq!(
-            dialect.isolation_sql(Some(READ_UNCOMMITTED)),
-            ControlSql::Statement("PRAGMA read_uncommitted = 1".to_owned())
-        );
-        assert_eq!(
-            dialect.isolation_sql(Some("serializable")),
-            ControlSql::Unsupported,
-            "SQLite 不伪装标准隔离级别"
-        );
-        assert_eq!(
-            dialect.mode_sql(Some("immediate")),
-            ControlSql::NoStatement,
-            "模式随 BEGIN 下发"
-        );
-    }
-
-    #[test]
-    fn handwritten_begin_modes_are_recognized() {
-        let dialect = SqliteTransaction;
-        assert_eq!(
-            classify_control("BEGIN IMMEDIATE", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Begin {
-                mode: Some("immediate".to_owned())
-            })
-        );
-        assert_eq!(
-            classify_control("END TRANSACTION", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::Commit { chain: false })
-        );
-        assert_eq!(
-            classify_control("START TRANSACTION", dialect.syntax()),
-            ControlMatch::Ordinary,
-            "SQLite 不认 START TRANSACTION"
-        );
-        assert_eq!(
-            classify_control("RELEASE sp", dialect.syntax()),
-            ControlMatch::Control(ControlStatement::ReleaseSavepoint(
-                SavepointName::parse("sp").unwrap()
-            ))
-        );
-    }
 
     #[test]
     fn duplicate_begin_is_rejected_and_auto_rollback_errors_are_flagged() {

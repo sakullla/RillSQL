@@ -106,7 +106,7 @@ fn index_kinds_prefix_comment_and_visibility_round_trip_on_real_servers() {
         engines.push((Engine::Mariadb, std::env::var("RILLSQL_LIVE_MARIADB_PORT").unwrap_or_else(|_| "3307".to_owned())));
     }
     assert!(!engines.is_empty(), "RILLSQL_INDEX_LIVE_ENGINES 没有选中任何引擎");
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         for (engine, port) in engines {
             round_trip(Live::connect(engine, port).await).await;
         }
@@ -211,7 +211,7 @@ fn composite_primary_key_change_goes_through_preview_on_real_servers() {
         engines.push((Engine::Mariadb, std::env::var("RILLSQL_LIVE_MARIADB_PORT").unwrap_or_else(|_| "3307".to_owned())));
     }
     assert!(!engines.is_empty(), "RILLSQL_INDEX_LIVE_ENGINES 没有选中任何引擎");
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         for (engine, port) in engines {
             composite_primary_key(Live::connect(engine, port).await).await;
         }

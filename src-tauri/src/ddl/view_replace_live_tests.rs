@@ -77,7 +77,7 @@ impl Live {
 
 fn on<F: std::future::Future<Output = ()> + Send>(engine: Engine, check: impl FnOnce(Arc<Live>) -> F + Send + 'static) {
     use futures::FutureExt as _;
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         let live = Arc::new(Live::open(engine).await);
         let outcome = std::panic::AssertUnwindSafe(check(Arc::clone(&live))).catch_unwind().await;
         if engine == Engine::Postgres {

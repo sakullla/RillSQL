@@ -57,7 +57,7 @@ fn launcher_status(status: LinkStatus, dot: gpui_kit::Hsla, label: SharedString,
             LinkStatus::Disconnected => p.text_faint,
             _ => p.text_muted,
         })
-        .child(kit::status_dot(dot))
+        .when(status != LinkStatus::Disconnected, |row| row.child(kit::status_dot(dot)))
         .child(label)
         .into_any_element()
 }
@@ -114,17 +114,6 @@ impl Workbench {
         let filter = self.input_for(DraftField::Filter, &self.model.text("ui.conn.search"), false, window, cx);
         let shown = self.model.connections.filtered().len();
         let total = self.model.connections.rows.len();
-        let online = self
-            .model
-            .connections
-            .rows
-            .iter()
-            .filter(|row| self.model.connections.row_status(&row.saved.id) == LinkStatus::Connected)
-            .count();
-        let mut summary = if shown == total { total.to_string() } else { format!("{shown} / {total}") };
-        if online > 0 {
-            summary = format!("{summary} · {}", crate::i18n::fill(&self.model.text("conn.page.onlineCount"), &[("count", &online.to_string())]));
-        }
         let engine = self
             .model
             .connections
@@ -142,8 +131,10 @@ impl Workbench {
 
         let focus = self.conn_launcher_focus.clone();
         let mut header = kit::PageHeader::new("conn-header", self.t("connections.page.title"))
-            .width(width)
-            .badge(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).font_features(kit::tabular_figures()).child(SharedString::from(summary)));
+            .width(width);
+        if shown != total {
+            header = header.badge(kit::inline_label(format!("{shown} / {total}"), p.text_muted));
+        }
         if !self.model.tabs.is_empty() {
             header = header.leading(kit::icon_button("conn-back", IconName::ArrowLeft, self.t("ui.page.backWorkspace"), act("back-workspace", cx)).small());
         }
@@ -694,9 +685,8 @@ impl Workbench {
             .flex_col()
             .gap(px(Space::MD))
             .rounded(px(Radius::PANEL))
-            .border_1()
-            .when(selected, |this| this.border_color(p.line).bg(p.selection))
-            .when(!selected, |this| this.border_color(p.line_soft).hover(|style| style.border_color(p.line).bg(p.hover)))
+            .when(selected, |this| this.bg(p.selection))
+            .when(!selected, |this| this.bg(p.zebra).hover(|style| style.bg(p.hover)))
             .child(
                 div()
                     .flex()

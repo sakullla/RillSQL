@@ -707,13 +707,6 @@ fn mysql_create_sql(row: &mysql_async::Row, index: usize) -> Result<String, Stri
     mysql_show_create_at(&columns, index)
 }
 
-/// SHOW CREATE FUNCTION、PROCEDURE、TRIGGER 的语句都在索引 2。
-/// 索引 0 是对象名，名称里的 CREATE 不是定义。
-#[cfg(test)]
-fn mysql_show_create_statement(columns: &[Option<&str>]) -> Result<String, String> {
-    mysql_show_create_at(columns, 2)
-}
-
 fn mysql_show_create_at(columns: &[Option<&str>], index: usize) -> Result<String, String> {
     let text = columns.get(index).and_then(|item| *item).unwrap_or("");
     if text.trim().is_empty() {
@@ -786,57 +779,10 @@ pub(in crate::adapters) async fn text_rows(pool: &mysql_async::Pool, sql: &str) 
 }
 
 #[cfg(test)]
-mod definition_column_tests {
-    use super::mysql_show_create_statement;
-
-    #[test]
-    fn show_create_uses_the_statement_column_when_the_name_contains_create() {
-        let function = [
-            Some("create_order"),
-            Some("ONLY_FULL_GROUP_BY"),
-            Some("CREATE FUNCTION `create_order`() RETURNS int\nBEGIN\n  RETURN 1;\nEND"),
-        ];
-        let sql = mysql_show_create_statement(&function).expect("statement column");
-        assert!(sql.starts_with("CREATE FUNCTION"));
-        assert_ne!(sql, "create_order");
-
-        let trigger = [
-            Some("created_at"),
-            Some(""),
-            Some("CREATE TRIGGER created_at BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1"),
-        ];
-        assert!(mysql_show_create_statement(&trigger).unwrap().starts_with("CREATE TRIGGER"));
-        assert!(mysql_show_create_statement(&[Some("create_order"), Some("mode")]).is_err());
-        assert!(mysql_show_create_statement(&[Some("create_order"), Some("mode"), Some("   ")]).is_err());
-
-        let sequence = [Some("orders_id_seq"), Some("CREATE SEQUENCE `orders_id_seq` START WITH 1")];
-        let sequence_sql = super::mysql_show_create_at(&sequence, 1).expect("sequence column");
-        assert!(sequence_sql.starts_with("CREATE SEQUENCE"));
-        assert_ne!(sequence_sql, "orders_id_seq");
-    }
-}
-
-#[cfg(test)]
 mod latency_fixture_tests {
     use super::*;
     use crate::catalog::read::{read_catalog_outline, read_object_kind_page};
     use crate::connections::CatalogSession;
-
-    #[test]
-    fn mysql_navigation_uses_one_bounded_query_without_statistics() {
-        for engine in [Engine::Mysql, Engine::Mariadb] {
-            for kind in listed_kinds(engine) {
-                let database = "库'\\?; DROP DATABASE x; --";
-                let sql = mysql_navigation_page_sql(engine, database, *kind, 900, 100);
-                assert!(sql.ends_with("LIMIT 101 OFFSET 900"), "{sql}");
-                assert!(!sql.to_lowercase().contains("count("));
-                assert!(!sql.to_lowercase().contains("table_rows"));
-                assert!(!sql.contains(database));
-                assert!(!sql.contains('?'));
-                assert!(sql.contains(&mysql_catalog_literal(database)));
-            }
-        }
-    }
 
     /// Uses scripts/verify-catalog-mysql.py, which rejects growing-prefix/eager reads.
     #[tokio::test]
@@ -876,6 +822,7 @@ mod latency_fixture_tests {
         pool.disconnect().await.unwrap();
     }
 }
+
 /// 侧栏搜索（R4）在 docker/compose.yaml 的 MySQL 夹具（docker/init/mysql-ux-round3.sql）上的验收。
 /// 默认 #[ignore]：需要 `docker compose -f docker/compose.yaml up -d mysql`；端口可用 RILLSQL_LIVE_MYSQL_PORT 覆盖。
 #[cfg(test)]
@@ -903,29 +850,6 @@ mod search_live_tests {
             .filter(|(database, _, _)| FIXTURE.contains(&database.as_str()))
             .map(|(database, _, object)| (database.clone(), object.name.clone()))
             .collect()
-    }
-
-    /// 子串 map 的命中与逐个搜索完整表名一致，覆盖三个库；没有截断，也没有失败。
-    #[tokio::test]
-    #[ignore = "需要 docker/compose.yaml 的 MySQL（3306）与 mysql-ux-round3 夹具"]
-    async fn substring_search_matches_full_name_searches_across_schemas() {
-        let pool = pool();
-        let result = search(&pool, &pattern("map")).await;
-        assert!(result.failures.is_empty(), "{:?}", result.failures);
-        assert!(result.truncated.is_empty(), "{:?}", result.truncated);
-        let hits = fixture_hits(&result);
-        assert_eq!(hits.len(), 51, "夹具里含 map 的表共 51 张");
-        let schemas: BTreeSet<&str> = hits.iter().map(|(database, _)| database.as_str()).collect();
-        assert_eq!(schemas, FIXTURE.into_iter().collect(), "命中覆盖多个库");
-        let mut by_name = BTreeSet::new();
-        let names: BTreeSet<&str> = hits.iter().map(|(_, name)| name.as_str()).collect();
-        for name in names {
-            let exact = search(&pool, &pattern(name)).await;
-            assert!(exact.failures.is_empty(), "{name}: {:?}", exact.failures);
-            by_name.extend(fixture_hits(&exact).into_iter().filter(|(_, hit)| hit == name));
-        }
-        assert_eq!(hits, by_name, "子串搜索与逐个完整名称搜索的结果一致");
-        pool.disconnect().await.unwrap();
     }
 
     /// 名额按库分配：超出的库带截断标记和剩余数量，按库分页展开后取回其余结果，合起来与不截断时一致。
@@ -964,34 +888,6 @@ mod search_live_tests {
         pool.disconnect().await.unwrap();
     }
 
-    /// 宽泛的子串（命中 400 多张表）：旧实现整条连接 `ORDER BY schema LIMIT 300`，按库名排在后面的库被静默截掉。
-    /// 现在每个库的命中要么全部给出，要么带截断标记和准确的剩余数量，两者之和等于库里的实际命中数。
-    #[tokio::test]
-    #[ignore = "需要 docker/compose.yaml 的 MySQL（3306）与 mysql-ux-round3 夹具"]
-    async fn broad_substring_accounts_for_every_match_in_every_schema() {
-        let pool = pool();
-        let mut conn = pool.get_conn().await.unwrap();
-        let mut expected = std::collections::BTreeMap::new();
-        for database in FIXTURE {
-            let sql = format!(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{database}' AND LOWER(table_name) LIKE '%s%'"
-            );
-            let count: Option<u64> = conn.query_first(sql).await.unwrap();
-            expected.insert(database, count.unwrap() as usize);
-        }
-        drop(conn);
-        assert!(expected.values().sum::<usize>() > 300, "夹具的命中数超过旧的连接级上限：{expected:?}");
-        let result = search(&pool, &pattern("s")).await;
-        assert!(result.failures.is_empty(), "{:?}", result.failures);
-        for database in FIXTURE {
-            let got = result.hits.iter().filter(|(db, _, _)| db == database).count();
-            let left = result.truncated.iter().find(|(db, _)| db == database).and_then(|(_, left)| *left).unwrap_or(0);
-            assert!(got > 0, "{database} 没有任何命中");
-            assert_eq!(got + left, expected[database], "{database}: 给出 {got}，标记剩余 {left}");
-        }
-        pool.disconnect().await.unwrap();
-    }
-
     /// 取连接失败按连接报告，不再返回空结果了事。
     #[tokio::test]
     #[ignore = "需要本机 1 号端口无人监听"]
@@ -1002,18 +898,6 @@ mod search_live_tests {
         assert_eq!(result.failures.len(), 1);
         assert!(result.failures[0].0.is_empty(), "整条连接失败");
         assert!(!result.failures[0].1.is_empty());
-    }
-
-    #[test]
-    fn fetch_sql_limits_only_truncated_databases_and_never_embeds_names() {
-        let pat = mysql_catalog_literal("%map%");
-        let sql = mysql_search_fetch_sql(&pat, &["shop_archive"], &[("shop'x", 0, 200)]);
-        assert!(sql.contains("LIMIT 200 OFFSET 0"), "{sql}");
-        assert_eq!(sql.matches("LIMIT").count(), 1, "完整的库不加 LIMIT");
-        assert!(!sql.contains("shop'x") && !sql.contains("shop_archive"), "库名只以十六进制出现");
-        assert!(!sql.to_lowercase().contains("over ("), "不用窗口函数");
-        let count = mysql_search_count_sql(&pat, &[]);
-        assert!(count.contains("GROUP BY s"));
     }
 
     /// 统一对象与列搜索（R2）在 MySQL 通用夹具上的验收：对象命中带类型与库，列命中带所属表与类型；

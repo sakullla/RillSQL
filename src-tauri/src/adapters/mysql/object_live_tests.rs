@@ -140,7 +140,7 @@ impl Live {
 fn object_lifecycle_round_trip_on_real_servers() {
     let mysql_port = std::env::var("RILLSQL_OBJECT_MYSQL_PORT").unwrap_or_else(|_| "3436".to_owned());
     let mariadb_port = std::env::var("RILLSQL_OBJECT_MARIADB_PORT").unwrap_or_else(|_| "3437".to_owned());
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         for (engine, port) in [(Engine::Mysql, mysql_port), (Engine::Mariadb, mariadb_port)] {
             run_engine(engine, port).await;
         }
@@ -616,7 +616,7 @@ fn call_returns_every_result_set_and_warnings_on_the_compose_fixture() {
     use crate::query::desk::{self, BeginRun, Desk};
 
     let port = std::env::var("RILLSQL_UX_MYSQL_PORT").unwrap_or_else(|_| "3306".to_owned());
-    crate::app::shell::jobs::runtime().block_on(async move {
+    crate::test_runtime().block_on(async move {
         let dir = std::env::temp_dir().join(format!("rillsql-call-live-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("临时目录");
         let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(dir.join("connections.sqlite")))));

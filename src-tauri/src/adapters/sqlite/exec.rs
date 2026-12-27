@@ -253,36 +253,3 @@ fn sqlite_text(row: &sqlx::sqlite::SqliteRow, index: usize) -> Option<String> {
             .or_else(|| row.try_get_unchecked::<Option<String>, _>(index).ok().flatten()),
     }
 }
-
-#[cfg(test)]
-mod sqlite_error_signal_tests {
-    use super::*;
-    use sqlx::error::ErrorKind;
-
-    #[test]
-    fn structured_codes_and_kinds_map_to_shared_categories() {
-        let (source, category, inferred) =
-            sqlite_signal_parts(Some("2067"), ErrorKind::UniqueViolation, "UNIQUE constraint failed");
-        assert_eq!((source, category, inferred), (FailureSource::Server, ErrorCategory::TypeOrConstraint, false));
-        let (_, category, inferred) = sqlite_signal_parts(Some("1299"), ErrorKind::Other, "NOT NULL constraint failed");
-        assert_eq!((category, inferred), (ErrorCategory::TypeOrConstraint, false));
-        let (_, category, inferred) = sqlite_signal_parts(Some("9"), ErrorKind::Other, "interrupted");
-        assert_eq!((category, inferred), (ErrorCategory::Cancelled, false));
-        let (_, category, inferred) = sqlite_signal_parts(Some("5"), ErrorKind::Other, "database is locked");
-        assert_eq!((category, inferred), (ErrorCategory::Unrecognized, false), "未知码不猜");
-    }
-
-    #[test]
-    fn generic_code_falls_back_to_marked_text_patterns() {
-        let (_, category, inferred) = sqlite_signal_parts(Some("1"), ErrorKind::Other, "near \"selec\": syntax error");
-        assert_eq!((category, inferred), (ErrorCategory::Syntax, true));
-        let (_, category, inferred) = sqlite_signal_parts(Some("1"), ErrorKind::Other, "no such table: missing");
-        assert_eq!((category, inferred), (ErrorCategory::MissingObject, true));
-        let (_, category, inferred) = sqlite_signal_parts(Some("1"), ErrorKind::Other, "no such column: missing");
-        assert_eq!((category, inferred), (ErrorCategory::MissingColumn, true));
-        let (_, category, inferred) = sqlite_signal_parts(Some("1"), ErrorKind::Other, "attempt to write a readonly database");
-        assert_eq!((category, inferred), (ErrorCategory::ReadOnly, true));
-        let (_, category, inferred) = sqlite_signal_parts(Some("1"), ErrorKind::Other, "unknown database problem");
-        assert_eq!((category, inferred), (ErrorCategory::Unrecognized, false));
-    }
-}

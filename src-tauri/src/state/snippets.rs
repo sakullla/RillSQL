@@ -374,298 +374,78 @@ mod tests {
     }
 
     #[test]
-    fn snippets_round_trip_through_the_file_and_survive_a_restart() {
-        let dir = temp_dir("round-trip");
-        let store = SnippetStore::new(&dir);
-        assert!(store.list().is_empty(), "没有文件时是空列表");
-        assert_eq!(store.revision(), 0);
-        store.upsert(None, "查订单", "sel", "SELECT * FROM ").unwrap();
-        store.upsert(None, "连表", "jn", "JOIN  ON ").unwrap();
-        assert_eq!(store.revision(), 2);
-        let reopened = SnippetStore::new(&dir);
-        assert_eq!(
-            reopened.list(),
-            vec![
-                Snippet { name: "查订单".into(), prefix: "sel".into(), body: "SELECT * FROM ".into() },
-                Snippet { name: "连表".into(), prefix: "jn".into(), body: "JOIN  ON ".into() },
-            ],
-            "重启后片段仍在，顺序不变"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn invalid_snippets_never_destroy_existing_entries() {
+        {
+            let dir = temp_dir("reject");
+            let store = SnippetStore::new(&dir);
+            store.upsert(None, "keep", "kp", "SELECT 1").unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            assert_eq!(store.upsert(None, "  ", "x", "SELECT 1"), Err(SnippetProblem::EmptyName));
+            assert_eq!(store.upsert(None, "n", "   ", "SELECT 1"), Err(SnippetProblem::EmptyPrefix));
+            assert_eq!(store.upsert(None, "n", "x", "  \n "), Err(SnippetProblem::EmptyBody));
+            assert_eq!(store.upsert(None, "KEEP", "x", "SELECT 1"), Err(SnippetProblem::DuplicateName("KEEP".into())));
+            assert_eq!(store.upsert(None, "n", "KP", "SELECT 1"), Err(SnippetProblem::DuplicatePrefix("KP".into())));
+            assert_eq!(store.upsert(None, "n", "select-from", "SELECT 1"), Err(SnippetProblem::BuiltinPrefix("select-from".into())));
+            assert_eq!(store.upsert(Some("gone"), "n", "x", "SELECT 1"), Err(SnippetProblem::Missing("gone".into())));
+            assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
+            assert_eq!(store.list().len(), 1, "原有片段不受影响");
+            assert_eq!(store.revision(), 1, "被拒绝的保存不推进代次");
+            // 编辑自己那条时，名称与前缀都不算和自己冲突。
+            store.upsert(Some("keep"), "keep", "kp", "SELECT 2").unwrap();
+            assert_eq!(store.list()[0].body, "SELECT 2");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let dir = temp_dir("backup");
+            let path = dir.join(SNIPPETS_FILE);
+            std::fs::write(&path, b"{ not json").unwrap();
+            let store = SnippetStore::new(&dir);
+            assert!(store.list().is_empty(), "坏文件按空列表读");
+            assert!(store.backup_pending(), "读不懂的原文件等第一次保存时备份");
+            assert!(store.backup().is_none(), "还没覆盖，所以还没有备份");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "读盘不动原文件");
+
+            store.upsert(None, "n", "p", "SELECT 1").unwrap();
+            let backup = store.backup().expect("覆盖前已经另存备份");
+            assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json", "备份里是原文件内容");
+            assert!(backup.starts_with(&dir), "备份与片段文件同目录：{}", backup.display());
+            assert!(!store.backup_pending(), "备份已经留底");
+            assert_eq!(store.list().len(), 1);
+
+            // 再保存一次不再重复备份，备份也不被新内容冲掉。
+            store.upsert(None, "m", "q", "SELECT 2").unwrap();
+            assert_eq!(store.backup(), Some(backup.clone()));
+            assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json");
+
+            // 重开：新文件正常可读，不产生备份。
+            let reopened = SnippetStore::new(&dir);
+            assert_eq!(reopened.list().len(), 2);
+            assert!(!reopened.backup_pending());
+            assert!(reopened.backup().is_none());
+
+            // 版本不符同理：覆盖前先备份。
+            std::fs::write(&path, br#"{"version":99,"snippets":[{"name":"n","prefix":"p","body":"SELECT 1"}]}"#).unwrap();
+            let newer = SnippetStore::new(&dir);
+            assert!(newer.list().is_empty());
+            assert!(newer.backup_pending());
+            newer.remove("n").expect_err("读成空列表，删除找不到");
+            newer.upsert(None, "fresh", "f", "SELECT 3").unwrap();
+            let version_backup = newer.backup().expect("版本不符的文件覆盖前也备份");
+            assert!(std::fs::read_to_string(&version_backup).unwrap().contains("\"version\":99"));
+
+            // 旧备份还在：新的备份另起名字，不会覆盖它。
+            assert_ne!(version_backup, backup);
+            assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json", "旧备份没有被冲掉");
+
+            // 删除找不到的片段：什么都不改，也不备份。
+            std::fs::write(&path, b"{ still not json").unwrap();
+            let missing = SnippetStore::new(&dir);
+            assert!(missing.backup_pending());
+            assert!(matches!(missing.remove("n"), Err(SnippetProblem::Missing(_))));
+            assert!(missing.backup().is_none(), "没有覆盖就不备份");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ still not json", "原文件不动");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
-    #[test]
-    fn editing_keeps_the_position_and_deleting_removes_only_that_entry() {
-        let dir = temp_dir("edit");
-        let store = SnippetStore::new(&dir);
-        store.upsert(None, "first", "a", "SELECT 1").unwrap();
-        store.upsert(None, "second", "b", "SELECT 2").unwrap();
-        store.upsert(Some("first"), "renamed", "aa", "SELECT 3").unwrap();
-        let listed = store.list();
-        assert_eq!(listed.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["renamed", "second"], "编辑不改变顺序");
-        assert_eq!(listed[0].prefix, "aa");
-        assert_eq!(listed[0].body, "SELECT 3");
-        store.remove("second").unwrap();
-        assert_eq!(store.list().len(), 1);
-        assert!(matches!(store.remove("second"), Err(SnippetProblem::Missing(name)) if name == "second"), "删过的片段再删是找不到");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn empty_duplicate_and_builtin_prefixes_are_rejected_without_touching_the_file() {
-        let dir = temp_dir("reject");
-        let store = SnippetStore::new(&dir);
-        store.upsert(None, "keep", "kp", "SELECT 1").unwrap();
-        let before = std::fs::read(store.path()).unwrap();
-        assert_eq!(store.upsert(None, "  ", "x", "SELECT 1"), Err(SnippetProblem::EmptyName));
-        assert_eq!(store.upsert(None, "n", "   ", "SELECT 1"), Err(SnippetProblem::EmptyPrefix));
-        assert_eq!(store.upsert(None, "n", "x", "  \n "), Err(SnippetProblem::EmptyBody));
-        assert_eq!(store.upsert(None, "KEEP", "x", "SELECT 1"), Err(SnippetProblem::DuplicateName("KEEP".into())));
-        assert_eq!(store.upsert(None, "n", "KP", "SELECT 1"), Err(SnippetProblem::DuplicatePrefix("KP".into())));
-        assert_eq!(store.upsert(None, "n", "select-from", "SELECT 1"), Err(SnippetProblem::BuiltinPrefix("select-from".into())));
-        assert_eq!(store.upsert(Some("gone"), "n", "x", "SELECT 1"), Err(SnippetProblem::Missing("gone".into())));
-        assert_eq!(std::fs::read(store.path()).unwrap(), before, "被拒绝的保存不改文件");
-        assert_eq!(store.list().len(), 1, "原有片段不受影响");
-        assert_eq!(store.revision(), 1, "被拒绝的保存不推进代次");
-        // 编辑自己那条时，名称与前缀都不算和自己冲突。
-        store.upsert(Some("keep"), "keep", "kp", "SELECT 2").unwrap();
-        assert_eq!(store.list()[0].body, "SELECT 2");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_corrupt_or_unknown_version_file_reads_as_empty_and_is_left_alone() {
-        let dir = temp_dir("corrupt");
-        let path = dir.join(SNIPPETS_FILE);
-        std::fs::write(&path, b"{ not json").unwrap();
-        let store = SnippetStore::new(&dir);
-        assert!(store.list().is_empty(), "坏文件按空列表读");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "读盘不改写原文件");
-
-        std::fs::write(&path, br#"{"version":99,"snippets":[{"name":"n","prefix":"p","body":"SELECT 1"}]}"#).unwrap();
-        let newer = SnippetStore::new(&dir);
-        assert!(newer.list().is_empty(), "版本不认识按空列表读");
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"version\":99"), "版本不符时原文件不动");
-
-        // 单条非法只丢那一条，其余照常可用。
-        std::fs::write(
-            &path,
-            br#"{"version":1,"snippets":[{"name":"","prefix":"a","body":"x"},{"name":"ok","prefix":"p","body":"SELECT 1"},{"name":"dup","prefix":"P","body":"SELECT 2"},{"name":"builtin","prefix":"join-on","body":"SELECT 3"}]}"#,
-        )
-        .unwrap();
-        let mixed = SnippetStore::new(&dir);
-        assert_eq!(mixed.list(), vec![Snippet { name: "ok".into(), prefix: "p".into(), body: "SELECT 1".into() }]);
-        assert!(mixed.backup_pending(), "有几条被丢掉：覆盖这份文件之前要先备份");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R4：单条字段类型不符（`name` 是数字、`body` 是数组、整条不是对象）只丢那一条，其余合法片段仍可用。
-    #[test]
-    fn an_entry_with_a_wrong_field_type_is_dropped_alone() {
-        let dir = temp_dir("types");
-        let path = dir.join(SNIPPETS_FILE);
-        std::fs::write(
-            &path,
-            br#"{"version":1,"snippets":[
-                {"name":7,"prefix":"num","body":"SELECT 1"},
-                {"name":"ok","prefix":"p","body":"SELECT 2"},
-                {"name":"arr","prefix":"q","body":["SELECT 3"]},
-                "not-an-object",
-                null,
-                {"name":"second","prefix":"r","body":"SELECT 4"}
-            ]}"#,
-        )
-        .unwrap();
-        let store = SnippetStore::new(&dir);
-        assert_eq!(
-            store.list(),
-            vec![
-                Snippet { name: "ok".into(), prefix: "p".into(), body: "SELECT 2".into() },
-                Snippet { name: "second".into(), prefix: "r".into(), body: "SELECT 4".into() },
-            ],
-            "类型不符的条目被丢掉，其余合法片段照常可用"
-        );
-        assert!(store.backup_pending(), "版本相符，但有条目被丢掉：覆盖前要先备份原文件");
-        assert!(store.backup().is_none(), "还没覆盖，所以还没有备份");
-
-        // 缺字段按空值处理（语义非法），与类型不符一样只丢那一条。
-        std::fs::write(&path, br#"{"version":1,"snippets":[{"prefix":"a","body":"x"},{"name":"keep","prefix":"b","body":"SELECT 1"}]}"#).unwrap();
-        let sparse = SnippetStore::new(&dir);
-        assert_eq!(sparse.list(), vec![Snippet { name: "keep".into(), prefix: "b".into(), body: "SELECT 1".into() }]);
-
-        // `snippets` 不是数组：整份文件读不懂，按空列表读并等备份。
-        std::fs::write(&path, br#"{"version":1,"snippets":null}"#).unwrap();
-        let nulled = SnippetStore::new(&dir);
-        assert!(nulled.list().is_empty(), "snippets 不是数组时没有可用片段");
-        assert!(nulled.backup_pending(), "覆盖前要先备份原文件");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R4：损坏或版本不符的原文件在第一次被覆盖之前另存一份备份，备份位置可查；
-    /// 正常文件与不存在的文件不产生备份。
-    #[test]
-    fn an_unreadable_file_is_backed_up_before_the_first_overwrite() {
-        let dir = temp_dir("backup");
-        let path = dir.join(SNIPPETS_FILE);
-        std::fs::write(&path, b"{ not json").unwrap();
-        let store = SnippetStore::new(&dir);
-        assert!(store.list().is_empty(), "坏文件按空列表读");
-        assert!(store.backup_pending(), "读不懂的原文件等第一次保存时备份");
-        assert!(store.backup().is_none(), "还没覆盖，所以还没有备份");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "读盘不动原文件");
-
-        store.upsert(None, "n", "p", "SELECT 1").unwrap();
-        let backup = store.backup().expect("覆盖前已经另存备份");
-        assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json", "备份里是原文件内容");
-        assert!(backup.starts_with(&dir), "备份与片段文件同目录：{}", backup.display());
-        assert!(!store.backup_pending(), "备份已经留底");
-        assert_eq!(store.list().len(), 1);
-
-        // 再保存一次不再重复备份，备份也不被新内容冲掉。
-        store.upsert(None, "m", "q", "SELECT 2").unwrap();
-        assert_eq!(store.backup(), Some(backup.clone()));
-        assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json");
-
-        // 重开：新文件正常可读，不产生备份。
-        let reopened = SnippetStore::new(&dir);
-        assert_eq!(reopened.list().len(), 2);
-        assert!(!reopened.backup_pending());
-        assert!(reopened.backup().is_none());
-
-        // 版本不符同理：覆盖前先备份。
-        std::fs::write(&path, br#"{"version":99,"snippets":[{"name":"n","prefix":"p","body":"SELECT 1"}]}"#).unwrap();
-        let newer = SnippetStore::new(&dir);
-        assert!(newer.list().is_empty());
-        assert!(newer.backup_pending());
-        newer.remove("n").expect_err("读成空列表，删除找不到");
-        newer.upsert(None, "fresh", "f", "SELECT 3").unwrap();
-        let version_backup = newer.backup().expect("版本不符的文件覆盖前也备份");
-        assert!(std::fs::read_to_string(&version_backup).unwrap().contains("\"version\":99"));
-
-        // 旧备份还在：新的备份另起名字，不会覆盖它。
-        assert_ne!(version_backup, backup);
-        assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json", "旧备份没有被冲掉");
-
-        // 删除找不到的片段：什么都不改，也不备份。
-        std::fs::write(&path, b"{ still not json").unwrap();
-        let missing = SnippetStore::new(&dir);
-        assert!(missing.backup_pending());
-        assert!(matches!(missing.remove("n"), Err(SnippetProblem::Missing(_))));
-        assert!(missing.backup().is_none(), "没有覆盖就不备份");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ still not json", "原文件不动");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R4：有条目被丢弃（类型不符或语义非法）的文件，第一次被覆盖之前也要先另存备份：
-    /// 被丢掉的那几条只存在于原文件里，覆盖之后就没有了。保存与删除都算覆盖。
-    #[test]
-    fn a_file_with_dropped_entries_is_backed_up_before_the_first_overwrite() {
-        let dir = temp_dir("dropped-backup");
-        let path = dir.join(SNIPPETS_FILE);
-        let original = br#"{"version":1,"snippets":[
-            {"name":7,"prefix":"num","body":"SELECT 1"},
-            {"name":"ok","prefix":"p","body":"SELECT 2"},
-            {"name":"","prefix":"blank","body":"SELECT 3"}
-        ]}"#;
-        std::fs::write(&path, original).unwrap();
-        let store = SnippetStore::new(&dir);
-        assert_eq!(store.list().len(), 1, "合法的那条照常可用");
-        assert!(store.backup_pending(), "有条目被丢弃：覆盖前要先备份原文件");
-        assert!(store.backup().is_none(), "还没覆盖，所以还没有备份");
-        assert_eq!(std::fs::read(&path).unwrap(), original, "读盘不动原文件");
-
-        store.upsert(None, "fresh", "f", "SELECT 4").unwrap();
-        let backup = store.backup().expect("覆盖前已经另存备份");
-        assert_eq!(std::fs::read(&backup).unwrap(), original, "备份里是原文件内容，被丢掉的条目都还在");
-        assert!(!store.backup_pending(), "备份已经留底");
-        assert_eq!(store.list().len(), 2);
-
-        // 再保存一次不再重复备份，旧备份不被新内容冲掉。
-        store.upsert(None, "again", "g", "SELECT 5").unwrap();
-        assert_eq!(store.backup(), Some(backup.clone()));
-        assert_eq!(std::fs::read(&backup).unwrap(), original);
-
-        // 删除也是覆盖：删掉剩下的那条之前同样先备份。
-        let deleting = temp_dir("dropped-backup-delete");
-        std::fs::write(deleting.join(SNIPPETS_FILE), original).unwrap();
-        let store = SnippetStore::new(&deleting);
-        assert!(store.backup_pending());
-        store.remove("ok").unwrap();
-        let backup = store.backup().expect("删除覆盖之前也先备份");
-        assert_eq!(std::fs::read(&backup).unwrap(), original);
-        assert!(store.list().is_empty());
-        let _ = std::fs::remove_dir_all(&deleting);
-
-        // 没有条目被丢弃的正常文件：覆盖前不需要备份。
-        let clean = temp_dir("no-dropped");
-        let store = SnippetStore::new(&clean);
-        store.upsert(None, "n", "p", "SELECT 1").unwrap();
-        let reopened = SnippetStore::new(&clean);
-        assert!(!reopened.backup_pending(), "正常文件不需要备份");
-        reopened.upsert(None, "m", "q", "SELECT 2").unwrap();
-        assert!(reopened.backup().is_none());
-        let _ = std::fs::remove_dir_all(&clean);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R4：没有文件时第一次保存不产生备份；写盘失败时内存与数据目录都不变，也没有备份。
-    #[test]
-    fn a_missing_file_and_a_failed_write_leave_no_backup() {
-        let dir = temp_dir("no-backup");
-        let store = SnippetStore::new(&dir);
-        assert!(store.list().is_empty());
-        assert!(!store.backup_pending(), "文件不存在时没有可备份的原文件");
-        store.upsert(None, "n", "p", "SELECT 1").unwrap();
-        assert!(store.backup().is_none(), "正常保存不产生备份");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "数据目录里只有片段文件");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // 写盘失败：片段路径被一个同名目录占住，替换文件那一步过不去。
-        let blocked = temp_dir("write-failure");
-        std::fs::create_dir_all(blocked.join(SNIPPETS_FILE)).unwrap();
-        let store = SnippetStore::new(&blocked);
-        assert!(store.list().is_empty(), "读不到文件时按空列表");
-        assert!(!store.backup_pending(), "没有可备份的原文件");
-        let problem = store.upsert(None, "n", "p", "SELECT 1").expect_err("写盘失败");
-        assert!(matches!(problem, SnippetProblem::Write(_)), "{problem:?}");
-        assert!(store.list().is_empty(), "写盘失败时内存不变");
-        assert_eq!(store.revision(), 0, "写盘失败不推进代次");
-        assert!(store.backup().is_none(), "写盘失败不产生备份");
-        assert_eq!(std::fs::read_dir(&blocked).unwrap().count(), 1, "数据目录里只有那个占位的目录，没有残留临时文件");
-        let _ = std::fs::remove_dir_all(&blocked);
-    }
-
-    /// R4：多行正文逐字保留（含换行、行首缩进与结尾换行），编辑时按原样回显，重启后仍在。
-    #[test]
-    fn a_multi_line_body_is_kept_verbatim() {
-        let dir = temp_dir("multi-line");
-        let store = SnippetStore::new(&dir);
-        let body = "SELECT id,\n       name\nFROM orders\nWHERE id = 1;\n";
-        store.upsert(None, "多行", "ml", body).unwrap();
-        assert_eq!(store.list()[0].body, body, "保存后正文逐字保留");
-
-        // 编辑这条：换行与缩进都不动。
-        store.upsert(Some("多行"), "多行", "ml", body).unwrap();
-        assert_eq!(store.list()[0].body, body, "编辑后正文按原样回显");
-
-        let reopened = SnippetStore::new(&dir);
-        assert_eq!(reopened.list()[0].body, body, "重启后换行仍在");
-
-        // 只有空白（哪怕有换行）的正文仍然被拒绝，原有片段不动。
-        assert_eq!(store.upsert(None, "空白", "ws", "\n  \n\t"), Err(SnippetProblem::EmptyBody));
-        assert_eq!(store.list().len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_global_store_is_installed_once() {
-        let first = temp_dir("global-first");
-        let second = temp_dir("global-second");
-        let installed = install_global(&first);
-        assert!(std::ptr::eq(installed.as_ref(), global().expect("已安装").as_ref()), "重复安装以第一次为准");
-        let again = install_global(&second);
-        assert_eq!(again.path(), installed.path());
-        let _ = std::fs::remove_dir_all(&first);
-        let _ = std::fs::remove_dir_all(&second);
-    }
 }

@@ -490,31 +490,3 @@ fn kind_report_dto(report: &KindReport) -> KindReportDto {
         error: report.error.clone(),
     }
 }
-
-#[cfg(test)]
-mod estimate_tests {
-    use super::object_dto;
-    use crate::catalog::model::ObjectRow;
-
-    #[test]
-    fn negative_estimate_is_omitted_from_the_catalog_payload() {
-        let unknown = ObjectRow {
-            name: "customers".to_owned(),
-            kind: crate::catalog::model::ObjectKind::Table,
-            estimated_rows: Some(-1),
-            stale: false,
-            signature: String::new(),
-            relation: String::new(),
-            materialized: false,
-        };
-        let dto = object_dto(&unknown);
-        assert_eq!(dto.estimated_rows, None);
-        assert!(serde_json::to_value(&dto).unwrap()["estimatedRows"].is_null());
-
-        let empty = ObjectRow {
-            estimated_rows: Some(0),
-            ..unknown
-        };
-        assert_eq!(object_dto(&empty).estimated_rows, Some(0));
-    }
-}

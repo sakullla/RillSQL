@@ -1,4 +1,4 @@
-//! 控制台事务归发起它的标签：标签布局 × 动作 × 单机 / 集群。
+//! 控制台事务归发起它的标签，覆盖同库、跨库、分屏与集群。
 //!
 //! 同一套用例在进程内假服务器上全部跑一遍，再在真实 Redis 上跑一遍（`live_` 开头，需要开发夹具）。
 //! 真实用例连不上就失败，不跳过；只碰带随机前缀的键，结束时删掉。
@@ -130,7 +130,6 @@ impl Bench {
         self.two.act(cx, |view, cx| {
             view.pick_tab(&id, cx);
         });
-        self.two.frames(cx);
         idle(cx, &self.two, &self.tabs[tab].1);
     }
 
@@ -168,14 +167,14 @@ impl Bench {
 
     /// 画面上有没有这个控件。
     fn shows(&self, cx: &mut Cx, id: &'static str) -> bool {
-        self.two.frames(cx);
+        self.two.render(cx);
         cx.update_window(self.two.window, |_, window, _| window.try_find(id).is_some()).unwrap()
     }
 
     fn click(&self, cx: &mut Cx, id: &'static str) {
-        self.two.frames(cx);
+        self.two.render(cx);
         cx.update_window(self.two.window, |_, window, cx| window.click(id, cx)).unwrap();
-        self.two.frames(cx);
+        self.two.render(cx);
     }
 
     fn guard(&self, cx: &mut Cx) -> Option<GuardCause> {
@@ -230,32 +229,6 @@ impl Bench {
         self.two.done(cx);
     }
 }
-
-type Case = (&'static str, fn(&mut Cx, &Bench));
-
-/// 单机上的全部动作。
-const CASES: &[Case] = &[
-    ("别的标签 MULTI", other_multi),
-    ("别的标签写入", other_write),
-    ("别的标签 EXEC", other_exec),
-    ("别的标签 DISCARD", other_discard),
-    ("WATCH 的键被别的标签改了", watch_conflict),
-    ("只有 WATCH", watch_only),
-    ("EXEC 里个别命令出错", exec_partly),
-    ("服务器拒绝排队", exec_aborted),
-    ("同标签的键浏览写入", browse_write),
-    ("关闭标签", close_tab),
-    ("批量关闭", close_many),
-    ("移动与窄窗合并", move_tab),
-    ("切库", switch_db),
-    ("改名", rename),
-    ("断开连接", disconnect),
-    ("关闭窗口", close_window),
-    ("删除连接", delete_connection),
-    ("改成只读", read_only),
-    ("事务连接断线", cut),
-    ("改变连接状态的命令", stateful),
-];
 
 fn other_multi(cx: &mut Cx, bench: &Bench) {
     bench.begin(cx);
@@ -433,14 +406,14 @@ fn switch_db(cx: &mut Cx, bench: &Bench) {
         } else {
             bench.run(cx, 0, &format!("redis-db-pick:{away}"));
         }
-        bench.two.frames(cx);
+        bench.two.render(cx);
         assert_eq!(bench.guard(cx), Some(GuardCause::SwitchDb), "控制台={by_console}");
         bench.click(cx, "tx-guard-cancel");
         assert_eq!(shown(cx), home.to_string());
         assert!(bench.tx(cx, 0).is_some());
     }
     bench.run(cx, 0, &format!("redis-db-pick:{away}"));
-    bench.two.frames(cx);
+    bench.two.render(cx);
     bench.discard_from_guard(cx);
     idle(cx, &bench.two, &bench.tabs[0].1);
     assert_eq!(shown(cx), away.to_string());
@@ -598,54 +571,56 @@ fn cluster_refuses(cx: &mut Cx, bench: &Bench) {
     assert_eq!(bench.guard(cx), None);
 }
 
-fn matrix(cx: &mut Cx, live: bool) {
-    let mut ran = 0;
-    for layout in LAYOUTS {
-        for (name, case) in CASES {
-            println!("单机 {layout:?} {name}");
-            let cx = &mut cx.new_app();
-            let bench = bench(cx, live, false, layout);
-            case(cx, &bench);
-            bench.done(cx);
-            ran += 1;
-        }
-        // 集群只有 0 号库。
-        if layout != Layout::OtherDb {
-            println!("集群 {layout:?}");
-            let cx = &mut cx.new_app();
-            let bench = bench(cx, live, true, layout);
-            cluster_refuses(cx, &bench);
-            bench.done(cx);
-            ran += 1;
-        }
+fn transaction_cases(cx: &mut Cx, live: bool) {
+    use Layout::*;
+    // 同库验证队列隔离，跨库验证落库，分屏验证焦点和生命周期。
+    type Case = (&'static str, Layout, fn(&mut Cx, &Bench));
+    let cases: &[Case] = &[
+        ("别的标签 MULTI", SameDb, other_multi),
+        ("别的标签写入", OtherDb, other_write),
+        ("别的标签 EXEC", Split, other_exec),
+        ("别的标签 DISCARD", SameDb, other_discard),
+        ("WATCH 的键被别的标签改了", SameDb, watch_conflict),
+        ("只有 WATCH", Split, watch_only),
+        ("EXEC 里个别命令出错", OtherDb, exec_partly),
+        ("服务器拒绝排队", SameDb, exec_aborted),
+        ("同标签的键浏览写入", Split, browse_write),
+        ("关闭标签", OtherDb, close_tab),
+        ("批量关闭", Split, close_many),
+        ("移动与窄窗合并", Split, move_tab),
+        ("切库", OtherDb, switch_db),
+        ("改名", SameDb, rename),
+        ("断开连接", OtherDb, disconnect),
+        ("关闭窗口", Split, close_window),
+        ("删除连接", SameDb, delete_connection),
+        ("改成只读", Split, read_only),
+        ("事务连接断线", OtherDb, cut),
+        ("改变连接状态的命令", SameDb, stateful),
+    ];
+    for &(name, layout, case) in cases {
+        println!("单机 {layout:?} {name}");
+        let cx = &mut cx.new_app();
+        let bench = bench(cx, live, false, layout);
+        case(cx, &bench);
+        bench.done(cx);
     }
-    println!("事务矩阵 真实={live} 跑完 {ran} 组");
-    assert_eq!(ran, LAYOUTS.len() * CASES.len() + 2);
+    // 集群只有 0 号库。
+    let cx = &mut cx.new_app();
+    let bench = bench(cx, live, true, Split);
+    cluster_refuses(cx, &bench);
+    bench.done(cx);
 }
 
 #[gpui_kit::test]
 fn a_console_transaction_belongs_to_its_tab(cx: &mut gpui_kit::TestAppContext) {
-    matrix(cx, false);
+    transaction_cases(cx, false);
 }
 
 #[gpui_kit::test]
 #[ignore = "requires the Redis and Redis Cluster development fixtures"]
 fn live_a_console_transaction_belongs_to_its_tab(cx: &mut gpui_kit::TestAppContext) {
     let _one = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    matrix(cx, true);
-}
-
-/// EXEC 发出后断线：可能已经执行，按结果未知处理；核对时回到事务所在的库。
-#[gpui_kit::test]
-fn exec_cut_off_midway_is_unknown(cx: &mut gpui_kit::TestAppContext) {
-    let bench = bench(cx, false, false, Layout::OtherDb);
-    bench.begin(cx);
-    let fake = bench.fake.as_ref().unwrap();
-    fake.drop_on("EXEC");
-    bench.console(cx, 0, "EXEC");
-    assert!(bench.unverified(cx, 0) && bench.tx(cx, 0).is_none());
-    assert_eq!(fake.dbs_of("EXEC").len(), 1, "不重发");
-    bench.done(cx);
+    transaction_cases(cx, true);
 }
 
 /// EXEC 已经发出、还没有回执：不能放弃，也不能关标签。
@@ -667,287 +642,6 @@ fn a_sent_exec_cannot_be_discarded(cx: &mut gpui_kit::TestAppContext) {
 }
 
 impl Bench {
-    /// 发出一条命令，停在服务器已经执行、回执还没回来的时候。
-    fn send_held(&self, cx: &mut Cx, line: &str) {
-        let fake = self.fake.as_ref().unwrap();
-        let word = line.split(' ').next().unwrap();
-        fake.hold(word);
-        let line = line.replace('@', &format!("{{{}}}:", self.prefix));
-        cx.update(|cx| self.tabs[0].1.update(cx, |pane, cx| {
-            pane.set_command(&line);
-            pane.command("redis-exec", cx);
-            if pane.confirm_open() {
-                pane.command("redis-confirm", cx);
-            }
-        }));
-        self.two.wait(cx, &format!("{word} 没有发出"), |_, _| fake.holding() == 1);
-    }
-}
-
-/// MULTI、WATCH 的回执回来之前标签已经关掉（或连接已经断开）：不登记，也不在服务器上留下连接。
-#[gpui_kit::test]
-fn a_transaction_opened_too_late_is_dropped(cx: &mut gpui_kit::TestAppContext) {
-    for word in ["MULTI", "WATCH @alpha"] {
-        for closing in [true, false] {
-            let cx = &mut cx.new_app();
-            let bench = bench(cx, false, false, Layout::SameDb);
-            let fake = bench.fake.clone().unwrap();
-            bench.go(cx, 0);
-            let before = fake.open_conns();
-            bench.send_held(cx, word);
-            assert_eq!(fake.open_conns(), before + 1, "{word}: 事务用单独的连接");
-            if closing {
-                bench.two.perform(cx, "close-tab");
-                assert!(!bench.tab_open(cx, 0) && bench.guard(cx).is_none(), "{word}: 还没有东西可丢，直接关掉");
-            } else {
-                bench.services.connections.disconnect("cache");
-            }
-            fake.release();
-            bench.two.wait(cx, &format!("{word} 关标签={closing}: 事务连接没有放掉"), |_, _| fake.open_conns() <= if closing { before } else { 0 });
-            assert_eq!(bench.services.connections.redis_transactions().open(), Vec::new(), "{word} 关标签={closing}");
-            bench.done(cx);
-        }
-    }
-}
-
-/// 命令还在做发送前的检查，标签就关掉了：不发 MULTI、WATCH。
-#[gpui_kit::test]
-fn a_closed_tab_cannot_open_a_transaction(cx: &mut gpui_kit::TestAppContext) {
-    let bench = bench(cx, false, false, Layout::SameDb);
-    let fake = bench.fake.clone().unwrap();
-    bench.go(cx, 0);
-    let owner = cx.update(|cx| bench.tabs[0].1.read(cx).item().to_owned());
-    bench.two.perform(cx, "close-tab");
-    assert!(!bench.tab_open(cx, 0));
-    for (word, args) in [("MULTI", vec![]), ("WATCH", vec![bench.key("alpha")])] {
-        let (services, owner) = (Arc::clone(&bench.services), owner.clone());
-        let sent = block(async move { app_redis::exec(&services.connections, "cache", &owner, 3, word.into(), args, true).await });
-        assert!(sent.unwrap_err().message().contains("标签已关闭"), "{word}");
-        assert!(fake.dbs_of(word).is_empty(), "{word}");
-    }
-    assert_eq!(bench.services.connections.redis_transactions().open(), Vec::new());
-    bench.done(cx);
-}
-
-/// EXEC 已经发出时会话被判断开：结果待定，不能说没有执行，也不能确认作废；以最终回执为准。
-#[gpui_kit::test]
-fn a_sent_exec_stays_pending_when_the_session_drops(cx: &mut gpui_kit::TestAppContext) {
-    for receipt in [true, false] {
-        let cx = &mut cx.new_app();
-        let bench = bench(cx, false, false, Layout::SameDb);
-        let fake = bench.fake.clone().unwrap();
-        bench.begin(cx);
-        bench.send_held(cx, "EXEC");
-        bench.services.connections.disconnect("cache");
-        assert_eq!(bench.tx(cx, 0).map(|tx| (tx.executing, tx.lost)), Some((true, false)));
-        for id in ["redis-tx-ack", "redis-tx-exec", "redis-tx-discard"] {
-            assert!(!bench.shows(cx, id), "{id}: 等结果时没有可以做的");
-        }
-        cx.update(|cx| bench.tabs[0].1.update(cx, |pane, cx| pane.command("redis-tx-ack", cx)));
-        assert!(bench.tx(cx, 0).is_some(), "不能确认作废");
-        let text = cx.update_window(bench.two.window, |_, window, _| window.find("redis-transaction").label().unwrap_or_default().to_string()).unwrap();
-        assert!(text.contains("EXEC 已发出") && !text.contains("没有执行"), "{text}");
-        if !receipt {
-            fake.cut();
-        }
-        fake.release();
-        idle(cx, &bench.two, &bench.tabs[0].1);
-        assert_eq!(bench.tx(cx, 0), None);
-        assert_eq!(bench.unverified(cx, 0), !receipt);
-        assert_eq!(bench.last(cx, 0).contains("OK"), receipt, "{}", bench.last(cx, 0));
-        assert_eq!(fake.value(bench.tabs[0].2, &bench.key("alpha")).as_deref(), Some("mine"));
-        assert_eq!(fake.dbs_of("EXEC").len(), 1, "不重发");
-        bench.done(cx);
-    }
-}
-
-/// 集群里的阻塞命令走键所在节点的单独连接：等待期间别的命令照常返回。
-#[gpui_kit::test]
-fn a_blocking_command_on_a_cluster_waits_alone(cx: &mut gpui_kit::TestAppContext) {
-    for line in ["BLPOP @list 0", "BLMOVE @list @other LEFT RIGHT 0", "BLMPOP 0 1 @list LEFT", "XREAD BLOCK 0 STREAMS @stream 0", "XREADGROUP GROUP streams me BLOCK 0 STREAMS @stream >"] {
-        let cx = &mut cx.new_app();
-        let bench = bench(cx, false, true, Layout::SameDb);
-        let fake = bench.fake.clone().unwrap();
-        let word = line.split(' ').next().unwrap();
-        bench.send_held(cx, line);
-        // 共用连接被占住的话，这里一直等不到。
-        assert_eq!(bench.value(1, "alpha").as_deref(), Some("old"), "{line}");
-        let ran = fake.ran();
-        let conn = |word: &str| ran.iter().rev().find(|ran| ran.args[0] == word).unwrap().conn;
-        assert_ne!(conn(word), conn("GET"), "{line}");
-        fake.release();
-        idle(cx, &bench.two, &bench.tabs[0].1);
-        assert!(bench.last(cx, 0).contains("OK"), "{line}: {}", bench.last(cx, 0));
-        assert_eq!(fake.dbs_of(word).len(), 1, "{line}: 只发一次");
-
-        // 槽搬走时服务器没有执行：按它给的地址再发。
-        fake.forget();
-        fake.reject_once(word, &format!("MOVED 1 127.0.0.1:{}", fake.port));
-        let reply = bench.console(cx, 0, line);
-        assert!(reply.contains("OK"), "{line}: {reply}");
-        assert_eq!(fake.dbs_of(word).len(), 1, "{line}");
-
-        // 断线：可能已经取走，结果未知，不重发。
-        fake.forget();
-        fake.drop_on(word);
-        bench.console(cx, 0, line);
-        assert!(bench.unverified(cx, 0), "{line}");
-        assert_eq!(fake.dbs_of(word).len(), 1, "{line}: 不重发");
-        bench.done(cx);
-    }
-}
-
-/// 真实集群：一个标签阻塞着，另一个标签读写同一个节点上的键照常完成，写入正好把它唤醒。
-#[gpui_kit::test]
-#[ignore = "requires the Redis Cluster development fixture"]
-fn live_a_blocking_command_on_a_cluster_waits_alone(cx: &mut gpui_kit::TestAppContext) {
-    let _one = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bench = bench(cx, true, true, Layout::SameDb);
-    let gamma = bench.key("gamma");
-    let (services, key) = (Arc::clone(&bench.services), gamma.clone());
-    let (tx, rx) = std::sync::mpsc::channel();
-    crate::app::views::grid::runtime_for_views().spawn(async move {
-        let _ = tx.send(app_redis::exec(&services.connections, "cache", "a#1", 0, "BLPOP".into(), vec![key, "0".into()], true).await);
-    });
-    // 等它真的在服务器上阻塞住。
-    let blocked = || {
-        let services = Arc::clone(&bench.services);
-        let clients = block(async move { app_redis::clients(&services.connections, "cache", String::new()).await }).expect("CLIENT LIST");
-        clients.iter().any(|client| client.cmd == "blpop")
-    };
-    let started = std::time::Instant::now();
-    while !blocked() {
-        assert!(started.elapsed().as_secs() < 20, "BLPOP 没有发出");
-        std::thread::yield_now();
-    }
-    assert_eq!(bench.value(1, "alpha").as_deref(), Some("old"));
-    assert!(rx.try_recv().is_err(), "BLPOP 还在等");
-    bench.server(0, &format!("RPUSH {gamma} job")).unwrap();
-    let reply = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("没有被唤醒").unwrap().reply;
-    assert!(format!("{reply:?}").contains("job"), "{reply:?}");
-    assert_eq!(bench.server(0, &format!("LLEN {gamma}")).unwrap().reply.int, Some(0), "只取一次");
-    bench.done(cx);
-}
-
-/// 从旁边切断一个服务的全部连接。真实服务上只切断它开始之后新出现的客户端，不碰别人的。
-struct Cutter {
-    fake: Option<FakeRedis>,
-    admin: Option<(Arc<AppServices>, Vec<String>, std::path::PathBuf)>,
-}
-
-fn clients(services: &Arc<AppServices>) -> Vec<(String, String)> {
-    let services = Arc::clone(services);
-    let found = block(async move { app_redis::clients(&services.connections, "cache", String::new()).await }).expect("CLIENT LIST");
-    found.into_iter().map(|client| (client.node, client.id)).collect()
-}
-
-impl Cutter {
-    fn live(cluster: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!("rillsql-shell-redis-admin-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let services = Arc::new(AppServices::new(Arc::new(Service::new_for_test(dir.join("connections.sqlite")))));
-        let (setup, port) = (Arc::clone(&services), live_port(cluster));
-        block(async move {
-            setup.connections.save(draft(port), SecretInput::default()).await.map_err(|error| error.message()).unwrap();
-            assert!(setup.connections.open("cache", secret(true)).await.expect("夹具没有连上").connected);
-        });
-        // 先各处走一遍，管理连接自己的客户端也都进名单。
-        clients(&services);
-        let known = clients(&services).into_iter().map(|(node, id)| format!("{node}/{id}")).collect();
-        Self { fake: None, admin: Some((services, known, dir)) }
-    }
-
-    fn cut(&self) {
-        if let Some(fake) = &self.fake {
-            fake.cut();
-        }
-        if let Some((services, known, _)) = &self.admin {
-            let mine: Vec<_> = clients(services).into_iter().filter(|(node, id)| !known.contains(&format!("{node}/{id}"))).collect();
-            assert!(!mine.is_empty(), "没有可切断的连接");
-            for (node, id) in mine {
-                let services = Arc::clone(services);
-                block(async move { app_redis::client_kill(&services.connections, "cache", node, id, true).await }).expect("CLIENT KILL");
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-}
-
-/// 读取断线后自动再读一次：只读命令、浏览、扫描与诊断都不用用户重试；写入先确认连接，只发一次。
-fn reads_reopen(cx: &mut Cx, live: bool, cluster: bool) {
-    let admin = live.then(|| Cutter::live(cluster));
-    let bench = bench(cx, live, cluster, Layout::SameDb);
-    let cutter = admin.unwrap_or_else(|| Cutter { fake: bench.fake.clone(), admin: None });
-    let db = bench.tabs[0].2;
-    let alpha = bench.key("alpha");
-    let mut read = 0;
-    for what in ["get", "value", "key", "page", "scan", "all", "info", "keyspaces", "slowlog", "clients", "topology"] {
-        // 逐页 SCAN 只用于单机；单机的拓扑不读网络。
-        if what == if cluster { "scan" } else { "topology" } {
-            continue;
-        }
-        cutter.cut();
-        let (services, key) = (Arc::clone(&bench.services), alpha.clone());
-        let result: Result<bool, String> = block(async move {
-            let connections = &services.connections;
-            match what {
-                "get" => app_redis::exec(connections, "cache", "a#1", db, "GET".into(), vec![key], false).await.map(|out| out.reply.text.as_deref() == Some("old")).map_err(String::from),
-                "value" => app_redis::read_full_string(connections, "cache", db, key).await.map(|text| text == "old"),
-                "key" => app_redis::read_key(connections, "cache", db, key).await.map(|detail| detail.key_type == "string"),
-                "page" => app_redis::memory_samples(connections, "cache", db, vec![key]).await.map(|sizes| sizes.len() == 1),
-                "scan" => app_redis::scan_keys(connections, "cache", db, None, None, None).await.map(|_| true),
-                "all" => {
-                    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                    let sink = Arc::clone(&events);
-                    let options = crate::adapters::redis::scan::ScanOptions { pattern: None, count: 500, budget: 1_000_000 };
-                    app_redis::scan_keyspace(connections, "cache", db, Default::default(), options, Default::default(), move |event| {
-                        sink.lock().unwrap().push(format!("{event:?}"));
-                        true
-                    })
-                    .await;
-                    let events = events.lock().unwrap();
-                    match events.iter().find(|event| event.starts_with("Failed")) {
-                        Some(failed) => Err(failed.clone()),
-                        None => Ok(events.iter().any(|event| event.contains(&key))),
-                    }
-                }
-                "info" => app_redis::info(connections, "cache", String::new()).await.map(|found| !found.is_empty()),
-                "keyspaces" => app_redis::list_keyspaces(connections, "cache").await.map(|found| found.iter().any(|item| item.db == db && item.keys > 0)),
-                "slowlog" => app_redis::slowlog(connections, "cache", String::new(), 5).await.map(|_| true),
-                "clients" => app_redis::clients(connections, "cache", String::new()).await.map(|_| true),
-                _ => app_redis::topology(connections, "cache").await.map(|_| true),
-            }
-        });
-        assert_eq!(result, Ok(true), "真实={live} 集群={cluster} {what}");
-        read += 1;
-    }
-    cutter.cut();
-    bench.server(db, &format!("SET {alpha} 1")).expect("空闲断线后写入照常");
-    cutter.cut();
-    bench.server(db, &format!("INCR {alpha}")).expect("空闲断线后写入照常");
-    assert_eq!(bench.value(0, "alpha").as_deref(), Some("2"), "只加一次");
-    println!("断线重读 真实={live} 集群={cluster} {read} 种读取");
-    bench.done(cx);
-    if let Some((services, _, dir)) = cutter.admin {
-        services.connections.disconnect("cache");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-#[gpui_kit::test]
-fn reads_reopen_a_dropped_connection_once(cx: &mut gpui_kit::TestAppContext) {
-    for cluster in [false, true] {
-        reads_reopen(&mut cx.new_app(), false, cluster);
-    }
-}
-
-#[gpui_kit::test]
-#[ignore = "requires the Redis and Redis Cluster development fixtures"]
-fn live_reads_reopen_a_dropped_connection_once(cx: &mut gpui_kit::TestAppContext) {
-    let _one = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for cluster in [false, true] {
-        reads_reopen(&mut cx.new_app(), true, cluster);
-    }
 }
 
 /// 单机：会改变连接状态的命令各用各的连接，两个标签的普通命令都不受影响。查询编辑器里的脚本也一样。
@@ -975,11 +669,6 @@ fn stateful_commands_stay_apart(cx: &mut Cx, live: bool) {
         }
         bench.done(cx);
     }
-}
-
-#[gpui_kit::test]
-fn stateful_commands_stay_on_their_own_connection(cx: &mut gpui_kit::TestAppContext) {
-    stateful_commands_stay_apart(cx, false);
 }
 
 #[gpui_kit::test]

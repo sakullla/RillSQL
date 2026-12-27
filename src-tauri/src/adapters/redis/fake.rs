@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// 一条落了地的命令。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Ran {
+pub struct Ran {
     pub conn: usize,
     pub db: u8,
     pub args: Vec<String>,
@@ -38,7 +38,7 @@ struct State {
 }
 
 #[derive(Clone)]
-pub(crate) struct FakeRedis {
+pub struct FakeRedis {
     state: Arc<Mutex<State>>,
     released: Arc<Condvar>,
     pub port: u16,

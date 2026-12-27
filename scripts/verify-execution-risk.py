@@ -143,7 +143,7 @@ def run_tests():
     env = dict(os.environ)
     for spec in FIXTURES:
         env[spec["env"]] = spec["port"]
-    argv = [*CARGO, "--locked", "--lib", "--", "--ignored", "--nocapture", "execution_risk_on_real_fixtures"]
+    argv = [*CARGO, "-p", "rillsql-engine", "--locked", "--lib", "--", "--ignored", "--nocapture", "execution_risk_on_real_fixtures"]
     result = run(argv, env=env)
     return result.returncode, result.stdout + result.stderr, " ".join(argv)
 

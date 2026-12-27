@@ -98,7 +98,7 @@ def run_tests():
     env = dict(os.environ)
     env["RILLSQL_TABLE_MYSQL_PORT"] = FIXTURES[0]["port"]
     env["RILLSQL_TABLE_MARIADB_PORT"] = FIXTURES[1]["port"]
-    argv = [*CARGO, "--locked", "--lib", "--", "--ignored", "--nocapture", "table_features_round_trip_on_real_servers"]
+    argv = [*CARGO, "-p", "rillsql-engine", "--locked", "--lib", "--", "--ignored", "--nocapture", "table_features_round_trip_on_real_servers"]
     result = run(argv, env=env)
     return result.returncode, result.stdout + result.stderr, " ".join(argv)
 

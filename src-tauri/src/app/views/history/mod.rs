@@ -33,6 +33,58 @@ pub struct LoadPlan {
     pub notice_key: Option<&'static str>,
 }
 
+/// 预览只借用记录。直到用户载入编辑器才需要拥有完整的 SQL。
+pub(crate) struct HistorySource<'a> {
+    pub id: &'a str,
+    pub sql: &'a str,
+    pub connection_id: &'a str,
+    pub connection_name: &'a str,
+    pub database: &'a str,
+    pub engine: &'a str,
+}
+
+impl<'a> From<&'a HistoryEntry> for HistorySource<'a> {
+    fn from(entry: &'a HistoryEntry) -> Self {
+        Self {
+            id: &entry.id,
+            sql: &entry.sql,
+            connection_id: &entry.connection_id,
+            connection_name: &entry.connection_name,
+            database: &entry.database_name,
+            engine: &entry.engine,
+        }
+    }
+}
+
+impl<'a> From<&'a SavedQuery> for HistorySource<'a> {
+    fn from(item: &'a SavedQuery) -> Self {
+        Self {
+            id: &item.id,
+            sql: &item.sql,
+            connection_id: &item.connection_id,
+            connection_name: &item.connection_name,
+            database: &item.database_name,
+            engine: &item.engine,
+        }
+    }
+}
+
+impl HistorySource<'_> {
+    fn plan(&self, known_ids: &std::collections::BTreeSet<String>) -> LoadPlan {
+        let exists = known_ids.contains(self.connection_id);
+        LoadPlan {
+            sql: self.sql.to_owned(),
+            connection_id: exists.then(|| self.connection_id.to_owned()),
+            connection_name: self.connection_name.to_owned(),
+            database: exists.then(|| self.database.to_owned()),
+            engine: self.engine.to_owned(),
+            needs_target: !exists,
+            execute: false,
+            notice_key: (!exists).then_some("history.plan.deletedNotice"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HistoryPage {
     pub section: HistorySection,
@@ -123,10 +175,15 @@ impl HistoryPage {
 
     /// Renderers can stop at their row limit without collecting the entire history.
     pub fn iter_filtered_runs(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.indexed_runs().map(|(_, entry)| entry)
+    }
+
+    fn indexed_runs(&self) -> impl Iterator<Item = (usize, &HistoryEntry)> {
         let needle = self.filter_text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
         self.runs
             .iter()
-            .filter(move |entry| {
+            .enumerate()
+            .filter(move |(_, entry)| {
                 if !self.filter_connection.is_empty() && entry.connection_id != self.filter_connection {
                     return false;
                 }
@@ -142,15 +199,40 @@ impl HistoryPage {
     }
 
     pub fn iter_filtered_saved(&self) -> impl Iterator<Item = &SavedQuery> {
+        self.indexed_saved().map(|(_, item)| item)
+    }
+
+    fn indexed_saved(&self) -> impl Iterator<Item = (usize, &SavedQuery)> {
         let needle = self.filter_text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
         self.saved
             .iter()
-            .filter(move |item| {
+            .enumerate()
+            .filter(move |(_, item)| {
                 if !self.filter_connection.is_empty() && item.connection_id != self.filter_connection {
                     return false;
                 }
                 history_matches(&needle, &[&item.name, &item.sql, &item.connection_name, &item.database_name])
             })
+    }
+
+    /// 没有筛选时，视口索引就是原始索引，无需分配整张列表。
+    pub(crate) fn visible_indices(&self) -> (usize, Option<Vec<usize>>) {
+        if !self.has_filters() {
+            let len = match self.section {
+                HistorySection::Runs => self.runs.len(),
+                HistorySection::Saved => self.saved.len(),
+            };
+            return (len, None);
+        }
+        let indices: Vec<_> = match self.section {
+            HistorySection::Runs => self.indexed_runs().map(|(index, _)| index).collect(),
+            HistorySection::Saved => self.indexed_saved().map(|(index, _)| index).collect(),
+        };
+        (indices.len(), Some(indices))
+    }
+
+    pub(crate) fn visible_marked(&self, id: &str) -> bool {
+        self.current_marks().contains_visible(self.current_focus(), id)
     }
 
     pub fn has_filters(&self) -> bool {
@@ -193,15 +275,18 @@ impl HistoryPage {
     /// 当前分区筛选后可见的行 id，键盘导航和渲染共用同一份顺序。
     pub fn visible_ids(&self) -> Vec<String> {
         if self.section == HistorySection::Saved {
-            self.filtered_saved().into_iter().map(|item| item.id.clone()).collect()
+            self.iter_filtered_saved().map(|item| item.id.clone()).collect()
         } else {
-            self.filtered_runs().into_iter().map(|entry| entry.id.clone()).collect()
+            self.iter_filtered_runs().map(|entry| entry.id.clone()).collect()
         }
     }
 
     pub fn selected_index(&self) -> Option<usize> {
         let selected = if self.section == HistorySection::Saved { self.selected_saved.as_deref() } else { self.selected_run.as_deref() }?;
-        self.visible_ids().iter().position(|id| id == selected)
+        match self.section {
+            HistorySection::Runs => self.iter_filtered_runs().position(|entry| entry.id == selected),
+            HistorySection::Saved => self.iter_filtered_saved().position(|item| item.id == selected),
+        }
     }
 
     fn select(&mut self, id: Option<String>) {
@@ -392,13 +477,15 @@ impl HistoryPage {
         self.selected_saved_item().map(|item| plan_from_saved(item, known_ids))
     }
 
-    /// 预览与载入共用同一份计划，保证显示的目标就是会恢复的目标。
-    pub fn preview_plan(&self, known_ids: &std::collections::BTreeSet<String>) -> Option<LoadPlan> {
-        if self.section == HistorySection::Saved {
-            self.plan_saved(known_ids)
-        } else {
-            self.plan_run(known_ids)
+    pub(crate) fn selected_source(&self) -> Option<HistorySource<'_>> {
+        match self.section {
+            HistorySection::Runs => self.selected_run_entry().map(HistorySource::from),
+            HistorySection::Saved => self.selected_saved_item().map(HistorySource::from),
         }
+    }
+
+    pub fn preview_plan(&self, known_ids: &std::collections::BTreeSet<String>) -> Option<LoadPlan> {
+        self.selected_source().map(|source| source.plan(known_ids))
     }
 
     pub fn filter_selected_connection(&mut self) {
@@ -473,8 +560,8 @@ impl HistoryPage {
         self.runs = runs;
         self.saved = saved;
         // 选区回退必须落在当前筛选后仍可见的第一条，不能预览到列表里不存在的记录。
-        let first_run = self.filtered_runs().first().map(|entry| entry.id.clone());
-        let first_saved = self.filtered_saved().first().map(|item| item.id.clone());
+        let first_run = self.iter_filtered_runs().next().map(|entry| entry.id.clone());
+        let first_saved = self.iter_filtered_saved().next().map(|item| item.id.clone());
         if self.selected_run.as_ref().is_some_and(|id| !self.runs.iter().any(|entry| &entry.id == id)) {
             self.selected_run = first_run.clone();
         }
@@ -495,31 +582,11 @@ impl HistoryPage {
 }
 
 pub fn plan_from_run(entry: &HistoryEntry, known_ids: &std::collections::BTreeSet<String>) -> LoadPlan {
-    let exists = known_ids.contains(&entry.connection_id);
-    LoadPlan {
-        sql: entry.sql.clone(),
-        connection_id: exists.then(|| entry.connection_id.clone()),
-        connection_name: entry.connection_name.clone(),
-        database: exists.then(|| entry.database_name.clone()),
-        engine: entry.engine.clone(),
-        needs_target: !exists,
-        execute: false,
-        notice_key: (!exists).then_some("history.plan.deletedNotice"),
-    }
+    HistorySource::from(entry).plan(known_ids)
 }
 
 pub fn plan_from_saved(item: &SavedQuery, known_ids: &std::collections::BTreeSet<String>) -> LoadPlan {
-    let exists = known_ids.contains(&item.connection_id);
-    LoadPlan {
-        sql: item.sql.clone(),
-        connection_id: exists.then(|| item.connection_id.clone()),
-        connection_name: item.connection_name.clone(),
-        database: exists.then(|| item.database_name.clone()),
-        engine: item.engine.clone(),
-        needs_target: !exists,
-        execute: false,
-        notice_key: (!exists).then_some("history.plan.deletedNotice"),
-    }
+    HistorySource::from(item).plan(known_ids)
 }
 
 pub async fn load_runs(services: &AppServices) -> Result<Vec<HistoryEntry>, String> {
@@ -549,259 +616,4 @@ pub async fn delete_run(services: &AppServices, id: &str) -> Result<(), String> 
 
 pub async fn clear_runs(services: &AppServices) -> Result<(), String> {
     services.query.history().await?.clear().await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run(id: &str, sql: &str, connection: &str, status: &str) -> HistoryEntry {
-        HistoryEntry {
-            id: id.into(),
-            sql: sql.into(),
-            connection_id: connection.into(),
-            connection_name: format!("conn-{connection}"),
-            database_name: "app".into(),
-            engine: "postgres".into(),
-            started_at: "2026-11-07T00:00:00Z".into(),
-            finished_at: None,
-            status: status.into(),
-            elapsed_ms: Some(3),
-            summary: "1 行".into(),
-        }
-    }
-
-    fn saved_item(id: &str, name: &str, connection: &str) -> SavedQuery {
-        SavedQuery {
-            id: id.into(),
-            name: name.into(),
-            sql: "select 2".into(),
-            connection_id: connection.into(),
-            connection_name: format!("conn-{connection}"),
-            database_name: "app".into(),
-            engine: "postgres".into(),
-            updated_at: "2026-11-07T00:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn search_terms_match_across_lines_and_context_in_both_lists() {
-        let mut page = HistoryPage {
-            runs: vec![run("r", "SELECT\n  'Été'", "shop", "ok")],
-            saved: vec![saved_item("s", "Été", "shop")],
-            filter_text: "app été  SHOP select".into(),
-            ..HistoryPage::default()
-        };
-        assert_eq!(page.iter_filtered_runs().count(), 1);
-        assert_eq!(page.iter_filtered_saved().count(), 1);
-        page.filter_text.push_str(" absent");
-        assert!(page.filtered_runs().is_empty());
-        assert!(page.filtered_saved().is_empty());
-    }
-
-    #[test]
-    fn loading_history_or_saved_sql_never_sets_execute() {
-        let entry = run("h1", "select 1", "gone", "ok");
-        let plan = plan_from_run(&entry, &std::collections::BTreeSet::new());
-        assert!(!plan.execute);
-        assert!(plan.needs_target);
-        assert_eq!(plan.notice_key, Some("history.plan.deletedNotice"));
-        assert_eq!(plan.sql, "select 1");
-        assert_eq!(plan.connection_id, None);
-        assert_eq!(plan.database, None);
-        let item = saved_item("s1", "计数", "live");
-        let mut known = std::collections::BTreeSet::new();
-        known.insert("live".into());
-        let plan = plan_from_saved(&item, &known);
-        assert!(!plan.execute);
-        assert!(!plan.needs_target);
-        assert_eq!(plan.connection_id.as_deref(), Some("live"));
-        assert_eq!(plan.notice_key, None);
-    }
-
-    #[test]
-    fn limited_history_rows_keep_filter_order_and_borrow_the_original_sql() {
-        let mut page = HistoryPage {
-            runs: (0..500).map(|index| run(&index.to_string(), "SELECT '长 SQL'", "live", if index % 2 == 0 { "ok" } else { "error" })).collect(),
-            ..Default::default()
-        };
-        page.filter_status = "failed".into();
-        let visible: Vec<_> = page.iter_filtered_runs().take(200).collect();
-        assert_eq!(visible.len(), 200);
-        assert_eq!(visible.first().unwrap().id, "1");
-        assert_eq!(visible.last().unwrap().id, "399");
-        assert!(std::ptr::eq(visible[0], &page.runs[1]), "row limits must not copy SQL payloads");
-        page.filter_text = "SQL' conn-live".into();
-        assert_eq!(page.iter_filtered_runs().count(), 250, "search can still span SQL and connection name");
-        page.filter_text = "missing".into();
-        assert_eq!(page.runs_phase(), ListPhase::NoMatch);
-        assert!(page.iter_filtered_runs().next().is_none());
-    }
-
-    #[test]
-    fn search_status_connection_and_phases_are_distinct() {
-        let mut page = HistoryPage::default();
-        assert_eq!(page.runs_phase(), ListPhase::Empty);
-        page.runs = vec![
-            run("a", "select 1", "live", "ok"),
-            run("b", "select 2", "live", "error"),
-            run("c", "delete from t", "other", "ok"),
-        ];
-        assert_eq!(page.runs_phase(), ListPhase::Rows);
-        page.filter_text = "select".into();
-        assert_eq!(page.filtered_runs().len(), 2);
-        page.filter_text = "missing".into();
-        assert_eq!(page.runs_phase(), ListPhase::NoMatch);
-        assert!(page.has_filters());
-        page.reset_filters();
-        page.set_status_filter("failed");
-        assert_eq!(page.filtered_runs().len(), 1);
-        page.set_status_filter("ok");
-        assert_eq!(page.filtered_runs().len(), 2);
-        page.set_status_filter("all");
-        assert_eq!(page.filtered_runs().len(), 3);
-        page.selected_run = Some("c".into());
-        page.filter_selected_connection();
-        assert_eq!(page.filter_connection, "other");
-        assert_eq!(page.filtered_runs().len(), 1);
-        assert!(page.has_filters());
-        page.mark_failure("磁盘只读".into());
-        assert_eq!(page.runs_phase(), ListPhase::Failed);
-        page.clear_failure();
-        page.reset_filters();
-        page.runs.clear();
-        assert_eq!(page.runs_phase(), ListPhase::Empty);
-    }
-
-    #[test]
-    fn saved_search_and_rename_rules_keep_original_values() {
-        let mut page = HistoryPage::default();
-        assert_eq!(page.saved_phase(), ListPhase::Empty);
-        page.saved = vec![saved_item("s1", "计数", "live"), saved_item("s2", "排行榜", "other")];
-        assert_eq!(page.saved_phase(), ListPhase::Rows);
-        page.filter_text = "排行".into();
-        assert_eq!(page.filtered_saved().len(), 1);
-        page.filter_text = "没有".into();
-        assert_eq!(page.saved_phase(), ListPhase::NoMatch);
-        page.reset_filters();
-
-        page.selected_saved = Some("s1".into());
-        assert!(page.begin_rename());
-        assert_eq!(page.rename_text, "计数");
-        // 重命名栏非模态：点选另一条不能改变正在改名的目标。
-        page.selected_saved = Some("s2".into());
-        assert_eq!(page.rename_request().map(|request| request.id).as_deref(), Some("s1"));
-        page.selected_saved = Some("s1".into());
-        page.rename_text = "   ".into();
-        assert!(page.rename_request().is_none());
-        assert_eq!(page.saved[0].name, "计数");
-        page.rename_text = "  新名字 ".into();
-        let request = page.rename_request().expect("rename");
-        assert_eq!(request.id, "s1");
-        assert_eq!(request.name, "新名字");
-        page.cancel_rename();
-        assert!(!page.rename_open);
-        assert!(page.rename_request().is_none());
-    }
-
-    #[test]
-    fn applying_a_list_drops_missing_selection_but_keeps_failure_until_success() {
-        let mut page = HistoryPage {
-            runs: vec![run("a", "select 1", "live", "ok")],
-            saved: vec![saved_item("s1", "计数", "live")],
-            selected_run: Some("a".into()),
-            selected_saved: Some("s1".into()),
-            ..HistoryPage::default()
-        };
-        page.mark_failure("删不掉".into());
-        assert_eq!(page.runs_phase(), ListPhase::Failed);
-        page.apply_list(vec![run("b", "select 9", "live", "ok")], Vec::new());
-        assert_eq!(page.selected_run.as_deref(), Some("b"));
-        assert_eq!(page.selected_saved, None);
-        assert!(page.failure_key.is_none());
-        assert_eq!(page.runs_phase(), ListPhase::Rows);
-        assert!(!page.loading, "读到结果后读取标记必须复位");
-    }
-
-    #[test]
-    fn loading_failure_empty_and_no_match_stay_distinct_for_both_sections() {
-        let mut page = HistoryPage::default();
-        assert_eq!(page.runs_phase(), ListPhase::Empty, "没有开始读取的默认页仍是空态");
-        page.begin_load();
-        assert!(page.loading);
-        assert_eq!(page.runs_phase(), ListPhase::Loading, "还没读到不得当成无数据");
-        assert_eq!(page.saved_phase(), ListPhase::Loading, "两个分区共用同一判断");
-        page.mark_failure("历史库只读".into());
-        assert!(!page.loading, "失败结束这次读取");
-        assert_eq!(page.runs_phase(), ListPhase::Failed);
-        assert_eq!(page.saved_phase(), ListPhase::Failed);
-        page.clear_failure();
-        page.begin_load();
-        page.apply_list(vec![run("a", "select 1", "live", "ok")], vec![saved_item("s1", "计数", "live")]);
-        assert_eq!(page.runs_phase(), ListPhase::Rows);
-        assert_eq!(page.saved_phase(), ListPhase::Rows);
-        page.filter_text = "missing".into();
-        assert_eq!(page.runs_phase(), ListPhase::NoMatch);
-        assert_eq!(page.saved_phase(), ListPhase::NoMatch);
-        // 刷新期间已有行时不换成骨架：继续显示旧行，避免闪空。
-        page.begin_load();
-        assert_eq!(page.runs_phase(), ListPhase::NoMatch);
-        page.apply_list(Vec::new(), Vec::new());
-        page.reset_filters();
-        assert_eq!(page.runs_phase(), ListPhase::Empty);
-    }
-
-    #[test]
-    fn keyboard_selection_walks_filtered_rows_and_maps_to_the_same_commands() {
-        let mut page = HistoryPage {
-            runs: vec![
-                run("a", "select 1", "live", "ok"),
-                run("b", "select 2", "live", "error"),
-                run("c", "delete from t", "other", "ok"),
-            ],
-            ..HistoryPage::default()
-        };
-        assert_eq!(page.enter_command(), None, "没有选中行时回车载不了任何东西");
-        assert!(page.move_selection(1));
-        assert_eq!(page.selected_run.as_deref(), Some("a"));
-        assert!(page.preview_open, "键盘换行与点选一样打开预览");
-        assert!(page.move_selection(1));
-        assert_eq!(page.selected_run.as_deref(), Some("b"));
-        assert!(page.move_selection(1));
-        assert_eq!(page.selected_run.as_deref(), Some("c"));
-        assert!(!page.move_selection(1), "到末行后不再假装移动");
-        assert_eq!(page.selected_run.as_deref(), Some("c"));
-        assert!(page.select_edge(true));
-        assert_eq!(page.selected_run.as_deref(), Some("a"));
-        assert!(page.select_edge(false));
-        assert_eq!(page.selected_run.as_deref(), Some("c"));
-        assert_eq!(page.enter_command(), Some("history-load"));
-        assert_eq!(page.delete_command(), Some("history-delete"));
-
-        // 筛选后只在可见行里走：被筛掉的记录不能成为键盘目标。
-        page.filter_status = "ok".into();
-        assert_eq!(page.visible_ids(), vec!["a".to_owned(), "c".to_owned()]);
-        assert!(page.move_selection(-1));
-        assert_eq!(page.selected_run.as_deref(), Some("a"));
-        assert_eq!(page.delete_command(), Some("history-delete"));
-
-        page.reset_filters();
-        page.section = HistorySection::Saved;
-        assert!(!page.move_selection(1), "保存分区里没有行时不能凭空选中");
-        assert_eq!(page.selected_saved, None);
-        page.saved = vec![saved_item("s1", "计数", "live"), saved_item("s2", "排行榜", "other")];
-        assert!(page.move_selection(1));
-        assert_eq!(page.selected_saved.as_deref(), Some("s1"));
-        assert!(page.move_selection(1));
-        assert_eq!(page.selected_saved.as_deref(), Some("s2"));
-        assert_eq!(page.enter_command(), Some("history-load"));
-        assert_eq!(page.delete_command(), Some("saved-delete"));
-        page.filter_text = "排行".into();
-        assert_eq!(page.visible_ids(), vec!["s2".to_owned()]);
-        assert!(!page.select_edge(true), "只有一个命中时 Home 不换行");
-        assert_eq!(page.selected_saved.as_deref(), Some("s2"));
-        page.filter_text = "没有".into();
-        assert!(!page.move_selection(1));
-        assert_eq!(page.selected_saved, None, "无命中时键盘不保留已不可见的选中");
-    }
 }

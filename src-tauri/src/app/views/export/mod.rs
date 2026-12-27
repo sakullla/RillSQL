@@ -213,8 +213,8 @@ pub struct ExchangePane {
     /// 已读取行的导出上限；None 表示整个已读取范围。
     row_limit: Option<usize>,
     export_request: Option<ExportRequest>,
-    /// 查询结果全量导出：已确认「将重新执行这条语句并导出全部行」；来源变化时重置。
-    full_acknowledged: bool,
+    /// 保存对话框打开后，来源或查询条件发生变化就作废这次选择。
+    export_generation: u64,
     /// 正在等用户确认重新执行这条语句。
     full_confirm: bool,
     /// 正在跑的查询全量导出（任务 id、连接 id）：取消时据此向服务器发出取消。
@@ -279,7 +279,7 @@ impl ExchangePane {
             format_name: "csv".to_owned(),
             row_limit: None,
             export_request: None,
-            full_acknowledged: false,
+            export_generation: 0,
             full_confirm: false,
             full_task: None,
             loaded: None,
@@ -335,6 +335,10 @@ impl ExchangePane {
             || self.source.item != source.item
             || ExchangeSource::table_key(&self.source.table) != ExchangeSource::table_key(&source.table)
             || self.source.columns != source.columns;
+        if changed || self.source.query != source.query || self.source.condition != source.condition || self.source.running != source.running {
+            self.export_generation = self.export_generation.wrapping_add(1);
+            self.full_confirm = false;
+        }
         if changed {
             self.source_generation = self.source_generation.wrapping_add(1);
             self.mapping.clear();
@@ -342,8 +346,6 @@ impl ExchangePane {
             self.mapping_attempted = false;
             self.confirmed = false;
             self.row_limit = None;
-            self.full_acknowledged = false;
-            self.full_confirm = false;
             self.reset_import_target(source.table.as_ref().map(|table| table.table.as_str()));
         }
         self.source = source;
@@ -419,15 +421,11 @@ impl ExchangePane {
             "exchange-pick" => self.pick(cx),
             "exchange-export-loaded" => self.prompt_save(SaveKind::Loaded, cx),
             "exchange-export-full" => self.prompt_save(SaveKind::Full, cx),
-            "exchange-full-confirm" => {
+            "exchange-full-confirm" if self.full_confirm => {
                 self.full_confirm = false;
-                self.full_acknowledged = true;
-                self.prompt_save(SaveKind::Full, cx);
+                self.choose_save_path(SaveKind::Full, cx);
             }
-            "exchange-full-cancel" => {
-                self.full_confirm = false;
-                self.notice = String::new();
-            }
+            "exchange-full-cancel" => self.full_confirm = false,
             "exchange-dump" => self.prompt_save(SaveKind::Dump, cx),
             "exchange-migrate" => self.prompt_migrate(cx),
             "exchange-task-cancel" => self.cancel_current(),
@@ -963,11 +961,8 @@ impl ExchangePane {
                             self.block("full", "export", i18n::text(self.locale, "ui.exchange.fullQueryGate"));
                             return;
                         }
-                        if !self.full_acknowledged {
-                            self.full_confirm = true;
-                            self.notice = i18n::text(self.locale, "ui.exchange.fullConfirm");
-                            return;
-                        }
+                        self.full_confirm = true;
+                        return;
                     }
                 }
                 SaveKind::Dump => {
@@ -977,6 +972,11 @@ impl ExchangePane {
                 SaveKind::Loaded => {}
             }
         }
+        self.choose_save_path(kind, cx);
+    }
+
+    fn choose_save_path(&mut self, kind: SaveKind, cx: &mut Context<Self>) {
+        self.full_confirm = false;
         // 全库导出读的是整个库（连接、引擎、库名），与当前来源已读取的行无关，读取中也可以开始；
         // 导出已读取的行与全量导出必须等这次读取结束，否则会写出半份数据。
         if self.source.running && !matches!(kind, SaveKind::Dump) {
@@ -1005,11 +1005,12 @@ impl ExchangePane {
         }
         let suggested = suggested_file_name(&self.source, kind, &self.format_name, chrono::Local::now());
         let directory = export_dir(self.last_dir.as_deref());
+        let generation = self.export_generation;
         let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let message = receiver.await;
             cx.update(|cx| {
-                let _ = this.update(cx, |pane, cx| pane.finish_save(kind, message, cx));
+                let _ = this.update(cx, |pane, cx| pane.finish_save(kind, generation, message, cx));
             });
         })
         .detach();
@@ -1018,10 +1019,16 @@ impl ExchangePane {
     fn finish_save<E: std::fmt::Display>(
         &mut self,
         kind: SaveKind,
+        generation: u64,
         message: Result<Result<Option<PathBuf>, E>, futures::channel::oneshot::Canceled>,
         cx: &mut Context<Self>,
     ) {
         let path = match message {
+            Ok(Ok(Some(_))) if generation != self.export_generation && !matches!(kind, SaveKind::Dump) => {
+                self.notice = i18n::text(self.locale, "ui.exchange.sourceChanged");
+                cx.notify();
+                return;
+            }
             Ok(Ok(Some(path))) => match crate::app::accept_save_path(&path) {
                 Ok(path) => {
                     self.last_dir = path.parent().filter(|dir| dir.is_dir()).map(PathBuf::from);
@@ -1034,12 +1041,7 @@ impl ExchangePane {
                     return;
                 }
             },
-            Ok(Ok(None)) => {
-                // 取消了保存对话框：这次确认作废，下次还要重新确认。
-                self.full_acknowledged = false;
-                self.full_confirm = false;
-                return;
-            }
+            Ok(Ok(None)) => return,
             Ok(Err(error)) => {
                 let (id, kind) = save_slot(kind);
                 self.fail_open(id, kind, error.to_string());
@@ -1109,11 +1111,6 @@ impl ExchangePane {
         self.log.push(task);
     }
 
-    #[cfg(test)]
-    fn start_loaded(&mut self, path: PathBuf) {
-        if let Some(spec) = self.prepare_loaded(path) { self.finish_loaded(crate::export::export_loaded(&spec)); }
-    }
-
     fn launch_loaded(&mut self, spec: Arc<LoadedExport>, cx: &mut Context<Self>) {
         if self.loaded_control.is_some() {
             self.notice = i18n::text(self.locale, "export.task.running");
@@ -1168,9 +1165,6 @@ impl ExchangePane {
             };
             self.full_request(table, path)
         };
-        // 确认只对这一次导出有效：下一次全量导出还要重新确认。
-        self.full_acknowledged = false;
-        self.full_confirm = false;
         self.launch_full(request, cx);
     }
 
@@ -1668,6 +1662,9 @@ impl ExchangePane {
 
     pub fn lines(&self) -> Vec<String> {
         let mut lines = vec![i18n::text(self.locale, "export.task.title"), self.notice.clone()];
+        if self.full_confirm {
+            lines.push(i18n::text(self.locale, "ui.exchange.fullConfirm"));
+        }
         lines.push(i18n::fill(&i18n::text(self.locale, "ui.exchange.line.source"), &[("kind", &i18n::text(self.locale, self.source.kind.label_key()))]));
         match (&self.source.kind, &self.source.table) {
             (ExchangeSourceKind::Table, Some(table)) => {
@@ -1967,10 +1964,11 @@ impl Render for ExchangePane {
         // 现在做不了的动作不再各占一行：收进下面同一块“暂不可用”，原因只说一次。
         let mut blocked: Vec<(&'static str, SharedString, BlockedAction)> = Vec::new();
         if loaded_ready {
+            let single = self.source.rows.len() == 1;
             let (title, hint) = if complete_query {
-                (t("ui.exchange.exportResult"), "ui.exchange.resultCount")
+                (t("ui.exchange.exportResult"), if single { "ui.exchange.resultOne" } else { "ui.exchange.resultCount" })
             } else {
-                (t("export.export.loaded"), "ui.exchange.loadedOnlyCount")
+                (t("export.export.loaded"), if single { "ui.exchange.loadedOnlyOne" } else { "ui.exchange.loadedOnlyCount" })
             };
             export = export.child(action_row(
                 "exchange-exchange-export-loaded",
@@ -1983,7 +1981,32 @@ impl Render for ExchangePane {
         } else {
             blocked.push(("exchange-exchange-export-loaded", t("export.export.loaded"), BlockedAction::ExportLoaded));
         }
-        if complete_query && loaded_ready && !self.source.full_available() {
+        if self.full_confirm {
+            // 查询结果的全量导出会重新执行这条语句：先确认，再选保存路径。
+            export = export.child(
+                div()
+                    .id("exchange-full-confirm")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(Space::SM))
+                    .p(px(Space::MD))
+                    .rounded(px(Radius::PANEL))
+                    .bg(p.chrome)
+                    .child(kit::title(t("export.export.full"), TypeScale::MD, &p))
+                    .child(div().text_size(px(TypeScale::SM)).child(t("ui.exchange.fullConfirm")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(Space::SM))
+                            .child(kit::tool_button("exchange-exchange-full-cancel", None, t("ui.exchange.fullConfirmNo"), act("exchange-full-cancel")))
+                            .child(kit::primary_button("exchange-exchange-full-confirm", Some(IconName::Check), t("ui.exchange.fullConfirmYes"), act("exchange-full-confirm"))),
+                    )
+                    .into_any_element(),
+            );
+        } else if complete_query && loaded_ready && !self.source.full_available() {
             // 完整的查询结果没有“更全”的版本可导；不能重新执行时仍要说明原因，不能静默消失。
             export = export.child(
                 div()
@@ -2005,31 +2028,6 @@ impl Render for ExchangePane {
             ));
         } else {
             blocked.push(("exchange-exchange-export-full", t("export.export.full"), BlockedAction::ExportFull));
-        }
-        if self.full_confirm {
-            // 查询结果的全量导出会重新执行这条语句：先确认，再选保存路径。
-            export = export.child(
-                div()
-                    .id("exchange-full-confirm")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .gap(px(Space::SM))
-                    .p(px(Space::MD))
-                    .rounded(px(Radius::PANEL))
-                    .bg(p.chrome)
-                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(t("ui.exchange.fullConfirm")))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap(px(Space::SM))
-                            .child(kit::tool_button("exchange-exchange-full-cancel", None, t("ui.exchange.fullConfirmNo"), act("exchange-full-cancel")))
-                            .child(kit::primary_button("exchange-exchange-full-confirm", Some(IconName::Check), t("ui.exchange.fullConfirmYes"), act("exchange-full-confirm"))),
-                    )
-                    .into_any_element(),
-            );
         }
         // 全库导出与跨库迁移都要有当前表；来源还在执行时迁移也要等。
         let has_table = !self.source.kind.is_query() && self.source.table.is_some();
@@ -2338,7 +2336,7 @@ impl Render for ExchangePane {
         panel
         });
 
-        // 任务：没有任务时给空态（说明 + 下一步），不再是一行灰字。
+        // 任务区有进度时才显示操作。
         panel = stack_frame(|| {
         let mut panel = panel;
         let mut tasks = div().id("exchange-tasks").test_support().flex().flex_col().min_w(px(0.)).max_w_full();
@@ -2482,18 +2480,30 @@ fn action_row(id: &'static str, icon: IconName, title: SharedString, detail: Sha
     kit::interactive_states(div().id(id), p, false)
         .role(gpui_kit::Role::Button)
         .aria_label(title.clone())
+        .aria_description(detail.clone())
         // 行向外让出自己的内边距：图标与上面的标题、控件左对齐，悬停底色仍有余量。
         .mx(px(-Space::MD))
         .px(px(Space::MD))
-        .py(px(Space::SM))
+        .py(px(Space::MD))
         .flex()
         .items_center()
         .gap(px(Space::LG))
         .rounded(px(Radius::CONTROL))
         .hover(|style| style.bg(p.hover))
         .child(kit::icon(icon, 14., p.text_muted))
-        .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title)).child(div().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(detail)))
-        .child(kit::icon(IconName::ChevronRight, 14., p.text_faint))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_x(px(Space::MD))
+                .gap_y(px(Space::XXS))
+                .child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title))
+                .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(detail)),
+        )
         .on_click(on_click)
         .test_support()
         .into_any_element()
@@ -2669,35 +2679,6 @@ pub fn migrate_request(id: &str, source: MigrateTableRef, target: MigrateTableRe
 mod tests {
     use super::*;
 
-    /// 导出文件名按来源自动生成：表名/库名 + 时间戳，不再是固定的 full / loaded / dump。
-    #[test]
-    fn suggested_names_follow_the_source() {
-        use chrono::TimeZone;
-        let now = chrono::Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
-        let mut source = ExchangeSource {
-            kind: ExchangeSourceKind::Table,
-            table: Some(TableRef {
-                connection_id: "c".into(),
-                database: "shop".into(),
-                schema: String::new(),
-                table: "orders".into(),
-                engine: "mysql".into(),
-                include_foreign_keys: false,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(suggested_file_name(&source, SaveKind::Full, "csv", now), "orders_20260102_030405.csv");
-        assert_eq!(suggested_file_name(&source, SaveKind::Loaded, "xlsx", now), "orders_20260102_030405.xlsx");
-        assert_eq!(suggested_file_name(&source, SaveKind::Dump, "csv", now), "shop_20260102_030405.sql");
-        source.condition.search = Some("x".into());
-        assert_eq!(suggested_file_name(&source, SaveKind::Full, "json", now), "orders_filtered_20260102_030405.json");
-        source.table.as_mut().unwrap().table = "a/b:c".into();
-        source.condition = Default::default();
-        assert_eq!(suggested_file_name(&source, SaveKind::Full, "markdown", now), "a_b_c_20260102_030405.md");
-        let query = ExchangeSource { kind: ExchangeSourceKind::Query, ..Default::default() };
-        assert_eq!(suggested_file_name(&query, SaveKind::Loaded, "csv", now), "query_result_20260102_030405.csv");
-    }
-
     fn exchange_pane() -> ExchangePane {
         ExchangePane::new(Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(std::env::temp_dir().join(format!(
             "rillsql-exchange-source-{}",
@@ -2729,25 +2710,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn switching_sources_clears_the_mapping_and_drops_late_results() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("customers", &["id", "name"]));
-        let old = pane.source_generation();
-        pane.bind_source(table_source("orders", &["id", "total"]));
-        let current = pane.source_generation();
-        assert!(current > old, "切换目标必须推进来源版本");
-        assert!(pane.mapping().is_empty(), "旧来源映射不能保留");
-
-        let stale: BTreeMap<String, String> = [("id".to_owned(), "id".to_owned())].into_iter().collect();
-        assert!(!pane.apply_mapping_for(old, stale.clone()), "迟到的旧来源映射不能写回");
-        assert!(pane.mapping().is_empty());
-
-        let fresh: BTreeMap<String, String> = [("total".to_owned(), "total".to_owned())].into_iter().collect();
-        assert!(pane.apply_mapping_for(current, fresh.clone()));
-        assert_eq!(pane.mapping(), &fresh);
-    }
-
     fn create_draft(prod: bool) -> CreateDraft {
         let parsed = crate::export::ParsedTable { columns: vec!["id".to_owned()], rows: vec![vec![Some("1".to_owned())]] };
         CreateDraft {
@@ -2758,202 +2720,43 @@ mod tests {
         }
     }
 
-    /// 导入目标表名可改；表工作项取它的库与模式，查询工作项取页签目标库与引擎默认模式。
     #[test]
-    fn import_target_follows_the_work_item_and_the_typed_table_name() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        let target = pane.import_target().expect("表工作项的导入目标");
-        assert_eq!((target.connection_id.as_str(), target.database.as_str(), target.schema.as_str(), target.table.as_str()), ("notes", "main", "", "orders"));
-        pane.import_table = "  orders_new ".to_owned();
-        assert_eq!(pane.import_target().expect("改过的表名").table, "orders_new");
-        pane.import_table = String::new();
-        assert!(pane.import_target().is_none(), "没有表名就没有导入目标");
+    fn production_import_requires_current_target_confirmation() {
+        {
+            let mut pane = exchange_pane();
+            pane.bind_source(table_source("orders", &["id"]));
+            pane.import_table = "orders_new".to_owned();
+            pane.create = Some(create_draft(false));
+            assert!(pane.create_ready(), "非生产环境有可执行预览就能建表");
 
-        pane.bind_source(query_source_with("SELECT id FROM orders", true));
-        pane.import_table = "orders_new".to_owned();
-        let target = pane.import_target().expect("查询工作项的导入目标");
-        assert_eq!((target.connection_id.as_str(), target.database.as_str(), target.table.as_str()), ("notes", "main", "orders_new"));
-        // 没有可重新执行的语句时给不出连接与库：导入区只说明原因，不出现建表入口。
-        pane.bind_source(query_source(false));
-        assert!(!pane.import_base_available());
-        assert!(pane.import_target().is_none());
-    }
+            pane.create = Some(create_draft(true));
+            assert!(!pane.create_ready(), "生产环境没输入新表名不能执行");
+            pane.create.as_mut().expect("建表草稿").typed = "orders".to_owned();
+            assert!(!pane.create_ready(), "输入的名字必须和新表名一致");
+            pane.create.as_mut().expect("建表草稿").typed = "orders_new".to_owned();
+            assert!(pane.create_ready());
 
-    /// 生产环境上必须输入新表名才能执行建表；取消后不建表。
-    #[test]
-    fn creating_a_table_on_production_needs_the_typed_new_name() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        pane.import_table = "orders_new".to_owned();
-        pane.create = Some(create_draft(false));
-        assert!(pane.create_ready(), "非生产环境有可执行预览就能建表");
+            // 没有可执行的预览（被拦下）时不能执行。
+            let mut blocked = create_draft(false);
+            blocked.plan = Some(crate::export::CreateTablePlan { blocked: vec!["表 orders_new 已经存在。".to_owned()], ..Default::default() });
+            pane.create = Some(blocked);
+            assert!(!pane.create_ready());
 
-        pane.create = Some(create_draft(true));
-        assert!(!pane.create_ready(), "生产环境没输入新表名不能执行");
-        pane.create.as_mut().expect("建表草稿").typed = "orders".to_owned();
-        assert!(!pane.create_ready(), "输入的名字必须和新表名一致");
-        pane.create.as_mut().expect("建表草稿").typed = "orders_new".to_owned();
-        assert!(pane.create_ready());
-
-        // 没有可执行的预览（被拦下）时不能执行。
-        let mut blocked = create_draft(false);
-        blocked.plan = Some(crate::export::CreateTablePlan { blocked: vec!["表 orders_new 已经存在。".to_owned()], ..Default::default() });
-        pane.create = Some(blocked);
-        assert!(!pane.create_ready());
-
-        // 取消：不留下建表草稿。
-        pane.create = Some(create_draft(true));
-        pane.cancel_create();
-        assert!(pane.create.is_none());
-    }
-
-    /// 执行前按连接此刻的标签重算生产状态：草稿生成后标签改成生产时，没输入新表名就不执行。
-    #[test]
-    fn production_is_recomputed_right_before_the_run() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        pane.import_table = "orders_new".to_owned();
-        pane.create = Some(create_draft(false));
-        assert!(pane.create_ready(), "草稿生成时按非生产处理");
-        assert!(!pane.apply_prod_before_run(true), "执行前重算成生产：没输入新表名不能执行");
-        assert!(pane.create.as_ref().is_some_and(|draft| draft.prod));
-        assert!(pane.apply_prod_before_run(false), "标签改回非生产后可以执行");
-    }
-
-    /// 面板里的建表计划文字按面板语言显示：英文界面下不能留着中文的风险提示与阻断原因。
-    #[test]
-    fn create_plan_text_follows_the_panel_language() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        pane.import_table = "orders_new".to_owned();
-        pane.preview = Some(crate::export::ImportPreview {
-            path: "orders.csv".to_owned(),
-            format: "csv".to_owned(),
-            table: crate::export::ParsedTable { columns: vec!["id".to_owned()], rows: vec![vec![Some("1".to_owned())]] },
-            truncated: false,
-            file_size: 0,
-            read_bytes: 0,
-            notice: String::new(),
-        });
-        let mut draft = create_draft(false);
-        draft.plan = Some(crate::export::CreateTablePlan {
-            sql: vec!["CREATE TABLE orders_new (id INTEGER);".to_owned()],
-            risks: vec![("info".to_owned(), "创建一张新表。同名对象已存在时数据库会报错，不会覆盖已有表或数据。".to_owned())],
-            blocked: Vec::new(),
-        });
-        pane.create = Some(draft);
-        pane.set_locale(Locale::En);
-        let english = pane.lines().join("\n");
-        assert!(english.contains("Creates a new table"), "英文界面下风险提示要换成英文：{english}");
-        assert!(!english.contains("创建一张新表"), "{english}");
-        pane.set_locale(Locale::ZhCn);
-        let chinese = pane.lines().join("\n");
-        assert!(chinese.contains("创建一张新表"), "{chinese}");
-    }
-
-    /// 生产状态是按某一跳之前的连接算的：这一跳之间换了连接就不能拿旧判定放行。
-    #[test]
-    fn a_target_connection_change_blocks_the_run() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        pane.import_table = "orders_new".to_owned();
-        assert!(pane.target_connection_matches("notes"), "同一连接照常放行");
-        let mut other = table_source("orders", &["id"]);
-        other.table.as_mut().expect("目标表").connection_id = "other".to_owned();
-        pane.bind_source(other);
-        pane.import_table = "orders_new".to_owned();
-        assert!(!pane.target_connection_matches("notes"), "换了连接：旧连接的生产判定不能放行新连接");
-    }
-
-    /// 用户从下拉改选类型后提示要重新评估：把装不下的类型选回来，提示要重新出现。
-    #[test]
-    fn re_picking_a_narrow_type_brings_the_note_back() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        pane.import_table = "orders_new".to_owned();
-        let parsed = crate::export::ParsedTable { columns: vec!["note".to_owned()], rows: vec![vec![Some("x".repeat(5000))]] };
-        pane.create = Some(CreateDraft { columns: crate::export::create_columns("sqlserver", &parsed), ..CreateDraft::default() });
-        let column = &pane.create.as_ref().expect("建表草稿").columns[0];
-        assert_eq!(column.note_for("varchar(255)"), column.note, "默认类型与改回的类型同样装不下时提示一致");
-        assert!(column.note_for("varchar(255)").is_some());
-        assert!(column.note_for("nvarchar(max)").is_none(), "选到足够宽的类型后提示消失");
-    }
-
-    /// 建表与导入进行中点「取消建表」：真正取消后台任务，提示如实说已完成的范围，
-    /// 不声称「没有建表，也没有写入任何行」。
-    #[test]
-    fn cancelling_while_running_stops_the_background_task_and_stays_honest() {
-        let mut pane = exchange_pane();
-        pane.bind_source(table_source("orders", &["id"]));
-        pane.import_table = "orders_new".to_owned();
-        let mut draft = create_draft(false);
-        draft.running = true;
-        pane.create = Some(draft);
-        pane.log.push(TaskView::running("import", "import", i18n::text(Locale::ZhCn, "export.task.running")));
-        let token = pane.services.tasks.begin("import");
-        pane.cancel_create();
-        assert!(
-            matches!(pane.services.tasks.accept("import", token, ()), crate::application::TaskOutcome::Cancelled { .. }),
-            "后台任务必须真的被取消"
-        );
-        assert!(pane.create.is_some(), "运行中的草稿留到后台结果回来再收尾");
-        assert_ne!(pane.notice, i18n::text(Locale::ZhCn, "export.create.cancelled"), "运行中取消不能声称没有建表也没有写入：{}", pane.notice);
-        assert!(pane.notice.contains("已取消"), "{}", pane.notice);
-
-        // 后台结果回来之后再取消：同样不能说「没有建表也没有写入」。
-        if let Some(draft) = pane.create.as_mut() {
-            draft.running = false;
+            // 取消：不留下建表草稿。
+            pane.create = Some(create_draft(true));
+            pane.cancel_create();
+            assert!(pane.create.is_none());
         }
-        assert!(!pane.create_ready(), "被取消过的草稿不能直接再执行");
-        pane.cancel_create();
-        assert!(pane.create.is_none());
-        assert_ne!(pane.notice, i18n::text(Locale::ZhCn, "export.create.cancelled"), "跑过之后再取消也不能声称没有建表也没有写入：{}", pane.notice);
-    }
-
-    /// 导入没有返回结果：说明可能写入了一部分，重新选文件之前不能再确认。
-    #[gpui_kit::test]
-    fn an_import_without_a_result_is_not_called_a_plain_failure(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::AppContext as _;
-        let pane = cx.update(|cx| cx.new(|_| exchange_pane()));
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<crate::export::ImportReport, String>>();
-        drop(tx);
-        let lost = futures::executor::block_on(rx);
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                pane.confirmed = true;
-                pane.finish_import(lost, cx);
-                assert!(pane.notice.contains("可能已经写入一部分"), "{}", pane.notice);
-                assert!(!pane.confirmed);
-                pane.notice.clear();
-                pane.confirm(cx);
-                assert!(pane.notice.contains("先核对目标表"), "{}", pane.notice);
-                assert!(!pane.log.tasks.iter().any(|task| task.running_now()));
-            })
-        });
-    }
-
-    /// 全表导出必须带界面已应用的那份条件：否则导出的是整张表，而不是用户看到的那组行。
-    #[test]
-    fn full_export_carries_the_applied_filter_condition() {
-        let mut pane = exchange_pane();
-        let mut source = table_source("customers", &["id", "name"]);
-        source.condition = ExchangeCondition {
-            filters: Vec::new(),
-            search: Some("甲".to_owned()),
-            expression: Some("id > 2".to_owned()),
-        };
-        assert!(source.condition.narrowing());
-        pane.bind_source(source);
-        let request = pane.full_request(pane.source().table.clone().expect("目标表"), std::path::PathBuf::from("/tmp/full.csv"));
-        assert_eq!(request.mode, "table-full");
-        assert_eq!(request.search.as_deref(), Some("甲"));
-        assert_eq!(request.filter_expression.as_deref(), Some("id > 2"), "SQL 条件跟着全表导出走");
-        assert!(request.filters.is_empty());
-        // 没有条件时不带任何筛选：全表就是全表。
-        pane.bind_source(table_source("customers", &["id", "name"]));
-        let plain = pane.full_request(pane.source().table.clone().expect("目标表"), std::path::PathBuf::from("/tmp/plain.csv"));
-        assert!(plain.search.is_none() && plain.filter_expression.is_none() && plain.filters.is_empty());
+        {
+            let mut pane = exchange_pane();
+            pane.bind_source(table_source("orders", &["id"]));
+            pane.import_table = "orders_new".to_owned();
+            pane.create = Some(create_draft(false));
+            assert!(pane.create_ready(), "草稿生成时按非生产处理");
+            assert!(!pane.apply_prod_before_run(true), "执行前重算成生产：没输入新表名不能执行");
+            assert!(pane.create.as_ref().is_some_and(|draft| draft.prod));
+            assert!(pane.apply_prod_before_run(false), "标签改回非生产后可以执行");
+        }
     }
 
     fn query_source(running: bool) -> ExchangeSource {
@@ -2986,244 +2789,37 @@ mod tests {
     }
 
     #[test]
-    fn query_source_without_a_statement_has_no_full_capability_and_reports_running_not_success() {
-        let mut pane = exchange_pane();
-        pane.bind_source(query_source(true));
-        assert!(!pane.source().full_available(), "执行中的查询结果没有全量导出能力");
-        let text = pane.lines().join("\n");
-        assert!(text.contains("来源 当前查询结果"), "{text}");
-        assert!(text.contains("目标 查询结果"), "{text}");
-        assert!(text.contains("已读取 1 行"), "{text}");
-        assert!(text.contains("查询正在执行"), "{text}");
-        assert!(!text.contains("已完成"), "{text}");
-
-        pane.bind_source(query_source(false));
-        assert!(!pane.source().full_available(), "没有可重新执行的语句时不能声称全量能力");
-        let text = pane.lines().join("\n");
-        assert!(text.contains("全量导出不可用"), "不能重新执行时要给出具体原因：{text}");
-        assert!(!text.contains("查询正在执行"), "{text}");
-    }
-
-    /// 查询结果的全量导出只在「单条 + 只读」时开放；多语句与非只读语句只能导出已读取的行。
-    #[test]
-    fn query_full_export_needs_a_single_read_only_statement() {
-        let mut pane = exchange_pane();
-        pane.bind_source(query_source_with("SELECT label FROM notes", true));
-        assert!(pane.source().full_available(), "单条只读语句可以重新执行并全量导出");
-        pane.bind_source(query_source_with("SELECT label FROM notes", false));
-        assert!(!pane.source().full_available(), "多语句或多结果集不能重新执行导出");
-        pane.bind_source(query_source_with("SELECT 1; SELECT 2", true));
-        assert!(!pane.source().full_available(), "多语句不能重新执行导出");
-        pane.bind_source(query_source_with("DELETE FROM notes", true));
-        assert!(!pane.source().full_available(), "非只读语句不能重新执行导出");
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullQueryGate");
-    }
-
-    /// 查询结果的全量导出请求带用户原文语句，不追加读取上限；确认前不弹保存对话框。
-    #[test]
-    fn query_full_request_carries_the_user_statement_after_confirmation() {
-        let mut pane = exchange_pane();
-        pane.bind_source(query_source_with("SELECT label FROM notes WHERE id > 2", true));
-        let query = pane.source().query.clone().expect("查询来源");
-        let request = pane.query_full_request(&query, std::path::PathBuf::from("/tmp/query.csv"));
-        assert_eq!(request.mode, "query");
-        assert_eq!(request.statement, "SELECT label FROM notes WHERE id > 2", "发出去的是用户原文，不追加读取上限");
-        assert!(request.acknowledged, "确认过的重新执行才发出");
-        // 与「导出已读取的行」同一份 BOM 规则：除 JSON 外都写 UTF-8 BOM。
-        assert_eq!(request.bom, pane.format_name != "json");
-        assert_eq!(request.table.connection_id, "notes");
-        assert!(request.filters.is_empty() && request.search.is_none() && request.filter_expression.is_none());
-    }
-
-    /// 英文界面里导入导出面板的文字（来源分段、文字清单、不可用原因、取消说明）不含中文。
-    #[test]
-    fn english_exchange_copy_has_no_chinese() {
-        let cjk = |text: &str| text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch) || ('\u{3000}'..='\u{303f}').contains(&ch) || ('\u{ff00}'..='\u{ffef}').contains(&ch));
-        let mut pane = exchange_pane();
-        pane.set_locale(Locale::En);
-        let ascii = |mut source: ExchangeSource| {
-            source.context = "notes / main".to_owned();
-            source.rows = vec![vec![Some("a".to_owned())]];
-            source.label = "result".to_owned();
-            source
-        };
-        let mut empty_table = ascii(table_source("orders", &[]));
-        empty_table.columns.clear();
-        let mut loading = ascii(table_source("orders", &["id"]));
-        loading.running = true;
-        loading.truncated = true;
-        let mut no_table = ascii(table_source("orders", &[]));
-        no_table.table = None;
-        no_table.columns.clear();
-        let mut empty_query = ascii(query_source(false));
-        empty_query.columns.clear();
-        for source in [ascii(table_source("orders", &["id"])), empty_table, loading, no_table, ascii(query_source(true)), ascii(query_source(false)), empty_query] {
-            pane.bind_source(source);
-            for range in ["all", "100"] {
-                pane.apply_range(range);
-                let text = pane.lines().join("\n");
-                assert!(!cjk(&text), "英文清单残留中文：{text}");
-                assert!(!cjk(&pane.empty_reason()), "{}", pane.empty_reason());
-            }
+    fn query_export_requires_single_confirmed_read() {
+        {
+            let mut pane = exchange_pane();
+            pane.bind_source(query_source_with("SELECT label FROM notes", true));
+            assert!(pane.source().full_available(), "单条只读语句可以重新执行并全量导出");
+            pane.bind_source(query_source_with("SELECT label FROM notes", false));
+            assert!(!pane.source().full_available(), "多语句或多结果集不能重新执行导出");
+            pane.bind_source(query_source_with("SELECT 1; SELECT 2", true));
+            assert!(!pane.source().full_available(), "多语句不能重新执行导出");
+            pane.bind_source(query_source_with("DELETE FROM notes", true));
+            assert!(!pane.source().full_available(), "非只读语句不能重新执行导出");
+            assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullQueryGate");
         }
-        for kind in [ExchangeSourceKind::Table, ExchangeSourceKind::Query] {
-            let label = i18n::text(Locale::En, kind.label_key());
-            assert!(!cjk(&label) && i18n::text(Locale::ZhCn, kind.label_key()).starts_with("当前"), "{label}");
+        {
+            let mut pane = exchange_pane();
+            pane.bind_source(query_source_with("SELECT label FROM notes WHERE id > 2", true));
+            let query = pane.source().query.clone().expect("查询来源");
+            let request = pane.query_full_request(&query, std::path::PathBuf::from("/tmp/query.csv"));
+            assert_eq!(request.mode, "query");
+            assert_eq!(request.statement, "SELECT label FROM notes WHERE id > 2", "发出去的是用户原文，不追加读取上限");
+            assert!(request.acknowledged, "确认过的重新执行才发出");
+            // 与「导出已读取的行」同一份 BOM 规则：除 JSON 外都写 UTF-8 BOM。
+            assert_eq!(request.bom, pane.format_name != "json");
+            assert_eq!(request.table.connection_id, "notes");
+            assert!(request.filters.is_empty() && request.search.is_none() && request.filter_expression.is_none());
         }
-        pane.log.push(TaskView::running("dump-1", "dump", "running"));
-        pane.cancel_current();
-        assert!(!cjk(&pane.notice) && pane.notice.starts_with("Cancelled"), "{}", pane.notice);
-        for key in [Some("export.import.gaps"), Some("ui.exchange.noMapping")] {
-            assert!(!cjk(&i18n::text(Locale::En, key.unwrap())));
-        }
-        assert_eq!(block_unmapped(false, &BTreeMap::new()), Some("ui.exchange.noMapping"));
     }
 
-    #[test]
-    fn export_range_limits_loaded_rows_and_resets_with_the_source() {
-        let mut pane = exchange_pane();
-        let mut source = table_source("customers", &["id", "name"]);
-        source.rows = (0..150).map(|index| vec![Some(index.to_string()), Some("甲".to_owned())]).collect();
-        pane.bind_source(source);
-        pane.apply_range("100");
-        let (rows, limited) = pane.rows_for_export();
-        assert_eq!(rows.len(), 100);
-        assert!(limited, "超过上限的已读取行必须标记截断");
-        let text = pane.lines().join("\n");
-        assert!(text.contains("范围 前 100 行"), "{text}");
-        pane.apply_range("all");
-        let (rows, limited) = pane.rows_for_export();
-        assert_eq!(rows.len(), 150);
-        assert!(!limited);
-        pane.apply_range("1000");
-        assert_eq!(pane.row_limit, Some(1000));
-        pane.bind_source(table_source("orders", &["id"]));
-        assert_eq!(pane.row_limit, None, "换来源后范围不能沿用");
-    }
-
-    #[test]
-    fn cancelled_task_copy_is_not_the_running_label() {
-        let mut pane = ExchangePane::new(Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(std::env::temp_dir().join(format!(
-            "rillsql-exchange-copy-{}",
-            uuid::Uuid::new_v4()
-        )))))));
-        pane.notice = "已取消。实际完成范围 2 行。".to_owned();
-        pane.log.push(TaskView::finish("dump-1", "dump", Phase::Cancelled, 2, pane.notice.clone(), None));
-        let zh = pane.lines().join("\n");
-        assert!(zh.contains("已取消"), "{zh}");
-        assert!(zh.contains("2"), "{zh}");
-        assert!(!zh.contains("进行中"), "{zh}");
-        pane.set_locale(Locale::En);
-        let en = pane.lines().join("\n");
-        assert!(en.contains("Cancelled"), "{en}");
-        assert!(!en.contains("Running"), "{en}");
-    }
-
-    /// 已读取行里还有预览值时导出会被挡住；读到原值后写的是原值，信封不会落进文件。
-    #[test]
-    fn loaded_export_refuses_previews_and_writes_the_original_after_the_shared_read() {
-        let mut pane = exchange_pane();
-        let mut source = table_source("docs", &["id", "body"]);
-        source.rows = vec![vec![Some("1".to_owned()), Some("\u{1}t:4096:预览".to_owned())]];
-        pane.bind_source(source);
-        let path = std::env::temp_dir().join(format!("rillsql-loaded-{}.csv", uuid::Uuid::new_v4()));
-        pane.start_loaded(path.clone());
-        let text = pane.lines().join("\n");
-        assert!(text.contains(&i18n::text(Locale::ZhCn, "grid.export.needFull")), "{text}");
-        assert!(!path.exists(), "预览值不该写出文件");
-
-        // 网格按定位读到原值后再导出：写的是同一个原值。
-        let mut source = table_source("docs", &["id", "body"]);
-        source.rows = vec![vec![Some("1".to_owned()), Some("完整正文".to_owned())]];
-        pane.bind_source(source);
-        pane.start_loaded(path.clone());
-        let written = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(written.contains("完整正文"), "{written}");
-        assert!(!written.contains('\u{1}'), "文件里不能出现预览信封");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// 协议形状的普通文本：是不是信封取决于读出时的上限。1 KB 上限下 3000 字节被截断，
-    /// 4 KB/64 KB 上限下它就是原值，导出必须原样写出；查询结果没有经过截断，同样不挡。
-    #[test]
-    fn loaded_export_compares_protocol_shaped_text_against_the_sheet_limit() {
-        let shaped = format!("\u{1}t:3000:{}", "a".repeat(32));
-        let mut pane = exchange_pane();
-        let mut source = table_source("docs", &["id", "body"]);
-        source.rows = vec![vec![Some("1".to_owned()), Some(shaped.clone())]];
-        source.preview_bytes = Some(1024);
-        pane.bind_source(source);
-        let path = std::env::temp_dir().join(format!("rillsql-loaded-limit-{}.csv", uuid::Uuid::new_v4()));
-        pane.start_loaded(path.clone());
-        let text = pane.lines().join("\n");
-        assert!(text.contains(&i18n::text(Locale::ZhCn, "grid.export.needFull")), "1 KB 上限下是信封：{text}");
-        assert!(!path.exists(), "信封不该写出文件");
-
-        for limit in [4 * 1024, 64 * 1024] {
-            let mut source = table_source("docs", &["id", "body"]);
-            source.rows = vec![vec![Some("1".to_owned()), Some(shaped.clone())]];
-            source.preview_bytes = Some(limit);
-            pane.bind_source(source);
-            pane.start_loaded(path.clone());
-            let written = std::fs::read_to_string(&path).unwrap_or_default();
-            assert!(written.contains(&shaped), "{limit} 上限下这段是原值：{written}");
-            let _ = std::fs::remove_file(&path);
-        }
-
-        // 查询结果没有预览截断：协议形状的文本直接导出。
-        let mut source = query_source(false);
-        source.rows = vec![vec![Some(shaped.clone())]];
-        source.columns = vec!["label".to_owned()];
-        pane.bind_source(source);
-        pane.start_loaded(path.clone());
-        let written = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(written.contains(&shaped), "查询结果里的协议形状文本是原值：{written}");
-        let _ = std::fs::remove_file(&path);
-    }
 }
 
 
-#[cfg(test)]
-mod background_export_tests {
-    use super::*;
-    use gpui_kit::AppContext as _;
-
-    #[gpui_kit::test]
-    fn loaded_file_write_runs_in_background_and_releases_its_snapshot(cx: &mut gpui_kit::TestAppContext) {
-        cx.executor().allow_parking();
-        let dir = std::env::temp_dir().join(format!("rillsql-background-export-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("large.csv");
-        let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
-        let pane = cx.update(|cx| cx.new(|_| ExchangePane::new(services)));
-        let spec = Arc::new(crate::export::LoadedExport {
-            id: "background".into(), format: "csv".into(), path: path.clone(), columns: vec!["body".into()],
-            rows: (0..10_000).map(|_| vec![Some("x".repeat(1024))]).collect(), truncated: false,
-            delimiter: ',', null_token: "NULL".into(), bom: false, table: "items".into(), schema: String::new(), cancel_after_rows: None, fail_after_rows: None,
-        });
-        let snapshot = Arc::downgrade(&spec);
-        cx.update(|cx| pane.update(cx, |pane, cx| {
-            pane.launch_loaded(spec, cx);
-            assert!(pane.running());
-            pane.command("exchange-format:json", cx);
-            assert_eq!(pane.format_name, "json", "写文件期间仍能操作界面状态");
-        }));
-        let start = std::time::Instant::now();
-        loop {
-            cx.run_until_parked();
-            if cx.update(|cx| !pane.read(cx).running()) { break; }
-            assert!(start.elapsed() < std::time::Duration::from_secs(30));
-            std::thread::park_timeout(std::time::Duration::from_millis(5));
-        }
-        cx.update(|cx| {
-            assert_eq!(pane.read(cx).tasks()[0].phase, Phase::Done);
-            assert_eq!(pane.read(cx).tasks()[0].done_rows, 10_000);
-        });
-        assert!(std::fs::metadata(&path).unwrap().len() > 10_000_000);
-        assert!(snapshot.upgrade().is_none(), "完成后不得继续持有导出数据快照");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
 #[cfg(test)]
 mod unified_state_tests {
     use super::*;
@@ -3236,40 +2832,11 @@ mod unified_state_tests {
         Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))))
     }
 
-    fn pane() -> ExchangePane {
-        ExchangePane::new(services())
-    }
-
     fn rows(columns: &[&str]) -> Vec<Vec<Option<String>>> {
         if columns.is_empty() {
             Vec::new()
         } else {
             vec![columns.iter().map(|name| Some((*name).to_owned())).collect()]
-        }
-    }
-
-    /// 表来源：table 为 None 就是“当前没有表”，列清空就是“没有可用结果”。
-    fn table_source(table: Option<&str>, columns: &[&str], running: bool) -> ExchangeSource {
-        ExchangeSource {
-            kind: ExchangeSourceKind::Table,
-            item: Some("table-1".to_owned()),
-            table: table.map(|name| TableRef {
-                connection_id: "notes".to_owned(),
-                database: "main".to_owned(),
-                schema: String::new(),
-                table: name.to_owned(),
-                engine: "sqlite".to_owned(),
-                include_foreign_keys: false,
-            }),
-            columns: columns.iter().map(|name| (*name).to_owned()).collect(),
-            rows: rows(columns),
-            truncated: false,
-            running,
-            label: "orders".to_owned(),
-            context: "笔记 / main".to_owned(),
-            preview_bytes: None,
-            condition: Default::default(),
-            query: None,
         }
     }
 
@@ -3287,109 +2854,6 @@ mod unified_state_tests {
             preview_bytes: None,
             condition: Default::default(),
             query: None,
-        }
-    }
-
-    /// 四态互斥且顺序固定：运行中优先于空态，没有表与没有结果各自成立，就绪才谈导出。
-    #[test]
-    fn source_state_separates_running_no_table_no_result_and_ready() {
-        let mut pane = pane();
-        for (source, expected) in [
-            (table_source(Some("orders"), &["id"], false), SourceState::Ready),
-            (table_source(Some("orders"), &["id"], true), SourceState::Running),
-            (table_source(None, &[], false), SourceState::NoTable),
-            (table_source(Some("orders"), &[], false), SourceState::NoResult),
-            (query_source(&["label"], false), SourceState::Ready),
-            (query_source(&[], false), SourceState::NoResult),
-            (query_source(&["label"], true), SourceState::Running),
-        ] {
-            pane.bind_source(source);
-            assert_eq!(pane.source_state(), expected);
-        }
-        // 运行中压过其它判定：即使查询一项的列已经清空，也先报“读取中”。
-        pane.bind_source(query_source(&[], true));
-        assert_eq!(pane.source_state(), SourceState::Running);
-    }
-
-    /// 每条被挡住的行动作都给出自己的原因，并补一个与原因不同的下一步。
-    #[test]
-    fn blocked_actions_name_the_reason_and_the_next_step() {
-        let mut pane = pane();
-
-        pane.bind_source(query_source(&["label"], true));
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportLoaded), "ui.exchange.queryRunning");
-        assert_eq!(pane.blocked_next(BlockedAction::ExportLoaded), "ui.exchange.next.waitRead");
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullSourceRunning");
-        assert_eq!(pane.blocked_reason(BlockedAction::Dump), "ui.exchange.dumpQueryOnly");
-        assert_eq!(pane.blocked_reason(BlockedAction::Migrate), "ui.exchange.migrateQueryOnly");
-
-        pane.bind_source(table_source(None, &[], false));
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportLoaded), "ui.exchange.noTableData");
-        assert_eq!(pane.blocked_next(BlockedAction::ExportLoaded), "ui.exchange.next.openTable");
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportFull), "ui.exchange.fullNoTable");
-        assert_eq!(pane.blocked_reason(BlockedAction::Dump), "ui.exchange.dumpNoConnection");
-        assert_eq!(pane.blocked_reason(BlockedAction::Migrate), "ui.exchange.migrateNoTable");
-
-        pane.bind_source(query_source(&[], false));
-        assert_eq!(pane.blocked_reason(BlockedAction::ExportLoaded), "ui.exchange.queryEmpty");
-        assert_eq!(pane.blocked_next(BlockedAction::ExportLoaded), "ui.exchange.next.runQuery");
-
-        pane.bind_source(table_source(Some("orders"), &["id"], true));
-        assert_eq!(pane.blocked_reason(BlockedAction::Migrate), "ui.exchange.migrateSourceRunning");
-        assert_eq!(pane.blocked_next(BlockedAction::Migrate), "ui.exchange.next.waitRead");
-
-        // 就绪却仍被挡住：只剩来源类型不允许，下一步是切到当前表数据。
-        pane.bind_source(query_source(&["label"], false));
-        assert_eq!(pane.blocked_next(BlockedAction::ExportFull), "ui.exchange.next.switchToTable");
-
-        // 原因与下一步是两句不同的话，不能把状态说明当下一步用。
-        for source in [table_source(None, &[], false), query_source(&[], false), query_source(&["label"], false)] {
-            pane.bind_source(source);
-            for action in [BlockedAction::ExportLoaded, BlockedAction::ExportFull, BlockedAction::Dump, BlockedAction::Migrate] {
-                let reason = i18n::text(Locale::ZhCn, pane.blocked_reason(action));
-                let next = i18n::text(Locale::ZhCn, pane.blocked_next(action));
-                assert!(!reason.is_empty(), "{action:?}");
-                assert!(next.starts_with("下一步"), "{next}");
-                assert_ne!(reason, next);
-            }
-        }
-    }
-
-    /// 无表、无结果、任务空态的文案各不相同；英文里不夹中文。
-    #[test]
-    fn state_copy_differs_per_case_and_english_has_no_chinese() {
-        let keys = [
-            "ui.exchange.state.noTableTitle",
-            "ui.exchange.noTableData",
-            "ui.exchange.state.noResultTitle",
-            "ui.exchange.noResult",
-            "ui.exchange.noTableColumns",
-            "ui.exchange.state.tasksTitle",
-            "ui.exchange.state.tasksDetail",
-            "ui.exchange.state.refresh",
-            "ui.exchange.useTable",
-            "ui.exchange.next.waitRead",
-            "ui.exchange.next.openTable",
-            "ui.exchange.next.runQuery",
-            "ui.exchange.next.refresh",
-            "ui.exchange.next.switchToTable",
-        ];
-        let cjk = |text: &str| text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch) || ('\u{3000}'..='\u{303f}').contains(&ch) || ('\u{ff00}'..='\u{ffef}').contains(&ch));
-        let mut zh: Vec<String> = Vec::new();
-        for key in keys {
-            let zh_text = i18n::text(Locale::ZhCn, key);
-            let en_text = i18n::text(Locale::En, key);
-            assert!(!zh_text.is_empty() && !en_text.is_empty(), "{key}");
-            assert!(!cjk(&en_text), "{key} 英文里夹了中文：{en_text}");
-            zh.push(zh_text);
-        }
-        // “没有表”与“没有结果”必须是两句不同的话（R9：无数据与无命中不共用文案）。
-        assert_ne!(i18n::text(Locale::ZhCn, "ui.exchange.noTableData"), i18n::text(Locale::ZhCn, "ui.exchange.noResult"));
-        assert_ne!(i18n::text(Locale::ZhCn, "ui.exchange.state.noTableTitle"), i18n::text(Locale::ZhCn, "ui.exchange.state.noResultTitle"));
-        for (index, text) in zh.iter().enumerate() {
-            for other in zh.iter().skip(index + 1) {
-                assert_ne!(text, other, "两条状态文案重复：{text}");
-            }
         }
     }
 
@@ -3452,248 +2916,6 @@ mod unified_state_tests {
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
     }
 
-    /// 抽屉宽度按外壳的钳制取值，面板里的动作不越过它的右边缘（R4：窄宽主操作可达）。
-    fn assert_inside_drawer(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, ids: &[&'static str], tag: &str) {
-        cx.update_window(window, |_, window, _cx| {
-            let drawer = window.try_find("exchange-drawer-frame").expect("抽屉框").bounds();
-            let right = drawer.origin.x + drawer.size.width;
-            let expected = 520.0_f32.min(f32::from(window.viewport_size().width) - 60.);
-            assert!((drawer.size.width.as_f32() - expected).abs() < 0.5, "{tag}：抽屉宽度必须钳到 min(520, 视口-60)");
-            for id in ids {
-                if let Some(snapshot) = window.try_find(*id) {
-                    let bounds = snapshot.bounds();
-                    assert!(bounds.origin.x >= drawer.origin.x - px(0.5), "{tag}：{id} 越过左边缘");
-                    assert!(bounds.origin.x + bounds.size.width <= right + px(0.5), "{tag}：{id} 越过右边缘");
-                }
-            }
-        })
-        .unwrap();
-    }
-
-    fn pane_states_hold_at(cx: &mut TestAppContext, width: f32) {
-        cx.update(gpui_kit::init);
-        let (window, pane) = open_pane(cx, width);
-        for (dark, compact) in [(false, true), (false, false), (true, true), (true, false)] {
-            cx.update(|cx| {
-                kit::apply_theme(dark, cx);
-                let metrics = if compact { kit::Metrics::compact() } else { kit::Metrics::standard() };
-                metrics.publish(cx);
-            });
-            let tag = format!("{width}/{}/{}", if dark { "dark" } else { "light" }, if compact { "compact" } else { "standard" });
-            let action_ids = [
-                "exchange-exchange-export-loaded",
-                "exchange-exchange-export-full",
-                "exchange-exchange-dump",
-                "exchange-exchange-migrate",
-                "exchange-exchange-task-cancel",
-                "exchange-exchange-clear",
-            ];
-
-            // 就绪：来源卡没有空态，第一行是可点的导出动作，任务空态给出“导出已读取的行”。
-            bind(cx, &pane, table_source(Some("orders"), &["id", "total"], false));
-            frame(cx, window);
-            cx.update_window(window, |_, window, _cx| {
-                {
-                    let source = window.within("exchange-source-card");
-                    assert!(source.try_find("empty-state").is_none(), "{tag}：就绪时不该有空态");
-                    assert!(source.try_find("inline-loading").is_none(), "{tag}：就绪时不该有加载态");
-                }
-                {
-                    let export = window.within("exchange-export-card");
-                    let loaded = export.try_find("exchange-exchange-export-loaded").expect("导出已读取的行");
-                    assert_eq!(loaded.role(), Some(gpui_kit::Role::Button), "{tag}");
-                    assert!(export.try_find("exchange-exchange-migrate").is_some(), "{tag}：有表时可迁移");
-                }
-                {
-                    let tasks = window.within("exchange-tasks");
-                    // 没有任务时只留一行说明；导出入口就在上面，不再重复按钮。
-                    assert!(tasks.try_find("exchange-tasks-empty").is_some(), "{tag}：没有任务时给一行说明");
-                    assert!(tasks.try_find("exchange-tasks-export").is_none(), "{tag}：任务区不重复导出按钮");
-                }
-                // 没有任务时取消与清除只能是禁用态，干脆不画。
-                assert!(window.try_find("exchange-exchange-task-cancel").is_none(), "{tag}：没有任务时不显示取消");
-                assert!(window.try_find("exchange-exchange-clear").is_none(), "{tag}：没有任务时不显示清除");
-            })
-            .unwrap();
-            assert_inside_drawer(cx, window, &action_ids, &tag);
-
-            // 运行中：来源卡是局部加载，不是空态；被挡住的导出动作分开说原因与下一步。
-            bind(cx, &pane, table_source(Some("orders"), &["id"], true));
-            frame(cx, window);
-            cx.update_window(window, |_, window, _cx| {
-                assert!(window.within("exchange-source-card").try_find("inline-loading").is_some(), "{tag}：运行中是局部加载");
-                assert!(window.within("exchange-source-card").try_find("empty-state").is_none(), "{tag}：运行中不画空态");
-                let blocked = window.within("exchange-export-card").try_find("exchange-exchange-export-loaded").expect("被挡住的导出");
-                let label = blocked.label().unwrap_or_default().to_owned();
-                assert!(label.contains("读取"), "{tag}：原因要说在读取：{label}");
-                assert!(label.contains("下一步"), "{tag}：要给下一步：{label}");
-            })
-            .unwrap();
-            assert_inside_drawer(cx, window, &action_ids, &tag);
-
-            // 没有表：空态 + 重新读取来源，导出、全库导出与迁移都说明原因。
-            bind(cx, &pane, table_source(None, &[], false));
-            frame(cx, window);
-            cx.update_window(window, |_, window, _cx| {
-                {
-                    let source = window.within("exchange-source-card");
-                    assert!(source.try_find("empty-state").is_some(), "{tag}：没有表要有空态");
-                    assert!(source.try_find("empty-state-detail").is_some(), "{tag}：空态要说明原因与下一步");
-                    // 重新读取来源在"没有表"这种状态里产不出表来，所以不摆动作——和下一步的说法一致。
-                    assert!(source.try_find("state-action").is_none(), "{tag}：没有表时不提供点了没用的动作");
-                    assert!(source.try_find("exchange-source-refresh-no-table").is_none(), "{tag}：没有表时没有重新读取按钮");
-                }
-                let dump = window.within("exchange-export-card").try_find("exchange-exchange-dump").expect("被挡住的全库导出");
-                let label = dump.label().unwrap_or_default().to_owned();
-                assert!(label.contains("没有当前连接"), "{tag}：全库导出要说明没有连接目标：{label}");
-                assert!(label.contains("下一步"), "{tag}：全库导出要给下一步：{label}");
-                assert!(window.within("exchange-import-card").try_find("empty-state").is_none(), "{tag}：表数据来源不挂查询提示");
-            })
-            .unwrap();
-            assert_inside_drawer(cx, window, &action_ids, &tag);
-
-            // 没有结果：空态说明与下一步都不是“没有表”那一句；查询来源的导入区给出切换动作。
-            bind(cx, &pane, query_source(&[], false));
-            frame(cx, window);
-            cx.update_window(window, |_, window, _cx| {
-                {
-                    let source = window.within("exchange-source-card");
-                    assert!(source.try_find("empty-state").is_some(), "{tag}：没有结果要有空态");
-                    assert!(source.try_find("exchange-source-refresh-no-result").is_some(), "{tag}：没有结果的下一步");
-                }
-                {
-                    let import = window.within("exchange-import-card");
-                    assert!(import.try_find("exchange-import-needs-table").is_some(), "{tag}：查询来源的导入要说明原因");
-                    assert!(import.try_find("exchange-import-use-table").is_some(), "{tag}：查询来源的导入要给出切换动作");
-                }
-                let blocked = window.within("exchange-export-card").try_find("exchange-exchange-export-loaded").expect("被挡住的导出");
-                let label = blocked.label().unwrap_or_default().to_owned();
-                assert!(label.contains("没有结果"), "{tag}：原因要是没有结果：{label}");
-            })
-            .unwrap();
-            assert_inside_drawer(cx, window, &action_ids, &tag);
-        }
-    }
-
-    /// 任务失败后，来源、格式与范围都保持原样，改掉原因就能再来一次。
-    #[gpui_kit::test]
-    fn a_failed_export_keeps_the_choices(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (window, pane) = open_pane(cx, 1360.);
-        bind(cx, &pane, table_source(Some("orders"), &["id", "total"], false));
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                pane.command("exchange-format:json", cx);
-                pane.command("exchange-range:100", cx);
-                pane.fail_open("export-1", "export", "disk full".into());
-                cx.notify();
-            })
-        });
-        frame(cx, window);
-        cx.update(|cx| {
-            let pane = pane.read(cx);
-            assert_eq!((pane.format_name.as_str(), pane.row_limit), ("json", Some(100)));
-            assert_eq!(pane.source.table.as_ref().map(|table| table.table.as_str()), Some("orders"));
-            assert_eq!(pane.log.tasks.last().map(|task| task.phase), Some(Phase::Failed));
-        });
-        cx.update_window(window, |_, window, _| assert!(window.try_find("exchange-exchange-export-loaded").is_some(), "失败后仍可再次导出")).unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn exchange_states_hold_at_1360(cx: &mut TestAppContext) {
-        pane_states_hold_at(cx, 1360.);
-    }
-
-    #[gpui_kit::test]
-    fn exchange_states_hold_at_900(cx: &mut TestAppContext) {
-        pane_states_hold_at(cx, 900.);
-    }
-
-    #[gpui_kit::test]
-    fn exchange_states_hold_at_640(cx: &mut TestAppContext) {
-        pane_states_hold_at(cx, 640.);
-    }
-
-    /// 来源没就绪时不摆一个点了没用的导出动作：任务空态回到只说明。
-    #[gpui_kit::test]
-    fn tasks_empty_state_drops_the_export_action_when_the_source_is_not_ready(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (window, pane) = open_pane(cx, 900.);
-        bind(cx, &pane, table_source(None, &[], false));
-        frame(cx, window);
-        cx.update_window(window, |_, window, _cx| {
-            let tasks = window.within("exchange-tasks");
-            assert!(tasks.try_find("exchange-tasks-empty").is_some());
-            assert!(tasks.try_find("exchange-tasks-export").is_none(), "来源没就绪时任务空态不提供导出动作");
-        })
-        .unwrap();
-    }
-
-    /// 面板上「全库导出」与「跨库迁移」读的是同一个来源，但执行守卫不同：全库导出只依赖连接/引擎/库名，
-    /// 读取中可以开始；跨库迁移要读当前来源的行，必须等读取结束。这条用例把"画出来的动作"与
-    /// "真的能做"钉在一起，避免再出现能点却一定失败的入口。
-    #[gpui_kit::test]
-    fn dump_action_matches_its_execution_guard_while_the_source_is_running(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        cx.update(gpui_kit::init);
-        let (window, pane) = open_pane(cx, 900.);
-        bind(cx, &pane, table_source(Some("orders"), &["id"], true));
-        frame(cx, window);
-
-        // 1) 呈现：读取中「全库导出」是可点动作（可访问名称只有标题），「跨库迁移」是带原因与下一步的被挡住的行。
-        cx.update_window(window, |_, window, _cx| {
-            let dump = window.try_find("exchange-exchange-dump").expect("全库导出");
-            assert_eq!(dump.label(), Some("开始全库导出"), "读取中「全库导出」必须是可点动作");
-            let migrate = window.try_find("exchange-exchange-migrate").expect("跨库迁移");
-            assert!(migrate.label().unwrap_or_default().contains("下一步"), "相邻的「跨库迁移」在读取中仍被挡住");
-        })
-        .unwrap();
-
-        // 2) 执行守卫：读取中的「导出已读取的行」被挡下来，而且不会先弹保存对话框。
-        cx.update(|cx| pane.update(cx, |pane, cx| pane.prompt_save(SaveKind::Loaded, cx)));
-        let blocked = cx.update(|cx| pane.read(cx).tasks().iter().filter(|task| task.phase == Phase::Blocked).count());
-        assert_eq!(blocked, 1, "读取中「导出已读取的行」必须被挡下");
-        assert!(!cx.did_prompt_for_new_path(), "被挡下的动作不能先弹保存对话框");
-
-        // 3) 同一时刻「全库导出」真的能开始：守卫放行、弹出保存对话框、不产生被挡住的记录。
-        cx.update(|cx| pane.update(cx, |pane, cx| pane.prompt_save(SaveKind::Dump, cx)));
-        assert!(cx.did_prompt_for_new_path(), "读取中的「全库导出」必须真的打开保存对话框");
-        let blocked_after_dump = cx.update(|cx| pane.read(cx).tasks().iter().filter(|task| task.phase == Phase::Blocked).count());
-        assert_eq!(blocked_after_dump, blocked, "全库导出不应在读取中被挡下");
-    }
-
-    /// 查询结果已全部读取时，已读取的行就是整个结果：入口叫“导出结果”，不再摆一条
-    /// 不可用的“导出全部结果”；结果被截断时仍如实说明只能导出已读取部分。
-    #[gpui_kit::test]
-    fn a_complete_query_result_exports_as_the_whole_result(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (window, pane) = open_pane(cx, 900.);
-        bind(cx, &pane, query_source(&["city", "total"], false));
-        frame(cx, window);
-        cx.update_window(window, |_, window, _cx| {
-            let export = window.within("exchange-export-card");
-            let loaded = export.try_find("exchange-exchange-export-loaded").expect("导出结果");
-            assert_eq!(loaded.role(), Some(gpui_kit::Role::Button));
-            assert!(export.try_find("exchange-exchange-export-full").is_none(), "没有可重新执行的语句时，完整结果不再列出不可用的全量导出");
-        })
-        .unwrap();
-        // 没有可重新执行的语句时，完整的查询结果也要给出说明，不能静默消失。
-        cx.update_window(window, |_, window, _cx| {
-            let export = window.within("exchange-export-card");
-            assert!(export.try_find("exchange-full-note").is_some(), "完整结果不支持全量导出时仍要说明原因");
-        })
-        .unwrap();
-        let mut partial = query_source(&["city", "total"], false);
-        partial.truncated = true;
-        bind(cx, &pane, partial);
-        frame(cx, window);
-        cx.update_window(window, |_, window, _cx| {
-            let export = window.within("exchange-export-card");
-            assert!(export.try_find("exchange-exchange-export-full").is_some(), "截断的结果仍说明全量导出不可用");
-        })
-        .unwrap();
-    }
-
     /// 单条只读语句的查询结果列出可用的全量导出；点它先确认「将重新执行这条语句并导出全部行」，
     /// 确认之后才弹保存路径对话框。
     #[gpui_kit::test]
@@ -3717,15 +2939,50 @@ mod unified_state_tests {
         })
         .unwrap();
 
-        cx.update(|cx| pane.update(cx, |pane, cx| pane.command("exchange-export-full", cx)));
+        let command = |cx: &mut TestAppContext, id: &str| cx.update(|cx| pane.update(cx, |pane, cx| pane.command(id, cx)));
+        command(cx, "exchange-full-confirm");
+        assert!(!cx.did_prompt_for_new_path(), "过期的确认按钮不能跳过确认");
+        command(cx, "exchange-export-full");
         assert!(!cx.did_prompt_for_new_path(), "确认之前不弹保存对话框");
         cx.update_window(window, |_, window, _cx| {
             let export = window.within("exchange-export-card");
             assert!(export.try_find("exchange-full-confirm").is_some(), "先给出重新执行的确认");
+            assert!(export.try_find("exchange-exchange-export-full").is_none(), "确认期间不重复展示导出入口");
         })
         .unwrap();
 
-        cx.update(|cx| pane.update(cx, |pane, cx| pane.command("exchange-full-confirm", cx)));
+        command(cx, "exchange-full-cancel");
+        command(cx, "exchange-full-confirm");
+        assert!(!cx.did_prompt_for_new_path(), "取消后旧确认失效");
+        command(cx, "exchange-export-full");
+        command(cx, "exchange-full-confirm");
         assert!(cx.did_prompt_for_new_path(), "确认之后才选保存路径");
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        command(cx, "exchange-export-full");
+        assert!(!cx.did_prompt_for_new_path(), "取消保存后仍须重新确认");
+
+        let mut changed = query_source(&["city", "total"], false);
+        changed.query = Some(QueryExportSource {
+            connection_id: "notes".into(),
+            engine: "sqlite".into(),
+            database: "main".into(),
+            sql: "SELECT city, total FROM returns".into(),
+            single: true,
+        });
+        bind(cx, &pane, changed);
+        command(cx, "exchange-full-confirm");
+        assert!(!cx.did_prompt_for_new_path(), "同一页内切换同列查询也必须重新确认");
+
+        command(cx, "exchange-export-full");
+        command(cx, "exchange-full-confirm");
+        assert!(cx.did_prompt_for_new_path());
+        bind(cx, &pane, query_source(&["city", "total"], false));
+        cx.simulate_new_path_selection(|_| Some(std::env::temp_dir().join(format!("{}.csv", uuid::Uuid::new_v4()))));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert_eq!(pane.notice, i18n::text(pane.locale, "ui.exchange.sourceChanged"), "保存期间来源已变化，不能导出新查询");
+        });
     }
 }

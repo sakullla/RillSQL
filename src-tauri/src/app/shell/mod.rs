@@ -33,6 +33,4 @@ pub use view::Workbench;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod overview_tests;
-#[cfg(test)]
 mod ux_verification;

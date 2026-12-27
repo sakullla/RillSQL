@@ -6,7 +6,7 @@ pub mod detail;
 pub mod hierarchy;
 pub mod model;
 pub mod nav_read;
-pub(crate) mod objects;
+pub mod objects;
 pub mod read;
 pub mod search;
 pub mod stats;
@@ -16,10 +16,11 @@ pub use model::{
     kind_sql, metadata_sql, schema_status, Engine, SchemaNode, SchemaStatus, DEFAULT_OBJECT_PAGE,
 };
 #[allow(unused_imports)]
-pub(crate) use model::{DatabaseNode, ObjectKind, ObjectRow};
+pub use model::{DatabaseNode, ObjectKind, ObjectRow};
 #[allow(unused_imports)]
 pub use objects::{read_extras, ExtrasBody, ExtrasScope};
-pub(crate) use read::{read_database_outline, read_definition, read_object_page, ConnectionBody};
+pub use read::{read_database_outline, read_object_page};
+pub(crate) use read::{read_definition, ConnectionBody};
 pub(crate) use crate::adapters::sqlite::file_page::{read_sqlite_file, read_sqlite_pool};
 pub use commands::{catalog_definition, catalog_page, catalog_refresh, catalog_sessions};
 pub use detail::read_object_details;
@@ -86,5 +87,3 @@ pub fn module_id() -> &'static str {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod stats_tests;

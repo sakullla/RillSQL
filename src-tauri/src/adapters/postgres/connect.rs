@@ -249,31 +249,3 @@ impl Canceller for PostgresCancel {
         Ok(true)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn code_of(stage: StageError) -> (&'static str, String) {
-        let StageError::Fail { code, hint, .. } = stage else { panic!("应当是失败阶段") };
-        (code, hint)
-    }
-
-    #[test]
-    fn a_rejected_postgres_password_is_an_auth_failure_not_a_network_one() {
-        // 明文与加密两条路径：服务端回了 28P01 就是认证失败，不能说成网络连接失败。
-        for tls in [false, true] {
-            let (code, hint) = code_of(postgres_failure(Some("28P01"), "password authentication failed for user \"postgres\"".into(), TlsMode::Off, tls));
-            assert_eq!(code, crate::connections::error_codes::CONN_AUTH_FAILED);
-            assert!(hint.contains("用户名和密码"), "{hint}");
-        }
-        let (code, _) = code_of(postgres_failure(Some("28000"), "role \"nobody\" does not exist".into(), TlsMode::Off, false));
-        assert_eq!(code, crate::connections::error_codes::CONN_AUTH_FAILED);
-        let (_, hint) = code_of(postgres_failure(Some("3D000"), "database \"nope\" does not exist".into(), TlsMode::Off, false));
-        assert!(hint.contains("数据库名"), "{hint}");
-        // 没有 SQLSTATE 的才是传输层错误。
-        let (code, hint) = code_of(postgres_failure(None, "Connection refused (os error 111)".into(), TlsMode::Off, false));
-        assert_eq!(code, crate::connections::error_codes::CONN_NETWORK_FAILED);
-        assert!(hint.contains("网络连接失败"), "{hint}");
-    }
-}

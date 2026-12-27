@@ -4,7 +4,23 @@
 RillSQL is a Rust database workbench. The GPUI application lives in `src-tauri/src/` (`app`, `connections`, `catalog`, `query`, `grid`, `structure` via `ddl`, `export`, `history` via `query`). `src-tauri/src/main.rs` starts `app::run()`. Icons and the cargo-packager metadata live under `src-tauri/`. Tests sit beside their features. `docker/` contains development databases and seed SQL. `docs/verification/` stores reports and screenshots. Treat `src-tauri/target/` as generated output.
 
 ## Build, Test, and Development Commands
-Run commands from the repository root:
+Run commands from the repository root. The workspace manifest is `src-tauri/Cargo.toml`. The desktop crate owns GPUI, shortcuts and packaging. The four internal packages use existing source paths under `src-tauri/src` to keep source checks, fixtures and platform scripts working.
+
+For a local edit, start with the affected package. For example, `cargo test --manifest-path src-tauri/Cargo.toml --locked -p rillsql-engine --lib query::` runs query tests without linking the desktop UI. On Windows, `pwsh -File scripts/test-local.ps1 -Scope engine -Filter query::` runs the same tests from a temporary copy so the linker can write the next build. The script isolates temporary files and reports compilation and execution time separately.
+
+On a busy machine, add `-Jobs 2` to limit compilation for that invocation. Without `-Jobs`, Cargo uses its configured concurrency. Tests run with two threads by default. Add `-Threads 1` only when you want serial execution. A package's first isolated build may need to compile a different dependency feature set from the workspace. Subsequent runs with the same scope reuse it.
+
+| Scope | Cargo package | Covers |
+| --- | --- | --- |
+| desktop | rillsql | Workbench, views, keybindings, updater and cross-layer tests |
+| engine | rillsql-engine | Drivers, connections, queries, schema, grids, history and file workflows |
+| transaction | rillsql-transaction | Transaction state machine and SQL dialect contracts |
+| formats | rillsql-formats | CSV, JSON and XLSX codecs |
+| i18n | rillsql-i18n | Localized text and locale handling |
+
+For repeated desktop runs on Windows, use `pwsh -File scripts/test-local.ps1 -Scope desktop -OptimizeUi -Filter history_`. Omit the filter for the full desktop library suite. The first invocation recompiles the rendering dependencies at optimization level 2. Subsequent runs reuse them. The option leaves application code incremental and does not change the user’s Cargo configuration. Use the same option across runs to avoid building both dependency variants.
+
+The unfiltered commands cover all default workspace members. Run the complete suite for changes across boundaries.
 
 - `cargo run --manifest-path src-tauri/Cargo.toml --bin rillsql`: launch the GPUI desktop app. Requires Rust 1.90+.
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked`: run the Rust test suite.
