@@ -66,7 +66,7 @@ export function formatNotes(subjects, previous) {
   lines.push("---", "",
     "Windows x64：NSIS EXE；macOS Apple Silicon：DMG；Linux x64：DEB / AppImage。",
     "",
-    "Windows 安装包未做平台签名，可能出现 SmartScreen 提示。macOS 使用固定自签证书，未做 Apple Developer ID 签名和公证，首次打开仍可能被系统拦截。",
+    "应用内更新会校验更新包签名。Windows 安装包未做平台签名，可能出现 SmartScreen 提示。macOS 版未经 Apple Developer ID 签名和公证，首次打开可能被系统拦截。",
     "",
     "### macOS 首次打开",
     "",

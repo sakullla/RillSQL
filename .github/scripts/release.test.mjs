@@ -68,6 +68,13 @@ test("escapes commit subjects and groups them by type", () => {
   assert.match(notes, /### 其他/);
 });
 
+test("notes distinguish updater signatures from platform signing", () => {
+  const notes = formatNotes([], "v0.1.0");
+  assert.match(notes, /更新包签名/);
+  assert.match(notes, /未经 Apple Developer ID 签名和公证/);
+  assert.doesNotMatch(notes, /固定自签证书/);
+});
+
 test("requires each installer exactly once before publishing", () => {
   const release = draft();
   assert.equal(verifyRelease(release, "v0.1.0").length, 4);
