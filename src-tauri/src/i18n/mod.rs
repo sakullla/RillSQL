@@ -1647,6 +1647,7 @@ dict! {
     "grid.record.preview" => "预览", "Preview";
     "grid.record.selection" => "选区 {count} 格", "{count} cells selected";
     "grid.record.selectionMany" => "选区：多格", "Many cells selected";
+    "grid.record.copied" => "已复制字段值", "Field value copied";
     "grid.record.copySelection" => "复制选区（多格含表头）", "Copy selection (headers included for multiple cells)";
     "grid.record.filtered" => "筛选 {count} 条", "{count} filters";
     "grid.menu.copySelection" => "复制选区", "Copy selection";
@@ -1878,12 +1879,15 @@ dict! {
     "grid.action.searchHint" => "在已读取的行里查找", "Find in loaded rows";
     "grid.action.clearSort" => "取消排序", "Clear sorting";
     "grid.action.insertShort" => "新增行", "Add row";
-    "grid.action.deleteShort" => "删除行", "Delete rows";
+    "grid.action.deleteShort" => "删除当前行", "Delete current row";
     "grid.range.hint" => "当前读取的行范围 / 总行数", "Rows shown / total rows";
     "grid.count.action" => "统计总数", "Count all";
     "grid.changes.total" => "{count} 处未提交修改", "Uncommitted changes: {count}";
     "grid.changes.locate" => "定位", "Locate";
     "grid.changes.discard" => "全部放弃", "Discard all";
+    "grid.changes.discardTitle" => "放弃全部 {count} 处修改？", "Discard all {count} changes?";
+    "grid.changes.discardBody" => "这些本地修改将无法恢复。数据库中的数据保持不变。", "These local changes cannot be recovered. Data in the database stays unchanged.";
+    "grid.changes.outside" => "当前视图中没有可定位的修改。请检查隐藏列、筛选条件和其他页。", "No changes are visible here. Check hidden columns, filters and other pages.";
     "grid.changes.review" => "预览并提交", "Review and commit";
     "grid.menu.setNull" => "设为 NULL", "Set to NULL";
     "grid.menu.filterExclude" => "排除此值", "Exclude this value";

@@ -42,6 +42,7 @@ pub struct RecordField {
     pub null: bool,
     /// 空字符串、默认值等占位说明：不是数据，用弱色。
     pub placeholder: bool,
+    copyable: bool,
     /// JSON 列或合法 JSON 对象/数组值，展示紧凑 `{ }` 标识并可一键在检视器展开。
     pub json: bool,
     /// 这一格显示的只是预览片段；完整值要按定位再读。
@@ -84,6 +85,7 @@ pub fn record_field(grid: &SharedGrid, row: usize, column: usize) -> RecordField
         placeholder: matches!(shown.kind, CellKind::Empty | CellKind::Default | CellKind::Auto),
         json,
         preview: shown.preview,
+        copyable: !shown.preview && matches!(shown.kind, CellKind::Null | CellKind::Empty | CellKind::Text | CellKind::Large),
         long,
         changed: grid.cell_dirty_state(row, column) != super::session::CellDirty::Clean,
         hidden: grid.column_hidden(column),
@@ -275,11 +277,14 @@ impl GridPane {
         let header = div()
             .flex_none()
             .h(px(m.bar_h()))
+            .bg(p.zebra)
+            .border_b_1().border_color(p.line_soft)
             .pl(px(Space::LG))
             .pr(px(Space::SM))
             .flex()
             .items_center()
             .gap(px(Space::XS))
+            .child(kit::icon(IconName::PanelRight, kit::IconSize::CONTROL, p.accent_text))
             .child(
                 div()
                     .id("grid-record-title")
@@ -299,7 +304,7 @@ impl GridPane {
             .child(kit::icon_button("grid-record-next", IconName::ChevronDown, t("grid.record.next"), pane_command(entity, "grid-record-next")).xsmall().disabled(row.is_none_or(|row| row + 1 >= count)))
             .child(kit::icon_button("grid-record-close", IconName::X, t("grid.record.close"), pane_command(entity, "grid-record-close")).xsmall());
         let search = (self.session.column_count() > SEARCH_ABOVE).then(|| {
-            div().flex_none().px(px(Space::MD)).pb(px(Space::SM)).child(
+            div().flex_none().px(px(Space::MD)).py(px(Space::SM)).child(
                 kit::text_input("grid-record-search", &self.record_search, t("grid.record.search"))
                     .small()
                     .prefix(kit::input_prefix(IconName::Search, 13., p.text_faint))
@@ -339,7 +344,7 @@ impl GridPane {
             .flex()
             .flex_col()
             .border_l_1()
-            .border_color(p.line_soft)
+            .border_color(p.line)
             .bg(p.surface)
             .child(header)
             .children(search)
@@ -386,7 +391,7 @@ impl GridPane {
         let p = Palette::of(cx);
         let entity = cx.entity();
         let field = record_field(&self.session, row, column);
-        let current = self.session.focus_cell().is_none_or(|(_, focus)| focus == column) && self.session.focus_cell().is_some();
+        let current = self.session.focus_cell().is_some_and(|(_, focus)| focus == column);
         let expanded = field.long && self.record_expanded.contains(&field.name);
         // 只有正在显示的那一行才是这次暂存的目标：行换了就不再摆输入框，免得把上一行留下的文字当成这一行的值。
         let editing = self.record_edit.as_ref().is_some_and(|(row_id, target)| *target == column && self.session.row_id(row) == Some(row_id.as_str()));
@@ -415,12 +420,30 @@ impl GridPane {
                 entity.update(cx, |pane, cx| pane.open_record_value(column, cx));
             }
         };
+        let copy = {
+            let entity = entity.clone();
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                entity.update(cx, |pane, cx| {
+                    // 只复制当前记录的原始值，不移动网格选区，不复制截断预览或界面占位符。
+                    let Some(row) = record_row(&pane.session) else { return };
+                    let Some(value) = pane.session.raw_value(row, column) else { return };
+                    let text = value.unwrap_or_else(|| pane.session.null_copy().to_owned());
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                    if pane.notice.is_empty() {
+                        pane.set_notice(i18n::text(pane.locale, "grid.record.copied"));
+                    }
+                    cx.notify();
+                });
+            }
+        };
         let name = if field.hidden { format!("{} {}", field.name, i18n::text(self.locale, "grid.record.hidden")) } else { field.name.clone() };
         let abbr = type_abbr(&field.type_name);
         let tip = if field.type_name.trim().is_empty() { SharedString::from(name.clone()) } else { SharedString::from(format!("{name} · {}", field.type_name.trim())) };
         div()
             .px(px(Space::SM))
-            .pb(px(Space::XXS))
+            .py(px(Space::XXS))
+            .border_b_1().border_color(p.line_soft)
             .child(
                 div()
                     .id(("grid-record-field", column))
@@ -431,6 +454,7 @@ impl GridPane {
                     .flex()
                     .flex_col()
                     .gap(px(Space::XXS))
+                    .aria_label(SharedString::from(name.clone()))
                     .aria_selected(current)
                     .test_support()
                     .when(current, |this| this.bg(p.accent_soft))
@@ -441,19 +465,21 @@ impl GridPane {
                             .flex()
                             .items_center()
                             .gap(px(Space::XS))
-                            .min_h(px(16.))
+                            .min_h(px(kit::HitArea::INLINE))
                             .cursor_pointer()
                             .tooltip_text(tip)
                             .text_size(px(TypeScale::XS))
                             .when(field.changed, |this| this.child(kit::status_dot(p.warn)))
-                            .child(div().min_w_0().truncate().text_color(p.text_muted).child(SharedString::from(name)))
+                            .child(div().min_w_0().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(if current { p.accent_text } else { p.text_muted }).child(SharedString::from(name)))
                             .when(!abbr.is_empty(), |this| {
                                 this.child(
                                     div()
                                         .id(("grid-record-badge", column))
                                         .debug_selector(move || format!("grid-record-badge-{column}"))
                                         .flex_none()
-                                        .text_color(p.text_faint)
+                                        .rounded(px(Radius::TAG)).px(px(Space::XS))
+                                        .bg(p.badge).text_color(p.text_muted)
                                         .child(SharedString::from(abbr.to_lowercase())),
                                 )
                             })
@@ -470,6 +496,9 @@ impl GridPane {
                             })
                             .on_click(focus)
                             .child(div().flex_1())
+                            .when(!editing && field.copyable, |this| {
+                                this.child(kit::icon_button(("grid-record-copy-value", column), IconName::Copy, self.record_text("grid.value.copyValue"), copy).xsmall())
+                            })
                             .when(field.long || field.json || current, |this| {
                                 this.child(kit::icon_button(("grid-record-open", column), IconName::Maximize, self.record_text("grid.record.openValue"), open).xsmall())
                             }),

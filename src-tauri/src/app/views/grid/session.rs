@@ -2516,7 +2516,11 @@ impl SharedGrid {
                 Ok(effective) => !Self::same_conditions(&effective, &self.applied_filters),
                 Err(_) => true,
             },
-            FilterMode::Sql => self.applied != FilterSource::Sql || self.applied_sql != self.filter_sql.trim(),
+            // 切换写法只把生效中的条件转成 SQL，不能把它标成未应用。
+            FilterMode::Sql => match self.applied {
+                FilterSource::Visual => self.generated_sql.trim() != self.filter_sql.trim(),
+                FilterSource::Sql => self.applied_sql != self.filter_sql.trim(),
+            },
         }
     }
 
@@ -6432,6 +6436,10 @@ impl SharedGrid {
             } else {
                 self.visible_columns().first().copied().unwrap_or(0)
             };
+            // 定位只遍历当前可见的格子，不替用户展开隐藏列或更改保存的列布局。
+            if self.column_hidden(column) {
+                continue;
+            }
             cells.push((row, column));
         }
         cells.sort_unstable();
@@ -6608,6 +6616,7 @@ pub enum CellDirty {
 /// 表头要画的类型缩写、主键和外键。缩写是固定短码，不进词典。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnHeader {
+    pub type_name: String,
     pub abbr: String,
     pub primary: bool,
     pub foreign: bool,
@@ -6641,6 +6650,7 @@ impl SharedGrid {
         let item = self.columns.get(column)?;
         let known_type = !item.type_name.trim().is_empty() && item.type_name.trim() != "类型未知";
         Some(ColumnHeader {
+            type_name: if known_type { item.type_name.clone() } else { String::new() },
             // 查询结果只有在驱动报告了真实类型（或单表定位拿到表结构）时才标出类型徽标。
             abbr: if known_type { type_abbr(&item.type_name) } else { String::new() },
             primary: item.primary,
