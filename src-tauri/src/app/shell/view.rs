@@ -197,6 +197,8 @@ pub struct Workbench {
     pub(super) history_scroll: gpui_kit::UniformListScrollHandle,
     /// 连接启动台“全部连接”列表滚动：方向键移动时跟随选中行。
     pub(super) launcher_scroll: gpui_kit::ScrollHandle,
+    pub(super) conn_detail_scroll: gpui_kit::ScrollHandle,
+    pub(super) conn_detail_target: Option<String>,
     pub(super) danger_focused_epoch: Option<u64>,
     pub(super) password_focused_epoch: Option<u64>,
     pub(super) history_rename_focused: bool,
@@ -492,6 +494,8 @@ impl Workbench {
             palette_scroll_seen: None,
             history_scroll: gpui_kit::UniformListScrollHandle::new(),
             launcher_scroll: gpui_kit::ScrollHandle::new(),
+            conn_detail_scroll: gpui_kit::ScrollHandle::new(),
+            conn_detail_target: None,
             danger_focused_epoch: None,
             password_focused_epoch: None,
             history_rename_focused: false,
@@ -3513,8 +3517,8 @@ impl Workbench {
             self.model.request_nav_refresh(None);
             self.pump_nav(cx);
             if let Some(id) = browse {
-                if let Some((command, _, _)) = self.model.connections.rows.iter().find(|row| row.saved.id == id).and_then(super::chrome::browser_command) {
-                    self.perform(&command, cx);
+                if let Some(browser) = self.model.connections.rows.iter().find(|row| row.saved.id == id).and_then(super::chrome::browser_command) {
+                    self.perform(&browser.command, cx);
                 }
             }
         }
@@ -3829,7 +3833,7 @@ impl Workbench {
             return;
         }
         let in_sidebar = self.nav_focus.is_focused(window)
-            || self.fields.is_focused(super::model::DraftField::ObjectSearch, window, cx)
+            || self.fields.is_focused(self.model.shortcuts.section.search_field(), window, cx)
             || self.fields.is_focused(super::model::DraftField::ObjectFilter, window, cx);
         if in_sidebar {
             self.restore_focus(window, cx);

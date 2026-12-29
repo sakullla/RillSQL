@@ -12,14 +12,14 @@ use gpui_kit::{
 };
 
 use crate::adapters::Workbench as WorkbenchKind;
-use crate::app::views::history::{HistorySection, ListPhase};
+use crate::app::views::history::{local_timestamp, HistorySection, ListPhase, RunStatus};
 use crate::app::{AppPage, FocusTarget};
 use crate::ui::kit::{self, IconSize, Palette, Radius, ScrollAreaExt as _, Space, Tip as _, TypeScale};
 
 use super::chrome::{act, one_line};
 use super::explorer::{ExplorerItem, ExplorerRow};
 use super::model::DraftField;
-use super::shortcuts::{ShortcutFailure, SidebarSection, QUICK_LIST_SHOWN};
+use super::shortcuts::{ShortcutFailure, SidebarSection};
 use super::view::Workbench;
 
 /// 侧栏宽到能放下完整的“新建连接”时才写全，窄了只写“新建”。
@@ -110,7 +110,36 @@ impl Workbench {
             return;
         }
         let key = event.keystroke.key.as_str();
-        let focused = self.fields.is_focused(DraftField::ObjectSearch, window, cx);
+        let section = self.model.shortcuts.section;
+        let field = section.search_field();
+        let focused = self.fields.is_focused(field, window, cx);
+        if section != SidebarSection::Objects {
+            if !focused {
+                return;
+            }
+            match key {
+                "escape" => {
+                    self.model.set_field(field, String::new());
+                    self.model.shell.focus = FocusTarget::Sidebar;
+                    window.focus(&self.nav_focus, cx);
+                }
+                "up" | "down" | "enter" if !event.keystroke.modifiers.modified() => {
+                    use super::menus::NavKey;
+                    if key == "enter" && self.model.shortcuts.list_cursor.is_none() {
+                        self.sidebar_quick_key(NavKey::Home, cx);
+                    }
+                    self.sidebar_quick_key(match key {
+                        "up" => NavKey::ArrowUp,
+                        "down" => NavKey::ArrowDown,
+                        _ => NavKey::Enter,
+                    }, cx);
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !self.model.sidebar_search_active() && !focused {
             return;
         }
@@ -152,18 +181,24 @@ impl Workbench {
         }
     }
 
-    /// 唯一的搜索框：直接输入搜对象和列，右端的组合键标记打开命令面板。
+    /// 搜索框跟随当前分区，右侧保留命令面板入口。
     #[inline(never)]
     fn sidebar_search_row(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let placeholder = self.model.text("ui.objectSearch.placeholder");
-        let (search, _) = self.field_input(DraftField::ObjectSearch, &placeholder, false, window, cx);
+        let section = self.model.shortcuts.section;
+        let field = section.search_field();
+        let placeholder = self.model.text(match section {
+            SidebarSection::Objects => "ui.objectSearch.placeholder",
+            SidebarSection::Queries => "ui.sidebar.searchQueries",
+            SidebarSection::History => "ui.sidebar.searchHistory",
+        });
+        let (search, _) = self.field_input(field, &placeholder, false, window, cx);
         if self.focus_explorer_filter {
             self.focus_explorer_filter = false;
-            self.fields.focus(DraftField::ObjectSearch, window, cx);
+            self.fields.focus(field, window, cx);
         }
         let mut search = search.prefix(kit::input_prefix(IconName::Search, IconSize::INLINE, p.text_faint)).cleanable(true);
         // 有输入时右端是清除按钮，两者不同时出现。
-        if self.model.object_search.sidebar.query.is_empty() {
+        if self.model.field_value(field).is_empty() {
             let chord = crate::app::keymap::hint("command-palette");
             let label = self.t("shell.palette.title");
             search = search.suffix(
@@ -198,6 +233,7 @@ impl Workbench {
     fn sidebar_sections(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let m = self.metrics();
         let current = self.model.shortcuts.section;
+        let show_icons = self.model.layout().sidebar_width >= 236;
         let mut track = div()
             .id("sidebar-sections")
             .test_support()
@@ -211,6 +247,11 @@ impl Workbench {
             .bg(p.badge);
         for section in SidebarSection::ALL {
             let selected = section == current;
+            let glyph = match section {
+                SidebarSection::Objects => IconName::Database,
+                SidebarSection::Queries => IconName::SquareTerminal,
+                SidebarSection::History => IconName::Clock,
+            };
             let label = self.t(section.label_key());
             track = track.child(
                 kit::interactive_states(div().id(SharedString::from(format!("sidebar-tab-{}", section.as_str()))), p, false)
@@ -220,15 +261,17 @@ impl Workbench {
                     .aria_selected(selected)
                     .flex_1()
                     .min_w_0()
-                    .h(px(m.control_h - Space::SM))
+                    .h(px(m.control_h - Space::XXS))
+                    .gap(px(Space::XS))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(Radius::TAG))
                     .text_size(px(TypeScale::SM))
-                    .when(selected, |this| this.bg(kit::segment_selected_bg(p)).shadow_xs().text_color(p.text).font_weight(FontWeight::SEMIBOLD))
+                    .when(selected, |this| this.bg(kit::segment_selected_bg(p)).shadow_xs().text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD))
                     .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.active).text_color(p.text)))
-                    .child(div().truncate().child(label))
+                    .when(show_icons, |el| el.child(kit::icon(glyph, IconSize::INLINE, if selected { p.accent_text } else { p.text_muted })))
+                    .child(div().min_w_0().truncate().child(label))
                     .on_click(act(format!("sidebar-section:{}", section.as_str()), cx)),
             );
         }
@@ -237,7 +280,7 @@ impl Workbench {
 
     #[inline(never)]
     fn sidebar_body(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.model.sidebar_search_active() {
+        if self.model.shortcuts.section == SidebarSection::Objects && self.model.sidebar_search_active() {
             return self.sidebar_search_panel(p, cx);
         }
         match self.model.shortcuts.section {
@@ -254,7 +297,19 @@ impl Workbench {
         // 连接页自己有分组输入面板，同一个输入框不在两处同时画。
         let group_prompt = if self.model.shell.page == AppPage::Connections { None } else { self.group_prompt_panel(window, cx) };
         let list = self.sidebar_object_list(p, cx);
-        div().flex_1().min_h_0().flex().flex_col().children(filter).children(group_prompt).child(list).into_any_element()
+        // 工具栏独立于虚拟列表，浏览到很深的节点仍能筛选、定位或刷新。
+        let heading = div().id("explorer-heading").test_support().flex_none()
+            .h(px(self.metrics().control_h + Space::XS))
+            .pl(px(Space::LG)).pr(px(ROW_PAD)).pb(px(Space::XS))
+            .flex().items_center().gap(px(Space::XS))
+            .child(
+                div().flex_1().min_w_0().truncate().text_size(px(TypeScale::XS))
+                    .font_weight(FontWeight::SEMIBOLD).text_color(p.text_muted)
+                    .child(self.t("shell.sidebar.explorer")),
+            )
+            .child(self.sidebar_tree_tools(cx));
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(heading).children(filter).children(group_prompt).child(list).into_any_element()
     }
 
     fn sidebar_tree_filter(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -394,23 +449,19 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 小节标题。“连接”这一节带着对象树的操作：新建分组、筛选、定位、刷新、折叠。
-    #[inline(never)]
-    pub(super) fn sidebar_section_row(&self, key: &'static str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let m = self.metrics();
-        let tools = (key == "ui.sidebar.connections").then(|| self.sidebar_tree_tools(cx));
-        let id = if tools.is_some() { SharedString::from("explorer-heading") } else { SharedString::from(key) };
-        div()
-            .id(id)
-            .test_support()
-            .flex_none()
-            .h(px(m.tree_row_h))
-            .pl(px(Space::SM))
-            .flex()
-            .items_center()
-            .gap(px(Space::XXS))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(TypeScale::XS)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(self.t(key)))
-            .children(tools)
+    /// 列表内的小节标题只参与滚动，工具栏留在视口顶部。
+    fn sidebar_section_row(&self, key: &'static str, p: &Palette) -> AnyElement {
+        let glyph = match key {
+            "ui.sidebar.pinned" => IconName::Pin,
+            "ui.sidebar.recent" => IconName::Clock,
+            _ => IconName::Plug,
+        };
+        div().id(key).test_support().flex_none()
+            .h(px(self.metrics().tree_row_h)).pl(px(Space::SM))
+            .flex().items_center().gap(px(Space::SM))
+            .child(kit::icon(glyph, IconSize::INLINE, p.text_faint))
+            .child(kit::eyebrow(self.t(key), p))
+            .child(div().flex_1().h_px().bg(p.line))
             .into_any_element()
     }
 
@@ -594,13 +645,15 @@ impl Workbench {
         let empty = if queries { self.model.history.saved.is_empty() } else { self.model.history.runs.is_empty() };
         if empty {
             list = list.child(self.sidebar_quick_state(queries, phase, p, cx));
-        } else if queries {
-            for index in 0..self.model.history.saved.len().min(QUICK_LIST_SHOWN) {
-                list = list.child(self.sidebar_saved_row(index, p, cx));
-            }
         } else {
-            for index in 0..self.model.history.runs.len().min(QUICK_LIST_SHOWN) {
-                list = list.child(self.sidebar_run_row(index, p, cx));
+            let rows = self.model.quick_list_rows();
+            if rows.is_empty() {
+                list = list.child(div().id("sidebar-quick-empty").test_support().role(Role::Status)
+                    .p(px(Space::MD)).text_size(px(TypeScale::SM)).text_color(p.text_muted)
+                    .child(self.t(if queries { "ui.sidebar.noMatchingQueries" } else { "history.page.noMatch" })));
+            }
+            for (index, _) in rows {
+                list = list.child(if queries { self.sidebar_saved_row(index, p, cx) } else { self.sidebar_run_row(index, p, cx) });
             }
         }
         let (id, label, command) = if queries {
@@ -664,12 +717,12 @@ impl Workbench {
     #[inline(never)]
     fn sidebar_run_row(&self, index: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let entry = &self.model.history.runs[index];
-        let failed = matches!(entry.status.as_str(), "error" | "failed" | "cancelled" | "unknown");
-        let (icon, tint) = if failed { (IconName::CircleAlert, p.danger) } else { (IconName::Clock, p.text_muted) };
-        // 失败不只靠红色：原因写进提示与无障碍说明。
-        let note = if failed { format!("{}: {}", self.model.text("history.status.failed"), entry.summary) } else { String::new() };
-        let when = entry.started_at.replace('T', " ").chars().skip(5).take(11).collect::<String>();
-        let meta = join_scope(&[&when, &entry.connection_name]);
+        let status = RunStatus::from_wire(&entry.status);
+        let (icon, tint, _) = status.style(p);
+        let note = join_scope(&[&self.model.text(status.label_key()), &entry.summary]);
+        let local = local_timestamp(&entry.started_at);
+        let when = local.get(5..).filter(|_| local.len() == 16).unwrap_or(&local);
+        let meta = join_scope(&[when, &entry.connection_name, &entry.database_name]);
         self.sidebar_quick_row("sidebar-run", &entry.id, kit::icon(icon, IconSize::INLINE, tint).into_any_element(), one_line(&entry.sql), meta, note, p, cx)
     }
 
@@ -729,7 +782,7 @@ impl Workbench {
         let m = self.metrics();
         let page = self.model.shell.page;
         let full = width >= FOOTER_FULL_LABEL_MIN_W;
-        let new_connection = kit::tool_button(
+        let new_connection = kit::secondary_button(
             "explorer-add",
             Some(IconName::Plus),
             self.t(if full { "common.newConnection" } else { "ui.sidebar.newShort" }),
@@ -744,7 +797,8 @@ impl Workbench {
             .role(Role::Toolbar)
             .aria_label(self.t("shell.nav.footerNav"))
             .flex_none()
-            .h(px(m.control_h + Space::MD))
+            .h(px(m.control_h + Space::LG))
+            .border_t_1().border_color(p.line)
             .px(px(Space::SM))
             .flex()
             .items_center()
@@ -804,7 +858,7 @@ impl Workbench {
             self.perform(&command, cx);
             return;
         }
-        let index = self.model.shortcuts.list_cursor.as_deref().and_then(|cursor| self.model.quick_list_ids().iter().position(|id| *id == cursor));
+        let index = self.model.shortcuts.list_cursor.as_deref().and_then(|cursor| self.model.quick_list_rows().iter().position(|(_, id)| *id == cursor));
         if let Some(index) = index {
             let scroll = if self.model.shortcuts.section == SidebarSection::Queries { &self.saved_scroll } else { &self.runs_scroll };
             scroll.scroll_to_item(index);
@@ -814,7 +868,7 @@ impl Workbench {
     /// 扁平序列里属于侧栏自己的行；其余行由 `explorer_row` 画。
     pub(super) fn sidebar_item(&self, item: &ExplorerItem, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         match item {
-            ExplorerItem::Section { key } => Some(self.sidebar_section_row(key, p, cx)),
+            ExplorerItem::Section { key } => Some(self.sidebar_section_row(key, p)),
             ExplorerItem::Shortcut { key } => Some(self.shortcut_row(key, p, cx)),
             ExplorerItem::ShortcutFailed { key, failure } => Some(self.shortcut_failed_row(key, failure, p, cx)),
             _ => None,

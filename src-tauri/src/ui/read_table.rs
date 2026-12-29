@@ -297,6 +297,18 @@ impl RowMarks {
         self.ids.clear();
     }
 
+    /// 过滤或刷新后丢弃不可见项，避免取消过滤后旧的多选悄悄恢复。
+    pub(crate) fn retain_visible(&mut self, visible: &std::collections::HashSet<&str>, focus: Option<String>) -> Option<String> {
+        let multi = focus.as_ref().is_some_and(|id| self.ids.contains(id));
+        self.ids.retain(|id| visible.contains(id.as_str()));
+        let focus = focus.filter(|id| visible.contains(id.as_str()))
+            .or_else(|| if multi { self.ids.last().cloned() } else { None });
+        if self.anchor.as_ref().is_some_and(|id| !visible.contains(id.as_str())) {
+            self.anchor = focus.clone();
+        }
+        focus
+    }
+
     /// 选中行在 `visible` 中的下标，升序。
     pub fn selected(&self, visible: &[String], focus: Option<&str>) -> Vec<usize> {
         let Some(focus) = focus else { return Vec::new() };

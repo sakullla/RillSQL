@@ -135,6 +135,11 @@ pub(super) fn act<S: Into<String>>(id: S, cx: &mut Context<Workbench>) -> impl F
 fn field_changed(this: &mut Workbench, field: DraftField, value: String, cx: &mut Context<Workbench>) {
     let setting = matches!(field, DraftField::IndexNamingNormal | DraftField::IndexNamingUnique | DraftField::IndexNamingJoiner);
     this.model.set_field(field, value);
+    match field {
+        DraftField::SavedQuickFilter => this.saved_scroll.scroll_to_item(0),
+        DraftField::RunQuickFilter => this.runs_scroll.scroll_to_item(0),
+        _ => {}
+    }
     // 索引命名模板是设置：改了就写盘（带保存反馈），结构页下一次整理时拿到新模板。
     if setting {
         this.persist_settings(cx);
@@ -588,6 +593,7 @@ impl Workbench {
             .when(!docked, |this| this.ml(gutter))
             .rounded(px(Radius::PANEL))
             .bg(p.surface)
+            .shadow_xs()
             .child(
                 div()
                     .size_full()
@@ -1050,7 +1056,7 @@ impl Workbench {
             && self.model.shell.focus == FocusTarget::Sidebar
             && self.model.shell.sidebar_open
         {
-            if self.fields.is_focused(DraftField::ObjectSearch, window, cx) || self.fields.is_focused(DraftField::ObjectFilter, window, cx) {
+            if self.fields.is_focused(self.model.shortcuts.section.search_field(), window, cx) || self.fields.is_focused(DraftField::ObjectFilter, window, cx) {
                 return;
             }
             let mods = event.keystroke.modifiers;
@@ -1060,7 +1066,7 @@ impl Workbench {
                 return;
             }
             if key == "/" && !mods.secondary(cx) && !mods.alt && !mods.control {
-                self.fields.focus(DraftField::ObjectSearch, window, cx);
+                self.fields.focus(self.model.shortcuts.section.search_field(), window, cx);
                 cx.notify();
                 return;
             }
@@ -1399,13 +1405,15 @@ impl Workbench {
                     .test_support()
                     .flex_1()
                     .min_w_0()
-                    .pl(px(Space::XL))
-                    .truncate()
-                    .text_size(px(TypeScale::MD))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    // 页面自己的页头已经写了页名，这里固定是应用名，不重复。
-                    .child("RillSQL"),
+                    .pl(px(if mac { Space::MD } else { Space::LG }))
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .child(brand_mark(kit::HitArea::CONTROL))
+                    .child(
+                        div().min_w_0().truncate().text_size(px(TypeScale::MD))
+                            .font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("RillSQL"),
+                    ),
             );
         }
         lead = lead.when(!docked, |this| this.pl(px(Space::MD))).child(controls(toggle.into_any_element()));
@@ -1825,6 +1833,12 @@ impl Workbench {
         let drop_line = p.accent;
         let searching = self.model.nav_searching();
         let current_target = self.model.active_tab().and_then(|tab| tab.connection_id.as_deref()) == Some(id.as_str());
+        let production = super::danger::env_is_prod(&row.saved.env, Some(&self.model.env_tags));
+        let description = if production {
+            format!("{} · {} · {}", full_name, self.env_text(&row.saved.env), self.t(state_key))
+        } else {
+            format!("{} · {}", full_name, self.t(state_key))
+        };
         let conn_hover_key = format!("conn:{id}");
         let conn_drop_key = conn_hover_key.clone();
         let conn_after = self.drop_after.as_deref() == Some(conn_hover_key.as_str());
@@ -1836,8 +1850,8 @@ impl Workbench {
             .aria_selected(selected)
             .aria_expanded(expanded)
             // 状态不只靠圆点颜色：无障碍描述和提示都写出同一句状态文案。
-            .aria_description(SharedString::from(format!("{} · {}", full_name, self.t(state_key))))
-            .when(self.model.menu.is_none(), |this| this.tooltip_text(full_name))
+            .aria_description(SharedString::from(description.clone()))
+            .when(self.model.menu.is_none(), |this| this.tooltip_text(SharedString::from(description)))
             .flex_none()
             .h(px(m.row_h))
             .px(px(6.))
@@ -1874,7 +1888,7 @@ impl Workbench {
                         cx.notify();
                     })),
             )
-            .child(kit::engine_badge(row.saved.engine.as_str(), 18.))
+            .child(kit::engine_badge(row.saved.engine.as_str(), kit::HitArea::INLINE))
             .child(
                 div()
                     .id(SharedString::from(format!("side-name-{id}")))
@@ -1885,10 +1899,11 @@ impl Workbench {
                     .text_size(px(TypeScale::SM))
                     // 没连上的连接退后一档，一眼看出哪些能直接用；失败的仍是正文色，旁边有红色标记。
                     .when(state == ConnectionUiState::Disconnected, |this| this.text_color(p.text_muted))
-                    // 只有当前目标所在的连接加一档字重，整列连接名保持常规。
-                    .when(current_target, |this| this.font_weight(FontWeight::MEDIUM))
+                    .when(current_target || selected, |this| this.font_weight(FontWeight::SEMIBOLD).text_color(p.accent_text))
+                    .when(production, |this| this.text_color(p.danger))
                     .child(name),
             )
+            .when(production, |this| this.child(kit::icon(IconName::TriangleAlert, kit::IconSize::INLINE, p.danger)))
             .children(self.read_only_row_marker(&format!("side-readonly-{id}"), row.saved.read_only, p))
             .when(status == LinkStatus::Connecting, |this| this.child(self.spinners.element(format!("conn-{}", row.saved.id), Size::XSmall, Some(p.text_muted), cx)))
             .when(supports_query, |this| {
@@ -1906,10 +1921,9 @@ impl Workbench {
                     }),
                 ))
             })
-            .when_some(browser_command(row), |this, (command, key, element_id)| {
-                let label = format!("{} {}", self.model.text(key), row.saved.name);
-                let icon = if row.saved.engine.workbench() == WorkbenchKind::Redis { IconName::Key } else { IconName::Braces };
-                this.child(kit::icon_button(SharedString::from(element_id), icon, SharedString::from(label), act(command, cx)).xsmall())
+            .when_some(browser_command(row), |this, browser| {
+                let label = format!("{} {}", self.model.text(browser.label), row.saved.name);
+                this.child(kit::icon_button(SharedString::from(browser.element_id), browser.icon, SharedString::from(label), act(browser.command, cx)).xsmall())
             })
             .child({
                 // 失败时悬停圆点也能读到原因，不只是“连接失败”四个字。
@@ -2078,8 +2092,8 @@ impl Workbench {
                         .iter()
                         .any(|row| row.saved.id == id && !row.saved.engine.is_relational());
                     if specialized {
-                        if let Some((command, _, _)) = self.model.connections.rows.iter().find(|row| row.saved.id == id).and_then(browser_command) {
-                            self.perform(&command, cx);
+                        if let Some(browser) = self.model.connections.rows.iter().find(|row| row.saved.id == id).and_then(browser_command) {
+                            self.perform(&browser.command, cx);
                             return;
                         }
                     }
@@ -2116,7 +2130,11 @@ impl Workbench {
             SharedString::from(row.label.clone())
         };
         let depth = if flat { 0 } else { row.depth };
-        let indent = 18. + depth as f32 * 12.;
+        let sidebar_w = self.model.layout().sidebar_width as f32;
+        let step = if sidebar_w < 240. { Space::MD } else { Space::LG };
+        let indent = 18. + depth as f32 * step;
+        // 先给名称、展开箭头和类型图标留空间；剩下太窄时完整类型仍可从提示中读取。
+        let detail_w = ((sidebar_w - indent - 140.) * 0.65).clamp(0., 120.);
         let leaf_column = row.kind == NavKind::Column;
         let (column_type, column_marks) = split_column_detail(&row.detail);
         let icon = if leaf_column { column_icon(&column_type, row.primary) } else { nav_icon(row.kind, row.object_kind) };
@@ -2161,9 +2179,9 @@ impl Workbench {
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(px(13. + level as f32 * 12.))
-                .w(px(1.))
-                .bg(p.line_soft)
+                .left(px(13. + level as f32 * step))
+                .w_px()
+                .bg(p.line)
                 .into_any_element()
         });
         kit::row_states(div().id(SharedString::from(format!("nav-{id}"))), p)
@@ -2269,11 +2287,11 @@ impl Workbench {
                         )
                     }),
             )
-            .when(!detail_text.is_empty(), |this| {
+            .when(!detail_text.is_empty() && detail_w >= 32., |this| {
                 this.child(
                     div()
                         .flex_none()
-                        .max_w(px(120.))
+                        .max_w(px(detail_w))
                         .truncate()
                         .text_size(px(TypeScale::XS))
                         .text_color(p.text_faint)
@@ -3122,7 +3140,8 @@ impl Workbench {
         let strip = self.strip_index();
         // 在替另一侧画：它的活动标签不抢当前侧的眼。
         let quiet = strip > 0 && self.drawing_other_side;
-        let tabs: Vec<super::model::WorkItem> = self.model.tabs.iter().filter(|tab| self.model.in_strip(tab)).cloned().collect();
+        let tabs: Vec<_> = self.model.tabs.iter().filter(|tab| self.model.in_strip(tab))
+            .map(|tab| self.tab_for_display(tab, cx).into_owned()).collect();
         let work_page = matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure);
         // 当前页签或页签数量一变就挂一个“把它滚进视口”的请求；请求一直挂到确认可见为止，
         // 因为页签位置要下一帧才量得出来（首帧、刚新建时都还没有几何）。确认可见后就不再动，
@@ -3166,8 +3185,8 @@ impl Workbench {
             self.tab_rename_focused = false;
             self.tab_rename_blur = None;
         }
-        for tab in &tabs {
-            let tab = tab.clone();
+        let qualifiers = tab_qualifiers(&tabs);
+        for (tab, qualifier) in tabs.iter().zip(qualifiers) {
             if renaming.as_deref() == Some(tab.id.as_str()) {
                 items.push(self.tab_rename_chip(window, cx));
                 continue;
@@ -3193,7 +3212,7 @@ impl Workbench {
             let paused = tab.running && tab.kind.is_query() && self.query_of(&tab.id).read(cx).tab_awaits_batch_decision(&tab.id);
             let (dirty, dirty_tip) = if paused {
                 (true, Some(self.t("query.batch.paused")))
-            } else if self.tab_awaits_risk(&tab, cx) {
+            } else if self.tab_awaits_risk(tab, cx) {
                 (true, Some(awaiting_text.clone()))
             } else {
                 (dirty, dirty_tip)
@@ -3257,6 +3276,7 @@ impl Workbench {
                     .read_only(tab_read_only)
                     .env(env_resolved)
                     .context(context_hint)
+                    .qualifier(qualifier)
                     .preview(preview)
                     .dirty(dirty, dirty_tip),
                 &p,
@@ -3434,14 +3454,37 @@ impl Workbench {
         tab.kind == WorkItemKind::Query && self.query_of(&tab.id).read(cx).tab_awaits_risk(&tab.id)
     }
 
+    /// MongoDB 可在标签内切换集合。展示当前浏览的位置，原始规格继续用于识别标签。
+    fn tab_for_display<'a>(&self, tab: &'a super::model::WorkItem, cx: &App) -> std::borrow::Cow<'a, super::model::WorkItem> {
+        if tab.kind != WorkItemKind::Mongo {
+            return std::borrow::Cow::Borrowed(tab);
+        }
+        let mut display = tab.clone();
+        let collection = if let Some(super::side_host::ToolPane::Mongo(pane)) = self.tool_tab(&tab.id) {
+            let pane = pane.read(cx);
+            display.database = (!pane.database().is_empty()).then(|| pane.database().to_owned());
+            pane.collection()
+        } else {
+            tab.spec.as_deref().and_then(|spec| spec.splitn(4, '|').nth(3)).unwrap_or_default()
+        };
+        if !collection.is_empty() {
+            display.title = collection.to_owned();
+        } else if let Some(db) = &display.database {
+            display.title = db.clone();
+        }
+        std::borrow::Cow::Owned(display)
+    }
+
     pub(super) fn tab_picker_items(&self, cx: &App) -> Vec<crate::ui::picker::PickerItem> {
         let pinned = self.t("shell.tabs.pinned");
-        let work_page = self.model.shell.page == AppPage::Workspace;
+        let work_page = matches!(self.model.shell.page, AppPage::Workspace | AppPage::Structure);
         self.model
             .tabs
             .iter()
             .filter(|tab| self.model.in_strip(tab))
-            .map(|tab| {
+            .map(|item| self.tab_for_display(item, cx))
+            .map(|display| {
+                let tab = display.as_ref();
                 let mut detail: Vec<String> = Vec::new();
                 if let Some(name) = tab.connection_name.as_ref().filter(|name| !name.is_empty()) {
                     detail.push(name.clone());
@@ -3573,7 +3616,9 @@ impl Workbench {
     fn status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let m = self.metrics();
-        let narrow = self.model.viewport_width < 760;
+        // 状态栏只占停靠侧栏右边的空间；分屏时则贯穿两个窗格。
+        let available = self.model.layout().content_width as f32;
+        let narrow = available < 760.;
         let transaction_status = self.status_transaction(&p);
         let has_transaction = transaction_status.is_some();
         // 提示有时效：换了一句就重新计时；超过 NOTICE_TTL 不再显示，状态栏回到“就绪”。
@@ -3664,9 +3709,11 @@ impl Workbench {
             div()
                 .id("status-selection")
                 .test_support()
-                .aria_label(SharedString::from(shown_label.clone()))
+                .aria_label(SharedString::from(tip.clone()))
                 .tooltip_text(SharedString::from(tip))
-                .flex_none()
+                .min_w_0()
+                .max_w(px(available * 0.42))
+                .truncate()
                 .px(px(Space::XS))
                 .rounded(px(Radius::TAG))
                 .bg(p.sunken)
@@ -3696,6 +3743,7 @@ impl Workbench {
                     .test_support()
                     .aria_label(SharedString::from(label.clone()))
                     .tooltip_text(SharedString::from(label))
+                    .max_w(px(available * 0.35))
                     .flex()
                     .items_center()
                     .gap(px(Space::SM))
@@ -3733,12 +3781,13 @@ impl Workbench {
                     .id("status-connection")
                     .test_support()
                     .aria_label(label.clone())
+                    .tooltip_text(label.clone())
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(Space::XS))
                     .child(kit::status_dot(dot))
-                    .child(label)
+                    .child(div().max_w(px(available * 0.23)).truncate().child(label))
                     .into_any_element()
             });
         let has_lead = has_transaction || connection_chip.is_some();
@@ -3791,6 +3840,7 @@ impl Workbench {
                         .test_support()
                         .role(gpui_kit::Role::Button)
                         .aria_label(SharedString::from(label.clone()))
+                        .tooltip_text(SharedString::from(label.clone()))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -3802,7 +3852,7 @@ impl Workbench {
                         .font_weight(FontWeight::MEDIUM)
                         .hover(|style| style.bg(p.active))
                         .child(kit::icon(IconName::Download, kit::IconSize::INLINE, p.accent_text))
-                        .child(SharedString::from(label))
+                        .when(!narrow, |this| this.child(SharedString::from(label)))
                         .on_click(act("update-show", cx)),
                 )
             })
@@ -3823,7 +3873,7 @@ impl Workbench {
                         .text_color(p.danger)
                         .hover(|style| style.bg(p.danger_soft))
                         .child(kit::icon(IconName::CircleAlert, kit::IconSize::INLINE, p.danger))
-                        .child(self.t("ui.settings.saveFailed"))
+                        .when(!narrow, |this| this.child(self.t("ui.settings.saveFailed")))
                         .on_click(act("settings", cx)),
                 )
             })
@@ -4247,7 +4297,11 @@ impl Workbench {
         let p = Palette::of(cx);
         let m = self.metrics();
         let help = self.model.shell.help_open && !self.model.shell.palette_open;
-        let max_panel_h = (self.model.viewport_height.max(480) as f32 - 104.).clamp(360., 560.);
+        // 矮窗口让搜索结果获得更多空间，底部始终留出关闭弹层的空白。
+        let height = self.model.viewport_height as f32;
+        let top = ((height - 420.) / 3.).clamp(Space::LG, 72.);
+        let bottom = (height * 0.04).clamp(Space::LG, 32.);
+        let max_panel_h = (height - top - bottom).clamp(0., 560.);
         let mut panel = div()
             .id("palette")
             .test_support()
@@ -4753,7 +4807,7 @@ impl Workbench {
             .flex_col()
             .items_center()
             .px(px(16.))
-            .pt(px(72.))
+            .pt(px(top))
             .child(panel)
             .into_any_element()
     }
@@ -5776,7 +5830,8 @@ fn column_icon(data_type: &str, primary: bool) -> IconName {
 
 fn nav_tint(kind: NavKind, p: &Palette) -> gpui_kit::Hsla {
     match kind {
-        NavKind::Object => p.text_muted,
+        NavKind::Object => p.info,
+        NavKind::Database => p.accent_text,
         NavKind::Column | NavKind::ColumnGroup | NavKind::Index | NavKind::IndexGroup => p.text_faint,
         NavKind::Group => p.text_muted,
         _ => p.text_faint,
@@ -5786,17 +5841,13 @@ fn nav_tint(kind: NavKind, p: &Palette) -> gpui_kit::Hsla {
 /// 状态栏提示的显示时长。
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
 
-fn brand_mark(size: f32, p: &Palette) -> AnyElement {
-    div()
-        .flex_none()
-        .size(px(size))
-        .rounded(px(size * 0.28))
-        .bg(p.accent)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(kit::icon(IconName::Database, size * 0.56, p.on_accent))
-        .into_any_element()
+/// 与程序图标共用一份图像。保留 Image 身份，避免每帧重新解码。
+fn brand_mark(size: f32) -> AnyElement {
+    use std::sync::{Arc, LazyLock};
+    static MARK: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../../icons/128x128.png").to_vec()))
+    });
+    gpui::img(MARK.clone()).flex_none().size(px(size)).into_any_element()
 }
 
 /// 状态栏选区统计数值格式化：整数去尾零，小数保留最多两位。
@@ -5810,6 +5861,51 @@ fn format_stat_number(value: f64) -> String {
         let formatted = format!("{value:.2}");
         formatted.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// 同一栏里同名、同类的工作项才需要标识。先看连接，再看库和模式。
+fn tab_qualifiers(tabs: &[super::model::WorkItem]) -> Vec<Option<SharedString>> {
+    use std::collections::HashMap;
+    let mut groups = HashMap::new();
+    for (i, tab) in tabs.iter().enumerate() {
+        groups.entry((tab.kind.as_str(), tab.title.as_str())).or_insert_with(Vec::new).push(i);
+    }
+    let mut labels = vec![None; tabs.len()];
+    for group in groups.values().filter(|indices| indices.len() > 1) {
+        let scopes: Vec<_> = group.iter().map(|&i| {
+            let tab = &tabs[i];
+            let schema = match tab.kind {
+                WorkItemKind::Table | WorkItemKind::Structure => tab.spec.as_deref().and_then(|spec| spec.split('|').nth(3)),
+                _ => None,
+            };
+            [tab.connection_name.as_deref(), tab.database.as_deref(), schema]
+        }).collect();
+        let differs = [0, 1, 2].map(|level| scopes.iter().any(|scope| scope[level] != scopes[0][level]));
+        for (scope, &index) in scopes.iter().zip(group) {
+            let parts: Vec<_> = scope.iter().enumerate().filter_map(|(level, &name)| {
+                name.filter(|text| !text.is_empty() && differs[level])
+            }).collect();
+            if !parts.is_empty() {
+                labels[index] = Some(SharedString::from(parts.join(" / ")));
+            }
+        }
+    }
+    labels
+}
+
+#[test]
+fn tab_labels_only_add_the_differing_parts_of_duplicate_targets() {
+    let mut model = super::model::WorkbenchModel::new(crate::app::Shell::default());
+    model.open_item(WorkItemKind::Table, "demo|demo|shop|sales|orders|postgres|dev".into());
+    model.open_item(WorkItemKind::Table, "demo|demo|shop|archive|orders|postgres|dev".into());
+    model.open_item(WorkItemKind::Table, "demo|demo|shop|sales|products|postgres|dev".into());
+    let labels = tab_qualifiers(&model.tabs);
+    assert_eq!(labels[0].as_deref(), Some("sales"));
+    assert_eq!(labels[1].as_deref(), Some("archive"));
+    assert_eq!(labels[2], None);
+    assert_eq!(model.tabs[1].title, "orders");
+    model.tabs.remove(0);
+    assert!(tab_qualifiers(&model.tabs).iter().all(Option::is_none));
 }
 
 pub(super) fn item_icon(kind: WorkItemKind) -> IconName {
@@ -6179,15 +6275,32 @@ fn palette_icon(id: &str) -> IconName {
 }
 
 /// 专项工作台（键值、文档）连接对应的浏览器命令、文案键和元素 id；关系型连接没有。
-pub(super) fn browser_command(row: &crate::connections::ConnectionRecord) -> Option<(String, &'static str, String)> {
+pub(super) struct BrowserCommand {
+    pub(super) icon: IconName,
+    pub(super) label: &'static str,
+    pub(super) command: String,
+    element_id: String,
+}
+
+pub(super) fn browser_command(row: &crate::connections::ConnectionRecord) -> Option<BrowserCommand> {
     let name = row.saved.name.replace('|', " ");
     match row.saved.engine.workbench() {
         WorkbenchKind::Redis => {
             let default_database = crate::adapters::adapter(row.saved.engine).meta().default_database();
             let database = row.saved.database.clone().unwrap_or_else(|| default_database.to_owned());
-            Some((format!("open-redis:{}|{name}|{database}", row.saved.id), "redis.open", format!("side-open-redis-{}", row.saved.id)))
+            Some(BrowserCommand {
+                icon: IconName::Key,
+                label: "conn.page.browseKeys",
+                command: format!("open-redis:{}|{name}|{database}", row.saved.id),
+                element_id: format!("side-open-redis-{}", row.saved.id),
+            })
         }
-        WorkbenchKind::Mongo => Some((format!("open-mongo:{}|{name}", row.saved.id), "mongo.open", format!("side-open-mongo-{}", row.saved.id))),
+        WorkbenchKind::Mongo => Some(BrowserCommand {
+            icon: IconName::Braces,
+            label: "conn.page.browseCollections",
+            command: format!("open-mongo:{}|{name}", row.saved.id),
+            element_id: format!("side-open-mongo-{}", row.saved.id),
+        }),
         WorkbenchKind::Relational => None,
     }
 }

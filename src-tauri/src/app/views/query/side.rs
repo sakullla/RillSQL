@@ -8,7 +8,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, div, px,
+    Styled as _, TestSupportExt as _, div, px, relative,
 };
 
 use crate::i18n::{self, Locale};
@@ -24,7 +24,7 @@ pub const NARROW_WIDTH: f32 = 800.;
 pub const PANEL_WIDTH: f32 = 240.;
 pub const PANEL_MIN: f32 = 180.;
 pub const PANEL_MAX: f32 = 400.;
-const SIDE_RUN_HIT: f32 = 18.;
+pub const EDITOR_MIN: f32 = 220.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SideMode {
@@ -124,6 +124,7 @@ impl SidePanel<'_> {
             .aria_label(t("query.side.toggle"))
             .flex_none()
             .w(px(panel_w))
+            .max_w_full()
             .h_full()
             .flex()
             .flex_col()
@@ -190,11 +191,12 @@ fn outline(items: &[OutlineItem], active_statement: Option<usize>, locale: Local
             div()
                 .id("query-outline-empty")
                 .test_support()
-                .px(px(kit::Space::SM))
-                .py(px(kit::Space::XS))
-                .text_size(px(TypeScale::SM))
-                .text_color(p.text_muted)
-                .child(SharedString::from(i18n::text(locale, "query.side.noStatements"))),
+                .child(kit::empty_state(
+                    IconName::ListOrdered,
+                    i18n::text(locale, "query.side.noStatements"),
+                    i18n::text(locale, "query.side.outlineHint"),
+                    p,
+                ).px(px(Space::XS))),
         );
     }
     for item in items {
@@ -207,12 +209,26 @@ fn outline_row(item: &OutlineItem, current: bool, locale: Locale, metrics: Metri
     let failed = item.status == "error" || item.status == "failed";
     let skipped = item.status == "skipped";
     let index = item.index;
+    let location = i18n::fill(&i18n::text(locale, "query.outline.location"), &[("line", &item.line.to_string())]);
+    let status = match item.status.as_str() {
+        "ok" => Some((IconName::Check, p.ok, "query.log.ok")),
+        "failed" | "error" => Some((IconName::CircleAlert, p.danger, "query.log.error")),
+        "skipped" => Some((IconName::Minus, p.text_faint, "query.log.skipped")),
+        "unknown" => Some((IconName::TriangleAlert, p.warn, "query.log.unknown")),
+        "cancelled" => Some((IconName::X, p.warn, "query.status.cancelled")),
+        _ => None,
+    };
+    let label = match status {
+        Some((_, _, key)) => format!("{} · {}", item.preview, i18n::text(locale, key)),
+        None => item.preview.clone(),
+    };
     let jump = entity.clone();
     let run = entity.clone();
     kit::interactive_states(div().id(SharedString::from(format!("query-outline-{index}"))), p, false)
         .test_support()
         .role(gpui_kit::Role::Button)
-        .aria_label(SharedString::from(format!("{} {}", i18n::text(locale, "query.outline.jump"), index)))
+        .aria_label(SharedString::from(format!("{} {index} · {label}", i18n::text(locale, "query.outline.jump"))))
+        .tooltip_text(SharedString::from(format!("{label}\n{location}")))
         .aria_selected(current)
         .on_click(move |event: &ClickEvent, _, cx| {
             let command = if event.click_count() >= 2 { format!("outline-run:{index}") } else { format!("outline:{index}") };
@@ -246,6 +262,7 @@ fn outline_row(item: &OutlineItem, current: bool, locale: Locale, metrics: Metri
                 .when(skipped, |this| this.text_color(p.text_faint))
                 .child(SharedString::from(item.preview.clone())),
         )
+        .when_some(status, |this, (icon, color, _)| this.child(kit::icon(icon, kit::IconSize::INLINE, color)))
         .child(
             div()
                 .id(SharedString::from(format!("query-outline-run-{index}")))
@@ -254,13 +271,13 @@ fn outline_row(item: &OutlineItem, current: bool, locale: Locale, metrics: Metri
                 .aria_label(SharedString::from(i18n::text(locale, "query.outline.run")))
                 .tooltip_text(SharedString::from(i18n::text(locale, "query.outline.run")))
                 .flex_none()
-                .size(px(SIDE_RUN_HIT))
+                .size(px(kit::HitArea::INLINE))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(Radius::CONTROL))
                 .hover(|style| style.bg(p.active))
-                .child(kit::icon(IconName::Play, 12., p.accent))
+                .child(kit::icon(IconName::Play, kit::IconSize::INLINE, p.accent_text))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     run.update(cx, |pane, cx| pane.command(&format!("outline-run:{index}"), cx));
@@ -366,9 +383,8 @@ fn object_column(
                 .gap(px(Space::SM))
                 .when(column.primary, |this| this.child(kit::icon(IconName::Key, 12., p.warn)))
                 .when(column.foreign_key, |this| this.child(kit::icon(IconName::Link, 12., p.accent)))
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_color(p.text).child(SharedString::from(column.name.clone())))
-                .child(div().flex_1())
-                .child(div().flex_none().text_color(p.text_muted).child(SharedString::from(column.type_name.clone())))
+                .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_color(p.text).child(SharedString::from(column.name.clone())))
+                .child(div().min_w_0().max_w(relative(0.36)).truncate().text_size(px(TypeScale::XS)).text_color(p.text_muted).child(SharedString::from(column.type_name.clone())))
                 .when(!nullable.is_empty(), |this| this.child(div().flex_none().text_size(px(TypeScale::XS)).text_color(p.text_faint).child(SharedString::from(nullable)))),
         )
         .when(!column.comment.is_empty(), |this| {
@@ -404,14 +420,18 @@ fn object(
             .id("query-side-object")
             .test_support()
             .flex_1()
-            .p(px(Space::LG))
+            .min_h_0()
+            .scroll_area_y()
             .child(
                 div()
                     .id("query-side-object-none")
                     .test_support()
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .child(SharedString::from(i18n::text(locale, "query.side.noObject"))),
+                    .child(kit::empty_state(
+                        IconName::Table,
+                        i18n::text(locale, "query.side.noObject"),
+                        i18n::text(locale, "query.side.objectHint"),
+                        p,
+                    )),
             )
             .into_any_element();
     };

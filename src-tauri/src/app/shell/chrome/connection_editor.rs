@@ -2,6 +2,10 @@
 
 use super::*;
 
+const FORM_WIDTH: f32 = 720.;
+const ENGINE_NAV_WIDTH: f32 = 158.;
+const POLICY_MIN_WIDTH: f32 = 218.;
+
 impl Workbench {
     /// 新建/编辑连接的全局模态：头部、仅主体滚动、固定页脚。
     ///
@@ -26,9 +30,15 @@ impl Workbench {
         let narrow = self.model.viewport_width <= 720;
         let view_w = self.model.viewport_width.max(240) as f32;
         let view_h = self.model.viewport_height.max(240) as f32;
-        let panel_w = if narrow { (view_w - 32.).max(240.) } else { 720_f32.min(view_w - 64.) };
-        let panel_top = (view_h * 0.06).clamp(18., 64.);
-        let panel_h = (view_h - panel_top - 32.).max(220.);
+        // 宽屏单独列出引擎，完整保留表单宽度。短窗口把引擎和分页一同纳入滚动区。
+        let rail = view_w >= 1000. && view_h >= 640.;
+        let short = view_h < 560.;
+        let panel_w = if rail { FORM_WIDTH + ENGINE_NAV_WIDTH } else { FORM_WIDTH.min(view_w - Space::XL * 2.) };
+        let inset = if short { Space::SM } else { Space::XL };
+        let preferred_h = 610. + (m.control_h - kit::Metrics::compact().control_h) * 8.
+            + if rail { 0. } else { m.topbar_h }
+            + if self.model.groups.is_empty() { 0. } else { m.topbar_h + Space::LG };
+        let panel_h = (view_h - inset * 2.).min(preferred_h);
         let pad = if narrow { 14. } else { m.page_pad };
         let focus_first = std::mem::take(&mut self.model.conn_modal.focus_first_pending);
         let active_tab = self.model.conn_modal.effective_tab(engine);
@@ -93,8 +103,10 @@ impl Workbench {
                 .items_center()
                 .gap(px(Space::MD))
                 .px(px(pad))
-                .py(px(Space::MD))
-                .child(kit::engine_badge(engine.as_str(), kit::HitArea::CONTROL))
+                .py(px(if short { Space::SM } else { Space::LG }))
+                .border_b_1()
+                .border_color(p.line_soft)
+                .child(kit::engine_badge(engine.as_str(), if narrow { kit::HitArea::CONTROL } else { kit::HitArea::RAIL }))
                 .child(
                     div()
                         .flex()
@@ -116,11 +128,13 @@ impl Workbench {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(title),
                                 )
-                                .children(self.env_pill(&draft.env, &p)),
+                                .children(self.env_pill(&draft.env, &p))
+                                .children(self.read_only_pill("conn-form-readonly", draft.read_only, &p)),
                         )
                         .child(
                             div()
                                 .id("conn-form-target")
+                                .tooltip_text(subtitle.clone())
                                 .truncate()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_size(px(TypeScale::XS))
@@ -134,13 +148,31 @@ impl Workbench {
         });
 
         // 2. 引擎选择条 + 分栏切换（常规 / SSH 隧道 / SSL·TLS；含配置启用与错误圆点）。
-        let top_controls = stack_frame(|| {
-            // 引擎是第一层选择：平时只有徽标与名称，选中的一个浅底；分页是第二层，用分段控件。
-            let mut engine_row = div().mx(px(-Space::SM)).flex().flex_wrap().items_center().gap(px(Space::XXS));
+        let engines = stack_frame(|| {
+            let mut items = div()
+                .id("conn-engines")
+                .test_support()
+                .flex()
+                .gap(px(Space::XS))
+                .when(rail, |this| {
+                    this.w(px(ENGINE_NAV_WIDTH))
+                        .flex_none()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .py(px(Space::XL))
+                        .px(px(Space::MD))
+                        .bg(p.zebra)
+                        .border_r_1()
+                        .border_color(p.line_soft)
+                        .child(div().px(px(Space::SM)).pb(px(Space::SM)).child(kit::eyebrow(self.t("conn.page.engine"), &p)))
+                })
+                .when(!rail, |this| this.px(px(pad)).pt(px(Space::MD)).flex_wrap().items_center());
             for candidate in engines() {
-                engine_row = engine_row.child(self.modal_engine_item(candidate, candidate == engine, narrow, &p, cx));
+                items = items.child(self.modal_engine_item(candidate, candidate == engine, rail, &p, cx));
             }
-
+            items.into_any_element()
+        });
+        let top_controls = stack_frame(|| {
             let subbar = if !file_based {
                 let mut tabs = kit::segment_track(&p);
                 for (tab, key, enabled_dot) in [
@@ -169,11 +201,9 @@ impl Workbench {
             div()
                 .flex_none()
                 .px(px(pad))
-                .pb(px(Space::LG))
+                .pt(px(Space::LG))
                 .flex()
                 .flex_col()
-                .gap(px(Space::LG))
-                .child(engine_row)
                 .child(subbar)
                 .into_any_element()
         });
@@ -393,7 +423,7 @@ impl Workbench {
                     if let Some(issue) = self.model.connections.issues.iter().find(|issue| issue.field == "credentials").cloned() {
                         section = section.child(credentials_row(&issue, &self.model.text("connections.status.error"), &p));
                     }
-                    section = section.child(self.modal_switch(
+                    let save_password = self.modal_switch(
                         conn_modal::SAVE_PASSWORD,
                         "conn-save-password-toggle",
                         draft.save_password,
@@ -401,8 +431,17 @@ impl Workbench {
                         self.t(save_detail),
                         &p,
                         cx,
-                    ));
-                    section = section.child(self.read_only_switch(&draft, &p, cx));
+                    );
+                    let read_only = self.read_only_switch(&draft, &p, cx);
+                    section = section.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(Space::MD))
+                            .items_stretch()
+                            .child(div().flex_1().min_w(px(POLICY_MIN_WIDTH)).flex().items_stretch().child(save_password))
+                            .child(div().flex_1().min_w(px(POLICY_MIN_WIDTH)).flex().items_stretch().child(read_only)),
+                    );
                     section = section.child(self.modal_identity_section(&draft, &envs, &p, window, cx));
                     section.into_any_element()
                 }),
@@ -640,7 +679,7 @@ impl Workbench {
             let connect_tip = crate::app::keymap::hint("execute-query").map(|chord| SharedString::from(i18n::fill(&self.model.text("ui.conn.saveConnectTip"), &[("chord", &chord)])));
             let save_connect = self.modal_button_with(
                 "conn-save-connect",
-                None,
+                Some(IconName::Plug),
                 if saving && connect_after { self.t("ui.conn.saving") } else { self.t("connections.editor.saveConnect") },
                 ModalTone::Primary,
                 match (saving, connect_after) {
@@ -663,11 +702,13 @@ impl Workbench {
                 .py(px(Space::MD))
                 .border_t_1()
                 .border_color(p.line_soft)
+                .bg(p.zebra)
+                .rounded_b(px(Radius::PANEL))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(Space::SM))
                         .child(test)
                         .when(running, |this| {
                             this.child(
@@ -687,12 +728,22 @@ impl Workbench {
         });
 
         let shell = stack_frame(|| {
+            let (navigation, row) = if rail { (Some(engines), None) } else { (None, Some(engines)) };
+            let controls = div().flex_none().flex().flex_col().children(row).child(top_controls).children(url_drawer);
+            let (fixed, scrolling) = if short { (None, Some(controls)) } else { (Some(controls), None) };
             let body = div()
                 .id("conn-modal-scroll")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .scroll_area_y()
-                .child(div().px(px(pad)).py(px(Space::LG)).child(tab_body));
+                .child(div().flex().flex_col().children(scrolling).child(div().px(px(pad)).py(px(Space::LG)).child(tab_body)));
+            let middle = div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .children(navigation)
+                .child(div().min_w_0().min_h_0().flex_1().flex().flex_col().children(fixed).child(body));
 
             let trap = self.modal_focus.clone();
             let content = div()
@@ -703,25 +754,22 @@ impl Workbench {
                 .size_full()
                 .overflow_hidden()
                 .child(header)
-                .child(top_controls)
-                .children(url_drawer)
-                .child(body)
+                .child(middle)
                 .children(status)
                 .child(footer);
             let panel = kit::modal_surface("conn-modal", self.t("connections.editor.newTitle"), panel_w, &p)
                 .focus_trap("conn-modal", &trap)
                 .test_support()
-                .max_h(px(panel_h))
+                .h(px(panel_h))
+                .max_h_full()
                 .overflow_hidden()
                 .child(content);
 
             backdrop("conn-modal-backdrop", p.scrim, cx)
                 .flex()
-                .items_start()
+                .items_center()
                 .justify_center()
-                .px(px(Space::XL))
-                .pt(px(panel_top))
-                .pb(px(Space::XL))
+                .p(px(inset))
                 .child(panel)
                 .into_any_element()
         });
@@ -729,6 +777,7 @@ impl Workbench {
         if focus_first {
             match self.model.connections.issues.iter().find_map(|issue| issue_field(&issue.field)) {
                 Some(field) if self.fields.contains(field) => self.fields.focus(field, window, cx),
+                _ if self.model.conn_modal.url_open && self.fields.contains(DraftField::Url) => self.fields.focus(DraftField::Url, window, cx),
                 _ if !draft.name.trim().is_empty() && self.fields.contains(DraftField::Name) => self.fields.focus(DraftField::Name, window, cx),
                 _ => {
                     if let Some(first_field) = primary_focus {
@@ -841,8 +890,8 @@ impl Workbench {
         self.activate_modal_control(&id, cx)
     }
 
-    /// 引擎徽标：紧凑单行排布，7 种引擎在一行内完整可见，每个都是 Tab 停靠点。
-    fn modal_engine_item(&mut self, engine: Engine, selected: bool, narrow: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// 同一组引擎在宽屏沿左侧排列、窄屏横排换行，键盘顺序一致。
+    fn modal_engine_item(&mut self, engine: Engine, selected: bool, rail: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let id = conn_modal::engine_control_id(engine);
         let handle = self.modal_control(cx, &id, conn_modal::ModalAction::Engine(engine));
         let name = engine.as_str();
@@ -853,16 +902,17 @@ impl Workbench {
             .aria_label(label)
             .aria_selected(selected)
             .track_focus(&handle)
-            .h(px(self.metrics().control_h - 2.))
-            .px(px(if narrow { Space::XS } else { Space::SM }))
+            .h(px(if rail { self.metrics().topbar_h } else { self.metrics().control_h }))
+            .px(px(if rail { Space::MD } else { Space::XS }))
+            .flex_none()
             .flex()
             .items_center()
-            .gap(px(Space::XS))
+            .gap(px(if rail { Space::MD } else { Space::XS }))
             .rounded(px(Radius::CONTROL))
             .when(selected, |this| this.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
             .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
-            .child(kit::engine_badge(name, 15.))
-            .child(div().text_size(px(TypeScale::SM)).when(narrow, |this| this.text_size(px(TypeScale::XS))).child(kit::engine_label(name)))
+            .child(kit::engine_badge(name, if rail { kit::HitArea::INLINE } else { kit::IconSize::CONTROL }))
+            .child(div().text_size(px(TypeScale::XS)).when(rail, |this| this.text_size(px(TypeScale::SM))).child(kit::engine_label(name)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let id = conn_modal::engine_control_id(engine);
                 this.activate_modal_control(&id, cx);
@@ -882,7 +932,12 @@ impl Workbench {
     ) -> AnyElement {
         let id = tab.control_id();
         let handle = self.modal_control(cx, id, conn_modal::ModalAction::Tab(tab));
-        let height = self.metrics().control_h - 4.;
+        let height = self.metrics().control_h;
+        let icon = match tab {
+            conn_modal::ModalTab::General => IconName::Settings2,
+            conn_modal::ModalTab::Ssh => IconName::Key,
+            conn_modal::ModalTab::Tls => IconName::Lock,
+        };
         kit::interactive_states(div().id(id), p, false)
             .test_support()
             .role(gpui_kit::Role::Tab)
@@ -902,6 +957,9 @@ impl Workbench {
                     .font_weight(FontWeight::MEDIUM)
             })
             .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
+            .when(self.model.viewport_width >= 480, |this| {
+                this.child(kit::icon(icon, kit::IconSize::CONTROL, if selected { p.accent_text } else { p.text_muted }))
+            })
             .child(label)
             .when_some(dot, |this, color| this.child(kit::status_dot(color)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -976,6 +1034,8 @@ impl Workbench {
 
         let mut block = div()
             .pt(px(Space::LG))
+            .border_t_1()
+            .border_color(p.line_soft)
             .flex()
             .flex_col()
             .gap(px(Space::MD))
@@ -1075,7 +1135,9 @@ impl Workbench {
             })
             .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
             .when_some(dot, |this, color| this.child(kit::status_dot(color)))
-            .child(label)
+            .max_w_full()
+            .tooltip_text(label.clone())
+            .child(div().min_w_0().truncate().child(label))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.activate_modal_control(&click_id, cx);
             }))
@@ -1143,6 +1205,7 @@ impl Workbench {
                 .when(!inert, |this| this.hover(|style| style.bg(p.accent_hover).border_color(p.accent_hover)).active(|style| style.bg(p.accent_active))),
             ModalTone::Plain => button
                 .border_color(p.line.opacity(0.))
+                .when(matches!(id, "conn-test" | "conn-save"), |this| this.bg(p.raised).border_color(p.line))
                 .text_color(p.text)
                 .when(!inert, |this| this.hover(|style| style.bg(p.hover)).active(|style| style.bg(p.active))),
             ModalTone::Danger => button
@@ -1252,16 +1315,14 @@ impl Workbench {
             div()
                 .id("conn-modal-status")
                 .test_support()
+                .max_h(gpui_kit::relative(0.28))
+                .overflow_y_scroll()
                 .flex_none()
                 .px(px(pad))
-                .pt(px(10.))
-                .pb(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
+                .py(px(Space::MD))
                 .border_t_1()
                 .border_color(p.line_soft)
-                .children(rows)
+                .child(div().flex().flex_col().gap(px(Space::SM)).children(rows))
                 .into_any_element(),
         )
     }
@@ -1322,10 +1383,14 @@ impl Workbench {
             .aria_selected(on)
             .when_some(handle, |this, handle| this.track_focus(&handle))
             .w_full()
-            .py(px(Space::XS))
+            .p(px(Space::MD))
+            .bg(p.zebra)
+            .border_1()
+            .border_color(p.line_soft)
+            .hover(|style| style.bg(p.hover))
             .flex()
             .items_start()
-            .gap(px(Space::LG))
+            .gap(px(Space::MD))
             .rounded(px(Radius::CONTROL))
             .child(switch_visual(on, p))
             .child(

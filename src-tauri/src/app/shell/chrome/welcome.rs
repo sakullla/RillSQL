@@ -5,8 +5,58 @@ use super::*;
 /// 欢迎页内容列的宽度。
 const WELCOME_W: f32 = 840.;
 
-/// 欢迎页的一节：标题行右侧放一个次要动作，行直接铺在页面底色上。
-/// 行自带左右内边距，向外让出同样的宽度，行内文字才与标题左对齐。
+struct StartAction {
+    id: &'static str,
+    icon: IconName,
+    label: SharedString,
+    detail: SharedString,
+    command: &'static str,
+}
+
+/// 常用入口在窄窗里变成纵向列表，快捷键随用户绑定变化。
+fn start_action(action: StartAction, primary: bool, p: &Palette, cx: &mut Context<Workbench>) -> AnyElement {
+    let StartAction { id, icon, label, detail, command } = action;
+    let tone = if primary { p.on_accent } else { p.text };
+    let key = crate::app::keymap::hint(command);
+    let hint = crate::app::keymap::with_hint(detail.as_ref(), command);
+    kit::interactive_states(div().id(id), p, false)
+        .test_support()
+        .role(gpui_kit::Role::Button)
+        .aria_label(label.clone())
+        .tooltip_text(SharedString::from(hint))
+        .flex_1().min_w_0()
+        .flex().flex_col().gap(px(Space::LG))
+        .p(px(Space::XL))
+        .border_1().rounded(px(Radius::PANEL))
+        .when(primary, |el| {
+            el.bg(p.accent).border_color(p.accent).shadow_sm()
+                .hover(|s| s.bg(p.accent_hover)).active(|s| s.bg(p.accent_active))
+        })
+        .when(!primary, |el| {
+            el.bg(p.zebra).border_color(p.line)
+                .hover(|s| s.bg(p.accent_soft).border_color(p.accent_text.opacity(0.45)))
+                .active(|s| s.bg(p.active))
+        })
+        .child(
+            div().flex().items_center().justify_between().gap(px(Space::SM))
+                .child(kit::icon(icon, kit::IconSize::RAIL, if primary { tone } else { p.accent_text }))
+                .child(match key {
+                    Some(key) => div().max_w_full().truncate().text_size(px(TypeScale::XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if primary { tone } else { p.text_muted }).child(key).into_any_element(),
+                    None => kit::icon(IconName::ArrowRight, kit::IconSize::CONTROL, tone).into_any_element(),
+                }),
+        )
+        .child(
+            div().flex().flex_col().gap(px(Space::XS))
+                .child(div().text_size(px(TypeScale::MD)).font_weight(FontWeight::SEMIBOLD).text_color(tone).child(label))
+                .child(div().text_size(px(TypeScale::SM))
+                    .text_color(if primary { tone } else { p.text_muted }).child(detail)),
+        )
+        .on_click(act(command, cx))
+        .into_any_element()
+}
+
 fn welcome_section(title: SharedString, action: AnyElement, rows: AnyElement, p: &Palette) -> AnyElement {
     div()
         .flex_1()
@@ -24,7 +74,7 @@ fn welcome_section(title: SharedString, action: AnyElement, rows: AnyElement, p:
                 .child(kit::title(title, TypeScale::LG, p))
                 .child(action),
         )
-        .child(div().mx(px(-Space::MD)).child(rows))
+        .child(div().rounded(px(Radius::PANEL)).border_1().border_color(p.line).p(px(Space::SM)).child(rows))
         .into_any_element()
 }
 
@@ -48,22 +98,57 @@ impl Workbench {
 
         // 第一次优先建立连接；已有连接时主操作是直接写查询。其余两项是次要按钮，一屏只有一个主操作。
         let first_run = self.model.connections.list_state() == crate::app::views::connections::ListState::Empty;
-        let start = |id: &'static str, icon: IconName, label: SharedString, tip: SharedString, primary: bool, command: &'static str, cx: &mut Context<Self>| {
-            let button = if primary {
-                kit::primary_button(id, Some(icon), label, act(command, cx))
-            } else {
-                kit::tool_button(id, Some(icon), label, act(command, cx))
-            };
-            match crate::app::keymap::command_chord(command) {
-                Some(chord) => button.tooltip(format!("{tip}  ·  {}", kit::shortcut(chord))),
-                None => button.tooltip(tip),
-            }
-        };
-        let connect = start("welcome-card-new-conn", IconName::Plug, self.t("common.newConnection"), self.t("ui.welcome.enginesHint"), first_run, "conn-new-sidebar", cx);
-        let query = start("welcome-card-query", IconName::SquareTerminal, self.t("shell.command.newQuery"), self.t("ui.welcome.newQueryDesc"), !first_run, "new-query", cx);
-        let file = start("welcome-card-open-file", IconName::FolderOpen, self.t("shell.welcome.openLocalOrSql"), self.t("shell.welcome.openLocalOrSqlHint"), false, "open-file", cx);
+        let connect = start_action(StartAction {
+            id: "welcome-card-new-conn",
+            icon: IconName::Plug,
+            label: self.t("common.newConnection"),
+            detail: self.t("ui.welcome.connect"),
+            command: "conn-new-sidebar",
+        }, first_run, &p, cx);
+        let query = start_action(StartAction {
+            id: "welcome-card-query",
+            icon: IconName::SquareTerminal,
+            label: self.t("shell.command.newQuery"),
+            detail: self.t("ui.welcome.query"),
+            command: "new-query",
+        }, !first_run, &p, cx);
+        let file = start_action(StartAction {
+            id: "welcome-card-open-file",
+            icon: IconName::FolderOpen,
+            label: self.t("shell.welcome.openLocalOrSql"),
+            detail: self.t("ui.welcome.file"),
+            command: "open-file",
+        }, false, &p, cx);
         let (lead, second) = if first_run { (connect, query) } else { (query, connect) };
-        let actions = div().id("welcome-quick-cards").test_support().flex().flex_wrap().gap(px(Space::MD)).child(lead).child(second).child(file);
+        let actions = div().id("welcome-quick-cards").test_support().flex().flex_none()
+            .when(content_w < 610., |el| el.flex_col())
+            .gap(px(Space::LG)).child(lead).child(second).child(file);
+
+        // 首次使用直接进入所选引擎的空白表单。打开表单不建立连接。
+        let engine_choices = first_run.then(|| {
+            let mut choices = div().flex().flex_wrap().gap(px(Space::MD));
+            for engine in engines() {
+                let id = engine.as_str();
+                let label = kit::engine_label(id);
+                choices = choices.child(
+                    kit::interactive_states(div().id(SharedString::from(format!("welcome-engine-{id}"))), &p, false)
+                        .test_support().role(gpui_kit::Role::Button).aria_label(label)
+                        .flex_none().flex().items_center().gap(px(Space::SM))
+                        .py(px(Space::SM)).px(px(Space::MD))
+                        .rounded(px(Radius::CONTROL)).bg(p.zebra)
+                        .text_size(px(TypeScale::SM)).text_color(p.text)
+                        .hover(|s| s.bg(p.accent_soft).text_color(p.accent_text))
+                        .child(kit::engine_badge(id, kit::HitArea::INLINE)).child(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.model.open_connection_modal(Some(engine), this.model.shell.focus, None, "welcome-engine");
+                            this.settle(cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            div().flex().flex_col().gap(px(Space::LG))
+                .child(kit::title(self.t("ui.welcome.chooseEngine"), TypeScale::MD, &p)).child(choices)
+        });
 
         let retry_banner = self.model.connect_retry.clone().map(|retry| {
             let saved = self.model.connections.rows.iter().find(|row| row.saved.id == retry.connection_id).map(|row| row.saved.name.clone());
@@ -123,13 +208,16 @@ impl Workbench {
                         .test_support()
                         .relative()
                         .tooltip_text(SharedString::from(format!("{} · {}\n{detail}", row.saved.name, self.model.text(state_key))))
-                        .child(kit::engine_badge(row.saved.engine.as_str(), kit::HitArea::INLINE))
+                        .child(kit::engine_badge(row.saved.engine.as_str(), m.control_h))
                         .child(
-                            div().flex_1().min_w_0().truncate().text_size(px(TypeScale::MD))
-                                .text_color(p.text).child(SharedString::from(label)),
+                            div().flex_1().min_w_0().flex().flex_col().gap(px(Space::XXS))
+                                .child(div().truncate().text_size(px(TypeScale::MD)).font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text).child(SharedString::from(label)))
+                                .child(kit::muted(kit::engine_label(row.saved.engine.as_str()), &p)),
                         )
+                        .when(row.saved.read_only, |this| this.child(kit::icon(IconName::Lock, kit::IconSize::INLINE, p.warn)))
                         .children(self.env_pill(&row.saved.env, &p))
-                        .when(state != ConnectionUiState::Disconnected, |this| this.child(kit::status_dot(dot)))
+                        .child(kit::status_dot(dot))
                         // 右键与连接管理页同一份菜单（连接/断开、新建查询、编辑、复制、测试、移动分组、删除）。
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             this.menu_at = event.position;
@@ -165,10 +253,17 @@ impl Workbench {
                     for entry in recent_runs.iter() {
                         let id = entry.id.clone();
                         let menu_id = id.clone();
+                        let status = crate::app::views::history::RunStatus::from_wire(&entry.status);
+                        let (icon, tint, _) = status.style(&p);
+                        let summary = format!("{} · {} · {}", self.model.text(status.label_key()), entry.connection_name,
+                            crate::app::views::history::local_timestamp(&entry.started_at));
                         history_rows = history_rows.child(
                             list_row(SharedString::from(format!("welcome-run-{id}")), &p, m.row_pad_y)
                                 .test_support()
-                                .child(kit::icon(IconName::Clock, kit::IconSize::CONTROL, p.text_faint))
+                                .aria_label(SharedString::from(one_line(&entry.sql)))
+                                .aria_description(SharedString::from(summary.clone()))
+                                .tooltip_text(SharedString::from(format!("{summary}\n{}", self.model.text("history.page.loadOnlySql"))))
+                                .child(kit::icon(icon, kit::IconSize::CONTROL, tint))
                                 .child(
                                     div()
                                         .flex_1()
@@ -195,11 +290,7 @@ impl Workbench {
                                         cx.notify();
                                     }
                                 }))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.model.history.selected_run = Some(id.clone());
-                                    this.model.history.section = HistorySection::Runs;
-                                    this.perform("history-load", cx);
-                                })),
+                                .on_click(act(format!("sidebar-run:{id}"), cx)),
                         );
                     }
                     if !has_recent {
@@ -220,6 +311,8 @@ impl Workbench {
                         history_rows = history_rows.child(
                             list_row(SharedString::from(format!("welcome-saved-{id}")), &p, m.row_pad_y)
                                 .test_support()
+                                .aria_label(SharedString::from(title.clone()))
+                                .tooltip_text(self.t("history.page.loadOnlySql"))
                                 .child(kit::icon(IconName::Bookmark, kit::IconSize::CONTROL, p.accent_text))
                                 .child(div().flex_1().min_w_0().truncate().text_size(px(TypeScale::SM)).text_color(p.text).child(SharedString::from(title)))
                                 .child(
@@ -231,11 +324,7 @@ impl Workbench {
                                         .text_color(p.text_faint)
                                         .child(SharedString::from(saved.connection_name.clone())),
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.model.history.selected_saved = Some(id.clone());
-                                    this.model.history.section = HistorySection::Saved;
-                                    this.perform("history-load", cx);
-                                })),
+                                .on_click(act(format!("sidebar-saved:{id}"), cx)),
                         );
                     }
                     if !has_saved {
@@ -281,7 +370,7 @@ impl Workbench {
         // 首次打开时让主操作靠近视线中心。窄窗或已有最近工作时从上方排，给列表留足空间。
         let onboarding = first_run && !has_panels && !stack_panels;
         let inset = if onboarding {
-            (self.model.viewport_height as f32 * 0.22).clamp(Space::XXL * 2., 200.)
+            (self.model.viewport_height as f32 * 0.16).clamp(Space::XXL, 140.)
         } else if stack_panels {
             Space::XXL
         } else {
@@ -303,33 +392,32 @@ impl Workbench {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(if onboarding { 520. } else { WELCOME_W }))
+                    .max_w(px(WELCOME_W))
                     .flex()
                     .flex_col()
                     .gap(px(Space::XXL))
-                    .when(first_run, |body| {
-                        body.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::LG))
-                                .child(brand_mark(36., &p))
-                                .child(
-                                    div().flex_1().min_w_0().flex().flex_col().gap(px(Space::XS))
-                                        .child(kit::title("RillSQL", TypeScale::LG, &p))
-                                        .child(kit::muted(self.t("ui.welcome.newConnDesc"), &p)),
-                                ),
-                        )
-                    })
+                    .child(
+                        div().flex().items_center().gap(px(Space::LG))
+                            .when(first_run, |el| el.child(brand_mark(Space::XXL * 2.)))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(Space::XS))
+                                    .child(kit::title(self.t(if first_run { "shell.welcome.title" } else { "ui.welcome.workspace" }), TypeScale::XL, &p))
+                                    .when(first_run, |el| el.child(kit::muted(self.t("ui.welcome.newConnDesc"), &p))),
+                            )
+                            .child(kit::tool_button("welcome-palette", Some(IconName::Search),
+                                self.t("shell.palette.title"), act("command-palette", cx))
+                                .tooltip(crate::app::keymap::with_hint(&self.model.text("shell.palette.title"), "command-palette"))),
+                    )
                     .children(retry_banner)
                     .child(actions)
+                    .children(engine_choices)
                     .when(has_panels, |this| {
                         this.child(
                             div()
                                 .flex()
                                 .when(stack_panels, |row| row.flex_col())
                                 .when(!stack_panels, |row| row.flex_row().items_start())
-                                .gap(px(if stack_panels { Space::XXL } else { Space::XXL * 2. }))
+                                .gap(px(Space::XL))
                                 .children(connections_section)
                                 .children(history_section),
                         )

@@ -5,6 +5,7 @@
 //! （目标规格、过滤、排序、格式化），外壳负责排队读取与绘制；统计由 `catalog::read_object_stats` 读。
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::catalog::model::{Engine, ObjectKind};
 use crate::catalog::{stats_level, StatRow, StatsBody, StatsLevel};
@@ -175,7 +176,14 @@ impl OverviewColumn {
 
     /// 这些行里至少有一行有值；名称列总要显示。
     pub fn has_data(self, rows: &[StatRow]) -> bool {
-        self == Self::Name || rows.iter().any(|row| !matches!(self.text(row).as_str(), "" | MISSING))
+        self == Self::Name || rows.iter().any(|row| match self {
+            Self::Name => true,
+            Self::Tables => row.tables.is_some(),
+            Self::Rows => row.rows.is_some(),
+            Self::Size => row.size.is_some(),
+            Self::Comment => !matches!(row.comment.as_str(), "" | MISSING),
+            Self::Updated => !matches!(row.updated.as_str(), "" | MISSING),
+        })
     }
 
     /// 列宽权重（名称与注释吃剩余宽度）。
@@ -275,7 +283,7 @@ pub enum OverviewLoad {
 pub struct OverviewState {
     pub target: OverviewTarget,
     pub load: OverviewLoad,
-    pub rows: Vec<StatRow>,
+    pub rows: Arc<[StatRow]>,
     /// 统计读不到时的原因；rows 此时只有名称。
     pub missing: Option<String>,
     pub filter: String,
@@ -298,7 +306,7 @@ impl OverviewState {
         Self {
             target,
             load: OverviewLoad::Pending,
-            rows: Vec::new(),
+            rows: Arc::default(),
             missing: None,
             filter: String::new(),
             sort: OverviewColumn::Name,
@@ -329,15 +337,14 @@ impl OverviewState {
         }
         match result {
             Ok(body) => {
-                self.rows = body.rows;
+                self.rows = body.rows.into();
                 self.missing = body.missing;
                 self.load = OverviewLoad::Ready;
-                if self.selected.as_ref().is_some_and(|name| !self.rows.iter().any(|row| &row.name == name)) {
-                    self.selected = None;
-                }
+                self.reconcile_selection();
             }
             Err(error) => {
-                self.rows.clear();
+                self.rows = Arc::default();
+                self.reconcile_selection();
                 self.missing = None;
                 self.load = OverviewLoad::Failed(error);
             }
@@ -362,17 +369,35 @@ impl OverviewState {
         }
     }
 
-    /// 过滤（名称或注释包含关键字，不分大小写）并排序后的行。读不到统计的行排在最后。
-    pub fn visible(&self) -> Vec<&StatRow> {
+    fn matches(row: &StatRow, needle: &str) -> bool {
+        needle.is_empty() || row.name.to_lowercase().contains(needle) || row.comment.to_lowercase().contains(needle)
+    }
+
+    pub fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        self.reconcile_selection();
+    }
+
+    fn reconcile_selection(&mut self) {
+        if self.selected.is_none() {
+            self.marks.clear();
+            return;
+        }
         let needle = self.filter.trim().to_lowercase();
-        let mut rows: Vec<&StatRow> = self
-            .rows
-            .iter()
-            .filter(|row| needle.is_empty() || row.name.to_lowercase().contains(&needle) || row.comment.to_lowercase().contains(&needle))
-            .collect();
+        let visible: std::collections::HashSet<_> = self.rows.iter()
+            .filter(|row| Self::matches(row, &needle)).map(|row| row.name.as_str()).collect();
+        self.selected = self.marks.retain_visible(&visible, self.selected.take());
+    }
+
+    /// 虚拟列表仅排序下标，滚动重绘时共享原始行和注释。
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<usize> = self.rows.iter().enumerate()
+            .filter_map(|(i, row)| Self::matches(row, &needle).then_some(i)).collect();
         let column = self.sort;
         let descending = self.descending;
-        rows.sort_by(|left, right| {
+        rows.sort_by(|&a, &b| {
+            let (left, right) = (&self.rows[a], &self.rows[b]);
             let primary = match column {
                 OverviewColumn::Name => Some(natural(&left.name, &right.name)),
                 OverviewColumn::Comment => known(text_key(&left.comment), text_key(&right.comment)),
@@ -388,6 +413,10 @@ impl OverviewState {
             }
         });
         rows
+    }
+
+    pub fn visible(&self) -> Vec<&StatRow> {
+        self.visible_indices().into_iter().map(|ix| &self.rows[ix]).collect()
     }
 
     /// 过滤排序后可见行的名字，多选与复制按这个顺序。
@@ -454,13 +483,19 @@ impl OverviewState {
     }
 
     pub fn row(&self, name: &str) -> Option<&StatRow> {
-        self.rows.iter().find(|row| row.name == name)
+        let needle = self.filter.trim().to_lowercase();
+        self.rows.iter().find(|row| row.name == name && Self::matches(row, &needle))
     }
 
-    /// 已知大小的合计；一个都读不到时为 None。
-    pub fn total_size(&self) -> Option<u64> {
-        let sizes: Vec<u64> = self.rows.iter().filter_map(|row| row.size).collect();
-        (!sizes.is_empty()).then(|| sizes.iter().sum())
+    /// 仅汇总筛选结果。未知值不算零，超出可表示范围时省略合计。
+    pub fn sizes(&self, visible: &[usize]) -> (Option<u64>, u64) {
+        let mut total = Some(0_u64);
+        let mut peak = None;
+        for size in visible.iter().filter_map(|&i| self.rows[i].size) {
+            total = total.and_then(|sum| sum.checked_add(size));
+            peak = Some(peak.unwrap_or(0).max(size));
+        }
+        (peak.and(total), peak.unwrap_or(0))
     }
 
     /// 对象行是否能打开数据（表与视图）。

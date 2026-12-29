@@ -302,10 +302,7 @@ impl StructurePane {
                 let Some(row) = self.focused_row.filter(|row| visible.contains(row)) else {
                     return false;
                 };
-                let generated = self.session.kept_columns.get(row).is_some_and(|col| self.original_flags(col, false).1);
-                if !generated {
-                    self.toggle_column(row, "drop");
-                }
+                self.toggle_column(row, "drop");
                 true
             }
             _ => false,
@@ -315,10 +312,10 @@ impl StructurePane {
     /// 字段行的右键菜单项：复制名称、还原、新增字段、删除（或撤销删除）。
     pub(super) fn column_menu_entries(&self, index: usize, column: &ColumnDraft, change: ColumnChange, create: bool) -> Vec<MenuEntry> {
         let locale = self.session.locale;
-        let (orig_primary, orig_generated) = self.original_flags(column, create);
+        let (_, orig_generated) = self.original_flags(column, create);
         let dropped = change == ColumnChange::Dropped;
         let is_unsaved_new = column.original.is_none();
-        let drop_locked = orig_generated || (create && is_unsaved_new && self.session.kept_columns.len() <= 1);
+        let drop_block = self.drop_block(column, create);
         let drop_label = if dropped {
             "structure.field.undoDelete"
         } else if is_unsaved_new && !create {
@@ -362,16 +359,23 @@ impl StructurePane {
             id: format!("edit-drop-col-{index}"),
             label: i18n::text(locale, drop_label),
             action: RowAction::ToggleColumnDrop(index),
-            disabled: drop_locked,
-            reason: if orig_primary {
-                Some(i18n::text(locale, "structure.field.pkLocked"))
-            } else if orig_generated {
-                Some(i18n::text(locale, "structure.field.genLocked"))
-            } else {
-                None
-            },
+            disabled: drop_block.is_some(),
+            reason: drop_block.map(|key| i18n::text(locale, key)),
         });
         entries
+    }
+
+    /// 浏览、编辑、右键和 Delete 都遵守相同限制。已标记删除的字段总能撤销。
+    pub(super) fn drop_block(&self, column: &ColumnDraft, create: bool) -> Option<&'static str> {
+        if column.dropped {
+            return None;
+        }
+        match self.original_flags(column, create) {
+            (true, _) => Some("structure.field.pkLocked"),
+            (_, true) => Some("structure.field.genLocked"),
+            _ if create && self.session.kept_columns.len() <= 1 => Some("structure.field.keepOne"),
+            _ => None,
+        }
     }
 
     /// 快照里的原列是否为主键、生成列（新建表时都按 false）。
@@ -567,7 +571,7 @@ impl StructurePane {
         let default_text = column.default.label();
         let menu_entries = self.column_menu_entries(index, column, change, false);
         let menu_owner = entity.clone();
-        let (orig_primary, orig_generated) = self.original_flags(column, false);
+        let drop_block = self.drop_block(column, false);
         let is_unsaved_new = column.original.is_none();
         let drop_label = if dropped {
             t("structure.field.undoDelete")
@@ -596,11 +600,9 @@ impl StructurePane {
             },
         )
         .xsmall()
-        .disabled(orig_generated);
-        let drop_btn = if orig_primary {
-            drop_btn.tooltip(t("structure.field.pkLocked"))
-        } else if orig_generated {
-            drop_btn.tooltip(t("structure.field.genLocked"))
+        .disabled(drop_block.is_some());
+        let drop_btn = if let Some(reason) = drop_block {
+            drop_btn.tooltip(t(reason))
         } else {
             drop_btn
         };

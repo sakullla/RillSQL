@@ -1,8 +1,13 @@
 //! 历史和保存的查询只恢复草稿。这里没有任何执行 SQL 的入口。
 
+use gpui_kit::assets::IconName;
+
 use crate::application::AppServices;
 use crate::query::{HistoryEntry, RenameRequest, SaveRequest, SavedQuery};
 use crate::ui::read_table::{row_list_clipboard_text, row_list_copy_text, CopyKind, ReadColumn, ReadRows, RowMarks, RowPick};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistorySection {
@@ -149,18 +154,72 @@ impl Default for HistoryPage {
     }
 }
 
-/// 运行状态分组：历史里写入的是 running / ok / error 等原始值。
-pub fn status_matches(status: &str, filter: &str) -> bool {
-    match filter {
-        "" | "all" => true,
-        "ok" => matches!(status, "ok" | "success" | "done"),
-        "failed" => matches!(status, "error" | "failed" | "cancelled"),
-        other => status == other,
+/// 状态列、预览和筛选共用历史库的同一套映射。结果未知时不能假定写入失败。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStatus {
+    Succeeded,
+    Failed,
+    Running,
+    Cancelled,
+    Unknown,
+}
+
+impl RunStatus {
+    pub(crate) const ALL: [Self; 5] = [Self::Succeeded, Self::Failed, Self::Running, Self::Cancelled, Self::Unknown];
+
+    pub(crate) fn from_wire(status: &str) -> Self {
+        match status {
+            "ok" | "success" | "done" => Self::Succeeded,
+            "error" | "failed" => Self::Failed,
+            "running" => Self::Running,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn filter(self) -> &'static str {
+        match self {
+            Self::Succeeded => "ok",
+            Self::Failed => "failed",
+            Self::Running => "running",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn style(self, p: &crate::ui::kit::Palette) -> (IconName, gpui_kit::Hsla, gpui_kit::Hsla) {
+        match self {
+            RunStatus::Succeeded => (IconName::CircleCheck, p.ok, p.ok_soft),
+            RunStatus::Failed => (IconName::CircleX, p.danger, p.danger_soft),
+            RunStatus::Running => (IconName::Clock, p.accent_text, p.accent_soft),
+            RunStatus::Cancelled => (IconName::Ban, p.text_muted, p.badge),
+            RunStatus::Unknown => (IconName::CircleAlert, p.warn, p.warn_soft),
+        }
+    }
+
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::Succeeded => "history.status.ok",
+            Self::Failed => "history.status.failed",
+            Self::Running => "query.status.running",
+            Self::Cancelled => "query.status.cancelled",
+            Self::Unknown => "history.status.unknown",
+        }
     }
 }
 
+pub(crate) fn local_timestamp(raw: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|value| value.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| raw.replace('T', " ").chars().take(16).collect())
+}
+
+pub fn status_matches(status: &str, filter: &str) -> bool {
+    matches!(filter, "" | "all") || RunStatus::from_wire(status).filter() == filter
+}
+
 // SQL 可能跨行，连接、数据库和查询名可按任意顺序组合检索。
-fn history_matches(terms: &[String], fields: &[&str]) -> bool {
+pub(crate) fn history_matches(terms: &[String], fields: &[&str]) -> bool {
     if terms.is_empty() {
         return true;
     }
@@ -235,8 +294,44 @@ impl HistoryPage {
         self.current_marks().contains_visible(self.current_focus(), id)
     }
 
+    pub(crate) fn row_visible(&self, section: HistorySection, id: &str) -> bool {
+        self.section == section && match section {
+            HistorySection::Runs => self.iter_filtered_runs().any(|row| row.id == id),
+            HistorySection::Saved => self.iter_filtered_saved().any(|row| row.id == id),
+        }
+    }
+
     pub fn has_filters(&self) -> bool {
         !self.filter_text.trim().is_empty() || !self.filter_connection.is_empty() || !self.filter_status.is_empty()
+    }
+
+    /// 切换到没有这条连接的分区时，仍显示原分区中的连接名。
+    pub(crate) fn filtered_connection_name(&self) -> Option<&str> {
+        let id = self.filter_connection.as_str();
+        if id.is_empty() {
+            return None;
+        }
+        let from_runs = || self.runs.iter().find(|row| row.connection_id == id && !row.connection_name.is_empty()).map(|row| row.connection_name.as_str());
+        let from_saved = || self.saved.iter().find(|row| row.connection_id == id && !row.connection_name.is_empty()).map(|row| row.connection_name.as_str());
+        let name = match self.section {
+            HistorySection::Runs => from_runs().or_else(from_saved),
+            HistorySection::Saved => from_saved().or_else(from_runs),
+        };
+        Some(name.unwrap_or(id))
+    }
+
+    /// 按记录中的连接 ID 去重，使用最近的名称。已删除连接仍然可以筛选。
+    pub(crate) fn connection_choices(&self) -> Vec<(&str, &str)> {
+        fn distinct<'a>(rows: impl Iterator<Item = HistorySource<'a>>) -> Vec<(&'a str, &'a str)> {
+            let mut seen = std::collections::HashSet::new();
+            rows.filter(|source| !source.connection_id.is_empty() && seen.insert(source.connection_id))
+                .map(|source| (source.connection_id, source.connection_name))
+                .collect()
+        }
+        match self.section {
+            HistorySection::Runs => distinct(self.runs.iter().map(HistorySource::from)),
+            HistorySection::Saved => distinct(self.saved.iter().map(HistorySource::from)),
+        }
     }
 
     pub fn runs_phase(&self) -> ListPhase {
@@ -316,9 +411,25 @@ impl HistoryPage {
     /// 点选当前分区的一行：普通单击、Shift 扩展或 ⌘ 切换。预览跟着当前行。
     pub fn pick(&mut self, id: &str, how: RowPick) {
         let visible = self.visible_ids();
+        if !visible.iter().any(|row| row == id) {
+            return;
+        }
         let (focus, marks) = self.focus_and_marks();
         let next = marks.pick(&visible, focus.as_deref(), id, how);
         self.select(next);
+    }
+
+    /// 行内命令只操作当前这一项，不要让刚关闭的预览重新挤占列表。
+    pub(crate) fn focus_for_action(&mut self, section: HistorySection, id: &str) -> bool {
+        if !self.row_visible(section, id) {
+            return false;
+        }
+        self.focus_and_marks().1.clear();
+        match section {
+            HistorySection::Runs => self.selected_run = Some(id.to_owned()),
+            HistorySection::Saved => self.selected_saved = Some(id.to_owned()),
+        }
+        true
     }
 
     /// Shift+上下：从当前行扩展一行。
@@ -452,7 +563,7 @@ impl HistoryPage {
             return None;
         }
         let entry = self.selected_run_entry()?;
-        if matches!(entry.status.as_str(), "error" | "failed" | "unknown" | "cancelled") {
+        if matches!(RunStatus::from_wire(&entry.status), RunStatus::Failed | RunStatus::Unknown | RunStatus::Cancelled) {
             Some(entry.summary.as_str())
         } else {
             None
@@ -495,21 +606,46 @@ impl HistoryPage {
             self.selected_run_entry().map(|entry| entry.connection_id.clone())
         };
         if let Some(id) = selected {
-            self.filter_connection = id;
+            self.set_connection_filter(id);
         }
     }
 
+    pub(crate) fn set_connection_filter(&mut self, value: String) {
+        self.filter_connection = value;
+        self.filters_changed();
+    }
+
+    pub(crate) fn set_filter_text(&mut self, value: String) {
+        self.filter_text = value;
+        self.filters_changed();
+    }
+
     pub fn set_status_filter(&mut self, value: &str) {
-        self.filter_status = match value {
-            "ok" | "failed" => value.to_owned(),
-            _ => String::new(),
-        };
+        self.filter_status = if RunStatus::ALL.iter().any(|status| status.filter() == value) { value.to_owned() } else { String::new() };
+        self.filters_changed();
     }
 
     pub fn reset_filters(&mut self) {
         self.filter_text.clear();
         self.filter_connection.clear();
         self.filter_status.clear();
+        self.filters_changed();
+    }
+
+    /// 换条件后不复活上一次的多选；已打开的删除确认和重命名仍各自持有原目标。
+    fn filters_changed(&mut self) {
+        self.run_marks.clear();
+        self.saved_marks.clear();
+        self.reconcile_selection();
+    }
+
+    pub(crate) fn reconcile_selection(&mut self) {
+        fn visible_focus<'a>(mut ids: impl Iterator<Item = &'a str>, focus: Option<&str>) -> Option<String> {
+            let first = ids.next()?;
+            Some(focus.filter(|id| *id == first || ids.any(|row| row == *id)).unwrap_or(first).to_owned())
+        }
+        self.selected_run = visible_focus(self.iter_filtered_runs().map(|row| row.id.as_str()), self.selected_run.as_deref());
+        self.selected_saved = visible_focus(self.iter_filtered_saved().map(|row| row.id.as_str()), self.selected_saved.as_deref());
     }
 
     pub fn begin_rename(&mut self) -> bool {
@@ -559,21 +695,7 @@ impl HistoryPage {
         self.loading = false;
         self.runs = runs;
         self.saved = saved;
-        // 选区回退必须落在当前筛选后仍可见的第一条，不能预览到列表里不存在的记录。
-        let first_run = self.iter_filtered_runs().next().map(|entry| entry.id.clone());
-        let first_saved = self.iter_filtered_saved().next().map(|item| item.id.clone());
-        if self.selected_run.as_ref().is_some_and(|id| !self.runs.iter().any(|entry| &entry.id == id)) {
-            self.selected_run = first_run.clone();
-        }
-        if self.selected_saved.as_ref().is_some_and(|id| !self.saved.iter().any(|item| &item.id == id)) {
-            self.selected_saved = first_saved.clone();
-        }
-        if self.selected_run.is_none() {
-            self.selected_run = first_run;
-        }
-        if self.selected_saved.is_none() {
-            self.selected_saved = first_saved;
-        }
+        self.reconcile_selection();
         if self.rename_target.as_ref().is_some_and(|id| !self.saved.iter().any(|item| &item.id == id)) {
             self.cancel_rename();
         }

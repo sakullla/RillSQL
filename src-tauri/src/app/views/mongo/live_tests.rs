@@ -31,10 +31,10 @@ fn rendered_controls_keep_invalid_json_and_unconfirmed_delete(cx: &mut TestAppCo
         assert_eq!(window.find("mongo-prev").label(), Some("上一页"));
         assert_eq!(window.find("mongo-next").label(), Some("下一页"));
         assert_eq!(window.find("mongo-insert").label(), Some("新增文档"));
-        assert_eq!(window.find("mongo-view:0").label(), Some("查看 0"));
-        assert_eq!(window.find("mongo-copy:0").label(), Some("复制 JSON 0"));
-        assert_eq!(window.find("mongo-edit:0").label(), Some("编辑 0"));
-        assert_eq!(window.find("mongo-delete:0").label(), Some("删除 0"));
+        assert_eq!(window.find("mongo-view:0").label(), Some("查看 1"));
+        assert_eq!(window.find("mongo-copy:0").label(), Some("复制 JSON 1"));
+        assert_eq!(window.find("mongo-edit:0").label(), Some("编辑 1"));
+        assert_eq!(window.find("mongo-delete:0").label(), Some("删除 1"));
         assert!(window.find("mongo-status").label().unwrap_or("").contains("姓名"), "动态字段没有画出来");
         window.click("mongo-view:0", cx);
         window.click("mongo-copy:0", cx);

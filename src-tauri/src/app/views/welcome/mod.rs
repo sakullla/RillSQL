@@ -17,17 +17,13 @@ pub enum WelcomeWorkTab {
 #[derive(Clone, Debug, Default)]
 pub struct WelcomePage {
     pub has_connections: bool,
-    pub work_tab: WelcomeWorkTab,
+    pub work_tab: Option<WelcomeWorkTab>,
 }
 
 impl WelcomePage {
-    /// 实际显示的“继续工作”分页：若当前分页为空而另一分页有数据，自动回落到有内容的一侧。
+    /// 首次展示时优先显示有数据的一页，用户主动选择时保留空状态和相应提示。
     pub fn effective_work_tab(&self, has_recent: bool, has_saved: bool) -> WelcomeWorkTab {
-        match self.work_tab {
-            WelcomeWorkTab::Recent if !has_recent && has_saved => WelcomeWorkTab::Saved,
-            WelcomeWorkTab::Saved if !has_saved && has_recent => WelcomeWorkTab::Recent,
-            other => other,
-        }
+        self.work_tab.unwrap_or(if !has_recent && has_saved { WelcomeWorkTab::Saved } else { WelcomeWorkTab::Recent })
     }
 
     pub fn recent<'a>(&self, runs: &'a [HistoryEntry]) -> &'a [HistoryEntry] {

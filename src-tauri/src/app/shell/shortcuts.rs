@@ -16,7 +16,7 @@ use super::conn_modal::ConnectIntent;
 use super::explorer::{ExplorerItem, ExplorerRow};
 use super::layout::{clamp_sidebar, SIDEBAR_DEFAULT, SIDEBAR_OVERLAY_MAX};
 use super::menus::{MenuPlace, MenuTarget, NavKey, OpenMenu};
-use super::model::{WorkItemKind, WorkbenchModel, WorkTool};
+use super::model::{DraftField, WorkItemKind, WorkbenchModel, WorkTool};
 
 /// 最近对象最多记这么多条；固定的对象不在“最近”里重复显示，多记几条才补得满显示名额。
 pub const RECENT_KEEP: usize = 20;
@@ -52,6 +52,14 @@ impl SidebarSection {
 
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|section| section.as_str() == text)
+    }
+
+    pub(super) fn search_field(self) -> DraftField {
+        match self {
+            Self::Objects => DraftField::ObjectSearch,
+            Self::Queries => DraftField::SavedQuickFilter,
+            Self::History => DraftField::RunQuickFilter,
+        }
     }
 
     pub fn label_key(self) -> &'static str {
@@ -116,6 +124,9 @@ pub struct SidebarShortcuts {
     pub recent: Vec<ObjectTarget>,
     /// “查询 / 历史”列表里键盘停着的那一行。
     pub list_cursor: Option<String>,
+    /// 只在侧栏临时保留，独立于完整历史页和对象搜索。
+    pub(super) saved_filter: String,
+    pub(super) run_filter: String,
     failures: BTreeMap<String, ShortcutFailure>,
     queue: VecDeque<ShortcutCheck>,
     in_flight: BTreeMap<String, ShortcutCheck>,
@@ -578,38 +589,51 @@ impl WorkbenchModel {
                 }
             }
         }
-        items.push(ExplorerItem::Section { key: "ui.sidebar.connections" });
+        if !items.is_empty() {
+            items.push(ExplorerItem::Section { key: "ui.sidebar.connections" });
+        }
         items.extend(self.explorer_rows());
         items
     }
 
-    /// “查询 / 历史”里显示的条目 id，键盘与渲染共用同一份顺序。
-    pub fn quick_list_ids(&self) -> Vec<&str> {
-        match self.shortcuts.section {
-            SidebarSection::Objects => Vec::new(),
-            SidebarSection::Queries => self.history.saved.iter().take(QUICK_LIST_SHOWN).map(|item| item.id.as_str()).collect(),
-            SidebarSection::History => self.history.runs.iter().take(QUICK_LIST_SHOWN).map(|entry| entry.id.as_str()).collect(),
+    /// 先匹配再截取显示数量，键盘与鼠标共用相同的行号和条目身份。
+    pub(super) fn quick_list_rows(&self) -> Vec<(usize, &str)> {
+        use crate::app::views::history::history_matches;
+        let filter = match self.shortcuts.section {
+            SidebarSection::Objects => return Vec::new(),
+            SidebarSection::Queries => &self.shortcuts.saved_filter,
+            SidebarSection::History => &self.shortcuts.run_filter,
+        };
+        let terms = filter.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+        if self.shortcuts.section == SidebarSection::Queries {
+            self.history.saved.iter().enumerate()
+                .filter(|(_, item)| history_matches(&terms, &[&item.name, &item.sql, &item.connection_name, &item.database_name]))
+                .take(QUICK_LIST_SHOWN).map(|(i, item)| (i, item.id.as_str())).collect()
+        } else {
+            self.history.runs.iter().enumerate()
+                .filter(|(_, item)| history_matches(&terms, &[&item.sql, &item.connection_name, &item.database_name]))
+                .take(QUICK_LIST_SHOWN).map(|(i, item)| (i, item.id.as_str())).collect()
         }
     }
 
     /// “查询 / 历史”列表的键盘：上下、Home/End 移动，回车载入编辑器（不执行）。
     pub fn quick_list_key(&mut self, key: NavKey) -> Option<String> {
-        let ids: Vec<String> = self.quick_list_ids().into_iter().map(str::to_owned).collect();
+        let ids = self.quick_list_rows();
         let last = ids.len().checked_sub(1)?;
-        let current = self.shortcuts.list_cursor.as_ref().and_then(|cursor| ids.iter().position(|id| id == cursor));
+        let current = self.shortcuts.list_cursor.as_ref().and_then(|cursor| ids.iter().position(|(_, id)| *id == cursor));
         let next = match key {
             NavKey::ArrowDown => current.map_or(0, |index| (index + 1).min(last)),
             NavKey::ArrowUp => current.map_or(last, |index| index.saturating_sub(1)),
             NavKey::Home => 0,
             NavKey::End => last,
             NavKey::Enter => {
-                let id = &ids[current?];
+                let id = ids[current?].1;
                 let prefix = if self.shortcuts.section == SidebarSection::Queries { "sidebar-saved" } else { "sidebar-run" };
                 return Some(format!("{prefix}:{id}"));
             }
             _ => return None,
         };
-        self.shortcuts.list_cursor = Some(ids[next].clone());
+        self.shortcuts.list_cursor = Some(ids[next].1.to_owned());
         None
     }
 

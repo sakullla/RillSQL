@@ -15,7 +15,7 @@ use crate::error_info::{ErrorAt, ErrorCategory, ErrorInfo, FailureSource, Recove
 use crate::i18n::{self, Locale};
 use crate::query::commands::{BatchState, StatementState};
 use crate::query::desk::{CancelSummary, LogEntry, StatementView, Target};
-use crate::ui::kit::{self, Metrics, Palette, Radius, ScrollAreaExt as _, Space, TypeScale};
+use crate::ui::kit::{self, Metrics, Palette, Radius, Space, TypeScale};
 
 use super::QueryPane;
 
@@ -413,16 +413,11 @@ fn recovery_hint(info: &ErrorInfo) -> Option<&'static str> {
     })
 }
 
-/// 保留换行和原始复制文本。超长标识符独立横向滚动，不把右侧操作挤出视口。
+/// 让 GPUI 按可用宽度折行，长标识符不必横向滚动，选择和复制仍使用原始文本。
 fn diagnostic_text(id: &str, text: String) -> AnyElement {
-    let long_token = text.split_whitespace().any(|token| token.chars().nth(32).is_some());
-    let content = kit::selectable_text(SharedString::from(format!("{id}-text")), SharedString::from(text));
-    if long_token {
-        div().id(SharedString::from(format!("{id}-scroll"))).min_w_0().flex_1().scroll_area_x()
-            .child(div().whitespace_nowrap().pb(px(Space::SM)).child(content)).into_any_element()
-    } else {
-        div().min_w_0().flex_1().child(content).into_any_element()
-    }
+    div().min_w_0().flex_1().whitespace_normal()
+        .child(kit::selectable_text(SharedString::from(format!("{id}-text")), SharedString::from(text)))
+        .into_any_element()
 }
 
 /// 统一的诊断块：类别摘要 + 结构化元信息 + 原始消息（只此一次）+ 动作。

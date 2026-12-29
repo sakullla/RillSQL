@@ -3,6 +3,7 @@
 
 mod batch;
 mod diagnostic;
+mod editor_hints;
 mod log;
 pub(crate) mod move_tab;
 mod plan_canvas;
@@ -779,7 +780,7 @@ impl QueryPane {
                     });
                     return;
                 }
-                if pane.read(cx).narrow && pane.read(cx).side_open() && pane.read(cx).target_picker.anchor.is_none() {
+                if pane.read(cx).side_overlay() && pane.read(cx).side_open() && pane.read(cx).target_picker.anchor.is_none() {
                     cx.stop_propagation();
                     pane.update(cx, |pane, cx| pane.command("close-side", cx));
                 }
@@ -1059,6 +1060,13 @@ impl QueryPane {
     /// 活动查询标签的右侧面板此刻是否打开（未动过时按最近一次绘制的宽窄取默认值）。
     pub fn side_open(&self) -> bool {
         self.side_state().is_open(self.narrow)
+    }
+
+    /// 左右分栏时面板只占编辑器的一侧。宽窗口里的小编辑器同样需要浮层。
+    fn side_overlay(&self) -> bool {
+        self.narrow || (self.result_layout() == ResultLayout::Normal
+            && self.effective_split_axis() == SplitAxis::Horizontal
+            && self.viewport_width * self.split_ratio() < self.side_width + side::EDITOR_MIN + kit::RESIZE_HANDLE_W)
     }
 
     fn update_side(&mut self, change: impl FnOnce(&mut SideState, bool)) {
@@ -1740,10 +1748,13 @@ impl QueryPane {
             return;
         }
         if let Some(index) = id.strip_prefix("statement:") {
-            if let Ok(index) = index.parse::<usize>() {
-                self.desk.set_statement(index);
+            if let Some(index) = index.parse::<usize>().ok().filter(|&index| index < self.desk.results().len()) {
+                // 重选同一页或从消息页返回时保留现有表格的选区与暂存。
+                if self.desk.statement() != index {
+                    self.desk.set_statement(index);
+                }
                 self.desk.set_result_view(ResultView::Current);
-                self.rebind_grid(cx);
+                self.sync_grid(cx);
             }
             cx.notify();
             return;
@@ -2523,6 +2534,11 @@ impl QueryPane {
 
     /// 结果来自执行快照，但当前草稿已经与执行时不同：明确提示，不把旧结果当新草稿的结果。
     fn results_draft_changed(&self, cx: &App) -> bool {
+        // 固定页签可能来自更早的执行；只比较其自身有明确来源的语句，不借用最新批次的草稿。
+        if let Some(pin_id) = self.shown_pinned_id() {
+            return self.desk.pinned().iter().find(|pin| pin.id == pin_id)
+                .is_some_and(|pin| pin.draft_sql.is_some() && !pin.range_matches_draft(&self.active_draft_text(cx)));
+        }
         let Some(id) = self.desk.active_id() else {
             return false;
         };
@@ -4693,7 +4709,16 @@ impl QueryPane {
             .child(format_btn)
             // 计划入口是一个带菜单的按钮：预估（Mod+Shift+E 仍是预估）与实际执行分析。
             .child(self.render_explain_menu(compact, explain_tip, entity))
-            .child(self.render_more_menu(entity))
+            .when(!compact, |this| {
+                let open = self.side_open();
+                let label = t(if open { "query.side.hide" } else { "query.side.show" });
+                this.child(
+                    kit::icon_button("query-side-toggle", IconName::PanelRight, label.clone(), pane_act("toggle-side", entity))
+                        .selected(open)
+                        .tooltip(format!("{} · {label}", t("query.side.inspector"))),
+                )
+            })
+            .child(self.render_more_menu(compact, entity))
             .into_any_element()
     }
 
@@ -4731,6 +4756,7 @@ impl QueryPane {
                 .tooltip_text(SharedString::from(full))
                 .flex_initial()
                 .min_w_0()
+                .max_w(relative(1.))
                 .h(px(STATUS_NOTICE_H))
                 .px(px(Space::SM))
                 .flex()
@@ -4753,7 +4779,7 @@ impl QueryPane {
             items.push(notice(
                 "query-context-source",
                 IconName::Database,
-                source_text.clone(),
+                i18n::fill(&i18n::text(locale, "query.context.source"), &[("target", &source_text)]),
                 i18n::fill(
                     &i18n::text(locale, "query.context.sourceChanged"),
                     &[("current", &diagnostic::target_text(target.as_ref())), ("source", &source_text)],
@@ -4762,7 +4788,7 @@ impl QueryPane {
         }
         if self.results_draft_changed(cx) {
             let text = i18n::text(locale, "query.context.draftChanged");
-            items.push(notice("query-context-draft-changed", IconName::Pencil, text.clone(), text));
+            items.push(notice("query-context-draft-changed", IconName::Pencil, i18n::text(locale, "query.context.draftChangedShort"), text));
         }
         items
     }
@@ -4804,7 +4830,7 @@ impl QueryPane {
     }
 
     #[inline(never)]
-    fn render_more_menu(&self, entity: &Entity<QueryPane>) -> AnyElement {
+    fn render_more_menu(&self, compact: bool, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         let more_entity = entity.clone();
@@ -4831,8 +4857,10 @@ impl QueryPane {
                         entity.update(cx, |pane, cx| pane.command(id, cx));
                     })
                 };
-                menu.item(item("toggle-side", IconName::PanelRight, if side_open { "query.side.hide" } else { "query.side.show" }, None))
-                    .separator()
+                menu.when(compact, |menu| {
+                    menu.item(item("toggle-side", IconName::PanelRight, if side_open { "query.side.hide" } else { "query.side.show" }, None))
+                        .separator()
+                })
                     .item(item(
                         "autocomplete",
                         IconName::Sparkles,
@@ -4893,6 +4921,7 @@ impl QueryPane {
         let divider = div()
             .group(divider_group.clone())
             .id("query-split-divider")
+            .relative()
             .test_support()
             .role(gpui_kit::Role::Button)
             .aria_label(reset_tip.clone())
@@ -4925,6 +4954,15 @@ impl QueryPane {
                             .group_hover(divider_group, move |style| style.h(px(SPLIT_LINE_ACTIVE_PX)).bg(accent)),
                     )
             })
+            .child(
+                div()
+                    .absolute()
+                    .when(horizontal, |this| this.w(px(SPLIT_LINE_ACTIVE_PX)).h(px(Space::XXL)))
+                    .when(!horizontal, |this| this.h(px(SPLIT_LINE_ACTIVE_PX)).w(px(Space::XXL)))
+                    .rounded(px(Radius::TAG))
+                    .bg(if dragging { p.accent } else { p.line })
+                    .group_hover("query-split-divider", move |style| style.bg(accent)),
+            )
             .on_drag(kit::ResizeDrag { key: SharedString::from("query-split-resize") }, |_, _, _, cx| cx.new(|_| SplitGhost))
             .on_click(move |event, _, cx| {
                 if event.click_count() >= 2 {
@@ -5012,7 +5050,7 @@ impl QueryPane {
                     return;
                 }
                 let width = f32::from(event.bounds.right() - event.event.position.x);
-                let max_w = (f32::from(event.bounds.size.width) - 220.).clamp(side::PANEL_MIN, side::PANEL_MAX);
+                let max_w = (f32::from(event.bounds.size.width) - side::EDITOR_MIN - kit::RESIZE_HANDLE_W).clamp(side::PANEL_MIN, side::PANEL_MAX);
                 this.side_width = width.clamp(side::PANEL_MIN, max_w);
                 this.side_dragging = true;
                 cx.notify();
@@ -5031,7 +5069,18 @@ impl QueryPane {
                 let cursor = state.selected_range(cx).end.min(text.len());
                 cursor_text = Some((text, cursor));
             }
-            editor_row = editor_row.child(div().id("query-editor").test_support().flex_1().min_w_0().h_full().child(editor));
+            let show_hints = !side_open && self.result_layout() == ResultLayout::Hidden && editor.read(cx).is_empty(cx);
+            editor_row = editor_row.child(
+                div()
+                    .id("query-editor")
+                    .test_support()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(editor)
+                    .when(show_hints, |this| this.child(editor_hints::render(locale, p))),
+            );
         } else {
             editor_row = editor_row.child(
                 div()
@@ -5044,7 +5093,7 @@ impl QueryPane {
             );
         }
         if side_open && self.desk.active_id().is_some() {
-            if !self.narrow {
+            if !self.side_overlay() {
                 let reset = entity.clone();
                 editor_row = editor_row.child(kit::resize_handle("query-side-resize", t("query.side.toggle"), self.side_dragging, p, move |_, _, cx| {
                     reset.update(cx, |pane, cx| {
@@ -5085,7 +5134,7 @@ impl QueryPane {
             body,
             locale: self.locale,
             metrics,
-            overlay: self.narrow,
+            overlay: self.side_overlay(),
             width: self.side_width,
             active_statement,
             mono: mono.clone(),
@@ -5141,12 +5190,20 @@ impl QueryPane {
     fn render_results_head(&mut self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> AnyElement {
         let room = self.head_room();
         // 看的是表格时，筛选与导出就在这一行的右侧，不单独占一行；其余表格工具在“更多”里。
-        let tools = if self.grid_on_screen() { self.grid.read(cx).render_head_tools(room, p, &self.grid) } else { Vec::new() };
-        let notices = self.render_result_notices(p, cx);
+        let mut tools = if self.grid_on_screen() { self.grid.read(cx).render_head_tools(room, p, &self.grid) } else { Vec::new() };
+        let stacked = self.stack_result_status();
+        let compact = self.compact_result_tabs();
         let tabs = self.render_result_tabs(p, metrics, entity);
-        let log_tab = self.render_log_tab(p, entity);
-        let view_actions = self.render_view_actions(entity, cx);
-        div()
+        let log_tab = self.render_log_tab(compact, p, entity);
+        let mut feedback = self.render_result_feedback(p, metrics, entity, cx);
+        let mut status = self.render_head_status(running, p, metrics, entity);
+        if stacked {
+            feedback.append(&mut status);
+        }
+        if compact {
+            feedback.append(&mut tools);
+        }
+        let row = div()
             .id("query-results-head")
             .test_support()
             .relative()
@@ -5156,20 +5213,48 @@ impl QueryPane {
             .flex()
             .items_center()
             .gap(px(Space::XXS))
-            // 右端的耗时、行数和运行态不贴着窗口边缘。
             .pr(px(Space::SM))
             .bg(p.surface)
             .border_b_1()
             .border_color(p.line_soft)
-            // 页签条按内容取宽、空间不够时再收缩并横向滚动：消息页签紧跟在结果页签之后，
-            // 不会被一段弹性留白推到页签头中间。
+            // 仅页签条收缩并横向滚动。切换入口和消息始终可见。
             .child(div().flex_initial().min_w_0().h_full().child(tabs))
+            .children(self.render_result_switch(entity))
             .child(log_tab)
             .child(div().flex_1())
-            .children(notices)
-            .children(self.render_head_status(running, p, metrics, entity))
+            .children(status)
+            .when(!tools.is_empty(), |this| this.child(kit::vline(p)))
             .children(tools)
-            .children(view_actions)
+            .children(self.render_view_actions(entity, cx));
+        if feedback.is_empty() {
+            return row.into_any_element();
+        }
+        // 目标变化、事务等提示不能被结果页签挤走。窄屏的行数与加载入口也放在这里。
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(
+                div()
+                    .id("query-results-feedback")
+                    .test_support()
+                    .max_h(px(metrics.tabs_h * 2.))
+                    .scroll_area_y()
+                    .bg(p.zebra)
+                    .border_b_1()
+                    .border_color(p.line_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .px(px(Space::SM))
+                            .py(px(Space::XS))
+                            .gap(px(Space::XS))
+                            .children(feedback),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -5182,6 +5267,7 @@ impl QueryPane {
         let result_view = self.desk.result_view();
         let titles = self.desk.result_titles();
         let single = self.desk.results().len() <= 1;
+        let compact = self.stack_result_status();
         let mut items: Vec<AnyElement> = Vec::new();
         let mut active: Option<usize> = None;
         for pin in self.desk.pinned() {
@@ -5202,7 +5288,7 @@ impl QueryPane {
             let icon = self.desk.results().first().map(result_tab_icon).unwrap_or(IconName::Table);
             let entity = entity.clone();
             items.push(
-                tabs::tab(TabSpec::new("query-results-tab", icon, label).active(selected).plain(icon == IconName::Table), p)
+                tabs::tab(TabSpec::new("query-results-tab", icon, label).active(selected).plain(compact && icon == IconName::Table), p)
                     .on_click(move |_, _, cx| entity.update(cx, |pane, cx| pane.command("query-view:current", cx)))
                     .into_any_element(),
             );
@@ -5213,14 +5299,7 @@ impl QueryPane {
                 if selected {
                     active = Some(items.len());
                 }
-                let state = result.state();
-                let skipped = state == StatementState::Skipped;
-                let semantic = titles
-                    .get(index)
-                    .and_then(|title| title.clone())
-                    .unwrap_or_else(|| format!("{} {}", i18n::text(locale, "query.results.statement"), index + 1));
-                // 跳过的语句没有结果可看：状态写进标题，不只靠颜色表达。
-                let label = if skipped { format!("{semantic} {}", i18n::text(locale, "query.log.skipped")) } else { semantic };
+                let label = statement_title(locale, result, index, titles.get(index).cloned().flatten());
                 let dot = match statement_progress(result, running) {
                     Progress::Running => Some(p.accent),
                     Progress::Queued => Some(p.text_faint),
@@ -5229,8 +5308,9 @@ impl QueryPane {
                 };
                 let entity = entity.clone();
                 let click = format!("statement:{index}");
+                let icon = result_tab_icon(result);
                 items.push(
-                    tabs::tab(TabSpec::new(format!("query-act-statement-{index}"), result_tab_icon(result), label).active(selected).plain(result_tab_icon(result) == IconName::Table), p)
+                    tabs::tab(TabSpec::new(format!("query-act-statement-{index}"), icon, label).active(selected).plain(compact && icon == IconName::Table), p)
                         .children(dot.map(kit::status_dot))
                         .on_click(move |_, _, cx| {
                             let id = click.clone();
@@ -5267,7 +5347,7 @@ impl QueryPane {
 
     /// 消息页签：在页签条之外、紧随其后，页签再多也不会被挤出视口。
     #[inline(never)]
-    fn render_log_tab(&self, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
+    fn render_log_tab(&self, compact: bool, p: &Palette, entity: &Entity<QueryPane>) -> AnyElement {
         let locale = self.locale;
         let log = self.desk.log();
         let log_failed = log.iter().any(|entry| entry.failed());
@@ -5277,54 +5357,38 @@ impl QueryPane {
             format!("{} {}", i18n::text(locale, "query.log.tab"), log.len())
         };
         let log_entity = entity.clone();
-        let log_tab = tabs::tab(
-            // 有失败记录时带上和出错结果页签同一个图标，不只靠标题文本。
-            TabSpec::new("query-log-tab", if log_failed { IconName::CircleAlert } else { IconName::ClipboardList }, log_label.clone())
-                .plain(!log_failed)
-                .active(self.desk.result_view() == ResultView::Messages),
-            p,
-        );
-        log_tab
+        let icon = if log_failed { IconName::CircleAlert } else { IconName::ClipboardList };
+        let selected = self.desk.result_view() == ResultView::Messages;
+        let label = SharedString::from(log_label);
+        if compact {
+            return kit::interactive(div().id("query-log-tab"), p, false)
+                .test_support()
+                .role(gpui_kit::Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(selected)
+                .tooltip_text(label)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(kit::HitArea::INLINE))
+                .rounded(px(Radius::CONTROL))
+                .when(selected, |this| this.bg(p.accent_soft))
+                .child(kit::icon(icon, kit::IconSize::INLINE, if log_failed { p.danger } else if selected { p.accent_text } else { p.text_muted }))
+                .on_click(move |_, _, cx| log_entity.update(cx, |pane, cx| pane.command("query-view:messages", cx)))
+                .into_any_element();
+        }
+        tabs::tab(TabSpec::new("query-log-tab", icon, label).active(selected).plain(self.stack_result_status() && !log_failed), p)
             .on_click(move |_, _, cx| log_entity.update(cx, |pane, cx| pane.command("query-view:messages", cx)))
             .into_any_element()
     }
 
-    /// 页签头右侧：耗时/运行态、说明、行数摘要、加载更多。
+    /// 仅在有内容时显示额外一行，给结果来源、事务结局和失败操作留出独立空间。
     #[inline(never)]
-    fn render_head_status(&self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> Vec<AnyElement> {
+    fn render_result_feedback(&self, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>, cx: &App) -> Vec<AnyElement> {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
-        let mut items: Vec<AnyElement> = Vec::new();
-        let active_result = self.desk.shown_result();
-        // 还没执行完的语句没有行数可报：“0 行”会被读成“查询结果为空”。
-        let summary = active_result
-            .filter(|result| !((statement_failed(result) || result.state().is_unknown()) && result.columns.is_empty()) && !statement_pending(result))
-            .map(|result| {
-            if let Some(affected) = result.affected.filter(|_| result.columns.is_empty()) {
-                i18n::fill(&i18n::text(locale, "query.log.affected"), &[("count", &crate::app::views::grid::group_digits(affected as i64))])
-            } else {
-                format!("{} {}", crate::app::views::grid::group_digits(result.rows.len() as i64), i18n::text(locale, "ui.grid.rows"))
-            }
-        });
-        // 耗时：执行中显示运行态，取消后显示已取消，完成后显示当前语句自己的耗时。
-        let timing = self.result_timing();
-        if running && self.desk.batch_state() != BatchState::AwaitingDecision {
-            items.push(
-                div()
-                    .id("query-elapsed-running")
-                    .flex()
-                    .items_center()
-                    .gap(px(Space::SM))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(p.text_muted)
-                    .children(self.frame_spinner(0))
-                    .child(SharedString::from(self.running_text()))
-                    .into_any_element(),
-            );
-        }
-        if timing == ResultTiming::Cancelled {
-            items.push(div().id("query-elapsed-cancelled").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.warn).child(t("query.status.cancelled")).into_any_element());
-        }
+        let mut items = self.render_result_notices(p, cx);
         if let Some(summary) = self.desk.cancel_summary() {
             let label = diagnostic::cancel_summary_label(locale, &summary);
             let tooltip = if summary.message.trim().is_empty() { label.clone() } else { summary.message.clone() };
@@ -5443,9 +5507,43 @@ impl QueryPane {
                 );
             }
         }
-        items.extend(self.render_note(p, entity));
-        // 行数与耗时是一句话：“9 行 · 42 ms”。
-        let counted = summary.is_some();
+        let note = self.render_note(p, entity);
+        if !note.is_empty() {
+            items.extend(note);
+            items.push(kit::icon_button("query-note-dismiss", IconName::X, t("query.note.dismiss"), pane_act("dismiss-note", entity)).xsmall().into_any_element());
+        }
+        items
+    }
+
+    /// 页签头右侧：运行态、行数摘要、耗时、加载更多。
+    #[inline(never)]
+    fn render_head_status(&self, running: bool, p: &Palette, metrics: Metrics, entity: &Entity<QueryPane>) -> Vec<AnyElement> {
+        let locale = self.locale;
+        let t = |key: &str| SharedString::from(i18n::text(locale, key));
+        let mut items: Vec<AnyElement> = Vec::new();
+        // 耗时：执行中显示运行态，取消后显示已取消，完成后显示当前语句自己的耗时。
+        let timing = self.result_timing();
+        if running && self.desk.batch_state() != BatchState::AwaitingDecision {
+            items.push(
+                div()
+                    .id("query-elapsed-running")
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(p.text_muted)
+                    .children(self.frame_spinner(0))
+                    .child(SharedString::from(self.running_text()))
+                    .into_any_element(),
+            );
+        }
+        if timing == ResultTiming::Cancelled {
+            items.push(div().id("query-elapsed-cancelled").px(px(Space::SM)).text_size(px(TypeScale::SM)).text_color(p.warn).child(t("query.status.cancelled")).into_any_element());
+        }
+        if self.desk.result_view() == ResultView::Messages {
+            return items;
+        }
+        let summary = self.desk.shown_result().and_then(|result| result_row_summary(locale, result));
         if let Some(summary) = summary {
             items.push(self.render_row_summary(summary, running, p, metrics, entity));
         }
@@ -5454,13 +5552,17 @@ impl QueryPane {
             items.push(
                 div()
                     .id("query-elapsed")
+                    .test_support()
                     .flex_none()
-                    .pr(px(Space::SM))
-                    .when(!counted, |this| this.pl(px(Space::SM)))
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::XS))
+                    .px(px(Space::SM))
                     .text_size(px(TypeScale::SM))
                     .font_features(kit::tabular_figures())
                     .text_color(p.text_muted)
-                    .child(SharedString::from(if counted { format!("· {label}") } else { label }))
+                    .child(kit::icon(IconName::Clock, kit::IconSize::INLINE, p.text_faint))
+                    .child(SharedString::from(label))
                     .into_any_element(),
             );
         }
@@ -5495,7 +5597,7 @@ impl QueryPane {
         let locale = self.locale;
         // 执行中每帧都会重绘：这时不取结果快照、不做可统计判断，只画纯文本。
         let plain = |summary: String| {
-            div().id("query-row-summary").flex_none().pl(px(Space::SM)).pr(px(Space::XS)).text_size(px(TypeScale::SM)).text_color(p.text_muted).font_features(kit::tabular_figures()).child(SharedString::from(summary))
+            div().id("query-row-summary").test_support().flex_none().pl(px(Space::SM)).pr(px(Space::XS)).text_size(px(TypeScale::SM)).text_color(p.text).font_features(kit::tabular_figures()).child(SharedString::from(summary))
         };
         if running || self.desk.result_view() != ResultView::Current {
             return plain(summary).into_any_element();
@@ -5730,6 +5832,17 @@ impl QueryPane {
                 .child(
                     div()
                         .flex_none()
+                        .pt(px(Space::LG))
+                        .px(px(Space::LG))
+                        .flex()
+                        .items_center()
+                        .gap(px(Space::SM))
+                        .child(kit::icon(IconName::Table, kit::IconSize::CONTROL, p.text_muted))
+                        .child(kit::title(t("ui.query.noResults"), TypeScale::MD, p)),
+                )
+                .child(
+                    div()
+                        .flex_none()
                         .px(px(Space::LG))
                         .py(px(Space::MD))
                         .flex()
@@ -5867,6 +5980,33 @@ impl QueryPane {
             Some(card) => div().flex_1().min_h_0().flex().flex_col().child(div().flex_none().p(px(Space::MD)).child(card)).child(grid).into_any_element(),
             None => grid,
         }
+    }
+}
+
+/// 只有确实返回空表或影响行数为零时才显示“0 行”。失败和跳过都不等于空结果。
+fn result_row_summary(locale: Locale, result: &desk::StatementView) -> Option<String> {
+    let state = result.state();
+    if matches!(state, StatementState::Pending | StatementState::Running) {
+        return None;
+    }
+    let (key, count) = if result.columns.is_empty() && state == StatementState::Ok {
+        ("query.log.affected", result.affected?)
+    } else if !result.rows.is_empty() || (!result.columns.is_empty() && state == StatementState::Ok) {
+        ("query.log.rows", result.rows.len() as u64)
+    } else {
+        return None;
+    };
+    let count = crate::app::views::grid::group_digits(count as i64);
+    Some(i18n::fill(&i18n::text(locale, key), &[("count", &count)]))
+}
+
+/// 页签和切换菜单使用相同标题。跳过的语句把状态写进标题，避免只靠颜色表达。
+fn statement_title(locale: Locale, result: &desk::StatementView, index: usize, title: Option<String>) -> String {
+    let label = title.unwrap_or_else(|| format!("{} {}", i18n::text(locale, "query.results.statement"), index + 1));
+    if result.state() == StatementState::Skipped {
+        format!("{label} {}", i18n::text(locale, "query.log.skipped"))
+    } else {
+        label
     }
 }
 
@@ -6833,6 +6973,207 @@ mod tests {
             range: None,
             error_mark: None,
             result_set: None,
+        }
+    }
+
+    #[test]
+    fn zero_rows_only_describes_completed_results() {
+        let summary = |status: &str, columns: &[&str], affected| {
+            result_row_summary(Locale::En, &result("SELECT 1", status, columns, &[], affected, ""))
+        };
+        for status in ["pending", "running", "skipped", "cancelled", "error", "unknown"] {
+            assert!(summary(status, &["id"], None).is_none());
+        }
+        assert!(summary("ok", &[], None).is_none());
+        assert_eq!(summary("ok", &["id"], None).as_deref(), Some("0 rows"));
+        assert_eq!(summary("ok", &[], Some(0)).as_deref(), Some("0 affected"));
+    }
+
+    #[gpui_kit::test]
+    fn blank_hints_follow_bindings_and_keep_the_editor_interactive(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(&[bound("q", "")], Some("q"), Locale::En, window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.find("query-blank-hints").visible());
+            for command in ["execute-query", "run-script", "autocomplete", "format"] {
+                let id = SharedString::from(format!("query-blank-{command}"));
+                if let Some(hint) = crate::app::keymap::hint(command) {
+                    assert!(window.find(id).label().unwrap_or_default().contains(&hint));
+                } else {
+                    assert!(window.try_find(id).is_none());
+                }
+            }
+            window.click("query-side-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.find("query-outline-empty").visible());
+            assert!(window.try_find("query-blank-hints").is_none());
+            window.click("query-side-close", cx);
+            window.render_frame(cx);
+            window.click("query-blank-hints", cx);
+            window.input("SELECT 1", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).active_draft_text(cx), "SELECT 1");
+            assert!(window.try_find("query-blank-hints").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn results_switch_preserves_selection_and_reaches_pins_and_messages(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(&[bound("q", "SELECT 1; SELECT 2;")], Some("q"), Locale::En, window, cx);
+                pane.desk.plant_run(vec![
+                    result("SELECT 1", "ok", &["id"], &["1"], None, ""),
+                    result("SELECT 2", "ok", &["id"], &["2"], None, ""),
+                ]);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let generation = pane.read(cx).desk.view_gen();
+            window.click("query-act-statement-0", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).desk.view_gen(), generation, "重复点击当前结果不能重绑网格");
+            window.click("query-results-switch", cx);
+            window.render_frame(cx);
+            window.click("query-switch-statement-1", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).desk.statement(), 1);
+        })
+        .unwrap();
+        // 弹出菜单通过 DismissEvent 关闭，先让本次交互派发完事件，再打开同一个菜单。
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("query-switch-statement-1").is_none());
+            window.click("query-act-pin", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).desk.result_view(), ResultView::Pinned(1));
+            window.click("query-log-tab", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).desk.result_view(), ResultView::Messages);
+            assert!(window.try_find("query-row-summary").is_none());
+            assert!(window.try_find("query-elapsed").is_none());
+            window.click("query-results-switch", cx);
+            window.render_frame(cx);
+            window.click("query-switch-pin-1", cx);
+            window.render_frame(cx);
+            assert_eq!(pane.read(cx).desk.result_view(), ResultView::Pinned(1));
+            assert!(window.find("query-row-summary").visible());
+            assert!(window.find("query-elapsed").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pinned_result_compares_its_own_statement_after_a_new_batch(cx: &mut TestAppContext) {
+        let (window, pane) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                let _ = pane.sync(&[bound("q", "SELECT 1")], Some("q"), Locale::En, window, cx);
+                let mut first = result("SELECT 1", "ok", &["id"], &["1"], None, "");
+                first.range = Some((0, first.sql.len()));
+                pane.desk.plant_run(vec![first]);
+                pane.desk.remember_executed_draft();
+                let editor = pane.editors["q"].clone();
+                editor.update(cx, |editor, cx| editor.set_sql("SELECT 2", window, cx));
+                pane.capture(cx);
+                pane.command("pin-result", cx);
+                pane.desk.plant_run(vec![result("SELECT 2", "ok", &["id"], &["2"], None, "")]);
+                pane.desk.remember_executed_draft();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("query-context-draft-changed").is_none());
+            pane.update(cx, |pane, cx| pane.command("query-view:pinned:1", cx));
+            window.render_frame(cx);
+            let warning = window.find("query-context-draft-changed");
+            assert!(warning.visible());
+            assert_eq!(warning.label().unwrap_or_default(), i18n::text(Locale::En, "query.context.draftChanged"));
+            pane.read(cx).editors["q"].clone().update(cx, |editor, cx| editor.set_sql("SELECT 1", window, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("query-context-draft-changed").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn narrow_results_keep_paging_and_warn_when_the_target_changes(cx: &mut TestAppContext) {
+        for width in [240., 610., 680., 960.] {
+            let (window, pane) = open_sized(cx, width, 640.);
+            cx.update_window(window, |_, window, cx| {
+                let sql = "SELECT * FROM orders";
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(&[bound("q", sql)], Some("q"), Locale::En, window, cx);
+                    let mut page = result(sql, "ok", &["id"], &["1"], None, "");
+                    page.truncated = true;
+                    pane.plant_run(vec![page], cx);
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                for id in ["query-load-more", "query-results-more", "query-row-summary"] {
+                    let item = window.find(id);
+                    let bounds = item.bounds();
+                    assert!(item.visible() && bounds.left() >= px(0.) && bounds.right() <= px(width + 0.5), "{width}: {id} {bounds:?}");
+                }
+                assert!(window.try_find("query-context-source").is_none());
+                pane.update(cx, |pane, cx| {
+                    let mut target = pane.desk.target().unwrap();
+                    target.database = "archive".into();
+                    assert!(pane.desk.follow_target("q", Some(target)));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("query-load-more").is_none());
+                assert!(window.find("query-load-more-reason").visible());
+                let source = window.find("query-context-source");
+                let label = source.label().unwrap_or_default();
+                assert!(source.visible() && label.contains("main") && label.contains("archive"), "{width}: {label}");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn results_header_keeps_controls_visible_in_narrow_splits(cx: &mut TestAppContext) {
+        for width in [240., 420., 640., 900., 1100.] {
+            let (window, pane) = open_sized(cx, width, 720.);
+            cx.update_window(window, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let _ = pane.sync(&[bound("q", "SELECT 1;")], Some("q"), Locale::En, window, cx);
+                    pane.desk.plant_run(vec![result("SELECT * FROM orders", "ok", &["id"], &["1"], None, ""); 6]);
+                    pane.desk.set_active_note("This is a long notice about the current result that should never push the header actions off the screen.");
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let head = window.find("query-results-head").bounds();
+                let feedback = window.find("query-results-feedback").bounds();
+                assert!(feedback.top() >= head.bottom() - px(0.5), "{width}: {head:?}, {feedback:?}");
+                for id in ["query-results-switch", "query-log-tab", "query-act-result-maximize", "query-act-result-collapse", "query-results-more"] {
+                    let b = window.find(id).bounds();
+                    assert!(b.left() >= head.left() && b.right() <= head.right() + px(0.5), "{width}: {id} {b:?} in {head:?}");
+                }
+                let tabs = window.find("query-result-tabs").bounds();
+                assert!(tabs.size.width >= px(60.), "{width}: {tabs:?}");
+                window.click("query-note-dismiss", cx);
+                window.render_frame(cx);
+                assert!(window.try_find("query-note").is_none());
+                if width == 1100. {
+                    pane.update(cx, |pane, cx| {
+                        pane.split_ratios.insert("q".to_owned(), 0.3);
+                        pane.toggle_split_axis(cx);
+                        pane.command("toggle-side", cx);
+                    });
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    assert!(window.find("query-side-overlay").visible());
+                    assert!(window.try_find("query-side-resize").is_none());
+                }
+            })
+            .unwrap();
         }
     }
 

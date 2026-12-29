@@ -181,7 +181,7 @@ impl WorkbenchModel {
         if state.filter == value {
             return;
         }
-        state.filter = value;
+        state.set_filter(value);
         self.pin_overview();
     }
 
@@ -486,8 +486,9 @@ impl Workbench {
             return div().size_full().into_any_element();
         };
         let level = state.level();
+        let has_rows = !state.rows.is_empty();
         let target = state.target.clone();
-        let visible: Vec<StatRow> = state.visible().into_iter().cloned().collect();
+        let visible = state.visible_indices();
         let cols = columns(level);
         let heading_key = match level {
             StatsLevel::Databases => "catalog.overview.databases",
@@ -507,7 +508,10 @@ impl Workbench {
                 &[("shown", &visible.len().to_string()), ("count", &state.rows.len().to_string())],
             )
         };
-        let size_text = state.total_size().map(|size| format!(" · {}", format_size(Some(size)))).unwrap_or_default();
+        let (total, peak) = state.sizes(&visible);
+        let size_text = total.map(|size| format!(" · {}", crate::i18n::fill(
+            &self.model.text("catalog.overview.knownSize"), &[("size", &format_size(Some(size)))],
+        ))).unwrap_or_default();
         // 一个值都没有的列（SQLite 没有注释、大小与更新时间）不占位置；还没读到行时先按整套列画表头。
         let shown: Vec<usize> = (0..cols.len()).filter(|index| state.rows.is_empty() || cols[*index].has_data(&state.rows)).collect();
         let total_width: f32 = shown.iter().map(|index| cols[*index].width()).sum();
@@ -534,7 +538,7 @@ impl Workbench {
         // 统计值来自引擎缓存（如 MySQL 8 的 information_schema_stats_expiry、PG 的 ANALYZE 估算）：滞后的提示挂在这些列头上。
         let stats_hint = (level == StatsLevel::Objects && state.missing.is_none()).then(|| self.t("catalog.overview.statsCached"));
         let column_header = {
-            let mut row = div().flex_none().flex().items_center().h(px(m.grid_row_h())).px(px(pad)).border_b_1().border_color(p.line);
+            let mut row = div().flex_none().flex().items_center().bg(p.chrome).h(px(m.grid_row_h())).px(px(pad)).border_b_1().border_color(p.line);
             for index in &shown {
                 let column = cols[*index];
                 let active = state.sort == column;
@@ -563,9 +567,9 @@ impl Workbench {
                     .rounded(px(Radius::TAG))
                     .hover(|style| style.bg(p.hover))
                     .when_some(stats_hint.clone().filter(|_| column.from_stats()), |this, hint| this.tooltip_text(hint))
-                    .text_color(if active { p.text } else { p.text_muted })
+                    .text_color(if active { p.accent_text } else { p.text_muted })
                     .child(div().truncate().child(self.t(column.label_key())))
-                    .when_some(arrow, |this, arrow| this.child(kit::icon(arrow, 11., p.text_muted)))
+                    .when_some(arrow, |this, arrow| this.child(kit::icon(arrow, 11., p.accent_text)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.perform(&format!("overview-sort:{}", column.id()), cx);
                     }));
@@ -602,18 +606,32 @@ impl Workbench {
                 let row_h = m.grid_row_h();
                 let shown = std::rc::Rc::new(shown);
                 let owner = cx.entity().downgrade();
-                let names: Vec<String> = visible.iter().map(|row| row.name.clone()).collect();
-                let marked: std::collections::HashSet<String> = names.iter().filter(|name| state.is_marked(&names, name)).cloned().collect();
-                let rows = std::rc::Rc::new(visible);
-                let list_rows = std::rc::Rc::clone(&rows);
-                // 每个概览目标各记一份滚动位置；句柄同时喂给可见滚动条（ADR-8）。
-                let scroll_key = SharedString::from(format!("overview-list-scroll:{}:{}:{}", target.connection_id, target.database, target.schema));
-                let scroll = window.use_keyed_state(ElementId::Name(scroll_key), cx, |_, _| gpui_kit::UniformListScrollHandle::new()).read(cx).clone();
-                let list = gpui_kit::uniform_list("overview-list", rows.len(), move |range, _, cx| {
+                let rows = &state.rows;
+                let selected_index = state.selected.as_ref().and_then(|name| visible.iter().position(|&i| &rows[i].name == name));
+                let size_width = (width - 2. * pad) * OverviewColumn::Size.width() / total_width;
+                let show_sizes = peak > 0 && size_width >= 156.;
+                // 只在筛选、选择或排序变化时定位，避免普通滚动被重绘拉回选中项。
+                let scroll_key = SharedString::from(format!("overview-list-scroll:{}", target.spec()));
+                let scroll = window.use_keyed_state(ElementId::Name(scroll_key), cx, |_, _| {
+                    (gpui_kit::UniformListScrollHandle::new(), None)
+                }).update(cx, |(handle, previous), _| {
+                    let next = (state.filter.clone(), state.sort, state.descending, selected_index);
+                    if previous.as_ref() != Some(&next) {
+                        handle.scroll_to_item(selected_index.unwrap_or(0), gpui_kit::ScrollStrategy::Nearest);
+                        *previous = Some(next);
+                    }
+                    handle.clone()
+                });
+                let list = gpui_kit::uniform_list("overview-list", visible.len(), move |range, _, cx| {
                     owner
                         .update(cx, |this, cx| {
                             range
-                                .map(|index| this.overview_row_element(&list_rows[index], index, cols, &shown, total_width, pad, row_h, marked.contains(&list_rows[index].name), cx))
+                                .map(|index| {
+                                    let row = &state.rows[visible[index]];
+                                    let selected = state.marks.contains_visible(state.selected.as_deref(), &row.name);
+                                    let ratio = row.size.filter(|_| show_sizes).map(|size| size as f32 / peak as f32);
+                                    this.overview_row_element(row, index, cols, &shown, total_width, pad, row_h, selected, ratio, cx)
+                                })
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default()
@@ -668,14 +686,15 @@ impl Workbench {
             .bg(p.surface)
             .child(header)
             .children(missing_banner)
-            .when(!state.rows.is_empty(), |this| this.child(column_header))
+            .when(has_rows, |this| this.child(column_header))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn overview_row_element(&self, row: &StatRow, index: usize, cols: &'static [OverviewColumn], shown: &[usize], total_width: f32, pad: f32, row_h: f32, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn overview_row_element(&self, row: &StatRow, index: usize, cols: &'static [OverviewColumn], shown: &[usize], total_width: f32, pad: f32, row_h: f32, selected: bool, size_ratio: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
+        const SIZE_LABEL_WIDTH: f32 = 80.;
         let name = row.name.clone();
         let click_name = name.clone();
         let menu_name = name.clone();
@@ -720,9 +739,19 @@ impl Workbench {
                 .text_color(if faint { p.text_faint } else if *column == OverviewColumn::Name { p.text } else { p.text_muted })
                 .when(column.numeric(), |this| this.justify_end().font_features(kit::tabular_figures()));
             if *column == OverviewColumn::Name {
-                cell = cell.child(kit::icon(icon, 13., p.text_muted));
+                let tint = if icon == IconName::Eye { p.ok } else { p.accent_text };
+                cell = cell.child(kit::icon(icon, kit::IconSize::CONTROL, tint));
             }
-            cell = cell.child(div().min_w_0().truncate().child(SharedString::from(text)));
+            if let Some(ratio) = size_ratio.filter(|_| *column == OverviewColumn::Size) {
+                cell = cell.child(
+                    div().id(("overview-size-bar", index)).flex_1().h(px(Space::SM)).rounded(px(Radius::TAG))
+                        .bg(p.line_soft).overflow_hidden().tooltip_text(self.t("catalog.overview.sizeBar"))
+                        .when(ratio > 0., |bar| bar.child(div().h_full().w(relative(ratio)).bg(p.accent).rounded(px(Radius::TAG)))),
+                );
+            }
+            cell = cell.child(div().min_w_0().truncate()
+                .when(*column == OverviewColumn::Size && size_ratio.is_some(), |label| label.w(px(SIZE_LABEL_WIDTH)).text_right())
+                .child(SharedString::from(text)));
             element = element.child(cell);
         }
         element

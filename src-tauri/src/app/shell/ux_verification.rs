@@ -851,6 +851,12 @@ async fn error_surface(
             ensure!(meta.contains("14"), "{stem}: 诊断元信息缺少位置：{meta}");
             let detail = window.find("query-error-detail").label().unwrap_or_default().to_string();
             ensure!(detail.contains("relation missing_orders detail"), "{stem}: 详情未呈现：{detail}");
+            if cell.width <= 760. {
+                let height = f32::from(window.find("query-error-detail").bounds().size.height);
+                let line = f32::from(window.find("query-error-hint").bounds().size.height);
+                let wrapped = height > line * 2.;
+                ensure!(wrapped, "{stem}: 长标识符没有在可用宽度内换行");
+            }
             let hint = window.find("query-error-hint").label().unwrap_or_default().to_string();
             ensure!(hint.contains("verify the table name"), "{stem}: 提示未呈现：{hint}");
             ensure!(window.find("query-error-jump-panel").visible(), "{stem}: 定位动作不可见");

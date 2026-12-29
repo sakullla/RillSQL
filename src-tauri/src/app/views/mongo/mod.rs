@@ -712,7 +712,9 @@ impl MongoPane {
         };
         let offset = self.docs_scroll.offset();
         let left = if column == 0 { 0. } else { pad + column as f32 * cell_w };
-        let x = shift(f32::from(offset.x), left, pad + (column + 1) as f32 * cell_w, view_w);
+        // 当前行操作浮在右缘。滚动目标必须落在操作列左边，尤其是 End 与最后一列。
+        let data_w = (view_w - DOC_ACTIONS_W).max(0.);
+        let x = shift(f32::from(offset.x), left, pad + (column + 1) as f32 * cell_w, data_w);
         let row_h = m.grid_row_h();
         let y = shift(f32::from(offset.y), row as f32 * row_h, (row + 1) as f32 * row_h, view_h);
         self.docs_scroll.set_offset(gpui_kit::point(px(x.min(0.)), px(y.min(0.))));
@@ -1514,6 +1516,17 @@ fn cell_text_value(value: Option<&serde_json::Value>) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
+/// 表格预览区分缺失、空字符串和 JSON 字面量，复制与查看仍读原始值。
+fn doc_cell_display(value: Option<&serde_json::Value>) -> String {
+    match value {
+        None => "—".into(),
+        Some(serde_json::Value::String(text)) if matches!(text.as_str(), "" | "—" | "null" | "true" | "false") => {
+            serde_json::Value::String(text.clone()).to_string()
+        }
+        _ => cell_text_value(value),
+    }
+}
+
 pub fn pretty_json(json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(json).ok().and_then(|value| serde_json::to_string_pretty(&value).ok()).unwrap_or_else(|| json.to_owned())
 }
@@ -2070,9 +2083,11 @@ impl MongoPane {
             )
             .size_0()
         };
-        let mut head = kit::table_head("mongo-doc-head", m, p).relative().left(px(offset_x)).w_full().min_w(px(row_min_w)).px(px(pad));
+        let mut head = kit::table_head("mongo-doc-head", m, p).relative().left(px(offset_x))
+            .w_full().when(view_w > 0., |head| head.w(px(view_w))).min_w(px(row_min_w)).px(px(pad)).bg(p.chrome);
         for name in &shown {
-            head = head.child(div().flex_1().flex_basis(px(0.)).min_w_0().truncate().pr(px(Space::MD)).child(SharedString::from(name.clone())));
+            head = head.child(div().id(SharedString::from(format!("mongo-column:{name}"))).test_support()
+                .flex_1().flex_basis(px(Space::ZERO)).min_w_0().truncate().pr(px(Space::MD)).child(SharedString::from(name.clone())));
         }
         head = head.child(div().flex_none().w(px(DOC_ACTIONS_W)));
         let mut rows = div().id("mongo-doc-table").test_support().flex().flex_col().flex_none().w_full().min_w(px(row_min_w));
@@ -2103,8 +2118,7 @@ impl MongoPane {
                     index,
                     column_index,
                     name,
-                    cell_text_value(value),
-                    cell_badge_value(value),
+                    value,
                     mono,
                     focus_handle.clone(),
                     (focused, self.doc_cell_selected(index, column_index)),
@@ -2123,11 +2137,9 @@ impl MongoPane {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 // 横向滚动时图标会盖在单元格上：垫一层页面底色，文字不透出来。
                 .bg(p.surface)
+                .when(over_x, |this| this.border_l_1().border_color(p.line))
                 .map(|this| if view_w > 0. { this.left(px(view_w - DOC_ACTIONS_W - offset_x)) } else { this.right_0() })
-                .child(doc_icon(format!("mongo-view:{index}"), IconName::Eye, format!("{} {index}", self.text("mongo.tab.view")), entity))
-                .child(doc_icon(format!("mongo-copy:{index}"), IconName::Copy, format!("{} {index}", self.text("mongo.tab.copy")), entity))
-                .child(doc_icon(format!("mongo-edit:{index}"), IconName::Pencil, format!("{} {index}", self.text("mongo.tab.edit")), entity))
-                .child(doc_icon(format!("mongo-delete:{index}"), IconName::Trash, format!("{} {index}", self.text("mongo.tab.remove")), entity));
+                .children(self.doc_actions(index, entity));
             rows = rows.child(row.child(actions));
         }
         let gutter = Scrollbar::width();
@@ -2265,8 +2277,7 @@ fn doc_cell(
     row: usize,
     column_index: usize,
     column: &str,
-    text: String,
-    badge: Option<String>,
+    value: Option<&serde_json::Value>,
     mono: &SharedString,
     focus_handle: Option<FocusHandle>,
     (focused, selected): (bool, bool),
@@ -2274,7 +2285,9 @@ fn doc_cell(
     entity: &Entity<MongoPane>,
 ) -> AnyElement {
     let id = format!("mongo-cell:{row}:{column}");
-    let faint = text == "null" || text.is_empty();
+    let text = doc_cell_display(value);
+    let badge = cell_badge_value(value);
+    let faint = value.is_none_or(|v| v.is_null());
     let mut cell = div()
         .id(SharedString::from(id.clone()))
         .test_support()
@@ -2290,10 +2303,12 @@ fn doc_cell(
         .gap(px(Space::XS))
         .text_size(px(TypeScale::SM))
         .when(column == "_id", |this| this.font_family(mono.clone()).text_color(p.text_muted))
-        .when(faint && badge.is_none(), |this| this.text_color(p.text_faint))
+        .when(faint, |this| this.text_color(p.text_faint).italic())
+        .when(value.is_some_and(|v| v.is_number()), |this| this.font_features(kit::tabular_figures()))
+        .when(value.is_some_and(|v| v.is_boolean()), |this| this.text_color(p.accent_text).font_family(mono.clone()))
         .when(selected, |this| this.bg(p.selection));
     if let Some(badge) = badge {
-        cell = cell.child(kit::inline_label(SharedString::from(badge), p.text_muted));
+        cell = cell.child(kit::pill(SharedString::from(badge), p.accent_text, p.accent_soft));
     }
     cell = cell.child(div().flex_1().min_w_0().truncate().child(SharedString::from(text)));
     let mut cell = kit::interactive(cell, p, false).tab_stop(false);
@@ -2381,6 +2396,17 @@ impl MongoPane {
         viewer
     }
 
+    /// 表格与 JSON 树的操作提示都使用分页范围中的行号，命令仍使用页内下标。
+    fn doc_actions(&self, index: usize, entity: &Entity<Self>) -> [kit::IconButton; 4] {
+        let number = self.skip.saturating_add(index as u64 + 1);
+        [
+            ("view", IconName::Eye, "mongo.tab.view"),
+            ("copy", IconName::Copy, "mongo.tab.copy"),
+            ("edit", IconName::Pencil, "mongo.tab.edit"),
+            ("delete", IconName::Trash, "mongo.tab.remove"),
+        ].map(|(command, icon, key)| doc_icon(format!("mongo-{command}:{index}"), icon, format!("{} {number}", self.text(key)), entity))
+    }
+
     fn document_tree(&self, p: &Palette, m: &kit::Metrics, entity: &Entity<Self>) -> AnyElement {
         // 空/加载/错误已在文档数据区的六态里处理，树视图只负责"有行"时的排版。
         let mut tree = div().id("mongo-doc-tree").test_support().flex().flex_col().flex_1().min_h_0().min_w_0().scroll_area_y();
@@ -2403,10 +2429,7 @@ impl MongoPane {
                     .items_center()
                     .gap(px(4.))
                     .child(div().flex_1().truncate().text_size(px(TypeScale::SM)).child(SharedString::from(cell_text(&doc.json, "_id"))))
-                    .child(doc_icon(format!("mongo-view:{index}"), IconName::Eye, format!("{} {index}", self.text("mongo.tab.view")), entity))
-                    .child(doc_icon(format!("mongo-copy:{index}"), IconName::Copy, format!("{} {index}", self.text("mongo.tab.copy")), entity))
-                    .child(doc_icon(format!("mongo-edit:{index}"), IconName::Pencil, format!("{} {index}", self.text("mongo.tab.edit")), entity))
-                    .child(doc_icon(format!("mongo-delete:{index}"), IconName::Trash, format!("{} {index}", self.text("mongo.tab.remove")), entity)),
+                    .children(self.doc_actions(index, entity)),
             );
             for node in nodes.into_iter().take(40) {
                 let badge = node.badge.clone().unwrap_or_default();

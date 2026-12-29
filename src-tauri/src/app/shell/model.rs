@@ -235,27 +235,26 @@ impl WorkspaceContext {
     /// 上下文栏展示的目标路径：查询保持“连接 / 库”语义，不注入模式；
     /// 对象页签显示连接 / 库 / 模式 / 对象，Redis/Mongo 显示连接 / 库。
     pub fn target_path(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        self.target_parts().join(" / ")
+    }
+
+    /// 保留原始分段，长路径缩略时不必拆分可能包含斜线的对象名。
+    pub(super) fn target_parts(&self) -> Vec<&str> {
+        let mut parts = Vec::with_capacity(4);
         let connection = if self.connection_name.trim().is_empty() {
             self.connection_id.trim()
         } else {
             self.connection_name.trim()
         };
-        if !connection.is_empty() {
-            parts.push(connection.to_owned());
-        }
-        if !self.database.trim().is_empty() {
-            parts.push(self.database.trim().to_owned());
-        }
+        parts.extend([connection, self.database.trim()]);
         if !matches!(self.kind, WorkItemKind::Query | WorkItemKind::Redis | WorkItemKind::Mongo) {
-            if !self.schema.trim().is_empty() {
-                parts.push(self.schema.trim().to_owned());
-            }
-            if !self.object.trim().is_empty() && self.kind != WorkItemKind::Overview {
-                parts.push(self.object.trim().to_owned());
+            parts.push(self.schema.trim());
+            if self.kind != WorkItemKind::Overview {
+                parts.push(self.object.trim());
             }
         }
-        parts.join(" / ")
+        parts.retain(|part| !part.is_empty());
+        parts
     }
 }
 
@@ -320,6 +319,8 @@ pub enum DraftField {
     ObjectFilter,
     /// 侧栏统一对象与列搜索框（与服务端搜索服务/覆盖报告共用模型）。
     ObjectSearch,
+    SavedQuickFilter,
+    RunQuickFilter,
     HistorySearch,
     SaveName,
     RenameName,
@@ -1177,10 +1178,15 @@ impl WorkbenchModel {
     pub fn set_width(&mut self, width: i32) {
         let before = self.viewport_width;
         self.viewport_width = width;
+        // 缩窄时不要把停靠栏突然变成挡住编辑器的遮罩。正在侧栏里操作时仍保留它。
+        let overlay_max = super::layout::SIDEBAR_OVERLAY_MAX;
+        if before > overlay_max && width <= overlay_max && self.shell.focus != FocusTarget::Sidebar {
+            self.shell.sidebar_open = false;
+        }
         let widened_past = |edge: i32| before <= edge && width > edge;
         // 从覆盖宽度变回停靠宽度：恢复停靠时该有的开合，窄窗口里的临时开合不算数。
         // 没有保存过偏好时，默认开合还取决于第二个断点：拖动会先经过中间宽度，越过它再定一次。
-        if widened_past(super::layout::SIDEBAR_OVERLAY_MAX)
+        if widened_past(overlay_max)
             || (self.shortcuts.open_pref.is_none() && widened_past(super::shortcuts::SIDEBAR_AUTO_HIDE_MAX))
         {
             self.shell.sidebar_open = self.sidebar_opens_at(width);
@@ -1256,6 +1262,8 @@ impl WorkbenchModel {
             "connections" => self.welcome.has_connections = !self.connections.rows.is_empty(),
             "history" => {
                 self.history.section = HistorySection::Runs;
+                self.history.reconcile_selection();
+                self.history_reveal = true;
                 self.history.cancel_rename();
                 self.history.confirm_delete = false;
                 self.history.delete_target = None;
@@ -1265,6 +1273,8 @@ impl WorkbenchModel {
             "saved-queries" => {
                 self.history.section = HistorySection::Saved;
                 self.history.filter_status.clear();
+                self.history.reconcile_selection();
+                self.history_reveal = true;
                 self.history.cancel_rename();
                 self.history.confirm_delete = false;
                 self.history.delete_target = None;
@@ -1907,12 +1917,15 @@ impl WorkbenchModel {
             }
             "conn-layout-board" => {
                 self.conn_board_cards = true;
+                self.launcher_reveal = true;
             }
             "conn-detail-toggle" => {
                 self.conn_detail_open = !self.conn_detail_open;
+                self.launcher_reveal = true;
             }
             "conn-layout-list" => {
                 self.conn_board_cards = false;
+                self.launcher_reveal = true;
             }
             // 密码存不存进本机保险库：以前表单上没有这个选择，复制或导入的连接永远存不上密码。
             "conn-save-password-toggle" => {
@@ -2091,13 +2104,31 @@ impl WorkbenchModel {
             "editor-clear" => self.clear_editor(),
             "history-load" => self.load_selected_history(),
             "history-copy" => self.copy_selected_sql(),
+            "history-copy-preview" => {
+                // 预览区“复制 SQL”始终取眼前这条，列表快捷键仍可按多选复制 TSV。
+                if let Some(source) = self.history.selected_source().filter(|source| !source.sql.is_empty()) {
+                    self.copied = source.sql.to_owned();
+                    self.clipboard_out = Some(self.copied.clone());
+                }
+            }
             "history-detail" => self.history.preview_open = true,
             "history-preview-close" => self.history.preview_open = false,
-            "history-filter-connection" => self.history.filter_selected_connection(),
-            "history-filter-reset" => self.history.reset_filters(),
-            "history-status-all" => self.history.set_status_filter("all"),
-            "history-status-ok" => self.history.set_status_filter("ok"),
-            "history-status-failed" => self.history.set_status_filter("failed"),
+            "history-filter-connection" => {
+                self.history.filter_selected_connection();
+                self.history_reveal = true;
+            }
+            "history-filter-reset" => {
+                self.history.reset_filters();
+                self.history_reveal = true;
+            }
+            id if id.starts_with("history-connection:") => {
+                self.history.set_connection_filter(id["history-connection:".len()..].to_owned());
+                self.history_reveal = true;
+            }
+            id if id.starts_with("history-status-") => {
+                self.history.set_status_filter(&id["history-status-".len()..]);
+                self.history_reveal = true;
+            }
             "history-refresh" => self.enqueue(PendingJob::RefreshHistory),
             "history-save-named" => {
                 if self.history.save_name.trim().is_empty() {
@@ -2135,18 +2166,20 @@ impl WorkbenchModel {
                 }
             }
             "saved-delete" => {
-                if self.history.selected_saved.is_none() {
+                if self.history.confirm_delete {
+                    self.history.confirm_delete = false;
+                    if self.history.delete_target.is_some() {
+                        self.enqueue(PendingJob::DeleteSaved);
+                    }
+                } else if self.history.selected_saved.is_none() {
                     self.notice_key = Some("ui.history.delete");
                     self.notice_detail.clear();
-                } else if !self.history.confirm_delete {
+                } else {
                     // 确认层打开时把目标钉住：之后列表怎么变，删的都是用户看到的那一条。
                     self.history.delete_target = self.history.selected_saved.clone();
                     self.history.confirm_delete = true;
                     self.notice_key = Some("history.page.deleteSavedConfirm");
                     self.notice_detail.clear();
-                } else {
-                    self.history.confirm_delete = false;
-                    self.enqueue(PendingJob::DeleteSaved);
                 }
             }
             "history-clear-cancel" => {
@@ -2224,10 +2257,10 @@ impl WorkbenchModel {
                 self.refresh_history_on_entry();
             }
             "welcome-tab-recent" => {
-                self.welcome.work_tab = WelcomeWorkTab::Recent;
+                self.welcome.work_tab = Some(WelcomeWorkTab::Recent);
             }
             "welcome-tab-saved" => {
-                self.welcome.work_tab = WelcomeWorkTab::Saved;
+                self.welcome.work_tab = Some(WelcomeWorkTab::Saved);
             }
             _ => return false,
         }
@@ -8121,7 +8154,18 @@ impl WorkbenchModel {
             DraftField::ObjectSearch => {
                 self.set_object_search_query(super::search::SearchSlotKind::Sidebar, value);
             }
-            DraftField::HistorySearch => self.history.filter_text = value,
+            DraftField::SavedQuickFilter | DraftField::RunQuickFilter => {
+                if field == DraftField::SavedQuickFilter {
+                    self.shortcuts.saved_filter = value;
+                } else {
+                    self.shortcuts.run_filter = value;
+                }
+                self.shortcuts.list_cursor = None;
+            }
+            DraftField::HistorySearch => {
+                self.history.set_filter_text(value);
+                self.history_reveal = true;
+            }
             DraftField::SaveName => self.history.save_name = value,
             DraftField::RenameName => self.history.rename_text = value,
             DraftField::TabTitle => {
@@ -8228,6 +8272,8 @@ impl WorkbenchModel {
             DraftField::Filter => self.connections.filter_text.clone(),
             DraftField::ObjectFilter => self.object_filter.clone(),
             DraftField::ObjectSearch => self.object_search.sidebar.query.clone(),
+            DraftField::SavedQuickFilter => self.shortcuts.saved_filter.clone(),
+            DraftField::RunQuickFilter => self.shortcuts.run_filter.clone(),
             DraftField::HistorySearch => self.history.filter_text.clone(),
             DraftField::SaveName => self.history.save_name.clone(),
             DraftField::RenameName => self.history.rename_text.clone(),

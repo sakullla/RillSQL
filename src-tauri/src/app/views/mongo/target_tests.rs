@@ -258,3 +258,65 @@ fn every_way_out_of_an_unsaved_document_asks_first(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui_kit::test]
+fn keyboard_navigation_keeps_documents_clear_of_row_actions(cx: &mut TestAppContext) {
+    use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+    let dir = std::env::temp_dir().join(format!("rillsql-doc-grid-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = Arc::new(AppServices::new(Arc::new(crate::connections::Service::new_for_test(dir.join("connections.sqlite")))));
+    cx.update(gpui_kit::init);
+    let (window, pane) = cx.update(|cx| {
+        let bounds = Bounds { origin: Default::default(), size: size(px(710.), px(540.)) };
+        gpui_kit::open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, cx, |_, cx| {
+            cx.new(|_| {
+                let mut pane = MongoPane::new(services);
+                let rows = (1..=20).map(|id| MongoDoc {
+                    id_json: id.to_string(),
+                    json: serde_json::json!({"_id":id, "a":"", "b":false, "c":null, "d":[1], "e":{}, "f":10}).to_string(),
+                }).collect();
+                pane.plant_documents("shop", "orders", rows);
+                pane.skip = PAGE_LIMIT;
+                pane.total = 40;
+                pane
+            })
+        }).unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        for _ in 0..4 {
+            window.render_frame(cx);
+        }
+        assert!(window.find("mongo-view:0").label().unwrap().ends_with(" 21"));
+        let focus = pane.read(cx).cell_focus.clone().unwrap();
+        window.focus(&focus, cx);
+        for key in ["end", "home", "right", "right", "right", "right", "right", "right", "left"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (row, col) = pane.read(cx).focused_cell().expect("focused cell");
+            let column = &pane.read(cx).columns[col];
+            let cell = window.find(SharedString::from(format!("mongo-cell:{row}:{column}"))).bounds();
+            let heading = window.find(SharedString::from(format!("mongo-column:{column}"))).bounds();
+            assert!((f32::from(heading.left() - cell.left())).abs() <= 1.);
+            let docs = window.find("mongo-docs-scroll").bounds();
+            let actions = window.find("mongo-view:0").bounds();
+            assert!(cell.left() >= docs.left() && cell.right() <= actions.left(), "{key} {column} {cell:?} {docs:?} {actions:?}");
+        }
+    }).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn document_grid_distinguishes_json_literals_from_strings_without_changing_copy_text() {
+    assert_eq!(doc_cell_display(None), "—");
+    for literal in ["null", "true", "false"] {
+        let value = serde_json::from_str(literal).unwrap();
+        let string = serde_json::json!(literal);
+        assert_eq!(doc_cell_display(Some(&value)), literal);
+        assert_eq!(doc_cell_display(Some(&string)), string.to_string());
+        assert_eq!(cell_text_value(Some(&string)), literal);
+    }
+    let empty = serde_json::json!("");
+    assert_eq!(doc_cell_display(Some(&empty)), empty.to_string());
+    assert_eq!(cell_text_value(Some(&empty)), "");
+}

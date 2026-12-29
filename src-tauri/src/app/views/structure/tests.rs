@@ -210,3 +210,70 @@ fn column_filter_and_only_changed_narrow_large_tables_and_recover(cx: &mut gpui_
     assert!(recovered, "清除筛选后恢复全部字段");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn primary_columns_cannot_be_marked_for_drop_but_existing_marks_are_reversible() {
+    let (services, dir) = offline_services("primary-drop");
+    let mut pane = pane_with_snapshot(services, 3);
+    let column = &pane.session.kept_columns[0];
+    let menu = pane.column_menu_entries(0, column, ColumnChange::Clean, false);
+    let drop_action = menu.iter().find(|entry| entry.id == "edit-drop-col-0").unwrap();
+    assert!(drop_action.disabled && drop_action.reason.is_some());
+    pane.toggle_column(0, "drop");
+    assert!(!pane.session.kept_columns[0].dropped);
+    pane.session.kept_columns[0].dropped = true;
+    assert!(pane.drop_block(&pane.session.kept_columns[0], false).is_none());
+    pane.toggle_column(0, "drop");
+    assert!(!pane.session.kept_columns[0].dropped);
+    pane.toggle_column(1, "drop");
+    assert!(pane.session.kept_columns[1].dropped);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn adding_columns_reveals_and_focuses_the_new_virtual_row_under_a_filter(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::AppContext as _;
+    use gpui_kit::test::TestWindowExt;
+    let (services, dir) = offline_services("reveal-added");
+    cx.update(gpui_kit::init);
+    let (window, pane) = cx.update(|cx| {
+        let bounds = gpui_kit::Bounds {
+            origin: gpui_kit::Point::default(),
+            size: gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(580.)),
+        };
+        gpui_kit::open_window(
+            gpui_kit::WindowOptions { window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            |_, cx| cx.new(|_| pane_with_snapshot(services, 90)),
+        ).unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |pane, cx| {
+            pane.set_column_filter("no-match".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("structure-add-column-top", cx);
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        assert!(pane.read(cx).column_filter().is_empty());
+        assert_eq!(pane.read(cx).editing_row(), Some(90));
+        assert!(window.find("structure-draft-10090").visible());
+        assert!(pane.read(cx).draft_fields.is_focused(10_090, window, cx));
+        pane.update(cx, |pane, cx| {
+            pane.set_column_filter("no-match".into());
+            let id = pane.available_templates()[0].id.clone();
+            let (added, _) = pane.apply_template(&id);
+            assert!(!added.is_empty());
+            assert_eq!(pane.editing_row(), Some(91));
+            assert!(pane.column_filter().is_empty());
+            pane.set_column_filter("keep-this".into());
+            let (added, _) = pane.apply_template(&id);
+            assert!(added.is_empty());
+            assert_eq!(pane.column_filter(), "keep-this");
+            cx.notify();
+        });
+    }).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

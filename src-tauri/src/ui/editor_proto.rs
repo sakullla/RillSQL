@@ -1192,6 +1192,11 @@ impl SqlEditor {
         self.state.read(cx).value().to_string()
     }
 
+    /// 空白编辑器的提示每帧会问一次，直接读 Rope 长度以免复制整个脚本。
+    pub(crate) fn is_empty(&self, cx: &App) -> bool {
+        self.state.read(cx).text().len() == 0
+    }
+
     pub fn selected_text(&self, cx: &App) -> String {
         self.state.read(cx).selected_text().to_string()
     }

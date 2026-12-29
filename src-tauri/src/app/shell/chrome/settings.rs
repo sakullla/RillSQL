@@ -3,9 +3,59 @@
 use super::*;
 use crate::app::views::settings::{SaveState, SettingsSection, FONT_RANGE, OBJECT_PAGE_RANGE, PAGE_SIZE_RANGE, PREVIEW_RANGE};
 
-/// 设置内容区宽于它时四张主题卡片排一行，否则每行两张。
-const PRESET_ROW_MIN_W: f32 = 680.;
-const PRESET_PAIR_W: f32 = 240.;
+const SETTINGS_NAV_W: f32 = 180.;
+const SETTINGS_FORM_MAX_W: f32 = 880.;
+const PRESET_MIN_W: f32 = 156.;
+
+/// 用表单的实际可用宽度选列数，左侧有分区导航时也不会出现三张加一张。
+fn preset_columns(width: f32, pad: f32) -> usize {
+    let nav = if settings_side_by_side(width) { SETTINGS_NAV_W } else { 0. };
+    let available = (width - nav).min(SETTINGS_FORM_MAX_W) - 2. * pad;
+    [4, 2].into_iter().find(|&n| available >= PRESET_MIN_W * n as f32 + Space::MD * (n - 1) as f32).unwrap_or(1)
+}
+
+fn preset_preview(preset: kit::ThemePreset, dark: bool, mono: SharedString) -> gpui_kit::Div {
+    let p = Palette::for_preset(preset, dark);
+    let tokens = kit::sql_token_colors(preset);
+    let token = |text: &'static str, scope: &str| {
+        let color = tokens.iter().find(|t| t.scope == scope)
+            .map(|t| gpui_kit::rgb(if dark { t.dark } else { t.light }).into())
+            .unwrap_or(p.text);
+        kit::control_text(text, TypeScale::XS, FontWeight::MEDIUM, color)
+    };
+    let rail_item = |selected| {
+        div().flex().items_center().gap(px(Space::XS)).px(px(Space::XS)).h(px(Space::LG))
+            .rounded(px(Radius::TAG)).when(selected, |this| this.bg(p.selection))
+            .child(div().size(px(Space::XS)).rounded_full().bg(if selected { p.accent_text } else { p.line_strong }))
+            .child(div().flex_1().h(px(Space::XXS)).bg(if selected { p.accent_text } else { p.line_strong }))
+    };
+    div()
+        .w_full()
+        .rounded(px(Radius::CONTROL))
+        .border_1().border_color(p.line)
+        .bg(p.surface).overflow_hidden()
+        .flex().flex_col()
+        .child(
+            div().h(px(kit::HitArea::INLINE)).px(px(Space::SM)).bg(p.chrome).flex().items_center().gap(px(Space::XS))
+                .child(kit::icon(IconName::SquareTerminal, kit::IconSize::INLINE, p.accent_text))
+                .child(kit::control_text("SQL", TypeScale::XS, FontWeight::SEMIBOLD, p.text_muted))
+                .child(div().flex_1())
+                .child(div().px(px(Space::SM)).rounded(px(Radius::TAG)).bg(p.accent)
+                    .child(kit::icon(IconName::Play, kit::IconSize::INLINE, p.on_accent))),
+        )
+        .child(
+            div().flex().child(
+                div().w(px(kit::HitArea::RAIL)).p(px(Space::XS)).flex_none().bg(p.chrome)
+                    .flex().flex_col().gap(px(Space::XXS)).justify_center()
+                    .child(rail_item(false)).child(rail_item(true)).child(rail_item(false)),
+            ).child(
+                div().flex_1().min_w_0().p(px(Space::SM)).font_family(mono)
+                    .child(div().flex().child(token("SELECT ", "keyword")).child(token("id", "variable")))
+                    .child(div().flex().child(token("FROM ", "keyword")).child(token("items", "variable")))
+                    .child(div().flex().child(token("LIMIT ", "keyword")).child(token("10", "number")).child(token(";", "operator"))),
+            ),
+        )
+}
 
 impl Workbench {
     pub(super) fn settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -237,94 +287,15 @@ impl Workbench {
                 );
                 // 4 套联动主题可视化卡片选择器：缩略色块实时预览当前明暗模式下的外壳、画布、主色与语法色。
                 let active_preset = kit::ThemePreset::parse(&s.editor_theme);
-                let mut preset_grid = div()
-                    .id("settings-theme-presets")
-                    .test_support()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(Space::MD));
+                let columns = preset_columns(width, pad);
+                let mut cards = Vec::new();
                 for preset in kit::ThemePreset::ALL {
                     let selected = active_preset == preset;
-                    let sample_p = Palette::for_preset(preset, p.dark);
-                    let sample_tokens = kit::sql_token_colors(preset);
-                    let swatch_color = |scope: &str| -> gpui_kit::Hsla {
-                        sample_tokens
-                            .iter()
-                            .find(|t| t.scope == scope)
-                            .map(|t| gpui_kit::rgb(if p.dark { t.dark } else { t.light }).into())
-                            .unwrap_or(sample_p.accent)
-                    };
-                    let kw_c = swatch_color("keyword");
-                    let fn_c = swatch_color("function");
-                    let str_c = swatch_color("string");
                     let cmd = format!("editor-theme-set-{}", preset.code());
                     let label = self.t(preset.label_key());
                     let desc = self.t(preset.description_key());
-                    let mini_preview = div()
-                        .w_full()
-                        .h(px(kit::HitArea::RAIL + Space::MD))
-                        .rounded(px(Radius::CONTROL))
-                        .border_1()
-                        .border_color(sample_p.line_soft)
-                        .bg(sample_p.surface)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex_none()
-                                .h(px(Space::LG))
-                                .px(px(Space::SM))
-                                .bg(sample_p.chrome)
-                                .border_b_1()
-                                .border_color(sample_p.line_soft)
-                                .flex()
-                                .items_center()
-                                .gap(px(Space::XS))
-                                .child(div().size(px(Space::SM)).rounded_full().bg(sample_p.accent))
-                                .child(div().flex_1().h(px(Space::XS)).rounded(px(Radius::TAG)).bg(sample_p.line)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(Space::XXL + Space::MD))
-                                        .h_full()
-                                        .bg(sample_p.chrome)
-                                        .border_r_1()
-                                        .border_color(sample_p.line_soft),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .p(px(Space::SM))
-                                        .flex()
-                                        .flex_col()
-                                        .justify_center()
-                                        .gap(px(Space::XS))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(Space::XS))
-                                                .child(div().w(px(Space::XXL)).h(px(Space::XS)).rounded(px(Radius::TAG)).bg(kw_c))
-                                                .child(div().w(px(Space::XL)).h(px(Space::XS)).rounded(px(Radius::TAG)).bg(fn_c)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(Space::XS))
-                                                .child(div().w(px(Space::XL)).h(px(Space::XS)).rounded(px(Radius::TAG)).bg(sample_p.text_muted))
-                                                .child(div().w(px(Space::XXL + Space::SM)).h(px(Space::XS)).rounded(px(Radius::TAG)).bg(str_c)),
-                                        ),
-                                ),
-                        );
-                    preset_grid = preset_grid.child(
+                    let mini_preview = preset_preview(preset, p.dark, cx.theme().mono_font_family.clone());
+                    cards.push(
                         kit::interactive_states(div().id(SharedString::from(cmd.clone())), &p, false)
                             .test_support()
                             .role(gpui_kit::Role::Button)
@@ -333,8 +304,8 @@ impl Workbench {
                             .tooltip_text(desc)
                             .aria_selected(selected)
                             .flex_1()
-                            // 四张要么排一行，要么两两成行，不留落单的一张。
-                            .min_w(px(if width < PRESET_ROW_MIN_W { PRESET_PAIR_W } else { 148. }))
+                            .min_w_0()
+                            .border_1().border_color(if selected { p.accent_text } else { p.line })
                             .p(px(Space::MD))
                             .rounded(px(Radius::PANEL))
                             .when(selected, |this| this.bg(p.accent_soft))
@@ -363,6 +334,13 @@ impl Workbench {
                             .on_click(act(cmd, cx)),
                     );
                 }
+                let mut preset_grid = div().id("settings-theme-presets").test_support()
+                    .w_full().flex().flex_col().gap(px(Space::MD));
+                while !cards.is_empty() {
+                    preset_grid = preset_grid.child(
+                        div().w_full().flex().gap(px(Space::MD)).children(cards.drain(..columns)),
+                    );
+                }
                 let theme_presets_card = div()
                     .id("settings-group-theme-presets")
                     .test_support()
@@ -373,6 +351,7 @@ impl Workbench {
                     .flex_col()
                     .gap(px(Space::MD))
                     .child(kit::title(self.t("shell.settings.themePreset"), TypeScale::MD, &p))
+                    .child(div().text_size(px(TypeScale::SM)).text_color(p.text_muted).child(self.t("shell.settings.themePresetHint")))
                     .child(preset_grid);
                 div()
                 .flex()
@@ -571,7 +550,7 @@ impl Workbench {
             .scroll_area_y()
             .child(
                 div()
-                    .max_w(px(880.))
+                    .max_w(px(SETTINGS_FORM_MAX_W))
                     .min_w_0()
                     .px(px(pad))
                     .pt(px(Space::MD))
@@ -595,7 +574,9 @@ impl Workbench {
                 .role(gpui_kit::Role::Navigation)
                 .aria_label(self.t("ui.settings.nav"))
                 .flex_none()
-                .w(px(180.))
+                .w(px(SETTINGS_NAV_W))
+                .bg(p.zebra).border_r_1().border_color(p.line_soft)
+                .pr(px(Space::MD))
                 .pt(px(Space::MD))
                 .pl(px(pad - Space::MD))
                 .flex()
@@ -620,10 +601,10 @@ impl Workbench {
                         .items_center()
                         .rounded(px(Radius::CONTROL))
                         .text_size(px(TypeScale::SM))
-                        .when(selected, |this| this.bg(p.selection).text_color(p.text).font_weight(FontWeight::MEDIUM))
+                        .when(selected, |this| this.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD))
                         .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.hover).text_color(p.text)))
                         .gap(px(Space::MD))
-                        .child(kit::icon(icon, kit::IconSize::CONTROL, if selected { p.text } else { p.text_muted }))
+                        .child(kit::icon(icon, kit::IconSize::CONTROL, if selected { p.accent_text } else { p.text_muted }))
                         .child(label)
                         .on_click(click),
                 );
@@ -1268,7 +1249,7 @@ impl Workbench {
             .flex_wrap()
             .items_center()
             .gap(px(12.))
-            .child(brand_mark(36., p))
+            .child(brand_mark(36.))
             .child(
                 div()
                     .flex_1()

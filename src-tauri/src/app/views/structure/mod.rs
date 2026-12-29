@@ -1913,8 +1913,11 @@ impl StructurePane {
     fn toggle_column(&mut self, index: usize, which: &str) {
         let create = self.session.mode == StructureMode::Create;
         if which == "drop" {
-            let is_unsaved_new = self.session.kept_columns.get(index).is_some_and(|col| col.original.is_none());
-            if is_unsaved_new && (!create || self.session.kept_columns.len() > 1) {
+            let Some(column) = self.session.kept_columns.get(index) else { return };
+            if self.drop_block(column, create).is_some() {
+                return;
+            }
+            if column.original.is_none() {
                 self.session.kept_columns.remove(index);
                 self.forget_row(index);
                 self.session.cancel();
@@ -1998,16 +2001,19 @@ impl StructurePane {
             ..ColumnDraft::default()
         });
         self.session.column_name.clear();
-        self.only_changed_columns = false;
-        if self.session.mode != StructureMode::Create {
-            // 已有表：新增的这一行直接进入编辑，并滚到可见处。
-            self.editing_row = Some(new_index);
-            self.focused_row = Some(new_index);
-            self.scroll_to_column = Some(new_index);
-        }
-        self.pending_focus_draft = Some(10_000 + new_index as u32);
-        self.pending_focus_select = true;
+        self.reveal_added_columns(new_index);
         self.session.cancel();
+    }
+
+    fn reveal_added_columns(&mut self, first: usize) {
+        // 名称会在下一次输入时改变，即使默认名匹配也不能让正在编辑的行突然消失。
+        self.column_filter.clear();
+        if self.session.mode != StructureMode::Create {
+            self.begin_edit_row(first);
+            self.scroll_to_column = Some(first);
+        }
+        self.pending_focus_draft = Some(10_000 + first as u32);
+        self.pending_focus_select = true;
     }
 
     /// 新建表与修改表共用的常用字段菜单：未隐藏的内置模板与适用于当前引擎的用户模板。
@@ -2020,10 +2026,11 @@ impl StructurePane {
         let Some(template) = self.available_templates().into_iter().find(|template| template.id == id) else {
             return (Vec::new(), Vec::new());
         };
+        let first = self.session.kept_columns.len();
         let (added, skipped) = crate::ddl::templates::apply_template(&mut self.session.kept_columns, &template);
         if !added.is_empty() {
             self.session.cancel();
-            self.only_changed_columns = false;
+            self.reveal_added_columns(first);
         }
         self.session.note = if skipped.is_empty() {
             Note::Empty
@@ -3638,9 +3645,26 @@ impl StructurePane {
     }
 
     /// 行内编辑框：放在与表数据同高的行里，比行矮一档，上下留出间隙。
+    fn focus_pending_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.pending_focus_draft else { return };
+        if !self.draft_fields.contains(key) {
+            return;
+        }
+        self.pending_focus_draft = None;
+        if std::mem::take(&mut self.pending_focus_select) {
+            self.draft_fields.focus_select_all(key, window, cx);
+        } else {
+            self.draft_fields.focus(key, window, cx);
+        }
+    }
+
     fn cell_input(&mut self, key: u32, value: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let height = kit::Metrics::of(cx).grid_row_h() - kit::Space::XS;
         let state = self.draft_fields.bind_plain_enter(key, value, FieldSpec { placeholder, masked: false }, window, cx, on_draft, create::on_draft_enter);
+        // 已有表的虚拟行在父级 render 返回之后才创建输入框。
+        if self.pending_focus_draft == Some(key) {
+            self.focus_pending_draft(window, cx);
+        }
         kit::text_input(SharedString::from(format!("structure-draft-{key}")), &state, placeholder.to_owned()).small().h(px(height)).into_any_element()
     }
 
@@ -4207,20 +4231,13 @@ impl StructurePane {
         };
         let dropped = change == ColumnChange::Dropped;
         let is_unsaved_new = column.original.is_none();
-        let drop_locked = orig_generated || (create && is_unsaved_new && self.session.kept_columns.len() <= 1);
+        let drop_block = self.drop_block(column, create);
         let drop_label = if dropped {
             t("structure.field.undoDelete")
         } else if is_unsaved_new && !create {
             t("structure.field.removeDraft")
         } else {
             t("structure.field.delete")
-        };
-        let drop_tip = if orig_primary {
-            Some(t("structure.field.pkLocked"))
-        } else if orig_generated {
-            Some(t("structure.field.genLocked"))
-        } else {
-            None
         };
         let drop_entity = entity.clone();
         let drop_btn = kit::icon_button(
@@ -4241,9 +4258,9 @@ impl StructurePane {
             },
         )
         .xsmall()
-        .disabled(drop_locked);
-        let drop_btn = match drop_tip {
-            Some(reason) => drop_btn.tooltip(reason),
+        .disabled(drop_block.is_some());
+        let drop_btn = match drop_block {
+            Some(reason) => drop_btn.tooltip(t(reason)),
             None => drop_btn,
         };
 
@@ -5242,15 +5259,7 @@ impl Render for StructurePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_snapshot(cx);
         let form = if self.form_visible() { Some(self.section_form(window, cx)) } else { None };
-        if let Some(key) = self.pending_focus_draft.take() {
-            if self.draft_fields.contains(key) {
-                if std::mem::take(&mut self.pending_focus_select) {
-                    self.draft_fields.focus_select_all(key, window, cx);
-                } else {
-                    self.draft_fields.focus(key, window, cx);
-                }
-            }
-        }
+        self.focus_pending_draft(window, cx);
         if std::mem::take(&mut self.pending_focus_pane) {
             let handle = self.focus_handle(cx);
             window.focus(&handle, cx);

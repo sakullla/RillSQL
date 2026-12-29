@@ -2,7 +2,7 @@
 //!
 //! 目标和安全标记在左；格式化、执行计划、更多、事务依次靠右，运行按钮固定在最右端。
 //! 目标与动作都从同一份 `WorkspaceContext` 派生。始终单行：窄内容列把次要动作收成图标，
-//! 目标只省略连接名，库、模式与对象保持可读。
+//! 目标优先保留最后一级名称，完整路径在提示和无障碍说明中。
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -64,12 +64,18 @@ impl Workbench {
             None => target_text.clone(),
         };
         let hint = missing_suffix.clone().unwrap_or_else(|| i18n::text(locale, "ui.status.switchTargetHint"));
-        // 完整目标文本进 tooltip 与可访问说明，不能只在 aria_label 里；渲染时连接名可省略，库/模式/对象保留完整。
+        // 完整目标文本进 tooltip 与可访问说明，不能只在 aria_label 里；窄窗优先保留目标名称。
         let target_tooltip = format!("{target_text}\n{hint}");
         let (target_prefix, target_tail) = if pending.is_some() || target_path_empty {
             (target_text.clone(), None)
         } else {
-            target_segments(&context)
+            let mut parts = context.target_parts();
+            let last = parts.pop().unwrap_or_default();
+            if parts.is_empty() {
+                (last.to_owned(), None)
+            } else {
+                (parts.join(" / "), Some(last.to_owned()))
+            }
         };
         let target_icon = icon_for_kind(context.kind);
         let env_badge_tone = env_tone(&context.env, &self.model.env_tags).to_owned();
@@ -124,7 +130,7 @@ impl Workbench {
             .h(px(m.control_h))
             .px(px(if compact { Space::XS } else { Space::MD }))
             .rounded(px(Radius::CONTROL))
-            // 平时只有文字，悬停才浮出底色。生产和缺失状态优先显示警示。
+            .bg(p.zebra)
             .when(context.missing, |this| this.bg(p.warn_soft))
             .border_1()
             .border_color(if context.missing {
@@ -132,7 +138,7 @@ impl Workbench {
             } else if context.prod {
                 p.danger.opacity(0.45)
             } else {
-                p.line.opacity(0.)
+                p.line
             })
             .when(context.prod, |this| this.bg(p.danger_soft))
             .when(context.missing, |this| this.text_color(p.warn))
@@ -158,7 +164,6 @@ impl Workbench {
                     .items_center()
                     .whitespace_nowrap()
                     .text_size(px(TypeScale::SM))
-                    // 目标只用一种字重，层级靠位置和分隔符；生产连接加粗提醒。
                     .font_weight(if context.prod { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .child(
                         div()
@@ -167,23 +172,28 @@ impl Workbench {
                             .aria_label(SharedString::from(target_prefix.clone()))
                             .min_w(px(Space::ZERO))
                             .flex_shrink(1.)
+                            .when(target_tail.is_some() && !context.prod && !context.missing, |el| el.text_color(p.text_muted))
                             .whitespace_nowrap()
                             .truncate()
                             .child(SharedString::from(target_prefix)),
                     )
                     .when_some(target_tail, |this, tail| {
-                        this.child(
+                        let shown = crate::ui::tabs::middle_ellipsis(&tail, if tight { 16 } else if compact { 26 } else { 48 });
+                        this.child(div().flex_none().mx(px(Space::XXS))
+                            .child(kit::icon(gpui_kit::assets::IconName::ChevronRight, IconSize::INLINE, p.text_faint)))
+                        .child(
                             div()
                                 .id("context-bar-target-tail")
                                 .test_support()
                                 .aria_label(SharedString::from(tail.clone()))
                                 .flex_none()
-                                .max_w(relative(0.9))
+                                .max_w(relative(0.82))
                                 .min_w(px(Space::ZERO))
                                 .whitespace_nowrap()
                                 .truncate()
-                                .text_color(if context.prod { p.danger } else { p.text })
-                                .child(SharedString::from(tail)),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if context.prod { p.danger } else if context.missing { p.warn } else { p.text })
+                                .child(SharedString::from(shown)),
                         )
                     }),
             )
@@ -284,8 +294,7 @@ impl Workbench {
             .items_center()
             .gap(px(if compact { Space::XS } else { Space::MD }))
             .bg(p.surface)
-            // 查询页的工具条与编辑器连成一片；其他页下面是表头或列表，需要一条分界。
-            .when(context.kind != WorkItemKind::Query, |this| this.border_b_1().border_color(p.line_soft))
+            .border_b_1().border_color(p.line)
             .child(target)
             .when_some(table_tools, |this, pane| {
                 let pane_ref = pane.read(cx);
@@ -409,31 +418,4 @@ impl Workbench {
 
 fn icon_for_kind(kind: WorkItemKind) -> gpui_kit::assets::IconName {
     item_icon(kind)
-}
-
-/// 把目标路径拆成“连接名 + 库/模式/对象尾部”：窄宽只省略连接名，关键库/模式/对象保持完整可见。
-fn target_segments(context: &super::model::WorkspaceContext) -> (String, Option<String>) {
-    let connection = if context.connection_name.trim().is_empty() {
-        context.connection_id.trim().to_owned()
-    } else {
-        context.connection_name.trim().to_owned()
-    };
-    let mut tail: Vec<String> = Vec::new();
-    if !context.database.trim().is_empty() {
-        tail.push(context.database.trim().to_owned());
-    }
-    if !matches!(context.kind, WorkItemKind::Query | WorkItemKind::Redis | WorkItemKind::Mongo) {
-        if !context.schema.trim().is_empty() {
-            tail.push(context.schema.trim().to_owned());
-        }
-        if !context.object.trim().is_empty() && context.kind != WorkItemKind::Overview {
-            tail.push(context.object.trim().to_owned());
-        }
-    }
-    if tail.is_empty() {
-        return (connection, None);
-    }
-    let joined = tail.join(" / ");
-    let tail = if connection.is_empty() { joined } else { format!(" / {joined}") };
-    (connection, Some(tail))
 }

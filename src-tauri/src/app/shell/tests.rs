@@ -32,6 +32,7 @@ mod redis_dbs;
 mod redis_tx;
 mod tab_sessions;
 mod table_focus;
+mod workbench_design;
 
 fn services_at(dir: &std::path::Path) -> Arc<AppServices> {
     Arc::new(AppServices::new(Arc::new(Service::new_for_test(dir.join("connections.sqlite")))))

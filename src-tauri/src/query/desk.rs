@@ -226,7 +226,7 @@ pub struct PinnedResult {
     /// 固定时它在物理结果页里的下标（用于同批去重与上下文，不当作语句号展示）。
     pub page: usize,
     pub view: StatementView,
-    /// 固定时草稿里这条语句的原文。变量替换对齐时 `view.sql` 是替换后的发送文本，
+    /// 执行时草稿里这条语句的原文。变量替换对齐时 `view.sql` 是替换后的发送文本，
     /// 而 `view.range` 指向草稿原位；固定结果动作据此确认范围仍对应同一条草稿语句。
     pub draft_sql: Option<String>,
     pub column_types: Vec<String>,
@@ -241,7 +241,7 @@ pub struct PinnedResult {
 }
 
 impl PinnedResult {
-    /// 当前草稿在固定快照的语句范围上仍是固定时那条原文（含变量占位符的草稿侧原文）。
+    /// 当前草稿在固定快照的语句范围上仍是执行时那条原文（含变量占位符的草稿侧原文）。
     pub fn range_matches_draft(&self, text: &str) -> bool {
         let Some((start, end)) = self.view.range else {
             return false;
@@ -1138,7 +1138,9 @@ impl Desk {
         let auto_title = Self::batch_titles(tab).into_iter().nth(page).flatten();
         let column_types = tab.result_column_types.get(page).cloned().unwrap_or_default();
         let view = tab.results[page].clone();
-        let draft_sql = view.range.and_then(|(start, end)| tab.draft.get(start..end).map(str::to_owned));
+        // 执行后、固定前也可能改过草稿。范围指向执行时的原文，不能从编辑后的同位置取值。
+        let source = tab.executed_sql.as_deref().unwrap_or(&tab.draft);
+        let draft_sql = view.range.and_then(|(start, end)| source.get(start..end).map(str::to_owned));
         tab.pinned.push(PinnedResult { id, run: tab.run_seq, statement, page, view, draft_sql, column_types, target, auto_title, custom_title: None });
         tab.result_view = ResultView::Pinned(id);
         self.view_gen = self.view_gen.saturating_add(1);
@@ -2810,6 +2812,29 @@ impl StopText for super::exec::StatementStop {
 mod tests {
     use super::*;
     use crate::connections::Service;
+
+    #[test]
+    fn pinned_statement_keeps_the_executed_selection_before_substitution_and_rewrite() {
+        let mut desk = Desk::new();
+        let prefix = "-- 示例\nSELECT 1;\n";
+        let statement = "SELECT :id";
+        let original = format!("{prefix}{statement};");
+        desk.import_tab("q", &original, None);
+        desk.set_active_sheet(vec!["id".to_owned()], vec![vec![Some("7".to_owned())]]);
+        desk.remember_executed_draft();
+        let view = &mut desk.active_mut().unwrap().results[0];
+        view.sql = "SELECT 7".to_owned();
+        view.sent_sql = Some("SELECT 7 LIMIT 10".to_owned());
+        view.range = Some((prefix.len(), prefix.len() + statement.len()));
+        let edited = format!("{prefix}SELECT 100;");
+        desk.set_draft(&edited);
+        assert!(desk.pin_current().is_some());
+        let pin = &desk.pinned()[0];
+        assert_eq!(pin.draft_sql.as_deref(), Some(statement));
+        assert!(pin.range_matches_draft(&original));
+        assert!(!pin.range_matches_draft(&edited));
+        assert!(!pin.range_matches_draft(statement));
+    }
 
     #[tokio::test]
     async fn tree_open_runs_a_real_select_and_cancel_does_not_replay() {

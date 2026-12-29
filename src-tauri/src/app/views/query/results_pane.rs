@@ -14,6 +14,9 @@ pub(super) const DEFAULT_SIDE_BY_SIDE_RATIO: f32 = 0.5;
 const HEAD_FULL_ABOVE: f32 = 960.;
 /// 窄于它时表格工具收进“更多”菜单。
 const HEAD_MENU_BELOW: f32 = 680.;
+/// 小结果区将统计移到第二行；更窄时消息页签只保留图标。
+const HEAD_STACK_BELOW: f32 = 610.;
+const HEAD_COMPACT_BELOW: f32 = 380.;
 /// 收起细栏里状态说明的最大宽度。
 const BAR_LABEL_MAX_W: f32 = 720.;
 
@@ -416,9 +419,89 @@ impl QueryPane {
             .into_any_element()
     }
 
-    /// 结果头右端：全屏与收起直接可点，表格的查找、列、详情与固定、分栏方向、复制收在菜单里。
+    /// 多个结果时提供不依赖水平滚动的跳转入口。打开菜单时才生成标签与选择动作。
     #[inline(never)]
-    pub(super) fn render_view_actions(&self, entity: &Entity<QueryPane>, cx: &App) -> [AnyElement; 3] {
+    pub(super) fn render_result_switch(&self, entity: &Entity<QueryPane>) -> Option<AnyElement> {
+        if self.desk.pinned().len() + self.desk.results().len().max(1) < 2 {
+            return None;
+        }
+        let locale = self.locale;
+        let title = SharedString::from(i18n::text(locale, "query.results.switch"));
+        let owner = entity.clone();
+        let button = kit::inline_menu_button("query-results-switch")
+            .icon(IconName::ChevronDown)
+            .tooltip(title.clone())
+            .accessibility_label(title)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+                let desk = &owner.read(cx).desk;
+                let view = desk.result_view();
+                let generation = desk.view_gen();
+                let tab = desk.active_id().map(str::to_owned);
+                let item = |id: String, icon: IconName, label: String, selected: bool, command: String| {
+                    let owner = owner.clone();
+                    let tab = tab.clone();
+                    let label = SharedString::from(label);
+                    PopupMenuItem::element(move |_, cx| {
+                        kit::popup_menu_row(Some(icon), label.clone(), None, false, &Palette::of(cx))
+                            .id(SharedString::from(id.clone()))
+                            .test_support()
+                            .aria_label(label.clone())
+                            .tooltip_text(label.clone())
+                    })
+                    .checked(selected)
+                    .on_click(move |_, _, cx| {
+                        owner.update(cx, |pane, cx| {
+                            // 弹出期间可能换了查询标签或收到新一批结果。
+                            if pane.desk.active_id() == tab.as_deref() && pane.desk.view_gen() == generation {
+                                pane.command(&command, cx);
+                            }
+                        });
+                    })
+                };
+                let mut menu = menu
+                    .min_w(px(kit::ControlSize::PICKER_MIN_W))
+                    .max_w(px(kit::ControlSize::PICKER_MAX_W))
+                    .max_h(px(owner.read(cx).density.metrics().row_h * 12.))
+                    .scrollable(true);
+                for pin in desk.pinned() {
+                    menu = menu.item(item(
+                        format!("query-switch-pin-{}", pin.id),
+                        IconName::Bookmark,
+                        pin_title(desk.pin_auto_title(pin), pin, locale),
+                        view == ResultView::Pinned(pin.id),
+                        format!("query-view:pinned:{}", pin.id),
+                    ));
+                }
+                if !desk.pinned().is_empty() {
+                    menu = menu.separator();
+                }
+                let mut titles = desk.result_titles().into_iter();
+                if desk.results().len() <= 1 {
+                    return menu.item(item(
+                        "query-switch-current".to_owned(),
+                        desk.results().first().map(result_tab_icon).unwrap_or(IconName::Table),
+                        titles.next().flatten().unwrap_or_else(|| i18n::text(locale, "ui.query.results")),
+                        view == ResultView::Current,
+                        "query-view:current".to_owned(),
+                    ));
+                }
+                for (index, result) in desk.results().iter().enumerate() {
+                    menu = menu.item(item(
+                        format!("query-switch-statement-{index}"),
+                        result_tab_icon(result),
+                        statement_title(locale, result, index, titles.next().flatten()),
+                        view == ResultView::Current && desk.statement() == index,
+                        format!("statement:{index}"),
+                    ));
+                }
+                menu
+            });
+        Some(button.into_any_element())
+    }
+
+    /// 结果头右端：宽屏直接固定，紧凑时收进“更多”；全屏与收起始终可点。
+    #[inline(never)]
+    pub(super) fn render_view_actions(&self, entity: &Entity<QueryPane>, cx: &App) -> Vec<AnyElement> {
         let locale = self.locale;
         let t = |key: &str| SharedString::from(i18n::text(locale, key));
         // 全屏 / 退出全屏：没有结果时禁用，悬停说明原因。
@@ -438,7 +521,20 @@ impl QueryPane {
             .track_focus(&self.collapse_focus)
             .tooltip(SharedString::from([i18n::text(locale, "query.results.menu.collapse"), chord].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")))
             .into_any_element();
-        [maximize, collapse, self.render_results_more(entity, cx)]
+        let mut actions = Vec::new();
+        if self.head_room() != HeadRoom::Menu {
+            let blocked = self.pin_blocked();
+            let tip = blocked.map_or_else(|| i18n::text(locale, "query.results.pinHint"), |reason| diagnostic::reason_text(locale, reason));
+            actions.push(
+                kit::icon_button("query-act-pin", IconName::Bookmark, t("query.results.pinShort"), pane_act("pin-result", entity))
+                    .xsmall()
+                    .tooltip(SharedString::from(tip))
+                    .disabled(blocked.is_some())
+                    .into_any_element(),
+            );
+        }
+        actions.extend([maximize, collapse, self.render_results_more(entity, cx)]);
+        actions
     }
 
     /// 结果区此刻画的是表格：不是消息、计划图，也不是没有结果集的语句。
@@ -451,11 +547,19 @@ impl QueryPane {
         crate::query::plan::parse(&self.diagnostic_engine(), sent, &result.columns, &result.rows).is_none() || self.plan_mode_now() == plan_view::PlanMode::Raw
     }
 
+    pub(super) fn compact_result_tabs(&self) -> bool {
+        self.head_width.get().unwrap_or(self.viewport_width) < HEAD_COMPACT_BELOW
+    }
+
+    pub(super) fn stack_result_status(&self) -> bool {
+        self.head_width.get().unwrap_or(self.viewport_width) < HEAD_STACK_BELOW
+    }
+
     /// 标题条给表格工具留了多少地方。
     pub(super) fn head_room(&self) -> HeadRoom {
-        match self.head_width.get() {
-            Some(width) if width < HEAD_MENU_BELOW => HeadRoom::Menu,
-            Some(width) if width < HEAD_FULL_ABOVE => HeadRoom::Icons,
+        match self.head_width.get().unwrap_or(self.viewport_width) {
+            width if width < HEAD_MENU_BELOW => HeadRoom::Menu,
+            width if width < HEAD_FULL_ABOVE => HeadRoom::Icons,
             _ => HeadRoom::Full,
         }
     }
@@ -466,7 +570,7 @@ impl QueryPane {
         let entity = entity.downgrade();
         gpui_kit::canvas(
             move |area, window, _| {
-                let class = |width: f32| (width < HEAD_MENU_BELOW, width >= HEAD_FULL_ABOVE);
+                let class = |width: f32| (width < HEAD_COMPACT_BELOW, width < HEAD_STACK_BELOW, width < HEAD_MENU_BELOW, width >= HEAD_FULL_ABOVE);
                 let width = f32::from(area.size.width);
                 if cell.replace(Some(width)).map(class) != Some(class(width)) {
                     window.on_next_frame(move |_, cx| {
@@ -543,7 +647,7 @@ impl QueryPane {
                 } else {
                     menu
                 };
-                menu.item(item("query-act-pin", "pin-result", IconName::Bookmark, "query.results.pinShort", pin_blocked))
+                menu.when(packed, |menu| menu.item(item("query-act-pin", "pin-result", IconName::Bookmark, "query.results.pinShort", pin_blocked)))
                     .item(item("query-act-split-axis", "toggle-split-axis", split_icon, split_key, split_blocked))
                     .separator()
                     .item(item("query-act-copy-sql", "result-copy-sql", IconName::Copy, "query.results.menu.copySql", no_sql))

@@ -59,6 +59,8 @@ pub struct TabSpec {
     pub env: Option<SharedString>,
     /// 连接/库上下文说明（例如 `Atlas / orders · PROD`）：进入 tooltip，不占页签宽度。
     pub context: Option<SharedString>,
+    /// 仅同名工作项展示区分标识，标题与持久化数据保持原样。
+    pub qualifier: Option<SharedString>,
     /// 状态短标签（已翻译，例如“未保存”）：进入 tooltip，状态不只靠颜色表达。
     pub status: Option<SharedString>,
     /// 预览标签（单击对象树打开、会被下一次单击就地替换）：标题用斜体区分，双击或操作后转为固定标签。
@@ -88,6 +90,7 @@ impl TabSpec {
             read_only: false,
             env: None,
             context: None,
+            qualifier: None,
             status: None,
             preview: false,
             pinned: None,
@@ -174,6 +177,11 @@ impl TabSpec {
         self.prod.then_some((p.danger, true))
     }
 
+    pub fn qualifier(mut self, qualifier: Option<SharedString>) -> Self {
+        self.qualifier = qualifier;
+        self
+    }
+
     pub fn context(mut self, context: Option<SharedString>) -> Self {
         self.context = context;
         self
@@ -200,6 +208,11 @@ impl TabSpec {
         if let Some(ctx) = self.context.as_ref().filter(|ctx| !ctx.is_empty()) {
             parts.push(ctx.to_string());
         }
+        if let Some(extra) = &self.qualifier {
+            if !parts.iter().any(|part| part == extra.as_ref()) {
+                parts.push(extra.to_string());
+            }
+        }
         if let Some(pinned) = self.pinned.as_ref().filter(|label| !label.is_empty()) {
             parts.push(pinned.to_string());
         }
@@ -216,14 +229,15 @@ impl TabSpec {
 /// 返回的元素由调用方继续挂 on_click / 右键 / 中键，再追加 `close_action`。
 pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentElement + gpui_kit::StatefulInteractiveElement {
     // 显示用的标题在中间省略；完整标题仍在 tooltip 与无障碍名称上。
-    let title = SharedString::from(middle_ellipsis(&spec.title, TAB_TITLE_UNITS));
+    let title_units = if spec.qualifier.is_some() { 13 } else { TAB_TITLE_UNITS };
+    let title = SharedString::from(middle_ellipsis(&spec.title, title_units));
     let hint = spec.hint();
     let resolved_env = spec.resolve_env_tint(p);
     let env_color = resolved_env.map(|(fg, _)| fg);
     let is_prod = resolved_env.is_some_and(|(_, prod)| prod);
     let strong = spec.active && !spec.quiet;
     let tone = if strong { p.text } else { p.text_muted };
-    let icon_tone = if is_prod { p.danger } else { p.text_muted };
+    let icon_tone = if is_prod { p.danger } else if strong { p.accent_text } else { p.text_muted };
     let weight = if strong { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
     // 图标与转圈占同一个方形槽位，页签在运行/空闲之间切换时标题不左右跳。
     let slot = |child: AnyElement| {
@@ -256,7 +270,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
     kit::interactive_states(div().id(ElementId::Name(spec.id.clone())), p, false)
         .test_support()
         .role(gpui_kit::Role::Tab)
-        .aria_label(spec.title.clone())
+        .aria_label(if spec.qualifier.is_some() { hint.clone() } else { spec.title.clone() })
         .aria_selected(spec.active)
         .tooltip_text(hint)
         .group("tab")
@@ -272,7 +286,7 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
         .flex()
         .items_center()
         .gap(px(TAB_GAP))
-        .when(workspace && spec.active, |this| this.bg(p.surface).border_color(p.line))
+        .when(workspace && spec.active, |this| this.bg(p.raised).border_color(p.line).shadow_xs())
         .when(!spec.active, |this| {
             this.text_color(p.text_muted)
                 .hover(|style| style.bg(p.hover).text_color(p.text))
@@ -300,6 +314,17 @@ pub fn tab(spec: TabSpec, p: &Palette) -> impl IntoElement + gpui_kit::ParentEle
                 .when(spec.preview, |this| this.italic())
                 .test_support(),
         )
+        .when_some(spec.qualifier, |el, qualifier| el.child(
+            div()
+                .id(SharedString::from(format!("{}-qualifier", spec.id)))
+                .test_support()
+                .aria_label(qualifier.clone())
+                .flex_none()
+                .px(px(Space::XS)).rounded(px(Radius::TAG))
+                .bg(if strong { p.accent_soft } else { p.badge })
+                .text_size(px(TypeScale::XS)).text_color(if strong { p.accent_text } else { p.text_muted })
+                .child(SharedString::from(middle_ellipsis(&qualifier, 10))),
+        ))
         // 只读用一枚小锁表示，文字说明在提示与上下文栏里，页签不再重复整块标签。
         .when(spec.read_only, |this| {
             this.child(

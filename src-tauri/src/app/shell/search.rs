@@ -693,6 +693,29 @@ fn unsearched_reason_key(reason: UnsearchedReason) -> &'static str {
     }
 }
 
+/// 同一原因只显示一次，按报告顺序保留完整的连接、库和模式路径。
+fn unsearched_groups(report: &SearchReport) -> Vec<(UnsearchedReason, Vec<String>)> {
+    let mut groups: Vec<(UnsearchedReason, Vec<String>)> = Vec::new();
+    for connection in &report.connections {
+        let label = if connection.connection.trim().is_empty() { &connection.connection_id } else { &connection.connection };
+        for scope in &connection.unsearched {
+            let mut target = label.clone();
+            if connection.searched {
+                for part in [&scope.database, &scope.scope].into_iter().filter(|part| !part.is_empty()) {
+                    target.push_str(" / ");
+                    target.push_str(part);
+                }
+            }
+            if let Some((_, targets)) = groups.iter_mut().find(|(reason, _)| *reason == scope.reason) {
+                targets.push(target);
+            } else {
+                groups.push((scope.reason, vec![target]));
+            }
+        }
+    }
+    groups
+}
+
 fn failure_kind_key(kind: SearchFailureKind) -> &'static str {
     match kind {
         SearchFailureKind::Permission => "ui.objectSearch.failure.permission",
@@ -900,7 +923,6 @@ impl Workbench {
             .text_size(px(TypeScale::XS));
         let mut failure_rows = 0usize;
         let mut more_rows = 0usize;
-        let mut unsearched_rows = 0usize;
         let mut unsearched_items: Vec<AnyElement> = Vec::new();
         for connection in &report.connections {
             let label = if connection.connection.trim().is_empty() { connection.connection_id.as_str() } else { connection.connection.as_str() };
@@ -1046,47 +1068,41 @@ impl Workbench {
                 );
                 more_rows += 1;
             }
-            for scope in &connection.unsearched {
-                let reason = self.model.text(unsearched_reason_key(scope.reason));
-                let target = match (connection.searched, scope.database.is_empty(), scope.scope.is_empty()) {
-                    (false, _, _) => label.to_owned(),
-                    (true, true, _) => label.to_owned(),
-                    (true, false, true) => format!("{label} / {}", scope.database),
-                    (true, false, false) => format!("{label} / {} / {}", scope.database, scope.scope),
-                };
-                let full_text = format!("{target} · {reason}");
-                let dot_color = if scope.reason.blocks_no_match() { p.warn } else { p.text_faint };
-                // 未覆盖范围收敛为单行紧凑清单，悬停与无障碍保留完整说明，不再以大段橙字淹没搜索命中。
-                unsearched_items.push(
-                    div()
-                        .id(SharedString::from(format!("search-unsearched-{}:{}", kind.code(), unsearched_rows)))
-                        .test_support()
-                        .tooltip_text(SharedString::from(full_text.clone()))
-                        .flex()
-                        .items_center()
-                        .gap(px(Space::SM))
-                        .py(px(Space::XXS))
-                        .child(kit::status_dot(dot_color))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("search-unsearched-text-{}:{}", kind.code(), unsearched_rows)))
-                                .test_support()
-                                .role(Role::Status)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.text_muted)
-                                .aria_label(SharedString::from(full_text.clone()))
-                                .child(kit::selectable_text(
-                                    SharedString::from(format!("search-unsearched-selectable-{}:{}", kind.code(), unsearched_rows)),
-                                    SharedString::from(full_text),
-                                )),
-                        )
-                        .into_any_element(),
-                );
-                unsearched_rows += 1;
-            }
         }
+        for (index, (reason, targets)) in unsearched_groups(report).into_iter().enumerate() {
+            let reason_text = self.model.text(unsearched_reason_key(reason));
+            let targets = targets.join(", ");
+            let full_text = format!("{reason_text} · {targets}");
+            let dot_color = if reason.blocks_no_match() { p.warn } else { p.text_faint };
+            unsearched_items.push(
+                div()
+                    .id(SharedString::from(format!("search-unsearched-{}:{}", kind.code(), index)))
+                    .test_support()
+                    .tooltip_text(SharedString::from(full_text.clone()))
+                    .flex()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .py(px(Space::XXS))
+                    .child(kit::status_dot(dot_color))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("search-unsearched-text-{}:{}", kind.code(), index)))
+                            .test_support()
+                            .role(Role::Status)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.text_muted)
+                            .aria_label(SharedString::from(full_text.clone()))
+                            .child(kit::selectable_text(
+                                SharedString::from(format!("search-unsearched-selectable-{}:{}", kind.code(), index)),
+                                SharedString::from(full_text),
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let unsearched_rows = unsearched_items.len();
         if !unsearched_items.is_empty() {
             notices = notices.child(
                 div()
@@ -1252,19 +1268,20 @@ impl Workbench {
         }
         let summary = self.search_summary_text(slot_kind);
         let coverage = self.search_coverage_text(slot_kind);
+        let short = self.model.viewport_height < 540;
         let mut container = div()
             .id("palette-search-summary")
             .test_support()
             .role(Role::Region)
             .aria_label(summary.clone())
             .flex_none()
-            .px(px(Space::LG))
-            .py(px(Space::SM))
+            .px(px(if short { Space::ZERO } else { Space::LG }))
+            .py(px(if short { Space::XXS } else { Space::SM }))
             .border_b_1()
             .border_color(p.line_soft)
             .flex()
-            .flex_col()
-            .gap(px(Space::XXS))
+            .when(short, |this| this.flex_wrap().items_center().gap_x(px(Space::LG)))
+            .when(!short, |this| this.flex_col().gap(px(Space::XXS)))
             .child(
                 div()
                     .min_w_0()
@@ -1284,8 +1301,13 @@ impl Workbench {
             );
         }
         let extras = self.search_result_body(slot_kind, false, p, cx);
-        for element in extras {
-            container = container.child(element);
+        if !extras.is_empty() {
+            // 大量连接失败时限制提示区高度，键盘选择的结果和底部快捷键仍有显示空间。
+            let max_height = (self.model.viewport_height as f32 * 0.2).clamp(80., 150.);
+            container = container.child(
+                div().id("palette-search-notices").test_support().w_full().max_h(px(max_height))
+                    .scroll_area_y().child(div().flex_none().children(extras)),
+            );
         }
         Some(container.into_any_element())
     }
@@ -1293,4 +1315,32 @@ impl Workbench {
 
 fn i18n_fill(template: &str, args: &[(&str, &str)]) -> String {
     crate::i18n::fill(template, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsearched_groups_keep_targets_and_coverage_separate() {
+        use search::UnsearchedScope;
+        use UnsearchedReason::{NotConnected, SystemScope, UnsupportedEngine};
+        let report = search::assemble_search_report("orders", vec![
+            ConnectionSearchPart::not_searched("a", "cache", Engine::Redis, UnsupportedEngine),
+            ConnectionSearchPart::not_searched("b", "demo", Engine::Sqlite, NotConnected),
+            ConnectionSearchPart::not_searched("c", "docs", Engine::Mongodb, UnsupportedEngine),
+            ConnectionSearchPart::searched("d", "shop", Engine::Postgres, EngineSearchResult {
+                unsearched: vec![UnsearchedScope::system_scope("main", "system")],
+                ..Default::default()
+            }),
+        ]);
+        let groups = unsearched_groups(&report);
+        assert_eq!(groups, vec![
+            (UnsupportedEngine, vec!["cache".to_string(), "docs".to_string()]),
+            (NotConnected, vec!["demo".to_string()]),
+            (SystemScope, vec!["shop / main / system".to_string()]),
+        ]);
+        assert_eq!(report.coverage.unsearched_connections.len(), 3);
+        assert!(!report.no_match());
+    }
 }

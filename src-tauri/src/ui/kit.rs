@@ -136,53 +136,53 @@ struct Neutrals {
 }
 
 const NEUTRAL_LIGHT: Neutrals = Neutrals {
-    surface: 0xfefefe,
-    chrome: 0xf4f4f5,
+    surface: 0xffffff,
+    chrome: 0xeff3f9,
     raised: 0xffffff,
-    sunken: 0xededf0,
-    hover: 0xebebee,
-    active: 0xe3e3e7,
-    line: 0xe4e4e8,
-    line_soft: 0xf0f0f2,
-    line_strong: 0xc9c9d1,
-    text: 0x1b1b1f,
-    text_muted: 0x55555f,
-    text_faint: 0x62626c,
-    zebra: 0xfafafb,
-    badge: 0xececef,
-    ok: 0x0f7350,
-    warn: 0x8a5208,
-    danger: 0xbc2f3a,
-    info: 0x2160a8,
-    ok_soft: 0xe1f3eb,
-    warn_soft: 0xfbf0dc,
-    danger_soft: 0xfcebec,
-    scrim: (0x131316, 0.36),
-    scrim_soft: (0x131316, 0.20),
+    sunken: 0xe6ecf5,
+    hover: 0xe3eaf5,
+    active: 0xd7e2f1,
+    line: 0xd9e1ed,
+    line_soft: 0xeaf0f6,
+    line_strong: 0xb6c4d7,
+    text: 0x162237,
+    text_muted: 0x43546c,
+    text_faint: 0x56677f,
+    zebra: 0xf7f9fd,
+    badge: 0xe3eaf4,
+    ok: 0x067154,
+    warn: 0x8a4c05,
+    danger: 0xb32640,
+    info: 0x1262a3,
+    ok_soft: 0xdcf6eb,
+    warn_soft: 0xfef0d7,
+    danger_soft: 0xffe7ed,
+    scrim: (0x0b1b34, 0.34),
+    scrim_soft: (0x0b1b34, 0.18),
 };
 
 const NEUTRAL_DARK: Neutrals = Neutrals {
-    surface: 0x1b1b1f,
-    chrome: 0x131316,
-    raised: 0x232328,
-    sunken: 0x0e0e11,
-    hover: 0x2e2e35,
-    active: 0x37373f,
-    line: 0x303037,
-    line_soft: 0x27272c,
-    line_strong: 0x484851,
-    text: 0xececf0,
-    text_muted: 0xb3b3bd,
-    text_faint: 0xa2a2ad,
-    zebra: 0x1e1e22,
-    badge: 0x29292f,
-    ok: 0x4cc38a,
-    warn: 0xe5a84b,
-    danger: 0xf2808a,
-    info: 0x86b7f5,
-    ok_soft: 0x1c3129,
-    warn_soft: 0x35291a,
-    danger_soft: 0x3a2226,
+    surface: 0x151c28,
+    chrome: 0x0e1420,
+    raised: 0x1d2738,
+    sunken: 0x0b111b,
+    hover: 0x232f43,
+    active: 0x2c3b52,
+    line: 0x303e55,
+    line_soft: 0x212c3e,
+    line_strong: 0x485c76,
+    text: 0xe8eef8,
+    text_muted: 0xb7c5dc,
+    text_faint: 0x9cacbf,
+    zebra: 0x192230,
+    badge: 0x232f42,
+    ok: 0x57d6a1,
+    warn: 0xf6b55a,
+    danger: 0xff859a,
+    info: 0x85c1ff,
+    ok_soft: 0x14362e,
+    warn_soft: 0x392b1c,
+    danger_soft: 0x402332,
     scrim: (0x000000, 0.56),
     scrim_soft: (0x000000, 0.38),
 };
@@ -203,9 +203,9 @@ struct Accents {
 }
 
 const STUDIO_LIGHT: Accents =
-    Accents { accent: 0x4f5bd5, hover: 0x434ec2, active: 0x3842a8, soft: 0xeceefc, text: 0x424dc0, selection: (0x4f5bd5, 0.11), text_selection: 0xd5daf9 };
+    Accents { accent: 0x3656d4, hover: 0x2945bc, active: 0x1d369e, soft: 0xe7edff, text: 0x2646bd, selection: (0x3656d4, 0.12), text_selection: 0xd5daf9 };
 const STUDIO_DARK: Accents =
-    Accents { accent: 0x5c68e2, hover: 0x505cd3, active: 0x444fbd, soft: 0x282b4a, text: 0xa5acff, selection: (0xa5acff, 0.15), text_selection: 0x31365f };
+    Accents { accent: 0x485fd8, hover: 0x4258cf, active: 0x354cbf, soft: 0x23325b, text: 0xa2bbff, selection: (0x88aaff, 0.18), text_selection: 0x31365f };
 const LINEN_LIGHT: Accents =
     Accents { accent: 0x1d6f63, hover: 0x175f54, active: 0x124e45, soft: 0xe4f2ef, text: 0x165c52, selection: (0x1d6f63, 0.11), text_selection: 0xb8e4db };
 const LINEN_DARK: Accents =
@@ -671,15 +671,15 @@ fn brand(theme: &mut Theme, p: &Palette) {
     c.group_box_foreground = p.text;
     c.description_list_label = p.badge;
     c.description_list_label_foreground = p.text_muted;
-    // 列表头、表头与内容同底，只靠一条分隔线分开。
+    // 让固定表头和滚动的数据区在明暗两套外观下都能区分。
     c.list = p.surface;
     c.list_hover = p.hover;
     c.list_active = p.selection;
     c.list_active_border = p.accent;
     c.list_even = p.zebra;
-    c.list_head = p.surface;
+    c.list_head = p.zebra;
     c.table = p.surface;
-    c.table_head = p.surface;
+    c.table_head = p.zebra;
     c.table_head_foreground = p.text_muted;
     c.table_foot = p.surface;
     c.table_foot_foreground = p.text_muted;
@@ -1245,17 +1245,17 @@ impl RenderOnce for EngineBadge {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let size = self.size;
         let dark = cx.theme().is_dark();
-        let fg = if dark { blend_opaque(hex(self.color), alpha(0xffffff, 0.35)) } else { hex(self.color) };
+        let fg = if dark { blend_opaque(hex(self.color), alpha(0xffffff, 0.51)) } else { blend_opaque(hex(self.color), hex(NEUTRAL_LIGHT.text).opacity(0.18)) };
         div()
             .flex_none()
             .size(px(size))
             .rounded(px((size / 4.).max(3.)))
-            .bg(alpha(self.color, if dark { 0.16 } else { 0.085 }))
+            .bg(alpha(self.color, if dark { 0.24 } else { 0.115 }))
             .flex()
             .items_center()
             .justify_center()
             .text_color(fg)
-            .text_size(px((size * 0.42).max(8.)))
+            .text_size(px((size * 0.46).max(8.)))
             .font_weight(FontWeight::BOLD)
             .child(self.abbr)
     }
@@ -2066,10 +2066,14 @@ impl RenderOnce for ActionButton {
         el = match effective_variant {
             ActionVariant::Primary => el
                 .bg(p.accent)
+                .shadow_xs()
                 .when(!inert, |this| this.hover(|s| s.bg(p.accent_hover)).active(|s| s.bg(p.accent_active))),
             ActionVariant::Secondary => el
-                .bg(p.badge)
-                .when(!inert, |this| this.hover(|s| s.bg(p.active)).active(|s| s.bg(p.selection))),
+                .bg(p.raised)
+                .border_1()
+                .border_color(p.line)
+                .px(px(pad_x - 1.))
+                .when(!inert, |this| this.hover(|s| s.bg(p.hover).border_color(p.line_strong)).active(|s| s.bg(p.selection))),
             ActionVariant::Subtle => el
                 .bg(p.accent_soft)
                 .when(!inert, |this| {
@@ -2178,7 +2182,7 @@ pub fn segment_selected_bg(p: &Palette) -> Hsla {
 }
 
 /// 分段选择：一组互斥选项，中性轨道与强调色选中项；高度由调用方按当前密度的控件高传入。
-/// 选中只靠浮起与正文色表达，不叠加强调色和描边。
+/// 选中项用凸起的底色和强调文字，未选项保留悬停反馈。
 pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p: &Palette, height: f32) -> AnyElement {
     let mut row = div()
         .flex()
@@ -2200,7 +2204,7 @@ pub fn segmented_sized(items: Vec<(SharedString, SharedString, bool, Click)>, p:
                 .items_center()
                 .rounded(px(Radius::TAG))
                 .text_size(px(TypeScale::SM))
-                .when(selected, |this| this.bg(segment_selected_bg(p)).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
+                .when(selected, |this| this.bg(segment_selected_bg(p)).shadow_xs().text_color(p.accent_text).font_weight(FontWeight::SEMIBOLD))
                 .when(!selected, |this| this.text_color(p.text_muted).hover(|style| style.bg(p.active).text_color(p.text)))
                 .child(label)
                 .on_click(move |event, window, cx| on_click(event, window, cx)),
@@ -3528,6 +3532,19 @@ mod palette_tests {
     }
 
     #[test]
+    fn control_labels_stay_legible_on_workbench_surfaces() {
+        for (preset, p) in all_palettes() {
+            for (ink, paper) in [(p.text, p.surface), (p.text_muted, p.chrome), (p.text_faint, p.chrome),
+                (p.accent_text, p.accent_soft), (p.on_accent, p.accent), (p.danger, p.danger_soft),
+                (p.ok, p.ok_soft), (p.warn, p.warn_soft)]
+            {
+                let ratio = contrast(ink, paper);
+                assert!(ratio >= 4.5, "{preset:?} dark={} {ink:?} on {paper:?}: {ratio:.2}", p.dark);
+            }
+        }
+    }
+
+    #[test]
     fn code_selection_is_distinct_from_rows_and_preserves_syntax_contrast() {
         for (preset, p) in all_palettes() {
             assert_eq!(p.text_selection.a, 1.);
@@ -3553,11 +3570,10 @@ mod token_tests {
 
     /// 允许不走字号/圆角 token 的表达式。每条都写明理由；其余一律必须是 `TypeScale::*` / `Radius::*`。
     const EXCEPTIONS: &[(&str, &str, &str)] = &[
-        ("ui/kit.rs", "px((size * 0.42).max(8.))", "引擎徽标里的两字母缩写随徽标尺寸等比缩放，属于图形而非排版"),
+        ("ui/kit.rs", "px((size * 0.46).max(8.))", "引擎徽标里的两字母缩写随徽标尺寸等比缩放，属于图形而非排版"),
         ("ui/kit.rs", "px((size / 4.).max(3.))", "引擎徽标方块的圆角随徽标尺寸等比缩放，属于图形"),
         ("ui/kit.rs", "px(size)", "kit::title 与 kit::control_text 的实现；调用方的 size 参数本身被本测试按 TypeScale 检查"),
         ("ui/editor_proto.rs", "px(self.font_size)", "SQL 编辑器字号来自用户设置（规范 S4.1：编辑器字号由设置控制）"),
-        ("app/shell/chrome.rs", "px(size * 0.28)", "品牌标记的圆角随尺寸等比缩放，属于图形"),
         ("app/shell/chrome.rs", "px(Radius::PANEL + CARD_CORNER_MASK)", "内容卡片的遮角外缘：内缘才是 PANEL，外缘要加上边框宽度"),
         ("app/views/query/plan_canvas.rs", "px(text_sm)", "计划画布节点卡片随画布缩放：字号为 TypeScale::SM × 缩放"),
         ("app/views/query/plan_canvas.rs", "px(text_xs)", "计划画布节点卡片随画布缩放：字号为 TypeScale::XS × 缩放"),
