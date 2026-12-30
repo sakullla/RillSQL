@@ -2904,6 +2904,18 @@ impl GridPane {
         }
     }
 
+    /// 后台读取可能晚于窗口或应用退出。先由弱引用确认原网格仍在，再访问应用上下文。
+    fn await_read<T: 'static>(
+        rx: tokio::sync::oneshot::Receiver<T>,
+        cx: &Context<Self>,
+        apply: impl FnOnce(&mut Self, Result<T, tokio::sync::oneshot::error::RecvError>, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |view, cx| {
+            let result = rx.await;
+            let _ = view.update(cx, |this, cx| apply(this, result, cx));
+        }).detach();
+    }
+
     /// 一次按定位读取完整值：读到就缓存，失败保留原因并可重试；两处都不写预览。
     ///
     /// 读取走业务会话并持有串行租约：同连接未提交的修改必须能被看到，不能退回元数据会话（R2）。
@@ -2929,40 +2941,34 @@ impl GridPane {
         let no_schema = "没有读到表结构，无法按定位读取完整值".to_owned();
         let no_connection = i18n::text(self.locale, "grid.value.noConnection").to_owned();
         let services = Arc::clone(&self.services);
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            runtime().spawn(async move {
-                let results = match services.connections.query_session(&connection_id).await {
-                    Ok(Some(query)) => {
-                        let lease = query.lease;
-                        let mut results = Vec::new();
-                        for read in reads {
-                            let locator = read.locator.iter().map(|(name, value)| (name.clone(), cell_of(value.clone()))).collect::<Vec<_>>();
-                            let result = match &schema {
-                                Some(schema) => crate::grid::read_full_cell(&query.session, schema, &locator, &read.column_name).await,
-                                None => Err(no_schema.clone()),
-                            };
-                            results.push((read, result));
-                        }
-                        // 读取结束才释放租约：不在一次读取中间把业务连接交给别的批次。
-                        drop(lease);
-                        results
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime().spawn(async move {
+            let results = match services.connections.query_session(&connection_id).await {
+                Ok(Some(query)) => {
+                    let lease = query.lease;
+                    let mut results = Vec::new();
+                    for read in reads {
+                        let locator = read.locator.iter().map(|(name, value)| (name.clone(), cell_of(value.clone()))).collect::<Vec<_>>();
+                        let result = match &schema {
+                            Some(schema) => crate::grid::read_full_cell(&query.session, schema, &locator, &read.column_name).await,
+                            None => Err(no_schema.clone()),
+                        };
+                        results.push((read, result));
                     }
-                    Ok(None) => reads.into_iter().map(|read| (read, Err(no_connection.clone()))).collect(),
-                    Err(message) => reads.into_iter().map(|read| (read, Err(message.clone()))).collect(),
-                };
-                let _ = tx.send(results);
-            });
-            if let Ok(results) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| this.finish_full(results, pending, cx));
-                    }
-                });
+                    // 读取结束才释放租约：不在一次读取中间把业务连接交给别的批次。
+                    drop(lease);
+                    results
+                }
+                Ok(None) => reads.into_iter().map(|read| (read, Err(no_connection.clone()))).collect(),
+                Err(message) => reads.into_iter().map(|read| (read, Err(message.clone()))).collect(),
+            };
+            let _ = tx.send(results);
+        });
+        Self::await_read(rx, cx, move |this, result, cx| {
+            if let Ok(results) = result {
+                this.finish_full(results, pending, cx);
             }
-        })
-        .detach();
+        });
     }
 
     /// 读取回来后把原值放回缓存；全部成功才重跑同一个命令，各自入口因此共用同一个原值。
@@ -4606,47 +4612,38 @@ impl GridPane {
         let token = self.session.token;
         self.scheduled = token;
         let services = Arc::clone(&self.services);
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            runtime().spawn(async move {
-                let described = match cached {
-                    Some(schema) => Ok(schema),
-                    None => crate::application::grid::describe(&services.connections, &request.table).await,
-                };
-                let paged = match described.as_ref().map_err(Clone::clone).and_then(schema_from_dto) {
-                    Ok(schema) => crate::application::grid::page_described(&services.connections, &request, &schema).await,
-                    Err(error) => Err(error),
-                };
-                // 大表首屏和翻页不执行 COUNT(*)；用户可以按需统计。
-                let counted = cached_total.map(|matched| CountDto { matched }).ok_or_else(|| "count not requested".to_owned());
-                let _ = tx.send((described, paged, counted));
-            });
-            if let Ok((described, paged, counted)) = rx.await {
-                cx.update(|cx| {
-                    if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                            if this.session.token != token {
-                                // 更新的请求持有 fetching，旧结果不能替它清加载态。
-                                this.loading_more = false;
-                                return;
-                            }
-                            // 这次读取无论成败都已经结束：翻页请求不再挂着，失败时也不落新偏移。
-                            let landed_page = this.pending_page.take().is_some();
-                            // 结构或分页任一失败都算这次读取失败；计数失败只让完整行数未知。
-                            let counted = if paging {
-                                this.session.full_count().map(|matched| Ok(CountDto { matched })).unwrap_or(counted)
-                            } else { counted };
-                            let read = described.and_then(|schema| paged.map(|page| (schema, page, counted)));
-                            if this.apply_page_result(offset, replace, landed_page, read, cx) {
-                                if let Some((_, cached_health, _)) = this.schema_cache.as_mut() { *cached_health = health; }
-                            }
-                        });
-                    }
-                });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime().spawn(async move {
+            let described = match cached {
+                Some(schema) => Ok(schema),
+                None => crate::application::grid::describe(&services.connections, &request.table).await,
+            };
+            let paged = match described.as_ref().map_err(Clone::clone).and_then(schema_from_dto) {
+                Ok(schema) => crate::application::grid::page_described(&services.connections, &request, &schema).await,
+                Err(error) => Err(error),
+            };
+            // 大表首屏和翻页不执行 COUNT(*)；用户可以按需统计。
+            let counted = cached_total.map(|matched| CountDto { matched }).ok_or_else(|| "count not requested".to_owned());
+            let _ = tx.send((described, paged, counted));
+        });
+        Self::await_read(rx, cx, move |this, result, cx| {
+            let Ok((described, paged, counted)) = result else { return };
+            if this.session.token != token {
+                // 更新的请求持有 fetching，旧结果不能替它清加载态。
+                this.loading_more = false;
+                return;
             }
-        })
-        .detach();
+            // 这次读取无论成败都已经结束：翻页请求不再挂着，失败时也不落新偏移。
+            let landed_page = this.pending_page.take().is_some();
+            // 结构或分页任一失败都算这次读取失败；计数失败只让完整行数未知。
+            let counted = if paging {
+                this.session.full_count().map(|matched| Ok(CountDto { matched })).unwrap_or(counted)
+            } else { counted };
+            let read = described.and_then(|schema| paged.map(|page| (schema, page, counted)));
+            if this.apply_page_result(offset, replace, landed_page, read, cx) {
+                if let Some((_, cached_health, _)) = this.schema_cache.as_mut() { *cached_health = health; }
+            }
+        });
     }
 
     /// 一次读取的结果落到会话上。成功时替换/追加已读取窗口；翻页成功才换窗口，
@@ -4762,25 +4759,18 @@ impl GridPane {
         let services = Arc::clone(&self.services);
         let (tx, rx) = tokio::sync::oneshot::channel();
         runtime().spawn(async move { let _ = tx.send(crate::application::grid::count(&services.connections, &request).await); });
-        let owner = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let result = rx.await;
-            cx.update(|cx| {
-                let Some(owner) = owner.upgrade() else { return };
-                owner.update(cx, |pane, cx| {
-                    let current = pane.session.page_request().ok().map(|request| count_of(&request));
-                    if pane.counting != Some(token) || current.as_ref() != Some(&scope) { return; }
-                    pane.counting = None;
-                    match result {
-                        Ok(Ok(count)) => { pane.session.set_full_count(Some(count.matched)); pane.clear_notice(); }
-                        Ok(Err(error)) => pane.set_error_notice(error),
-                        Err(_) => pane.set_error_notice(i18n::text(pane.locale, "grid.count.failed")),
-                    }
-                    pane.sync_table(cx);
-                    cx.notify();
-                });
-            });
-        }).detach();
+        Self::await_read(rx, cx, move |pane, result, cx| {
+            let current = pane.session.page_request().ok().map(|request| count_of(&request));
+            if pane.counting != Some(token) || current.as_ref() != Some(&scope) { return; }
+            pane.counting = None;
+            match result {
+                Ok(Ok(count)) => { pane.session.set_full_count(Some(count.matched)); pane.clear_notice(); }
+                Ok(Err(error)) => pane.set_error_notice(error),
+                Err(_) => pane.set_error_notice(i18n::text(pane.locale, "grid.count.failed")),
+            }
+            pane.sync_table(cx);
+            cx.notify();
+        });
     }
 
     fn load_next_page(&mut self, cx: &mut Context<Self>) {
@@ -4813,21 +4803,12 @@ impl GridPane {
             engine: self.session.target.engine.clone(),
             include_foreign_keys: true,
         };
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            runtime().spawn(async move {
-                let result = crate::application::grid::describe(&services.connections, &request).await;
-                let _ = tx.send(result);
-            });
-            let result = rx.await;
-            cx.update(|cx| {
-                if let Some(view) = view.upgrade() {
-                    view.update(cx, |this, cx| this.finish_schedule_locate(token, result, cx));
-                }
-            });
-        })
-        .detach();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime().spawn(async move {
+            let result = crate::application::grid::describe(&services.connections, &request).await;
+            let _ = tx.send(result);
+        });
+        Self::await_read(rx, cx, move |this, result, cx| this.finish_schedule_locate(token, result, cx));
     }
 
     /// 后台读结构的每种结局都有去处：成功则定位（用户已点解锁时同时打开编辑）；
@@ -9084,13 +9065,8 @@ impl TableDelegate for SheetDelegate {
             return;
         };
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| {
-                if let Some(owner) = owner.upgrade() {
-                    owner.update(cx, |pane, cx| pane.load_next_page(cx));
-                }
-            });
-        })
-        .detach();
+            let _ = owner.update(cx, |pane, cx| pane.load_next_page(cx));
+        }).detach();
     }
 
     fn visible_rows_changed(&mut self, visible_range: std::ops::Range<usize>, _: &mut Window, _: &mut Context<TableState<Self>>) {
@@ -9731,6 +9707,26 @@ mod workbench_tests {
                 cx,
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn late_grid_read_after_app_drop_is_ignored(cx: &mut TestAppContext) {
+        // new_app 共用调度器。先让回调停在接收处，再释放旧应用，最后由下一轮送达。
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let payload = Rc::new(());
+        {
+            let mut old = cx.new_app();
+            let (window, pane) = open(&mut old);
+            pane.update(&mut old, |_, cx| {
+                GridPane::await_read(rx, cx, |_, _, _| panic!("旧网格已关闭，不能再写回"));
+            });
+            old.run_until_parked();
+            old.update_window(window, |_, window, _| window.remove_window()).unwrap();
+            old.run_until_parked();
+        }
+        tx.send(payload.clone()).expect("回调仍在等待");
+        cx.run_until_parked();
+        assert_eq!(Rc::strong_count(&payload), 1, "迟到的结果应被释放");
     }
 
     #[gpui_kit::test]
